@@ -28,6 +28,10 @@ fn exp_f32_within_ulp() {
 fn top_logprobs_sorted() {
     let logits = [1.0f32, 3.0, 2.0, f32::NEG_INFINITY];
     let (chosen, top) = crate::sample::top_logprobs(&logits, 2, 3);
+    assert_eq!(
+        crate::sample::top_logprobs(&logits, 2, usize::MAX).1.len(),
+        3
+    );
     let max = 3.0f64;
     let lse = max + ((1.0 - max).exp() + 1.0 + (2.0 - max).exp()).ln();
     assert!((chosen - (2.0 - lse) as f32).abs() < 1e-5);

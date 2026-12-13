@@ -141,13 +141,18 @@ impl BatchCore<'_> {
         }
     }
 
+    pub(crate) fn set_headroom(&mut self, rows: usize) {
+        self.headroom = rows;
+        self.admit = Box::new(Headroom { rows });
+    }
+
     fn apply_tuned(&mut self, t: Tuned) {
         if let Some(rows) = t.chunk {
             self.prefill_chunk = rows;
         }
         self.prefill_rows = t.prefill_rows;
         (self.prefill_slices, self.pack, self.pool) = (t.slices, t.pack, t.pool);
-        self.admit = Box::new(Headroom { rows: t.headroom });
+        self.set_headroom(t.headroom);
         self.suffix = t.suffix;
         self.gumbel_coupled = t.gumbel;
         self.draft_temp_cap_milli = t.draft_temp_cap_milli;
@@ -202,6 +207,8 @@ pub(crate) struct Policy {
     pub draft_temp_cap_milli: usize,
     /// True when `spec:draft_mode = 1` bypasses model drafting.
     pub draft_off: bool,
+    /// Spare KV rows required before admitting when busy.
+    pub headroom: usize,
 }
 
 impl Policy {
@@ -220,6 +227,7 @@ impl Policy {
             gumbel: core.gumbel_coupled,
             draft_temp_cap_milli: core.draft_temp_cap_milli,
             draft_off: core.draft_off,
+            headroom: core.headroom,
         }
     }
 
@@ -239,6 +247,9 @@ impl Policy {
         core.gumbel_coupled = self.gumbel;
         core.draft_temp_cap_milli = self.draft_temp_cap_milli;
         core.draft_off = self.draft_off;
+        if core.headroom != self.headroom {
+            core.set_headroom(self.headroom);
+        }
     }
 
     pub(crate) fn encode(&self, w: &mut Writer) {
@@ -259,6 +270,7 @@ impl Policy {
             self.draft_off,
             self.prefill_rows,
         );
+        w.u64(self.headroom as u64);
     }
 
     pub(crate) fn decode(r: &mut Reader) -> Option<Self> {
@@ -270,6 +282,10 @@ impl Policy {
             draft_off,
             prefill_rows,
         ) = SuffixCfg::decode_batch(r)?;
+        let headroom = usize::try_from(r.u64()?).ok()?;
+        if chunk == 0 {
+            return None;
+        }
         Some(Self {
             chunk,
             prefill_rows,
@@ -280,6 +296,7 @@ impl Policy {
             gumbel,
             draft_temp_cap_milli,
             draft_off,
+            headroom,
         })
     }
 }

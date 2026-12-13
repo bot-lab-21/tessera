@@ -813,3 +813,185 @@ fn ranked_dev_state_snaps() {
         assert!(!rank.has_state_snap(0, 0, 5));
     }
 }
+
+struct PairChan(
+    u32,
+    std::sync::mpsc::Sender<Vec<u8>>,
+    std::sync::mpsc::Receiver<Vec<u8>>,
+);
+
+impl tessera_engine_comm::Transport for PairChan {
+    fn rank(&self) -> u32 {
+        self.0
+    }
+    fn ranks(&self) -> u32 {
+        2
+    }
+    fn exchange(&mut self, part: &[u8]) -> Result<Vec<Vec<u8>>, tessera_engine_comm::Error> {
+        self.1
+            .send(part.to_vec())
+            .map_err(|_| tessera_engine_comm::Error::Link("tx".into()))?;
+        let peer = self
+            .2
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .map_err(|_| tessera_engine_comm::Error::Link("rx".into()))?;
+        Ok(match self.0 {
+            0 => vec![part.to_vec(), peer],
+            _ => vec![peer, part.to_vec()],
+        })
+    }
+}
+
+struct StubRankRun {
+    inner: Box<dyn Run>,
+    graph: bool,
+    fail_run: bool,
+    split_at: Option<usize>,
+}
+
+macro_rules! fwd_stub {
+    (mut $f:ident($($a:ident: $t:ty),*) -> $r:ty) => {
+        fn $f(&mut self, $($a: $t),*) -> $r { self.inner.$f($($a),*) }
+    };
+    (ref $f:ident($($a:ident: $t:ty),*) -> $r:ty) => {
+        fn $f(&self, $($a: $t),*) -> $r { self.inner.$f($($a),*) }
+    };
+}
+
+impl Run for StubRankRun {
+    fwd_stub!(ref base() -> &tessera_run::Base);
+    fwd_stub!(mut base_mut() -> &mut tessera_run::Base);
+    fwd_stub!(mut replan(p: &Plan) -> Result<(), RunError>);
+    fwd_stub!(mut gather(p: &Plan, j: &mut Vec<tessera_run::kernels::Pending>) -> ());
+    fwd_stub!(mut build(j: Vec<tessera_run::kernels::Pending>) -> Result<(), RunError>);
+    fwd_stub!(mut stage_weights(p: &Plan) -> Result<(), RunError>);
+    fwd_stub!(mut drop_extra_weights(b: &Plan) -> Result<(), RunError>);
+    fwd_stub!(mut upload_weight(w: u32, s: Slot, b: &[u8]) -> Result<(), RunError>);
+    fwd_stub!(mut submit(s: std::ops::Range<usize>) -> Result<(), RunError>);
+    fwd_stub!(ref device() -> String);
+    fwd_stub!(ref platform() -> tessera_gpukit::Platform);
+    fwd_stub!(ref precision() -> tessera_codegen::Precision);
+    fn address(&self, s: Slot) -> Option<u64> {
+        Some(0x1000 + u64::from(s.buffer) * 256)
+    }
+    fn repeat(&mut self, _: usize, _: usize) -> Result<f64, RunError> {
+        Ok(0.0)
+    }
+}
+
+impl tessera_run::RankRun for StubRankRun {
+    fn can_graph(&self, _: std::ops::Range<usize>) -> bool {
+        self.graph
+    }
+    fn refresh_with(&mut self, _: Option<&mut (dyn Sum + 'static)>) -> Result<(), RunError> {
+        Ok(())
+    }
+    fn replan_with(
+        &mut self,
+        p: &Plan,
+        _: Option<&mut (dyn Sum + 'static)>,
+    ) -> Result<(), RunError> {
+        self.inner.replan(p)
+    }
+    fn run_with(
+        &mut self,
+        s: std::ops::Range<usize>,
+        _: bool,
+        _: bool,
+        _: &mut (dyn Sum + 'static),
+    ) -> Result<Option<usize>, RunError> {
+        if self.fail_run {
+            return Err(RunError::NoGrids);
+        }
+        if let Some(at) = self.split_at.take() {
+            return Ok(Some(at));
+        }
+        self.inner.submit(s).map(|()| None)
+    }
+    fn finish_device(&self) -> Result<(), RunError> {
+        Ok(())
+    }
+    fn retain(&mut self) {}
+}
+
+struct DeclineGrid(bool);
+
+impl Sum for DeclineGrid {
+    fn sum(&mut self, _: u64, _: u64, _: usize, _: DType) -> Result<(), RunError> {
+        Ok(())
+    }
+    fn gather(&mut self, _: u64, _: u64, _: usize, _: usize, _: usize) -> Result<bool, RunError> {
+        Ok(false)
+    }
+    fn capturable(&self) -> bool {
+        self.0
+    }
+}
+
+/// Mixed grid fallback and cold capture drain via agree_prep.
+#[test]
+fn rank_grid_abort_drain() {
+    let plan = |rank| Plan {
+        id: Plan::fresh(),
+        rank,
+        ranks: 2,
+        buffers: vec![16, 32],
+        zones: vec![0, 0],
+        steps: vec![
+            copy_step(0, 4),
+            Step {
+                kernel: KernelRef::new(AllGather {
+                    len: 8,
+                    rows: 1,
+                    bf16: false,
+                    widths: Vec::new(),
+                }),
+                rule: "all_gather",
+                reads: vec![Slot::floats(0, 4)],
+                write: Slot::floats(1, 8),
+                lane: 1,
+                ..copy_step(0, 1)
+            },
+        ],
+        ..Plan::default()
+    };
+    for graphed_mode in [false, true] {
+        let ((tx0, rx1), (tx1, rx0)) = (std::sync::mpsc::channel(), std::sync::mpsc::channel());
+        let (l0, l1) = (PairChan(0, tx0, rx0), PairChan(1, tx1, rx1));
+        let (p0, p1) = (plan(0), plan(1));
+        let h = std::thread::spawn(move || {
+            let stub = StubRankRun {
+                inner: tessera_run::open(p1, &host()).unwrap(),
+                graph: graphed_mode,
+                fail_run: false,
+                split_at: graphed_mode.then_some(1),
+            };
+            let mut r1 = Rank::with_runner(Box::new(stub), l1)
+                .unwrap()
+                .with_grid(Some(Box::new(DeclineGrid(graphed_mode))))
+                .unwrap();
+            r1.write(
+                Slot::floats(0, 4),
+                Tensor::f32(vec![4], vec![2.0; 4]).view(),
+            )
+            .unwrap();
+            let ran = r1.submit(0..2);
+            assert!(matches!(r1.agree_prep(ran), Err(RunError::RankOrder)));
+            r1.agree_prep(Ok(())).unwrap();
+        });
+        let stub = StubRankRun {
+            inner: tessera_run::open(p0, &host()).unwrap(),
+            graph: graphed_mode,
+            fail_run: true,
+            split_at: None,
+        };
+        let mut r0 = Rank::with_runner(Box::new(stub), l0)
+            .unwrap()
+            .with_grid(Some(Box::new(DeclineGrid(graphed_mode))))
+            .unwrap();
+        let ran = r0.submit(0..2);
+        assert!(matches!(r0.agree_prep(ran), Err(RunError::NoGrids)));
+        r0.agree_prep(Ok(())).unwrap();
+        h.join().unwrap();
+    }
+}

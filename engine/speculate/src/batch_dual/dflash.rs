@@ -4,8 +4,8 @@ use super::round::{
     At, Host, Launched, Packed, Prefill, Res, Round, RoundDraft, RoundEnd, Slot, SlotDraft,
 };
 use super::{
-    ChunkTaps, DualCfg, admit_kept_queue, alloc_batch_drafts, dual_with_growth,
-    initial_dflash_base, run_dflash_chunks, run_prefill_taps, taps_slice,
+    ChunkTaps, DualCfg, admit_kept_queue, alloc_batch_drafts, dual_shrink_pool, dual_with_growth,
+    finish_admit_grow, initial_dflash_base, run_dflash_chunks, run_prefill_taps, taps_slice,
 };
 use crate::batch_spec::{ActiveSeq, Admitted, BatchCore, Verified, notify_kept};
 use crate::spec_len::{
@@ -19,7 +19,7 @@ use tessera_engine_hooks::{
     VerifyRows,
 };
 use tessera_models::dflash_ttt::TttState;
-use tessera_speculate_core::follow::drop_follower_row;
+use tessera_speculate_core::follow::{replay_admit_any, sync_adopt};
 use tessera_speculate_core::guided::GuidedSeq;
 use tessera_speculate_draft::{Drafter, TapJob};
 
@@ -87,7 +87,7 @@ struct DFlashTaps<'r> {
     host: Option<Vec<f32>>,
     raw: &'r TapsBuf,
     tap_w: usize,
-    target: &'r dyn tessera_run::Run,
+    target: &'r mut dyn Hooks,
 }
 
 impl ChunkTaps<DFlashJob> for DFlashTaps<'_> {
@@ -112,15 +112,26 @@ impl ChunkTaps<DFlashJob> for DFlashTaps<'_> {
         }
     }
 
-    fn retry(&mut self, drafter: &mut Drafter, rest: &[DFlashJob], e: Error) -> Result<(), Error> {
-        let over = matches!(e, Error::Run(tessera_run::Error::OverBudget { .. }));
-        if !over || !spill_stages(self.active, drafter, self.tap_w)? {
-            return Err(e);
+    fn retry(&mut self, drafter: &mut Drafter, rest: &[DFlashJob]) -> Result<bool, Error> {
+        if !spill_stages(self.active, drafter, self.tap_w)? {
+            return Ok(false);
         }
         if self.host.is_none() && rest.iter().any(|j| !j.use_pending) {
-            self.host = BatchSkip::host_taps(true, self.raw, None, self.target)?;
+            self.host = BatchSkip::host_taps(true, self.raw, None, self.target.runner())?;
         }
-        Ok(())
+        Ok(true)
+    }
+
+    fn sync_min(&mut self, code: usize) -> Result<usize, Error> {
+        if self.target.rank().is_some() {
+            self.target.sync_min(code)
+        } else {
+            Ok(code)
+        }
+    }
+
+    fn sync<U>(&mut self, res: Result<U, Error>) -> Result<U, Error> {
+        sync_adopt(self.target, res)
     }
 }
 
@@ -164,9 +175,11 @@ impl<'a> Round<'a, DFlash<'a>> {
     }
 
     fn save_prefill_snap(&mut self, slot: u32, end: usize, n: usize) -> Result<(), Error> {
-        self.draft
+        let res = self
+            .draft
             .snaps
-            .save(self.exact_reuse(), self.core.target, slot, (end, n))
+            .save(self.exact_reuse(), self.core.target, slot, (end, n));
+        sync_adopt(self.core.target, res)
     }
 
     /// Whether a prompt chunk ending at `end` feeds the drafter.
@@ -264,13 +277,14 @@ impl<'a> Round<'a, DFlash<'a>> {
         if !can_spec {
             skip.state.step(SkipEvent::Hold);
             if fits && commit > 0 {
-                skip.buffer_taps(
+                let buf = skip.buffer_taps(
                     drafter.runner_mut(),
                     self.core.target.runner(),
                     raw_taps,
                     cached_host,
                     (tap_row_off, commit, self.cfg.tap_width),
-                )?;
+                );
+                sync_adopt(self.core.target, buf)?;
                 drafter.note_stage(skip.take_stats());
             }
         }
@@ -292,14 +306,20 @@ impl<'a> Round<'a, DFlash<'a>> {
         let slim = self
             .core
             .suffix_room(&self.active[active_idx].seq, self.active.len());
-        if self.try_bypass(
+        let byp = self.try_bypass(
             active_idx,
             (slim, fits_all),
             raw_taps,
             cached_host,
             (tap_row_off, commit),
-        )? {
-            return Ok(None);
+        );
+        match sync_adopt(self.core.target, byp) {
+            Ok(true) => return Ok(None),
+            Ok(false) => {}
+            Err(e) => {
+                self.active.pop();
+                return Err(e);
+            }
         }
         Ok(fits_all.then_some(DFlashJob {
             active_idx,
@@ -335,23 +355,33 @@ impl<'a> Round<'a, DFlash<'a>> {
                 raw_dev
             }
         });
+        let mut stage_err = None;
         if !all_dev {
             for job in &jobs {
                 let it = &mut self.active[job.active_idx];
                 if job.use_pending && it.d.skip.staged.is_device() {
-                    it.d.skip.staged.drain_host(drafter.runner_mut(), tap_w)?;
+                    if let Err(e) = it.d.skip.staged.drain_host(drafter.runner_mut(), tap_w) {
+                        stage_err = Some(e);
+                        break;
+                    }
                     drafter.note_stage(it.d.skip.take_stats());
                 }
             }
         }
         let need_host = !all_dev && jobs.iter().any(|j| !j.use_pending);
-        let target = self.core.target.runner();
+        let host = match stage_err {
+            Some(e) => Err(Error::from(e)),
+            None => {
+                BatchSkip::host_taps(need_host, raw_taps, cached_host, self.core.target.runner())
+            }
+        };
+        let host = sync_adopt(self.core.target, host)?;
         let mut taps = DFlashTaps {
-            host: BatchSkip::host_taps(need_host, raw_taps, cached_host, target)?,
+            host,
             active: &mut self.active,
             raw: raw_taps,
             tap_w,
-            target,
+            target: self.core.target,
         };
         let dims = (self.draft.draft_ctx, self.draft.block);
         let raw = run_dflash_chunks(drafter, dims, &jobs, &mut taps)?;
@@ -471,7 +501,15 @@ impl<'a> SlotDraft<'a> for DFlash<'a> {
         Some(&mut self.drafter.ttt)
     }
 
-    fn admit_local(r: &mut Round<'a, Self>, busy: bool) -> Vec<Admitted> {
+    fn grow_pool(r: &mut Round<'a, Self>, min_pages: usize, required: bool) -> Res<bool> {
+        finish_admit_grow(&mut r.core, &mut (), min_pages, required)
+    }
+
+    fn shrink_pool(r: &mut Round<'a, Self>) -> Res<()> {
+        dual_shrink_pool(&mut r.core, &mut ())
+    }
+
+    fn admit_local(r: &mut Round<'a, Self>, busy: bool) -> Res<Vec<Admitted>> {
         admit_kept_queue(&mut r.core, &mut (), busy, r.reuse)
     }
 
@@ -507,10 +545,16 @@ impl<'a> SlotDraft<'a> for DFlash<'a> {
         for item in &r.active {
             r.draft.drafter.drop_stage(item.seq.slot);
         }
+        for item in &r.prefilling {
+            r.draft.drafter.drop_stage(item.slot);
+        }
     }
 
-    fn sync_spec(r: &mut Round<'a, Self>, mut spec: SpecLen) {
-        spec.sync_timing(&r.draft.timing);
+    fn sync_spec(r: &mut Round<'a, Self>, spec: SpecLen) {
+        r.draft.timing = *spec.timing();
+        for item in &mut r.active {
+            item.spec.sync_timing(&r.draft.timing);
+        }
         r.cfg.apply_spec_len(spec);
     }
 
@@ -539,6 +583,23 @@ impl<'a> RoundDraft<'a> for DFlash<'a> {
         target: &'a mut dyn Hooks,
         drafter: &'a mut Drafter,
     ) -> Res<(BatchCore<'a>, DualCfg, Self)> {
+        let local = match target.tap_width() {
+            None => Err(Error::Taps),
+            Some(w)
+                if w != drafter.tap_width()
+                    || !drafter.d2t_ready()
+                    || drafter.paged_unmanaged() =>
+            {
+                Err(Error::Rows)
+            }
+            Some(_) => Ok(()),
+        };
+        let shape = tessera_speculate_core::follow::pool_shape(
+            [0; 7],
+            tessera_speculate_draft::dflash_sig(drafter),
+        );
+        super::check_ranked_pool(target, &(), shape, local)?;
+        tessera_speculate_draft::check_dflash_d2t(target, drafter)?;
         drafter.ttt.reset_all();
         let (draft_ctx, block, slots) = (drafter.context(), drafter.block(), drafter.slots());
         let (core, mut cfg) = DualCfg::open(
@@ -566,7 +627,7 @@ impl<'a> RoundDraft<'a> for DFlash<'a> {
         usize::from(r.exact_reuse()) * EXACT_TAIL_SPLIT
     }
 
-    fn grow(r: &mut Round<'a, Self>, rows: &[Row], _ends: &[(u32, usize)]) -> Res<()> {
+    fn grow(r: &mut Round<'a, Self>, rows: &[Row]) -> Res<()> {
         r.ensure_pages(rows)
     }
 
@@ -594,7 +655,7 @@ impl<'a> RoundDraft<'a> for DFlash<'a> {
             .with_draft_temp_cap(r.core.draft_temp_cap())
     }
 
-    fn feed(r: &mut Round<'a, Self>, s: &Packed<DFlashPre>, taps: Option<&TapsBuf>) -> Res<()> {
+    fn feed(r: &mut Round<'a, Self>, s: &Packed<DFlashPre>, taps: Option<&mut TapsBuf>) -> Res<()> {
         let (n, end, seq) = (s.seq.request.tokens.len(), s.pos0 + s.len, &s.seq);
         r.save_prefill_snap(seq.slot, end, n)?;
         let Some(raw_taps) = taps.filter(|_| r.ingests(seq, end)) else {
@@ -609,16 +670,41 @@ impl<'a> RoundDraft<'a> for DFlash<'a> {
         );
         let tok = seq.request.tokens[end];
         let (d_end, d_start) = (end - seq.d.d_base, start - seq.d.d_base);
+        let ranked = r.core.target.rank().is_some();
         loop {
-            match r
-                .draft
-                .drafter
-                .ingest_prefill_taps(seq.slot, tok, d_end, d_start, taps_in)
-            {
-                Ok(()) => return Ok(()),
-                Err(Error::Run(tessera_run::Error::OverBudget { .. }))
-                    if spill_stages(&mut r.active, r.draft.drafter, r.cfg.tap_width)? => {}
-                Err(e) => return Err(e),
+            let res = r.draft.drafter.ingest_prefill_taps_synced(
+                r.core.target,
+                seq.slot,
+                tok,
+                d_end,
+                d_start,
+                taps_in,
+            );
+            let code = match &res {
+                Ok(()) => 2usize,
+                Err(Error::Run(tessera_run::Error::OverBudget { .. })) => 1,
+                Err(_) => 0,
+            };
+            let vote = if ranked {
+                r.core.target.sync_min(code)?
+            } else {
+                code
+            };
+            match vote {
+                2 => return Ok(()),
+                1 => {
+                    let sp = spill_stages(&mut r.active, r.draft.drafter, r.cfg.tap_width);
+                    let spilled = sync_adopt(r.core.target, sp)?;
+                    let any = if ranked {
+                        r.core.target.sync_min(usize::from(!spilled))? == 0
+                    } else {
+                        spilled
+                    };
+                    if !any {
+                        return Err(res.err().unwrap_or(Error::RowPlace));
+                    }
+                }
+                _ => return Err(res.err().unwrap_or(Error::RowPlace)),
             }
         }
     }
@@ -644,12 +730,24 @@ impl<'a> RoundDraft<'a> for DFlash<'a> {
         r.trim_suffix_drafts()
     }
 
-    fn draft(r: &mut Round<'a, Self>, jobs: Vec<DFlashJob>, taps: &TapsBuf, host: Host) -> Res<()> {
+    fn draft(
+        r: &mut Round<'a, Self>,
+        jobs: Vec<DFlashJob>,
+        taps: &mut TapsBuf,
+        host: Host,
+    ) -> Res<()> {
         r.run_draft_jobs(jobs, taps, host, None).map(drop)
     }
 
     fn free(r: &mut Round<'a, Self>, slot: u32, history: Vec<u32>, peak: usize) {
         r.free_slot(slot, history, peak);
+    }
+
+    fn drop_slot(r: &mut Round<'a, Self>, slot: u32) {
+        r.draft.drafter.drop_stage(slot);
+        r.draft.drafter.ttt.reset_slot(slot);
+        let _ = r.draft.snaps.take(slot);
+        r.core.retire(slot, Vec::new(), None);
     }
 
     fn admit_one(
@@ -663,6 +761,7 @@ impl<'a> RoundDraft<'a> for DFlash<'a> {
             mut request,
             mut sink,
             guided: has_guide,
+            ..
         } = item;
         let limit = if r.core.target.has_slot_visual(slot) || request.prompt_logprobs.is_some() {
             0
@@ -671,35 +770,52 @@ impl<'a> RoundDraft<'a> for DFlash<'a> {
         };
         let exact = r.exact_reuse();
         if follower && r.core.target.rank().is_none() {
-            r.core.grow_target_kv(request.tokens.len());
+            r.core.grow_target_kv(request.tokens.len())?;
         }
-        let adopt = if !follower {
-            told
-        } else if let Some(kept) = r.core.kept.as_mut() {
-            let adopt = kept
-                .admit_any(&request.tokens, limit, (exact, 0))
-                .ok_or(Error::RowPlace)?;
-            if (adopt.slot, adopt.skip) != (slot, told.skip) {
-                return Err(drop_follower_row(kept, &mut *r.core.target, adopt.slot));
-            }
-            adopt
-        } else if told.skip == 0 {
-            told
-        } else {
-            return Err(Error::RowPlace);
-        };
+        let adopt = replay_admit_any(
+            r.core.kept.as_mut(),
+            &mut *r.core.target,
+            (slot, &request.tokens, limit, told),
+            (follower, exact),
+        )?;
         let tokens = &request.tokens;
-        let skip = r.core.restore_store(slot, &tokens[..limit], adopt.skip)?;
-        let target = &mut *r.core.target;
-        r.draft.snaps.adopt(target, slot, adopt, &tokens[..skip])?;
+        let skip = match r.core.restore_store(slot, &tokens[..limit], adopt.skip) {
+            Ok(s) => s,
+            Err(err) => {
+                if follower {
+                    r.core.drop_follower(slot);
+                }
+                return Err(err);
+            }
+        };
+        let adopted = r
+            .draft
+            .snaps
+            .adopt(&mut *r.core.target, slot, adopt, &tokens[..skip]);
+        if let Err(err) = sync_adopt(&mut *r.core.target, adopted) {
+            let _ = r.draft.snaps.take(slot);
+            if follower {
+                r.core.drop_follower(slot);
+            }
+            return Err(err);
+        }
         notify_kept(&mut sink, skip);
-        let (guided, sampler, emitted, cancelled, early) = crate::guided_wire::sync_admit(
+        let (guided, sampler, emitted, cancelled, early) = match crate::guided_wire::sync_admit(
             r.core.target,
             has_guide,
             &mut request,
             &mut sink,
             r.core.max_ctx,
-        )?;
+        ) {
+            Ok(g) => g,
+            Err(err) => {
+                let _ = r.draft.snaps.take(slot);
+                if follower {
+                    r.core.drop_follower(slot);
+                }
+                return Err(err);
+            }
+        };
         if early.is_some() || (r.core.target.rank().is_none() && cancelled) {
             return Ok(None);
         }

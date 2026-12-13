@@ -285,14 +285,16 @@ impl Request {
             encode_seq(&mut think_phase, p.close);
             think_phase.push(u32::from(p.inside));
         }
-        w.u32(self.max_tokens as u32)
-            .u32(self.min_tokens as u32)
+        w.u32(self.max_tokens.min(u32::MAX as usize) as u32)
+            .u32(self.min_tokens.min(u32::MAX as usize) as u32)
             .u32s(&self.tokens)
             .u32s(&self.stop)
             .u32s(&think)
             .u32s(&think_phase);
         // Logprobs choose the verify path, so followers need them.
-        let logprobs = self.logprobs.map_or_else(Vec::new, |n| vec![n as u32]);
+        let logprobs = self
+            .logprobs
+            .map_or_else(Vec::new, |n| vec![n.min(u32::MAX as usize) as u32]);
         w.u32s(&logprobs);
         let prompt_lp = self
             .prompt_logprobs
@@ -577,6 +579,10 @@ pub trait Hooks {
     fn draft_vocab_cap(&self) -> Option<usize> {
         None
     }
+    /// Vocabulary width of the full entry logits output, if present.
+    fn vocab_width(&self) -> Option<usize> {
+        None
+    }
     /// Fills host `Role::Ple` embeddings for raw token ids, if present.
     fn fill_ple_tokens(
         &mut self,
@@ -634,6 +640,21 @@ pub trait Hooks {
     }
     /// The runner, to read device buffers.
     fn runner(&self) -> &dyn Run;
+    /// Agrees `(min, max)` across ranks on the runner sums transport.
+    fn agree_sums_range(&mut self, v: u64) -> Result<(u64, u64), Error> {
+        Ok((v, v))
+    }
+    /// Whether every rank supplies identical `bytes` on sums.
+    fn agree_sums_bytes(&mut self, _bytes: &[u8]) -> Result<bool, Error> {
+        Ok(true)
+    }
+    /// Agrees a preparation result across ranks on the sums transport.
+    fn agree_sums_prep(
+        &mut self,
+        res: Result<(), tessera_run::Error>,
+    ) -> Result<(), tessera_run::Error> {
+        res
+    }
     /// Copies `bytes` from device address `src` into `dst`.
     fn copy_from(&mut self, dst: Slot, offset: usize, src: u64, bytes: usize) -> Result<(), Error>;
     /// A full head with each pick's mask and edits.
@@ -664,8 +685,6 @@ pub trait Hooks {
     fn take_held(&mut self) -> Option<Profile>;
     /// Checks hashes across ranks. Returns rank 0's stop.
     fn sync(&mut self, stopped: bool, hash: u32) -> Result<bool, Error>;
-    /// Installs per-slot multimodal visual prompt state.
-    fn set_visual(&mut self, _slot: usize, _visual: Option<VisualPrompt>) {}
     /// Stores state after the last verify's first `rows` rows.
     fn commit(&mut self, rows: usize) -> Result<(), Error>;
     /// Stores state for each verified row where `keep[i]` is true.

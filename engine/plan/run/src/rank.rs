@@ -12,7 +12,7 @@ use tessera_engine_comm::{Transport, gathered, gathered_rows, summed, summed_sli
 use tessera_engine_settings::Settings;
 use tessera_lower::kernels::{AllGather, AllReduce, GatherRows, ReduceScatter};
 use tessera_lower::{Launching, Plan, Step};
-use tessera_mem::{DType, Tensor};
+use tessera_mem::DType;
 
 /// Parameters for a fused all-reduce, residual add, and RMS norm.
 #[derive(Clone, Copy, Debug)]
@@ -582,110 +582,8 @@ impl<T: Transport> Rank<T> {
         }
     }
 
-    /// Runs one crossing step over host transport.
-    fn host_cross(&mut self, step: &Step) -> Result<(), Error> {
-        match step.kernel.name() {
-            AllGather::NAME | GatherRows::NAME => self.gather(step),
-            ReduceScatter::NAME => {
-                let start = step.kernel.sizes()[0];
-                let end = start.checked_add(step.write.len).ok_or(Error::RankOrder)?;
-                self.exchange_sum(step, "reduce_scatter", Some(start..end))
-            }
-            _ => self.exchange_sum(step, "all_reduce", None),
-        }
-    }
-
-    /// A host sum or reduce-scatter. Profiling waits first.
-    fn exchange_sum(
-        &mut self,
-        step: &Step,
-        tag: &str,
-        slice: Option<Range<usize>>,
-    ) -> Result<(), Error> {
-        let start = Instant::now();
-        let part = self.runner.run().read(step.reads[0])?;
-        let dtype = part.dtype();
-        let mut at = self.lap(&format!("{tag}: read"), start);
-        if self.base().profile.is_some() {
-            self.transport.exchange(&[])?;
-            at = self.lap(&format!("{tag}: wait"), at);
-        }
-        let parts = self.transport.exchange(part.bytes())?;
-        at = self.lap(&format!("{tag}: transfer"), at);
-        let elem = dtype.bytes();
-        let expected = part.bytes().len();
-        if elem == 0 || !expected.is_multiple_of(elem) || parts.iter().any(|p| p.len() != expected)
-        {
-            return Err(Error::RankOrder);
-        }
-        let count = expected / elem;
-        let parts: Vec<Vec<f32>> = parts
-            .iter()
-            .map(|p| {
-                Tensor::from_bytes(vec![count], dtype, p)
-                    .view()
-                    .to_f32()
-                    .expect("floats")
-            })
-            .collect();
-        let wire = wire(step);
-        let iter = parts.iter().map(Vec::as_slice);
-        let sum = match slice {
-            Some(range) => {
-                if range.end > count || range.len() != step.write.len {
-                    return Err(Error::RankOrder);
-                }
-                summed_slice(iter, range, |x| wire.round(x))
-            }
-            None => {
-                if count != step.write.len {
-                    return Err(Error::RankOrder);
-                }
-                summed(iter, |x| wire.round(x))
-            }
-        };
-        let sum = match step.write.form.name() {
-            "bf16" => {
-                let raw: Vec<u8> = sum
-                    .into_iter()
-                    .flat_map(|x| tessera_graph::Bf16::from(x).0.to_le_bytes())
-                    .collect();
-                Tensor::from_bytes(vec![step.write.len], DType::Bf16, &raw)
-            }
-            _ => Tensor::f32(vec![step.write.len], sum),
-        };
-        self.runner.run_mut().write(step.write, sum.view())?;
-        self.lap(&format!("{tag}: sum"), at);
-        self.lap(tag, start);
-        Ok(())
-    }
-
-    /// Host gather of rank rows, or of contiguous owned rows.
-    fn gather(&mut self, step: &Step) -> Result<(), Error> {
-        let start = Instant::now();
-        let part = self.runner.run().read(step.reads[0])?;
-        let parts = self.transport.exchange(part.bytes())?;
-        let all = step.kernel.name() == AllGather::NAME;
-        let rows = if all { step.kernel.sizes()[0] } else { 1 };
-        let elem = part.dtype().bytes();
-        let unit = rows.checked_mul(elem).filter(|&u| u > 0);
-        let fits = unit.is_some_and(|u| parts.iter().all(|p| p.len().is_multiple_of(u)));
-        let total: usize = parts.iter().map(Vec::len).sum();
-        if !fits || step.write.len.checked_mul(elem) != Some(total) {
-            return Err(Error::RankOrder);
-        }
-        let (joined, name) = match all {
-            true => (gathered(&parts, rows), "all_gather"),
-            false => (gathered_rows(&parts), "gather_rows"),
-        };
-        let whole = Tensor::from_bytes(vec![step.write.len], part.dtype(), &joined);
-        self.runner.run_mut().write(step.write, whole.view())?;
-        self.lap(name, start);
-        Ok(())
-    }
-
     /// Notes the seconds since `from` as `name`. Returns now.
-    fn lap(&mut self, name: &str, from: Instant) -> Instant {
+    pub(super) fn lap(&mut self, name: &str, from: Instant) -> Instant {
         let now = Instant::now();
         self.note(name, (now - from).as_secs_f64());
         now
@@ -717,9 +615,10 @@ impl<T: Transport> Rank<T> {
                 continue;
             }
             let step = step.clone();
+            let host_only = self.grid.is_none() || !matches!(self.runner, Inner::Device(_));
             self.run_span(from..i, !(self.grid.is_some() && !timed))?;
             from = i + 1;
-            let ran = if self.grid.is_some() {
+            let ran = if !host_only {
                 let start = timed.then(Instant::now);
                 let ok = self.grid_step(i, &step)?;
                 if ok
@@ -759,7 +658,14 @@ impl<T: Transport> Rank<T> {
         Ok(())
     }
     fn agree_replan(&mut self, res: Result<(), Error>) -> Result<(), Error> {
-        if !self.ever_staged || self.transport.ranks() <= 1 {
+        if !self.ever_staged {
+            return res;
+        }
+        self.agree_outcome(res)
+    }
+
+    pub(super) fn agree_outcome(&mut self, res: Result<(), Error>) -> Result<(), Error> {
+        if self.transport.ranks() <= 1 {
             return res;
         }
         let tag = match &res {
@@ -767,11 +673,25 @@ impl<T: Transport> Rank<T> {
             Err(Error::OverBudget { .. }) => 1,
             Err(_) => 2,
         };
-        let votes = self.transport.exchange(&[tag])?;
-        if votes.iter().all(|v| v.first() == Some(&0)) {
+        let mut msg = run_impl::vote_frame(tag);
+        let mut votes = self.transport.exchange(&msg)?;
+        let mut drained = false;
+        for _ in 0..4 {
+            if votes.iter().all(|v| run_impl::is_vote(v)) {
+                break;
+            }
+            drained = true;
+            msg = run_impl::vote_frame(2);
+            votes = self.transport.exchange(&msg)?;
+        }
+        if !votes.iter().all(|v| run_impl::is_vote(v)) {
+            return Err(Error::RankOrder);
+        }
+        let last = msg.len() - 1;
+        if !drained && votes.iter().all(|v| v[last] == 0) {
             return res;
         }
-        if votes.iter().any(|v| v.first() == Some(&2)) {
+        if drained || votes.iter().any(|v| v[last] == 2) {
             return match res {
                 Err(e) if !matches!(e, Error::OverBudget { .. }) => Err(e),
                 _ => Err(Error::RankOrder),
@@ -784,6 +704,31 @@ impl<T: Transport> Rank<T> {
                 budget: 0,
             }),
         }
+    }
+
+    pub(super) fn agree_range(&mut self, v: u64) -> Result<(u64, u64), Error> {
+        if self.transport.ranks() <= 1 {
+            return Ok((v, v));
+        }
+        let votes = self.transport.exchange(&v.to_le_bytes())?;
+        let (mut lo, mut hi) = (u64::MAX, 0u64);
+        for raw in votes {
+            let arr: [u8; 8] = raw.try_into().map_err(|_| Error::RankOrder)?;
+            let x = u64::from_le_bytes(arr);
+            (lo, hi) = (lo.min(x), hi.max(x));
+        }
+        Ok((lo, hi))
+    }
+
+    pub(super) fn agree_bytes(&mut self, bytes: &[u8]) -> Result<bool, Error> {
+        if self.transport.ranks() <= 1 {
+            return Ok(true);
+        }
+        let mut buf = Vec::with_capacity(bytes.len() + 1);
+        buf.push(1);
+        buf.extend_from_slice(bytes);
+        let vs = self.exchange_data(&buf)?;
+        Ok(vs.iter().all(|v| v.as_slice() == buf.as_slice()))
     }
 
     fn pause_if(&mut self, when: bool) -> Result<(), Error> {

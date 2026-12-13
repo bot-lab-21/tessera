@@ -505,9 +505,15 @@ impl tessera_engine_hooks::Hooks for DynamicKvHooks<'_> {
         fn words(&self) -> Option<usize>;
         fn edits_fit(&self, n: usize) -> bool;
         fn stateful(&self) -> bool;
+        fn exact_tail_reusable(&self) -> bool;
+        fn exact_tail_slack(&self) -> usize;
         fn tap_width(&self) -> Option<usize>;
         fn draft_taps(&self) -> Result<usize, tessera_engine_hooks::Error>;
         fn draft_vocab_cap(&self) -> Option<usize>;
+        fn vocab_width(&self) -> Option<usize>;
+        fn moe_shape(&self) -> Option<(usize, usize)>;
+        fn has_ple(&self) -> bool;
+        fn has_tree_verify(&self) -> bool;
         fn rank(&self) -> Option<u32>;
         fn lanes_mut(&mut self) -> Option<&mut tessera_engine_hooks::Lanes>;
         fn runner(&self) -> &dyn tessera_run::Run;
@@ -537,6 +543,9 @@ impl tessera_engine_hooks::Hooks for DynamicKvHooks<'_> {
         fn prefill_pick(&mut self, rows: &[tessera_engine_hooks::Row], sm: &mut tessera_engine_hooks::sample::Sampler) -> Result<(u32, tessera_engine_hooks::TapsBuf), tessera_engine_hooks::Error>;
         fn logits_local(&mut self, rows: &[tessera_engine_hooks::Row], p: &[u32], t: bool, pk: bool) -> Result<(Vec<f32>, usize, Option<tessera_engine_hooks::TapsBuf>), tessera_engine_hooks::Error>;
         fn launch_local(&mut self, rows: &[tessera_engine_hooks::Row], p: &[u32], hd: tessera_engine_hooks::Head, t: bool, pk: bool) -> Result<(Vec<u32>, Option<tessera_engine_hooks::TapsBuf>), tessera_engine_hooks::Error>;
+        fn agree_sums_range(&mut self, v: u64) -> Result<(u64, u64), tessera_engine_hooks::Error>;
+        fn agree_sums_bytes(&mut self, bytes: &[u8]) -> Result<bool, tessera_engine_hooks::Error>;
+        fn agree_sums_prep(&mut self, res: Result<(), tessera_run::Error>) -> Result<(), tessera_run::Error>;
     }
     fn lanes(&self) -> Option<&tessera_engine_hooks::Lanes> {
         Some(&self.view)
@@ -634,7 +643,7 @@ fn dflash_grows_kv_pool() {
         let mut lead = BatchDFlash::new(&mut hooks_l, &mut dr_l).unwrap();
         let mut follower = BatchDFlash::new(&mut hooks_f, &mut dr_f).unwrap();
         lead.submit(req(&p_long, 4), Box::new(|_| true));
-        let admitted = SlotDraft::admit_local(&mut lead, false);
+        let admitted = SlotDraft::admit_local(&mut lead, false).unwrap();
         assert_eq!(admitted.len(), 1);
         SlotDraft::admit(&mut follower, admitted, true).unwrap();
     }
@@ -764,9 +773,17 @@ fn tp_spec_kv_resize() {
         f_rs.iter().any(|&p| p >= 2) && f_rs.last() == Some(&1),
         "{f_rs:?}"
     );
+    let is_no_room = |e: Option<&tessera_engine_hooks::Error>| {
+        matches!(
+            e,
+            Some(tessera_engine_hooks::Error::Kept(
+                tessera_engine::kv::Error::NoRoom(_)
+            ))
+        )
+    };
     for p in [&p_long[..], &p_edge[..]] {
         let (err_l, l_rs, err_f, f_rs) = run_df(Some((1, p)));
-        assert!(err_l.is_err() && err_f.is_err());
+        assert!(is_no_room(err_l.as_ref().err()) && is_no_room(err_f.as_ref().err()));
         assert!(l_rs.last().is_none_or(|&n| n == 1) && f_rs.last().is_none_or(|&n| n == 1));
     }
 
@@ -853,7 +870,7 @@ fn tp_spec_kv_resize() {
     );
     for p in [&p_long[..], &p_edge[..]] {
         let (err_l, l_rs, err_f, f_rs) = run_mtp(Some((1, p)));
-        assert!(err_l.is_err() && err_f.is_err());
+        assert!(is_no_room(err_l.as_ref().err()) && is_no_room(err_f.as_ref().err()));
         assert!(l_rs.last().is_none_or(|&n| n == 1) && f_rs.last().is_none_or(|&n| n == 1));
     }
 }

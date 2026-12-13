@@ -103,23 +103,19 @@ impl Base {
             *budget = budget.saturating_add(extra);
         }
     }
-
     /// Memory budget in bytes, if bounded.
     pub fn budget(&self) -> Option<u64> {
         self.budget
     }
-
     /// Budget bytes in use: the plan and the expert cache.
     pub fn planned(&self) -> u64 {
         let buffers: u64 = self.plan.buffers.iter().map(|b| *b as u64).sum();
         buffers + self.beside + self.stage
     }
-
     /// Whether `weight` has a staged whole slot.
     pub fn has_extra_weight(&self, weight: u32) -> bool {
         self.extra_weights.iter().any(|l| l.weight == weight)
     }
-
     /// Records weight slots of `plan` absent from `self.plan`.
     pub fn record_extra_weights(&mut self, plan: &Plan) {
         for &l in &plan.weights {
@@ -130,34 +126,28 @@ impl Base {
             }
         }
     }
-
     /// Takes `plan` as the one to run.
     pub fn adopt(&mut self, plan: &Plan) {
         self.adopt_shared(Arc::new(plan.clone()));
     }
-
     /// Takes a shared `plan` without cloning it.
     pub fn adopt_shared(&mut self, plan: Arc<Plan>) {
         self.plan = plan;
         self.launches = OnceLock::new();
     }
-
     /// Releases cached unbound launch tables.
     pub fn clear_launches(&mut self) {
         self.launches = OnceLock::new();
     }
-
     /// Swaps in a saved plan and drops launch tables.
     pub fn swap(&mut self, plan: &mut Arc<Plan>) {
         std::mem::swap(&mut self.plan, plan);
         self.launches = OnceLock::new();
     }
-
     /// Whether `plan` is new here. Plans over several zones fail.
     pub fn fresh(&self, plan: &Plan) -> Result<bool, Error> {
         self.fresh_with(plan, 0)
     }
-
     /// Validates staging `plan` against budget before mutating buffers.
     pub fn validate_stage(&self, plan: &Plan) -> Result<(), Error> {
         let split = self.held.split_var_weights(plan, true);
@@ -168,7 +158,6 @@ impl Base {
         let raw = split.buffers.iter().map(|b| *b as u64).sum::<u64>() + extra;
         self.check_budget(&split, planned.max(raw))
     }
-
     /// Checks `plan`'s zone and `planned` bytes against `self.budget`.
     pub fn check_budget(&self, plan: &Plan, planned: u64) -> Result<(), Error> {
         if plan.zoned() {
@@ -588,7 +577,6 @@ pub trait Run {
     fn stash_spans(&mut self, _spans: &[(u32, usize, usize)]) -> Result<Option<u64>, Error> {
         Ok(None)
     }
-
     /// Restores spans stashed under `token` into active plan buffers.
     fn restore_spans(&mut self, _token: u64, _spans: &[(u32, usize, usize)]) -> Result<(), Error> {
         Err(Error::Sizing)
@@ -977,6 +965,18 @@ pub trait Run {
         Ok(())
     }
 
+    /// Agrees a preparation result across ranks on the sum transport.
+    fn agree_prep(&mut self, res: Result<(), Error>) -> Result<(), Error> {
+        res
+    }
+    /// Agrees `(min, max)` of `v` across ranks on sums.
+    fn agree_range(&mut self, v: u64) -> Result<(u64, u64), Error> {
+        Ok((v, v))
+    }
+    /// Whether every rank supplies identical `bytes` on sums.
+    fn agree_bytes(&mut self, _bytes: &[u8]) -> Result<bool, Error> {
+        Ok(true)
+    }
     /// Runs every step as one submission. Outputs come back shaped.
     fn run(&mut self, inputs: &[View]) -> Result<Vec<Tensor>, Error> {
         self.feed(inputs)?;
@@ -985,7 +985,6 @@ pub trait Run {
         let shaped = |o: &tessera_lower::Output| Ok(self.read(o.slot)?.reshaped(o.shape.clone()));
         outputs.map(shaped).collect()
     }
-
     /// Runs step by step. Returns each step's seconds.
     fn run_timed(&mut self, inputs: &[View]) -> Result<Vec<f64>, Error> {
         self.feed(inputs)?;
@@ -993,5 +992,4 @@ pub trait Run {
         steps.map(|i| self.repeat(i, 1)).collect()
     }
 }
-
 use crate::slice::filed;

@@ -79,7 +79,8 @@ fn lattice_couples() {
         None,
         None,
         &mut Vec::new(),
-    );
+    )
+    .unwrap();
     let mut ver = Sampler::new(cfg).with_gumbel(true);
     ver.gumbel = Some((314, 10));
     assert_eq!(
@@ -107,5 +108,14 @@ fn lattice_couples() {
     assert_eq!(
         walk_lattice(&[7, 3], &[1.0; 4], 1, 2, Some(tkey)).0,
         vec![3]
+    );
+    let m4 = [10u32, 11, 12, 13];
+    assert!(
+        super::decode_logits_mapped(&r0, Some(&[4]), None, (1, false), &[None], Some(&m4))
+            .is_none()
+    );
+    assert!(
+        super::decode_logits_mapped(&r0, Some(&[4]), None, (1, true), &[Some(key)], Some(&m4))
+            .is_none()
     );
 }

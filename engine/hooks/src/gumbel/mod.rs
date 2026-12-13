@@ -154,13 +154,16 @@ pub fn decode_logits_mapped(
         let greedy = tokens.map(|t| &t[i * n..(i + 1) * n]);
         let ids = match (gk, greedy) {
             (None, Some(toks)) => match d2t {
-                Some(map) => toks.iter().map(|&id| map[id as usize]).collect(),
+                Some(map) => toks
+                    .iter()
+                    .map(|&id| map.get(id as usize).copied())
+                    .collect::<Option<Vec<u32>>>()?,
                 None => toks.to_vec(),
             },
             _ => {
                 let slice = &logits[i * n * vocab..(i + 1) * n * vocab];
                 let stop = if markov { greedy } else { None };
-                draw_logits(slice, vocab, n, gk, stop, d2t, &mut row)
+                draw_logits(slice, vocab, n, gk, stop, d2t, &mut row)?
             }
         };
         let lp = conf_lps(probs, i, n).map(|mut v| {
@@ -210,7 +213,7 @@ fn draw_logits(
     markov_greedy: Option<&[u32]>,
     d2t: Option<&[u32]>,
     scratch: &mut Vec<f32>,
-) -> Vec<u32> {
+) -> Option<Vec<u32>> {
     let mut out = Vec::with_capacity(n);
     match key {
         Some(k) => {
@@ -228,22 +231,30 @@ fn draw_logits(
                 let id = weights.draw_gumbel(k.seed, k.pos.wrapping_add(slot as u64));
                 sampler.saw(&[id]);
                 out.push(id);
-                if markov_greedy.is_some_and(|g| {
-                    let expected = d2t.map_or(g[slot], |map| map[g[slot] as usize]);
-                    id != expected
-                }) {
-                    break;
+                if let Some(g) = markov_greedy {
+                    let raw = g[slot];
+                    let expected = match d2t {
+                        Some(map) => *map.get(raw as usize)?,
+                        None => raw,
+                    };
+                    if id != expected {
+                        break;
+                    }
                 }
             }
         }
         None => {
             for slot in 0..n {
                 let raw = argmax(&logits[slot * vocab..(slot + 1) * vocab], None);
-                out.push(d2t.map_or(raw, |map| map[raw as usize]));
+                let mapped = match d2t {
+                    Some(map) => *map.get(raw as usize)?,
+                    None => raw,
+                };
+                out.push(mapped);
             }
         }
     }
-    out
+    Some(out)
 }
 
 /// Walks a candidate lattice greedily or with Gumbel-Max coupling.

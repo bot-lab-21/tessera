@@ -9,7 +9,7 @@ use tessera_lower::{
 };
 use tessera_mem::DType;
 use tessera_run::testing::{all_reduce, host, op as base_op, value};
-use tessera_run::{Error as RunError, Loopback, Rank, Run};
+use tessera_run::{Base, Error as RunError, Loopback, Rank, RankRun, Run, Sum};
 
 fn single_cross(
     rank: u32,
@@ -598,5 +598,161 @@ fn unpack_scratch_bounded() {
             "two-weight fan-in scratch: {} > {cap}",
             plan.scratch()
         );
+    }
+}
+
+struct PairLink(
+    u32,
+    std::sync::mpsc::Sender<Vec<u8>>,
+    std::sync::mpsc::Receiver<Vec<u8>>,
+);
+
+impl Transport for PairLink {
+    fn rank(&self) -> u32 {
+        self.0
+    }
+    fn ranks(&self) -> u32 {
+        2
+    }
+    fn exchange(&mut self, part: &[u8]) -> Result<Vec<Vec<u8>>, CommError> {
+        let err = || CommError::Link("closed".into());
+        self.1.send(part.to_vec()).map_err(|_| err())?;
+        let peer = self.2.recv().map_err(|_| err())?;
+        Ok(if self.0 == 0 {
+            vec![part.to_vec(), peer]
+        } else {
+            vec![peer, part.to_vec()]
+        })
+    }
+}
+
+struct FailRun(Box<dyn Run>, bool);
+
+impl Run for FailRun {
+    fn base(&self) -> &Base {
+        self.0.base()
+    }
+    fn base_mut(&mut self) -> &mut Base {
+        self.0.base_mut()
+    }
+    fn replan(&mut self, plan: &Plan) -> Result<(), RunError> {
+        self.0.replan(plan)
+    }
+    fn submit(&mut self, steps: std::ops::Range<usize>) -> Result<(), RunError> {
+        if self.1 {
+            Err(RunError::NoGrids)
+        } else {
+            self.0.submit(steps)
+        }
+    }
+    fn read(&self, slot: tessera_lower::Slot) -> Result<Tensor, RunError> {
+        if !self.1 {
+            Err(RunError::NoGrids)
+        } else {
+            self.0.read(slot)
+        }
+    }
+    fn repeat(&mut self, s: usize, t: usize) -> Result<f64, RunError> {
+        self.0.repeat(s, t)
+    }
+    fn device(&self) -> String {
+        self.0.device()
+    }
+    fn platform(&self) -> tessera_gpukit::Platform {
+        self.0.platform()
+    }
+    fn precision(&self) -> tessera_codegen::Precision {
+        self.0.precision()
+    }
+}
+
+impl RankRun for FailRun {
+    fn can_graph(&self, _: std::ops::Range<usize>) -> bool {
+        false
+    }
+    fn refresh_with(&mut self, _: Option<&mut (dyn Sum + 'static)>) -> Result<(), RunError> {
+        Ok(())
+    }
+    fn replan_with(
+        &mut self,
+        p: &Plan,
+        _: Option<&mut (dyn Sum + 'static)>,
+    ) -> Result<(), RunError> {
+        self.0.replan(p)
+    }
+    fn run_with(
+        &mut self,
+        s: std::ops::Range<usize>,
+        _: bool,
+        _: bool,
+        _: &mut (dyn Sum + 'static),
+    ) -> Result<Option<usize>, RunError> {
+        self.submit(s).map(|()| None)
+    }
+    fn finish_device(&self) -> Result<(), RunError> {
+        Ok(())
+    }
+    fn retain(&mut self) {}
+}
+
+#[test]
+fn precross_err_aborts_sums() {
+    let two_step = |rank: u32| {
+        let op = |kernel, r, w, c| Op {
+            rule: "t",
+            covers: vec![NodeId(c)],
+            ..base_op(kernel, vec![r], w)
+        };
+        let s = Selected {
+            values: vec![
+                value(8, Home::Input(0)),
+                value(8, Home::Temp),
+                value(8, Home::Temp),
+            ],
+            ops: vec![
+                op(KernelRef::new(Map::plain(Vec::new())), Val(0), Val(1), 1),
+                op(all_reduce(8), Val(1), Val(2), 2),
+            ],
+            inputs: vec![Val(0)],
+            outputs: vec![(Val(2), vec![8])],
+            ranks: 2,
+            rank,
+            ..Selected::default()
+        };
+        assign(&s, &[0, 1])
+    };
+    for prof in [false, true] {
+        for fail_submit in [true, false] {
+            let ((tx0, rx1), (tx1, rx0)) = (std::sync::mpsc::channel(), std::sync::mpsc::channel());
+            let (l0, l1) = (PairLink(0, tx0, rx0), PairLink(1, tx1, rx1));
+            let (p0, p1) = (two_step(0), two_step(1));
+            let h = std::thread::spawn(move || {
+                let mut r1 = Rank::open(p1, &host(), l1).unwrap();
+                r1.profiling(prof);
+                let input = Tensor::f32(vec![8], vec![1.0; 8]);
+                r1.feed(&[input.view()]).unwrap();
+                let n = r1.plan().steps.len();
+                let ran = r1.submit(0..n);
+                assert!(matches!(r1.agree_prep(ran), Err(RunError::RankOrder)));
+                r1.agree_prep(Ok(())).unwrap();
+            });
+            let mut r0 = Rank::with_runner(
+                Box::new(FailRun(
+                    tessera_run::open(p0, &host()).unwrap(),
+                    fail_submit,
+                )),
+                l0,
+            )
+            .unwrap();
+            r0.profiling(prof);
+            let input = Tensor::f32(vec![8], vec![1.0; 8]);
+            r0.feed(&[input.view()]).unwrap();
+            let n = r0.plan().steps.len();
+            let ran = r0.submit(0..n);
+            assert!(matches!(ran, Err(RunError::NoGrids)));
+            assert!(matches!(r0.agree_prep(ran), Err(RunError::NoGrids)));
+            r0.agree_prep(Ok(())).unwrap();
+            h.join().unwrap();
+        }
     }
 }

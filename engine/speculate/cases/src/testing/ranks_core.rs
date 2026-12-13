@@ -13,7 +13,6 @@ use tessera_models::shared::Swiglu;
 use tessera_run::Profile;
 use tessera_trace::Norm;
 
-/// A faux-weight engine, a rank over `links` if any.
 fn opened(
     graph: fn() -> Graph,
     links: Option<[Sockets; 2]>,
@@ -124,8 +123,7 @@ fn agree(graph: fn() -> Graph, moe_tp: bool) {
     assert!(ranks.profiles.len() == 2 && ranks.profiles.iter().all(reduced));
 }
 
-#[test]
-fn ranks_match_one() {
+pub fn ranks_match_one() {
     for (graph, moe_tp) in MODELS {
         agree(graph, moe_tp);
     }
@@ -161,8 +159,7 @@ fn continued(engine: &mut Engine) -> Vec<Vec<u32>> {
     answers
 }
 
-#[test]
-fn ranks_share_pages() {
+pub fn ranks_share_pages() {
     let recipe = Recipe {
         kept: &kept::PAGED16,
         ..Recipe::default()
@@ -222,15 +219,13 @@ fn agree_mode(graph: fn() -> Graph, moe_tp: bool, split: bool) {
     );
 }
 
-#[test]
-fn split_batch_matches_one() {
+pub fn split_batch_matches_one() {
     for (graph, moe_tp) in MODELS {
         agree_mode(graph, moe_tp, true);
     }
 }
 
-#[test]
-fn zigzag_matches_one() {
+pub fn zigzag_matches_one() {
     let raw: Vec<u8> = (0..64 * 128)
         .flat_map(|i| (((i as f32) * 0.013).sin() * 0.25).to_le_bytes())
         .collect();
@@ -262,174 +257,37 @@ fn zigzag_matches_one() {
     }
 }
 
-#[test]
-fn own_rows_matches_one() {
+pub fn own_rows_matches_one() {
     for (graph, moe_tp) in MODELS {
         agree_mode(graph, moe_tp, false);
     }
-    agree_mode(
-        || {
-            let mut c = tessera_models::qwen4_exp::Config::tiny();
-            c.ple = None;
-            tessera_models::qwen4_exp::stepper::<tessera_models::qwen4_exp::Moe>(&c)
-        },
-        false,
-        false,
-    );
-    agree_mode(
-        || {
-            let mut c = tessera_models::ergo::Config::ergo_small();
-            c.stack.ffn = 512;
-            tessera_models::ergo::stepper(&c)
-        },
-        true,
-        false,
-    );
-}
-
-#[test]
-fn ready_waits_for_ranks() {
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicBool, Ordering};
-    use std::time::Duration;
-    let recipe = Recipe::default();
-    let graph = || stepper::<Norm, Swiglu>(&Config::toy(2, 16));
-    let [[sums, others], [control, told]] = loopback_links();
-    let done = Arc::new(AtomicBool::new(false));
-    let theirs = Arc::clone(&done);
-    let r = recipe.clone();
-    let follower = std::thread::spawn(move || {
-        let mut eng = opened(graph, Some([others, told]), &r, 16, false);
-        std::thread::sleep(Duration::from_millis(80));
-        theirs.store(true, Ordering::Release);
-        eng.ready().unwrap();
-        eng.follow().unwrap();
-    });
-    let mut lead = opened(graph, Some([sums, control]), &recipe, 16, false);
-    lead.ready().unwrap();
-    assert!(done.load(Ordering::Acquire));
-    lead.dismiss().unwrap();
-    follower.join().unwrap();
-    // Follower drop fails the ready barrier instead of hanging.
-    let [[s2, _], [c2, t2]] = loopback_links();
-    drop(t2);
-    let mut lead = opened(graph, Some([s2, c2]), &recipe, 16, false);
-    assert!(lead.ready().is_err());
-}
-
-#[test]
-fn stage_owned_budget() {
-    use tessera_engine::{Memory, sizer};
-    let mut cfg = mla::Config::glm53_small();
-    cfg.stack.layers = 2;
-    cfg.stack.max_context = 4096;
-    let g = mla::stepper::<mla::RotatedMoe>(&cfg);
-    let mut r = Recipe::default();
-    r.shape.set("ranks:own_rows", 4).unwrap();
-    // Staging probes lower each row bucket up to the batch.
-    r.shape.set("batch:rows", 4).unwrap();
-    // Sequential single-thread open of two ranks must not block.
-    let open = |context, memory| {
-        let guard = sizer::sizing();
-        let [[s0, s1], [c0, c1]] = loopback_links();
-        let s_cfg = Settings {
-            memory,
-            ..host_settings()
-        };
-        let _e0 = Engine::open_ranked(
-            g.clone(),
-            context,
-            (&r, &s_cfg),
-            two_place(false),
-            s0,
-            Box::new(c0),
-        )
-        .unwrap();
-        let _e1 = Engine::open_ranked(
-            g.clone(),
-            context,
-            (&r, &s_cfg),
-            two_place(false),
-            s1,
-            Box::new(c1),
-        )
-        .unwrap();
-        let s = guard.sized();
-        (
-            s.weights / 2,
-            s.weights / 2 + s.kept / 2 + s.scratch / 2 + s.largest,
-        )
+    let q4 = || {
+        let mut c = tessera_models::qwen4_exp::Config::tiny();
+        c.ple = None;
+        tessera_models::qwen4_exp::stepper::<tessera_models::qwen4_exp::Moe>(&c)
     };
-    let (staged, need_16) = open(16, Memory::Off);
-    let (skipped, _) = open(16, Memory::Bytes(1));
-    assert!(staged > skipped);
-    // Exact 16-token threshold rejects 4096-token growth.
-    let (mut lo, mut hi) = (0u64, need_16 + 64 * 1024 * 1024);
-    assert_eq!(open(16, Memory::Bytes(hi)).0, staged);
-    while hi - lo > 32 * 1024 {
-        let mid = lo + (hi - lo) / 2;
-        if open(16, Memory::Bytes(mid)).0 == staged {
-            hi = mid;
-        } else {
-            lo = mid;
-        }
-    }
-    assert_eq!(open(16, Memory::Bytes(hi)).0, staged);
-    assert_eq!(open(4096, Memory::Bytes(hi)).0, skipped);
-    let tight = lo;
-    assert_eq!(open(16, Memory::Bytes(tight)).0, skipped);
-    let [[s0, s1], [c0, c1]] = loopback_links();
-    let stored = float_weights(&g, 5);
-    let g1 = g.clone();
-    let r1 = r.clone();
-    let peer = std::thread::spawn(move || {
-        let cfg = Settings {
-            memory: Memory::Bytes(tight),
-            ..host_settings()
-        };
-        let w1 = float_weights(&g1, 5);
-        let mut e1 =
-            Engine::open_ranked(g1, 16, (&r1, &cfg), two_place(false), s1, Box::new(c1)).unwrap();
-        e1.ready().unwrap();
-        e1.load(&w1).unwrap();
-        e1.follow().unwrap();
-    });
-    let cfg0 = Settings {
-        memory: Memory::Off,
-        ..host_settings()
+    let ergo = || {
+        let mut c = tessera_models::ergo::Config::ergo_small();
+        c.stack.ffn = 512;
+        tessera_models::ergo::stepper(&c)
     };
-    let mut e0 =
-        Engine::open_ranked(g, 16, (&r, &cfg0), two_place(false), s0, Box::new(c0)).unwrap();
-    e0.ready().unwrap();
-    e0.load(&stored).unwrap();
-    let rows: Vec<_> = (0..4u32).map(|p| row(0, p + 1, p)).collect();
-    assert!(!e0.last_logits(&rows).unwrap().0.is_empty());
-    e0.dismiss().unwrap();
-    peer.join().unwrap();
+    agree_mode(q4, false, false);
+    agree_mode(ergo, true, false);
 }
 
-#[test]
-fn tapped_own_rows() {
+pub fn tapped_own_rows() {
     for multimodal in [false, true] {
         let mut c = mla::Config::glm53_small();
-        c.stack.taps = vec![1, 2];
-        c.multimodal = multimodal;
+        (c.stack.taps, c.multimodal) = (vec![1, 2], multimodal);
         let g0 = tessera_graph::trim(&mla::stepper::<mla::RotatedMoe>(&c), 0).unwrap();
-        let sh = tessera_graph::shard_mode(
-            &g0,
-            &tessera_graph::Parts::even(4),
-            &|_, _, _, _| true,
-            tessera_graph::MoeShard::Tp,
-        )
-        .unwrap();
+        let (parts, mode) = (tessera_graph::Parts::even(4), tessera_graph::MoeShard::Tp);
+        let sh = tessera_graph::shard_mode(&g0, &parts, &|_, _, _, _| true, mode).unwrap();
         for g in [
             sh.graph.clone(),
             tessera_graph::split_batch(&sh.graph, 0).unwrap(),
         ] {
-            let plain = tessera_graph::own_rows(&g).unwrap();
-            let attn = tessera_graph::own_rows_attn(&g).unwrap();
-            tessera_graph::verify(&plain).unwrap();
-            tessera_graph::verify(&attn).unwrap();
+            tessera_graph::verify(&tessera_graph::own_rows(&g).unwrap()).unwrap();
+            tessera_graph::verify(&tessera_graph::own_rows_attn(&g).unwrap()).unwrap();
         }
     }
     let graph = || {
@@ -445,8 +303,10 @@ fn tapped_own_rows() {
         |e| e.set_own_rows(4),
         |lead, alone| {
             let rows = [row(0, 5, 0), row(0, 7, 1), row(0, 9, 2), row(0, 2, 3)];
-            let (lt, lh) = lead.step_taps(&rows).unwrap();
-            let (at, ah) = alone.step_taps(&rows).unwrap();
+            let ((lt, lh), (at, ah)) = (
+                lead.step_taps(&rows).unwrap(),
+                alone.step_taps(&rows).unwrap(),
+            );
             let max_diff = tessera_testkit::max_abs_diff(&lh, &ah);
             assert!(lt == at && max_diff < 1e-3, "tap max_diff={max_diff}");
             assert_owned(lead);

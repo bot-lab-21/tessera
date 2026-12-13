@@ -2,7 +2,7 @@ use super::BatchCore;
 use super::admit::Ask;
 use super::mode::{Flight, Mode};
 use super::tuned::{Policy, lone};
-use super::wire::{decode_round, encode_round};
+use super::wire::{WireMsg, decode_msg, encode_round};
 use crate::solo::decode_told;
 use crate::suffix::SuffixCfg;
 use tessera_engine::testing::open_engine;
@@ -81,40 +81,55 @@ fn policy_sends_depth_probe() {
         gumbel: false,
         draft_temp_cap_milli: 0,
         draft_off: false,
+        headroom: 512,
     };
-    let mut w = Writer(Vec::new());
-    sent.encode(&mut w);
-    assert_eq!(Policy::decode(&mut Reader(&w.0)), Some(sent));
+    let rt = |p: Policy| {
+        let mut w = Writer(Vec::new());
+        p.encode(&mut w);
+        assert_eq!(Policy::decode(&mut Reader(&w.0)), Some(p));
+        w.0.len()
+    };
+    let base_len = rt(sent);
     let capped = Policy {
         gumbel: true,
         draft_temp_cap_milli: 500,
         ..sent
     };
-    let mut wc = Writer(Vec::new());
-    capped.encode(&mut wc);
-    assert_eq!(Policy::decode(&mut Reader(&wc.0)), Some(capped));
-    assert_eq!(wc.0.len(), w.0.len() + 8);
+    assert_eq!(rt(capped), base_len + 8);
     let off = Policy {
         draft_off: true,
         ..capped
     };
-    let mut wo = Writer(Vec::new());
-    off.encode(&mut wo);
-    assert_eq!(Policy::decode(&mut Reader(&wo.0)), Some(off));
-    let capped_pf = Policy {
+    rt(off);
+    rt(Policy {
         prefill_rows: 32,
         ..off
-    };
-    let mut wp = Writer(Vec::new());
-    capped_pf.encode(&mut wp);
-    assert_eq!(Policy::decode(&mut Reader(&wp.0)), Some(capped_pf));
-    let round = encode_round((9, 0), &[1], &[], None, sent, &[], None);
-    assert!(decode_told(&round, decode_round).unwrap().is_some());
+    });
     let spec = crate::spec_len::SpecLen::fixed(3).tuned(&|_, n| (n == "lp_scale").then_some(1450));
-    let synced = encode_round((9, 4), &[], &[], None, off, &[], Some(&spec));
-    let decoded = decode_told(&synced, decode_round).unwrap().unwrap();
-    assert_eq!((decoded.0, decoded.6), ((9, 4), Some(spec)));
-    let cut = decode_told(&round[..round.len() - 1], decode_round);
-    assert!(matches!(cut, Err(Error::Wire)));
-    assert!(decode_told(&[], decode_round).unwrap().is_none());
+    let mut tokens = crate::ModeTokens {
+        tool_open: vec![3],
+        tool_close: vec![4],
+        ..Default::default()
+    };
+    tokens.backticks.insert(7, "```".to_owned());
+    let adm = super::Admitted {
+        slot: 2,
+        adopt: tessera_engine_hooks::ExactAdopt::plain(2, 5),
+        request: tessera_engine_hooks::Request {
+            tokens: vec![1; 6],
+            ..Default::default()
+        },
+        sink: None,
+        guided: true,
+        mrope_delta: -2,
+    };
+    let synced = encode_round(9, &[], &[adm], None, off, &[], Some((&spec, &tokens)));
+    let WireMsg::Step(d) = decode_told(&synced, decode_msg).unwrap().unwrap() else {
+        panic!("expected step message");
+    };
+    let got = (d.0, d.2[0].guided, d.2[0].mrope_delta, d.6);
+    assert_eq!(got, (9, true, -2, Some((spec, tokens))));
+    let cut = &synced[..synced.len() - 1];
+    assert!(matches!(decode_told(cut, decode_msg), Err(Error::Wire)));
+    assert!(decode_told(&[], decode_msg).unwrap().is_none());
 }
