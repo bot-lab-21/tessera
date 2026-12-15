@@ -38,7 +38,7 @@ fn ctx_pre_matches_entry0() {
         Some(Tensor::u32(vec![4], vec![0; 4])),
     ];
     o.core
-        .exec_entry(2, &pre, &[], &o.ctx_pre_sizes(8), Wants::NONE, true)
+        .exec_entry((2, 8), &pre, &[], &o.ctx_pre_sizes(8), Wants::NONE, true)
         .unwrap();
     let o1 = o.run_cached_query(0, 7, 6, wants).unwrap();
     assert_eq!(r.read_draft(&r1).unwrap(), o.read_draft(&o1).unwrap());

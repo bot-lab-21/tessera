@@ -110,7 +110,7 @@ impl Drafter {
         rows: usize,
         end: usize,
     ) -> Vec<(tessera_graph::DimName, u64)> {
-        self.ctx_pre_sizes_at(rows, context_bucket(end, self.core.context))
+        self.ctx_pre_sizes_at(rows, context_bucket(end, self.core.effective_ctx()))
     }
 
     /// Collects Entry-2 (`ctx_pre`) warm items across prefill & deep-context buckets.
@@ -154,10 +154,11 @@ impl Drafter {
         if n_new == 0 {
             return Err(Error::Rows);
         }
-        if slot as usize >= self.core.slots || start + self.block > self.core.context {
+        let ctx = self.core.effective_ctx();
+        if slot as usize >= self.core.slots || start + self.block > ctx {
             return Err(Error::RowPlace);
         }
-        let max_rows = self.core.context.max(self.core.slots * self.block);
+        let max_rows = ctx.max(self.core.slots * self.block);
         if n_new > max_rows {
             return Err(Error::RowPlace);
         }
@@ -181,7 +182,7 @@ impl Drafter {
         ];
         let sizes = self.ctx_pre_sizes_rows(filled, start + self.block);
         self.core
-            .exec_entry(2, &feeds, &d2d, &sizes, Wants::NONE, true)?;
+            .exec_entry((2, start), &feeds, &d2d, &sizes, Wants::NONE, true)?;
         self.last_entry = 2;
         self.last_wants = Wants::NONE;
         self.tap_rows += n_new as u64;
@@ -221,30 +222,44 @@ impl Drafter {
         d_start: usize,
         n_rows: usize,
     ) -> Result<bool, Error> {
-        if !self.supports_overlap()
-            || n_rows == 0
-            || n_rows > self.block
-            || slot as usize >= self.core.slots
-            || d_start + self.block > self.core.context
-        {
+        let ok = self.supports_overlap()
+            && n_rows > 0
+            && n_rows <= self.block
+            && (slot as usize) < self.core.slots
+            && d_start + self.block <= self.core.effective_ctx();
+        if self.core.runner.sync_min(usize::from(ok))? == 0 {
             return Ok(false);
         }
-        self.drain_overlap()?;
-        let end = d_start + self.block;
-        self.core.ensure_solo_pool(end)?;
+        let (end, used) = (d_start + self.block, d_start + n_rows);
+        if self.core.runner.plan().ranks > 1 {
+            self.core.ensure_solo_pool(end, used)?;
+        }
+        if let Err(e) = self.drain_overlap() {
+            let _ = self.core.runner.abort_replan();
+            return Err(e);
+        }
+        if self.core.runner.plan().ranks <= 1 {
+            self.core.ensure_solo_pool(end, used)?;
+        }
         let sizes = self.ctx_pre_sizes(end);
-        let (plan, bound) = self.core.plans.wanting_shared(
+        let (plan, bound) = match self.core.plans.wanting_shared(
             &self.core.graph,
             2,
             Wants::NONE,
             &sizes,
             &VARY,
             &self.core.device,
-        )?;
+        ) {
+            Ok(pb) => pb,
+            Err(e) => {
+                let _ = self.core.runner.abort_replan();
+                return Err(e.into());
+            }
+        };
         let (inputs, n_steps, table) = (plan.inputs.clone(), plan.steps.len(), plan.table);
         match self.core.runner.replan_shared(plan) {
             Ok(()) => {}
-            Err(RunError::OverBudget { .. }) => return Ok(false),
+            Err(e) if e.is_oom() => return Ok(false),
             Err(e) => return Err(e.into()),
         }
         if let (Some(table), Some(lanes)) = (table, self.core.lanes.as_mut()) {
@@ -275,6 +290,11 @@ impl Drafter {
             n_rows,
         });
         Ok(true)
+    }
+
+    /// Discards an unqueued `ctx_pre` preparation without launching.
+    pub fn cancel_overlap(&mut self) {
+        self.overlap.prep = None;
     }
 
     /// Queues the prepared `ctx_pre` pass on `OVERLAP_LANE`.
@@ -319,7 +339,8 @@ impl Drafter {
         d_start: usize,
         wants: Wants,
     ) -> Result<Vec<Slot>, Error> {
-        if slot as usize >= self.core.slots || d_start + self.block > self.core.context {
+        let ctx = self.core.effective_ctx();
+        if slot as usize >= self.core.slots || d_start + self.block > ctx {
             return Err(Error::RowPlace);
         }
         self.drain_overlap()?;
@@ -355,14 +376,13 @@ impl Drafter {
         }
         let sizes = [
             (Seqs, self.core.slots as u64),
-            (
-                Context,
-                context_bucket(d_start + self.block, self.core.context),
-            ),
+            (Context, context_bucket(d_start + self.block, ctx)),
             (Segments, 1),
             (Picks, 1),
         ];
-        let slots = self.core.exec_entry(1, &feeds, &[], &sizes, wants, true)?;
+        let slots =
+            self.core
+                .exec_entry((1, d_start + self.block), &feeds, &[], &sizes, wants, true)?;
         self.last_entry = 1;
         self.last_wants = wants;
         Ok(slots)

@@ -249,12 +249,18 @@ impl<'a> PromptLpHost<'a, Mtp<'a>> for MtpHost {
                     r.pause_prefill_seq(seq);
                     return Ok(None);
                 }
-                Err(e) => return Err(e),
+                Err(e) => {
+                    r.retire_slot(seq.slot, Vec::new(), 0);
+                    return Err(e);
+                }
             }
         }
     }
     fn retire(r: &mut BatchMtp<'a>, seq: PrefillSeq, _end: usize) {
         r.retire_slot(seq.slot, seq.request.tokens, seq.d.mtp_valid);
+    }
+    fn abort_seq(r: &mut BatchMtp<'a>, seq: PrefillSeq) {
+        r.retire_slot(seq.slot, Vec::new(), 0);
     }
     fn feed(
         r: &mut BatchMtp<'a>,
@@ -262,7 +268,10 @@ impl<'a> PromptLpHost<'a, Mtp<'a>> for MtpHost {
         (pos0, len): (usize, usize),
         taps: Option<TapsBuf>,
     ) -> Result<PrefillSeq, Error> {
-        r.finish_chunk(&mut seq, pos0, len, taps.expect("taps requested"))?;
+        if let Err(e) = r.finish_chunk(&mut seq, pos0, len, taps.expect("taps requested")) {
+            r.retire_slot(seq.slot, Vec::new(), 0);
+            return Err(e);
+        }
         Ok(seq)
     }
     fn finish(

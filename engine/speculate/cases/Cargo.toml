@@ -16,6 +16,7 @@ tessera-gpukit = { workspace = true }
 tessera-speculate-core = { workspace = true }
 tessera-graph = { workspace = true }
 tessera-interp = { workspace = true }
+tessera-kv = { workspace = true }
 tessera-lower = { workspace = true }
 tessera-models = { workspace = true }
 tessera-run = { workspace = true }
@@ -26,4 +27,3 @@ tessera-trace = { workspace = true }
 
 [dev-dependencies]
 tessera-engine-settings = { workspace = true }
-tessera-kv = { workspace = true }

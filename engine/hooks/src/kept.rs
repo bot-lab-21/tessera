@@ -210,6 +210,7 @@ impl SnapTrack {
 }
 
 /// Retained exact-tail run with optional boundary checkpoints.
+#[derive(Clone)]
 pub(crate) struct ExactSlot {
     pub(crate) run: RunId,
     tail: Vec<u128>,
@@ -242,6 +243,7 @@ fn match_exact(
 }
 
 /// Dense: each slot is one page of `context` rows.
+#[derive(Clone)]
 pub struct Kept {
     pub(crate) pool: Pool,
     pub(crate) index: Prefixes,
@@ -471,13 +473,7 @@ impl Kept {
             self.evict(slot);
             self.runs[slot as usize] = Some(run);
             self.count(0);
-            return Some(ExactAdopt {
-                slot,
-                source_slot: slot,
-                skip: 0,
-                restored: None,
-                snaps: Vec::new(),
-            });
+            return Some(ExactAdopt::plain(slot, 0));
         }
         if self.free.is_empty() {
             return None;
@@ -563,13 +559,7 @@ impl Kept {
             laned[slot as usize] = 0;
         }
         self.count(0);
-        Some(ExactAdopt {
-            slot,
-            source_slot: slot,
-            skip: 0,
-            restored: None,
-            snaps: Vec::new(),
-        })
+        Some(ExactAdopt::plain(slot, 0))
     }
 
     pub(crate) fn best_exact_dense(

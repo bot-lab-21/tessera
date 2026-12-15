@@ -2,6 +2,7 @@
 
 use crate::solo::{DraftProposal, Prefilled, SoloDraft, SpecReq, run_solo, solo_max_ctx};
 pub(crate) use crate::solo::{FNV_SEED, fnv_u32, span};
+use crate::solo_pool::SoloPool;
 use crate::spec_len::SpecStats;
 use crate::spec_len::{DFlashState, DFlashTiming, SkipEvent, SpecLen};
 use crate::suffix::{DFlashSuffix, MtpPolicy};
@@ -48,16 +49,21 @@ macro_rules! spec_entry {
             /// Follows rank 0's speculative requests until dismissed.
             pub fn follow(&mut self) -> Result<(), tessera_engine_hooks::Error> {
                 let $this = self;
-                $crate::solo::follow_loop(
-                    $this.target,
-                    <$policy>::decode,
-                    |$target, $req, $p| {
-                        let $emit: &mut dyn FnMut(tessera_engine_hooks::Event) -> bool =
-                            &mut |_| true;
-                        $body?;
-                        Ok(())
-                    },
-                )
+                loop {
+                    let meta = $this.solo_meta();
+                    let Some(($req, $p)) =
+                        $crate::solo::recv_req($this.target, &meta, <$policy>::decode)?
+                    else {
+                        return Ok(());
+                    };
+                    let ($target, $emit): (
+                        &mut dyn tessera_engine_hooks::Hooks,
+                        &mut dyn FnMut(tessera_engine_hooks::Event) -> bool,
+                    ) = ($this.target, &mut |_| true);
+                    let res = $body;
+                    $target.clear_slot_visual_local(0);
+                    res?;
+                }
             }
 
             /// Greedy speculative decoding matching target output token-for-token.
@@ -88,9 +94,12 @@ macro_rules! spec_entry {
                     gumbel,
                     draft_temp_cap,
                     tree,
+                    overlap: false,
+                    pools: Vec::new(),
                 };
                 $this.target.settle()?;
-                if !$crate::solo::start_req($this.target, &mut $req, emit, |w| $p.encode(w))? {
+                let meta = $this.solo_meta();
+                if !$crate::solo::start_req($this.target, &meta, &mut $req, emit, |w| $p.encode(w))? {
                     $this.target.settle()?;
                     return Ok($crate::SpecStats::default());
                 }
@@ -119,6 +128,7 @@ struct DFlashCtx<'a> {
     tree: Option<TreeConfig>,
     timing: DFlashTiming,
     last_anchor: Option<u32>,
+    pool: Option<SoloPool>,
 }
 
 impl<'a> DFlashCtx<'a> {
@@ -162,7 +172,12 @@ impl<'a> DFlashCtx<'a> {
             tree,
             timing: DFlashTiming::new(t.rank(), req.guided, policy),
             last_anchor: None,
+            pool: None,
         }
+    }
+
+    fn ensure_draft(&mut self, target: &mut dyn Hooks, need: usize) -> Result<bool, Error> {
+        SoloPool::ensure_capped(&mut self.pool, target, self.dr, &mut self.dims[3], need)
     }
 
     fn flush_once(
@@ -181,7 +196,7 @@ impl<'a> DFlashCtx<'a> {
         let taps_in = st.taps.flush_in(tap_w)?;
         let out = match dr.run_taps(0, anchor, d_start, ctx_pos, taps_in, w) {
             Ok(out) => out,
-            Err(Error::Run(RunError::OverBudget { .. })) if st.taps.is_device_staged() => {
+            Err(Error::Run(e)) if e.is_oom() && st.taps.is_device_staged() => {
                 st.taps.spill_host(dr.runner_mut(), tap_w)?;
                 dr.note_stage(st.taps.take_stats());
                 let host_in = st.taps.flush_in(tap_w)?;
@@ -240,6 +255,7 @@ impl SoloDraft for DFlashCtx<'_> {
 
     fn prep_overlap(
         &mut self,
+        target: &mut dyn Hooks,
         st: &DFlashSuffix,
         start: usize,
         n_rows: usize,
@@ -258,7 +274,23 @@ impl SoloDraft for DFlashCtx<'_> {
         {
             return Ok(false);
         }
-        self.dr.prepare_ctx_pre(0, d_start, n_rows)
+        if !self.ensure_draft(target, d_start + block)? {
+            return Ok(false);
+        }
+        let res = self.dr.prepare_ctx_pre(0, d_start, n_rows);
+        if target.rank().is_some() {
+            let no_err = target.sync_min(usize::from(res.is_ok()))? > 0;
+            if !no_err {
+                self.dr.cancel_overlap();
+                return Err(res.err().unwrap_or(Error::RowPlace));
+            }
+            let ready = matches!(res, Ok(true));
+            if target.sync_min(usize::from(ready))? == 0 {
+                self.dr.cancel_overlap();
+                return Ok(false);
+            }
+        }
+        res
     }
 
     fn on_taps(&mut self, addr: u64) -> Result<(), Error> {
@@ -276,7 +308,7 @@ impl SoloDraft for DFlashCtx<'_> {
 
     fn on_chunk(
         &mut self,
-        _: &mut dyn Hooks,
+        target: &mut dyn Hooks,
         pos: usize,
         p: &[u32],
         len: usize,
@@ -287,7 +319,8 @@ impl SoloDraft for DFlashCtx<'_> {
         }
         let [block, tap_w, _, d_ctx, drop, _] = self.dims;
         let end = pos + len;
-        if end > drop && (p.len() - drop) + block <= d_ctx {
+        let need = (p.len() - drop) + block;
+        if end > drop && need <= d_ctx && self.ensure_draft(target, need)? {
             let skip = drop.saturating_sub(pos);
             self.dr.ingest_prefill_taps(
                 0,
@@ -298,6 +331,28 @@ impl SoloDraft for DFlashCtx<'_> {
             )?;
         }
         Ok(())
+    }
+
+    fn set_max_ctx(&mut self, max_ctx: usize) {
+        self.dims[2] = self.dims[2].min(max_ctx);
+        self.dims[5] = self.dims[5].min(max_ctx);
+    }
+
+    fn init_pool(
+        &mut self,
+        _target: &mut dyn Hooks,
+        target_max_ctx: usize,
+        pools: &[SoloPool],
+    ) -> Result<(), Error> {
+        self.set_max_ctx(target_max_ctx);
+        let pool = SoloPool::bind_drafter(self.dr, *pools.first().ok_or(Error::Wire)?);
+        self.dims[3] = self.dims[3].min(pool.max_ctx);
+        self.pool = Some(pool);
+        Ok(())
+    }
+
+    fn set_managed_pool(&mut self, managed: bool) {
+        self.dr.set_managed_pool(managed);
     }
 
     fn init(&mut self, _: &mut dyn Hooks, at: Prefilled<'_>) -> Result<DFlashSuffix, Error> {
@@ -322,10 +377,13 @@ impl SoloDraft for DFlashCtx<'_> {
         (start, anchor, rem): (usize, u32, usize),
         gkey: Option<GumbelKey>,
     ) -> Result<Option<Vec<u32>>, Error> {
-        let dr = &mut *self.dr;
         let [block, tap_w, max_ctx, d_ctx, drop, max_rows] = self.dims;
-        let (d_start, w) = (start - drop, dr.draft_wants_beam(gkey.is_none()));
-        let fits = !self.draft_off && start + block <= max_ctx && d_start + block <= d_ctx;
+        let (d_start, w) = (start - drop, self.dr.draft_wants_beam(gkey.is_none()));
+        let mut fits = !self.draft_off && start + block <= max_ctx && d_start + block <= d_ctx;
+        if fits && !self.ensure_draft(t, d_start + block)? {
+            fits = false;
+        }
+        let dr = &mut *self.dr;
         if rem == 0 {
             if d_start > st.state.taps.ctx_pos() && fits {
                 let w0 = dr.draft_wants();
@@ -371,8 +429,19 @@ impl SoloDraft for DFlashCtx<'_> {
             .expect("one draft");
         if dr.beam_enabled() && gkey.is_none() {
             let top1 = dr.read_beam_top1(&out)?;
-            let tree = dr.beam_expand(0, d_start, anchor, &drafts, lp.as_deref(), &top1, avail)?;
-            (drafts, lp) = (tree.best_linear, tree.best_lps);
+            let beam_need = d_start + block + 1;
+            if beam_need <= self.dims[3] && self.ensure_draft(t, beam_need)? {
+                let tree = self.dr.beam_expand(
+                    0,
+                    d_start,
+                    anchor,
+                    &drafts,
+                    lp.as_deref(),
+                    &top1,
+                    avail,
+                )?;
+                (drafts, lp) = (tree.best_linear, tree.best_lps);
+            }
         }
         self.note_draft(t, st, t0, flushed);
         let picked = st.finish_draft(drafts, lp, avail, slim);
@@ -402,10 +471,13 @@ impl SoloDraft for DFlashCtx<'_> {
             let _ = self.draft(t, st, (start, anchor, 0), gkey)?;
             return Ok(DraftProposal::None);
         }
-        let dr = &mut *self.dr;
         let [block, tap_w, max_ctx, d_ctx, drop, max_rows] = self.dims;
-        let (d_start, w) = (start - drop, dr.draft_wants_tree());
-        let fits = !self.draft_off && start + block <= max_ctx && d_start + block <= d_ctx;
+        let (d_start, w) = (start - drop, self.dr.draft_wants_tree());
+        let mut fits = !self.draft_off && start + block <= max_ctx && d_start + block <= d_ctx;
+        if fits && !self.ensure_draft(t, d_start + block)? {
+            fits = false;
+        }
+        let dr = &mut *self.dr;
         let room = rem.saturating_sub(1).min(max_ctx.saturating_sub(start + 1));
         let slim = room
             .min(t.exact_tail_slack())

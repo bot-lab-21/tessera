@@ -42,12 +42,19 @@ pub struct DraftCore {
     pub label: &'static str,
     pub disk: Option<tessera_kv::DiskKv>,
     pub(crate) pressure_steps: u32,
+    pub managed_pool: bool,
+    pub(crate) solo_ctx: Option<usize>,
+    pub(crate) solo_rows: Option<usize>,
 }
 
 pub(crate) const VARY: [tessera_graph::DimName; 2] = [Context, Segments];
 
 impl DraftCore {
-    fn init_sizes(graph: &Graph, slots: usize, rows: u64) -> Vec<(tessera_graph::DimName, u64)> {
+    pub(crate) fn init_sizes(
+        graph: &Graph,
+        slots: usize,
+        rows: u64,
+    ) -> Vec<(tessera_graph::DimName, u64)> {
         let mut s = vec![
             (Seqs, slots as u64),
             (Rows, rows),
@@ -117,82 +124,51 @@ impl DraftCore {
             label,
             disk: None,
             pressure_steps: 0,
+            managed_pool: false,
+            solo_ctx: None,
+            solo_rows: None,
         })
     }
-
-    /// Resizes drafter physical paged KV pool, preserving live pages.
-    pub(crate) fn resize_kv_pool(&mut self, target_pages: usize) -> Result<usize, Error> {
-        let Some(lanes) = &self.lanes else {
-            return Ok(0);
-        };
-        let (cur, page) = (lanes.pages(), lanes.page);
-        let new_pages = target_pages.clamp(self.min_pool_pages, self.max_pool_pages);
-        if new_pages == cur {
-            return Ok(cur);
-        }
-        let old = self.device.clone();
-        self.device = old.clone().with_kept_alloc(Some(new_pages * page));
-        self.plans.clear();
-        let first = Self::init_sizes(&self.graph, self.slots, self.first_rows);
-        let res = self
-            .plans
-            .wanting_shared(&self.graph, 0, self.init_wants, &first, &VARY, &self.device)
-            .map(|(p, _)| p)
-            .map_err(Error::from)
-            .and_then(|p| Ok(self.runner.replan_shared(p)?));
-        if let Err(e) = res {
-            (self.device, _) = (old, self.plans.clear());
-            return Err(e);
-        }
-        if let Some(lanes) = &mut self.lanes {
-            lanes.set_pool(new_pages);
-        }
-        tessera_run::trim_heap();
-        Ok(new_pages)
-    }
-
     pub(crate) fn exec_tap(
         &mut self,
         feeds: &[Option<Tensor>],
         d2d: &[D2dCopy],
         sizes: &[(tessera_graph::DimName, u64)],
+        actual_rows: usize,
         wants: Wants,
         wait: bool,
     ) -> Result<Vec<Slot>, Error> {
-        self.exec_entry(0, feeds, d2d, sizes, wants, wait)
-    }
-
-    pub(crate) fn ensure_solo_pool(&mut self, ctx: usize) -> Result<(), Error> {
-        if self.slots == 1
-            && let Some(lanes) = &self.lanes
-            && lanes.pages() < self.max_pool_pages
-        {
-            let need = ctx.div_ceil(lanes.page);
-            if need > lanes.pages() {
-                self.resize_kv_pool((lanes.pages() * 2).max(need).min(self.max_pool_pages))?;
-            }
-        }
-        Ok(())
+        self.exec_entry((0, actual_rows), feeds, d2d, sizes, wants, wait)
     }
 
     pub(crate) fn exec_entry(
         &mut self,
-        entry: usize,
+        (entry, actual_rows): (usize, usize),
         feeds: &[Option<Tensor>],
         d2d: &[D2dCopy],
         sizes: &[(tessera_graph::DimName, u64)],
         wants: Wants,
         wait: bool,
     ) -> Result<Vec<Slot>, Error> {
-        if let Some(&(_, ctx)) = sizes.iter().find(|(n, _)| *n == Context) {
-            self.ensure_solo_pool(ctx as usize)?;
-        }
+        let ctx = sizes
+            .iter()
+            .find(|(n, _)| *n == Context)
+            .map_or(actual_rows, |&(_, c)| c as usize);
+        self.ensure_solo_pool(ctx, actual_rows)?;
         if wait {
             self.maybe_trim_pressure()?;
         }
         let (plan, bound) =
-            self.plans
-                .wanting_shared(&self.graph, entry, wants, sizes, &VARY, &self.device)?;
+            match self
+                .plans
+                .wanting_shared(&self.graph, entry, wants, sizes, &VARY, &self.device)
+            {
+                Ok(pb) => pb,
+                Err(e) => {
+                    let _ = self.runner.abort_replan();
+                    return Err(e.into());
+                }
+            };
         let (outputs, inputs, table) = (
             plan.outputs.iter().map(|o| o.slot).collect(),
             plan.inputs.clone(),
@@ -422,11 +398,18 @@ impl Drafter {
     ) -> Result<Self, Error> {
         place.rank = sums.rank();
         place.settle(grid.as_deref(), &recipe.pins);
-        let [run_sums, ple_sums] = Self::share_transport(Box::new(sums));
-        let mut comm = (ple_sums.ranks() > 1).then_some(ple_sums);
+        let [run_sums, mut sync_sums] = Self::share_transport(Box::new(sums));
         let run = |plan| open_rank(plan, settings, run_sums, grid);
         let cfg = (graph, context, block, mask_token, recipe, settings);
-        let mut out = Self::placed(cfg.0, cfg.1, cfg.2, cfg.3, cfg.4, cfg.5, Some(&place), run)?;
+        let res = Self::placed(cfg.0, cfg.1, cfg.2, cfg.3, cfg.4, cfg.5, Some(&place), run);
+        let mut out = DraftCore::sync_open(&mut sync_sums, res, |d| {
+            let sig = ((d.block.min(0xffff) as u64) << 48)
+                | ((d.draft_k.min(0xffff) as u64) << 32)
+                | (u64::from(d.has_ctx_pre()) << 31)
+                | (d.beam.cfg.width.min(0x7fff_ffff) as u64);
+            (&mut d.core, sig)
+        })?;
+        let mut comm = (sync_sums.ranks() > 1).then_some(sync_sums);
         agree_ple_mode(
             comm.as_mut(),
             out.ple.active(),
@@ -859,13 +842,14 @@ impl Drafter {
             return Err(Error::Rows);
         }
         self.drain_overlap()?;
+        let ctx = self.core.effective_ctx();
         let (mut total_new, mut max_end, mut max_start) = (0usize, 0usize, 0usize);
         for job in jobs {
             let n_new = job.start.checked_sub(job.ctx_pos).ok_or(Error::RowPlace)?;
             if n_new == 0 {
                 return Err(Error::Rows);
             }
-            if job.slot as usize >= self.core.slots || job.start + self.block > self.core.context {
+            if job.slot as usize >= self.core.slots || job.start + self.block > ctx {
                 return Err(Error::RowPlace);
             }
             (total_new, max_start, max_end) = (
@@ -874,7 +858,7 @@ impl Drafter {
                 max_end.max(job.start + self.block),
             );
         }
-        let max_rows = self.core.context.max(self.core.slots * self.block);
+        let max_rows = ctx.max(self.core.slots * self.block);
         if total_new > max_rows {
             return Err(Error::RowPlace);
         }
@@ -929,11 +913,13 @@ impl Drafter {
         let sizes = [
             (Seqs, self.core.slots as u64),
             (Rows, filled as u64),
-            (Context, context_bucket(max_end, self.core.context)),
+            (Context, context_bucket(max_end, ctx)),
             (Segments, jobs.len() as u64),
             (Picks, jobs.len() as u64),
         ];
-        let slots = self.core.exec_tap(&feeds, &d2d, &sizes, wants, true)?;
+        let slots = self
+            .core
+            .exec_tap(&feeds, &d2d, &sizes, max_end, wants, true)?;
         self.last_entry = 0;
         self.last_wants = wants;
         if self.ttt.active() {

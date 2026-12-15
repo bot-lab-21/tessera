@@ -2,12 +2,16 @@
 
 use crate::kept::Kept;
 use crate::{Engine, Error, launch_of};
-use tessera_engine_comm::{Reader, Writer};
 use tessera_engine_hooks::Row;
 use tessera_graph::DimName::{Context, Segments};
 use tessera_graph::Role;
 use tessera_kv::Move;
 use tessera_lower::Wants;
+
+pub(crate) fn capacity_err(e: &Error) -> bool {
+    matches!(e, Error::Kept(tessera_kv::Error::NoRoom(_)))
+        || matches!(e, Error::Run(r) if r.is_oom())
+}
 
 impl Engine {
     pub(crate) fn min_pool_pages(&self) -> usize {
@@ -30,8 +34,29 @@ impl Engine {
         }
     }
 
+    fn try_replan_shared(
+        &mut self,
+        want: Wants,
+        sizes: &[(tessera_graph::DimName, u64)],
+    ) -> Result<(), (Error, bool)> {
+        let dyn_d = &[Context, Segments];
+        match self
+            .plans
+            .wanting_shared(&self.graph, self.full, want, sizes, dyn_d, &self.device)
+        {
+            Ok((p, _)) => self.runner.replan_shared(p).map_err(|e| {
+                let comm = matches!(e, tessera_run::Error::Comm(_));
+                (Error::from(e), comm)
+            }),
+            Err(e) => {
+                let comm = matches!(self.runner.abort_replan(), Err(tessera_run::Error::Comm(_)));
+                Err((Error::from(e), comm))
+            }
+        }
+    }
+
     fn replan_kv(&mut self, new_pages: usize) -> Result<usize, Error> {
-        let Some((_, page)) = self.resizable_pool() else {
+        let Some((cur, page)) = self.resizable_pool() else {
             return Ok(self.lanes.as_ref().map_or(0, |l| l.pages()));
         };
         let old = self.device.clone();
@@ -46,22 +71,20 @@ impl Engine {
         let (mut sizes, _) = launch_of(&r, &[0], self.slots, self.context, self.row_bucket_ctx());
         crate::bounded::add_frame_dim(&self.graph, &mut sizes);
         let want = Wants::role(&self.graph, self.full, Role::Tokens);
-        let dyn_d = &[Context, Segments];
-        let res = self
-            .plans
-            .wanting_shared(&self.graph, self.full, want, &sizes, dyn_d, &self.device)
-            .map(|(p, _)| p)
-            .map_err(Error::from)
-            .and_then(|plan| self.runner.replan_shared(plan).map_err(Error::from));
-        if let Err(e) = res {
+        if let Err((e, comm)) = self.try_replan_shared(want, &sizes) {
             self.device = old;
             self.plans.clear();
             self.kept_plan = None;
+            if !comm && self.try_replan_shared(want, &sizes).is_err() {
+                return Err(Error::Run(tessera_run::Error::Inconsistent));
+            }
             return Err(e);
         }
-        self.lanes.as_mut().unwrap().set_pool(new_pages);
-        self.pool_gen = self.pool_gen.wrapping_add(1);
-        self.runner.clear_stash();
+        if new_pages != cur {
+            self.lanes.as_mut().unwrap().set_pool(new_pages);
+            self.pool_gen = self.pool_gen.wrapping_add(1);
+            self.runner.clear_stash();
+        }
         crate::trim_heap();
         Ok(new_pages)
     }
@@ -74,7 +97,8 @@ impl Engine {
             return Ok(self.lanes.as_ref().map_or(0, |l| l.pages()));
         };
         let new = target_pages.clamp(self.min_pool_pages, self.max_pool_pages);
-        if new == cur {
+        let ranked = self.control.as_ref().is_some_and(|c| c.ranks() > 1);
+        if new == cur && !ranked {
             return Ok(cur);
         }
         let got = self.replan_kv(new)?;
@@ -90,18 +114,34 @@ impl Engine {
         if self.control.as_ref().is_none_or(|c| c.ranks() <= 1) {
             return res;
         }
-        let vote = match &res {
-            Ok(got) if *got == target => Ok(()),
-            Ok(got) => Err(format!("pool size {got} != {target}")),
-            Err(e) => Err(e.to_string()),
-        };
-        if self.agree(vote)?.is_ok() {
+        let ok = res.as_ref().is_ok_and(|&got| got == target);
+        let fatal = res.as_ref().is_err_and(|e| !capacity_err(e));
+        let agreed = self.sync_min(usize::from(ok))? > 0;
+        let no_fatal = self.sync_min(usize::from(!fatal))? > 0;
+        if agreed {
             let got = res?;
             self.log_kv_resize(cur, got, page);
             return Ok(got);
         }
-        if res.is_ok_and(|got| got != cur) && cur > 0 {
-            self.replan_kv(cur)?;
+        let need_restore = self.lanes.as_ref().is_some_and(|l| l.pages() != cur);
+        let any_restore = self.sync_min(usize::from(!need_restore))? == 0;
+        let bad = matches!(&res, Err(Error::Run(tessera_run::Error::Inconsistent)));
+        let restored = if any_restore {
+            cur > 0
+                && self.replan_kv(cur).is_ok_and(|g| g == cur)
+                && self.lanes.as_ref().is_some_and(|l| l.pages() == cur)
+                && !bad
+        } else {
+            !bad
+        };
+        if self.sync_min(usize::from(restored))? == 0 {
+            return Err(Error::Run(tessera_run::Error::Inconsistent));
+        }
+        if !no_fatal {
+            return Err(match res {
+                Err(e) if !capacity_err(&e) => e,
+                _ => Error::RowPlace,
+            });
         }
         Ok(cur)
     }
@@ -244,7 +284,7 @@ impl Engine {
         if !(queue && self.is_lead() && ranked) {
             return Ok(true);
         }
-        let msg = encode_kv_moves(kind, pairs);
+        let msg = tessera_engine_hooks::lanes::encode_kv_moves(crate::ranks::KV_MOVES, kind, pairs);
         self.round(&msg)?;
         let parts = self
             .control
@@ -261,7 +301,8 @@ impl Engine {
 
     /// Applies rank 0's `KV_MOVES` control message on a follower.
     pub(crate) fn apply_kv_moves(&mut self, bytes: &[u8]) -> Result<(), Error> {
-        let (kind, pairs) = decode_kv_moves(bytes).ok_or(Error::Wire)?;
+        let (kind, pairs) =
+            tessera_engine_hooks::lanes::decode_kv_moves(bytes).ok_or(Error::Wire)?;
         let res = self
             .ensure_kept_plan()
             .and_then(|()| self.runner.move_kv_pages(kind, &pairs).map_err(Error::from));
@@ -278,56 +319,4 @@ impl Engine {
         }
         Ok(())
     }
-}
-
-fn move_tag(kind: Move) -> u32 {
-    match kind {
-        Move::Promote => 0,
-        Move::Demote => 1,
-        Move::Depart => 2,
-        Move::Settle => 3,
-    }
-}
-
-fn tag_move(tag: u32) -> Option<Move> {
-    match tag {
-        0 => Some(Move::Promote),
-        1 => Some(Move::Demote),
-        2 => Some(Move::Depart),
-        3 => Some(Move::Settle),
-        _ => None,
-    }
-}
-
-/// Encodes a `KV_MOVES` control message.
-pub(crate) fn encode_kv_moves(kind: Move, pairs: &[(u32, u32)]) -> Vec<u8> {
-    let mut w = Writer(Vec::with_capacity(12 + pairs.len() * 8));
-    w.u32(crate::ranks::KV_MOVES)
-        .u32(move_tag(kind))
-        .u32(pairs.len() as u32);
-    for &(vram, host) in pairs {
-        w.u32(vram).u32(host);
-    }
-    w.0
-}
-
-/// Decodes a `KV_MOVES` payload past its tag.
-pub(crate) fn decode_kv_moves(bytes: &[u8]) -> Option<(Move, Vec<(u32, u32)>)> {
-    let mut r = Reader(bytes);
-    let kind = tag_move(r.u32()?)?;
-    let count = r.u32()? as usize;
-    let raw = r.take(count.checked_mul(8)?)?;
-    if !r.is_empty() || (kind == Move::Settle) != (count == 0) {
-        return None;
-    }
-    let (chunks, _) = raw.as_chunks::<8>();
-    let pairs = chunks
-        .iter()
-        .map(|c| {
-            let v = u32::from_le_bytes([c[0], c[1], c[2], c[3]]);
-            let h = u32::from_le_bytes([c[4], c[5], c[6], c[7]]);
-            (v, h)
-        })
-        .collect();
-    Some((kind, pairs))
 }

@@ -148,7 +148,15 @@ fn expand_and_shrink_pool() {
     assert!(pool.shrink(2));
     assert_eq!(pool.pages_total(), 2);
     assert_eq!(pool.stats().size, 8);
-    pool.reserve(T, 4, 8).unwrap();
+    let x = pool.reserve(T, 4, 8).unwrap();
+    pool.retain(x).unwrap();
+    let mut copy = pool.clone();
+    let y = pool.adopt(x, 4, 8).unwrap();
+    pool.release(y).unwrap();
+    assert_eq!(pool.stats().kept_runs, 0);
+    assert_eq!(copy.stats().kept_runs, 1);
+    let z = copy.adopt(x, 4, 8).unwrap();
+    copy.release(z).unwrap();
 }
 
 #[test]

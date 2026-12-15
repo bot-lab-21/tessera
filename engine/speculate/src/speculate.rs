@@ -91,6 +91,15 @@ fn read_live(boot: &SpecLen, knob: &impl Fn(&str, &str) -> Option<usize>) -> Liv
     )
 }
 
+impl<'a> Speculate<'a> {
+    pub(crate) fn solo_meta(&self) -> crate::solo_pool::SoloMeta {
+        let overlap = self.dflash_overlap
+            && self.target.runner().supports_overlap()
+            && self.drafter.supports_overlap();
+        crate::solo_pool::SoloMeta::one(self.target, self.drafter, overlap)
+    }
+}
+
 spec_entry!(
     Speculate<'a>,
     MtpPolicy,

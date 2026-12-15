@@ -312,7 +312,7 @@ fn dflash_follower_slot_err() {
         batch.reuse();
         batch.submit(req(&[1, 3, 5], 4), Box::new(|_| true));
         // Rank 0 holds one slot. The follower picks the other.
-        let admitted = SlotDraft::admit_local(batch, false);
+        let admitted = SlotDraft::admit_local(batch, false).unwrap();
         SlotDraft::admit(batch, admitted, true)
     });
     assert!(
@@ -333,7 +333,7 @@ fn dflash_follower_skip_err() {
         lead.reuse();
         kept_steps(lead, req(&[1, 3, 5, 2, 4, 6, 1, 2], 2));
         lead.submit(req(&[1, 3, 5, 2, 4, 6, 1, 2, 7, 3], 2), Box::new(|_| true));
-        let admitted = SlotDraft::admit_local(lead, false);
+        let admitted = SlotDraft::admit_local(lead, false).unwrap();
         SlotDraft::admit(&mut follower, admitted, true)
     });
     assert!(

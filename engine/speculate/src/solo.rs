@@ -4,6 +4,8 @@ use crate::batch_spec::guided::pick_guided_anchor;
 use crate::guided_wire::{
     PrefillOut, VerifyOutRow, solo_plan, sync_admit_raw, sync_one, sync_outcomes, sync_prefill,
 };
+pub(crate) use crate::solo_pool::solo_max_ctx;
+use crate::solo_pool::{SoloMeta, SoloPool, map_solo_lanes};
 use crate::spec_len::SpecStats;
 use crate::spec_loop::verify_tree_round;
 use std::time::Instant;
@@ -59,7 +61,7 @@ pub(crate) fn span(
     }
 }
 
-/// Speculative request with chunk limit, coupling, cap, and tree config.
+/// Speculative request with chunk limit, coupling, cap, and agreed pools.
 pub(crate) struct SpecReq {
     pub(crate) request: Request,
     pub(crate) chunk: Option<usize>,
@@ -67,30 +69,14 @@ pub(crate) struct SpecReq {
     pub(crate) draft_temp_cap: Option<f32>,
     pub(crate) tree: Option<TreeConfig>,
     pub(crate) guided: bool,
-}
-
-/// Mapped context limit for slot zero on fixed-pool paged targets.
-pub(crate) fn solo_max_ctx(target: &dyn Hooks) -> usize {
-    let ctx = target.context();
-    target
-        .lanes()
-        .filter(|l| (target.slots() > 1 && l.shared()) || l.split() || l.tiered())
-        .map_or(ctx, |l| ctx.min(l.kv_pages() * l.page))
-}
-
-/// Maps slot zero for a shared paged pool.
-fn solo_cap(target: &mut dyn Hooks) -> usize {
-    let ctx = target.context();
-    match target.lanes_mut() {
-        Some(lanes) if lanes.shared() => ctx.min(lanes.map_solo()),
-        Some(lanes) => ctx.min(lanes.pages() * lanes.page),
-        None => ctx,
-    }
+    pub(crate) overlap: bool,
+    pub(crate) pools: Vec<SoloPool>,
 }
 
 /// Validates a request and broadcasts its header once to followers.
 pub(crate) fn start_req(
     target: &mut dyn Hooks,
+    meta: &SoloMeta,
     spec_req: &mut SpecReq,
     emit: &mut dyn FnMut(Event) -> bool,
     extra: impl FnOnce(&mut Writer),
@@ -98,7 +84,7 @@ pub(crate) fn start_req(
     spec_req.request.sampling = spec_req.request.sampling.seeded();
     spec_req.guided = spec_req.request.is_guided();
     let request = &spec_req.request;
-    let cap = solo_cap(target);
+    let cap = solo_max_ctx(target);
     if request.tokens.is_empty() || request.tokens.len() > cap {
         let _ = emit(Event::Done(Reason::Context));
         return Ok(false);
@@ -107,15 +93,17 @@ pub(crate) fn start_req(
         let _ = emit(Event::Done(Reason::Length));
         return Ok(false);
     }
+    map_solo_lanes(target);
     target.set_slot_visual(0, request.visual.clone());
     if target.rank() == Some(0) {
         let patches = target.lanes().map(Lanes::pending).unwrap_or_default();
         let mut w = Writer(Vec::new());
+        let chunk = spec_req.chunk.unwrap_or(0) as u32;
         if spec_req.guided {
             let flags =
                 u32::from(spec_req.gumbel) | (u32::from(spec_req.draft_temp_cap.is_some()) << 1);
             w.u32(SPEC_REQ_GUIDED_TAG)
-                .u32(spec_req.chunk.unwrap_or(0) as u32)
+                .u32(chunk)
                 .u32(flags)
                 .u32(spec_req.draft_temp_cap.unwrap_or(0.0).to_bits());
         } else if let Some(tree) = spec_req.tree {
@@ -123,7 +111,7 @@ pub(crate) fn start_req(
                 | (u32::from(spec_req.draft_temp_cap.is_some()) << 1)
                 | (u32::from(tree.cost_prune) << 2);
             w.u32(SPEC_REQ_TREE_TAG)
-                .u32(spec_req.chunk.unwrap_or(0) as u32)
+                .u32(chunk)
                 .u32(flags)
                 .u32(spec_req.draft_temp_cap.unwrap_or(0.0).to_bits())
                 .u32(tree.budget as u32)
@@ -135,21 +123,19 @@ pub(crate) fn start_req(
                 .u32(tree.min_prob.to_bits());
         } else if let Some(cap) = spec_req.draft_temp_cap {
             w.u32(SPEC_REQ_CAP_TAG)
-                .u32(spec_req.chunk.unwrap_or(0) as u32)
+                .u32(chunk)
                 .u32(u32::from(spec_req.gumbel))
                 .u32(cap.to_bits());
         } else {
-            let tag = if spec_req.gumbel {
-                SPEC_REQ_GUMBEL_TAG
-            } else {
-                SPEC_REQ_TAG
-            };
-            w.u32(tag).u32(spec_req.chunk.unwrap_or(0) as u32);
+            let tag = [SPEC_REQ_TAG, SPEC_REQ_GUMBEL_TAG][usize::from(spec_req.gumbel)];
+            w.u32(tag).u32(chunk);
         }
         request.encode(&mut w);
         encode_patches(&mut w, &patches);
         extra(&mut w);
-        target.told(&w.0)?;
+        (spec_req.overlap, spec_req.pools) = meta.exchange_lead(target, Some(&w.0))?;
+    } else {
+        (spec_req.overlap, spec_req.pools) = meta.exchange_lead(target, None)?;
     }
     Ok(true)
 }
@@ -161,32 +147,22 @@ fn decode_req<T>(
     extra: impl FnOnce(&mut Reader) -> Option<T>,
 ) -> Option<DecodedReq<T>> {
     let mut r = Reader(bytes);
+    let opt_cap = |flags: u32, raw: f32| -> Option<Option<f32>> {
+        ((flags & 2) == 0)
+            .then_some(None)
+            .or_else(|| (raw.is_finite() && raw >= 0.0).then_some(Some(raw)))
+    };
     let tag = r.u32()?;
     let (chunk, gumbel, draft_temp_cap, tree, guided) = match tag {
         SPEC_REQ_TAG => (r.u32()? as usize, false, None, None, false),
         SPEC_REQ_GUMBEL_TAG => (r.u32()? as usize, true, None, None, false),
         SPEC_REQ_CAP_TAG => {
-            let chunk = r.u32()? as usize;
-            let gumbel = r.u32()? != 0;
-            let cap = f32::from_bits(r.u32()?);
-            if !cap.is_finite() || cap < 0.0 {
-                return None;
-            }
-            (chunk, gumbel, Some(cap), None, false)
+            let (chunk, gumbel, cap) = (r.u32()? as usize, r.u32()? != 0, f32::from_bits(r.u32()?));
+            (chunk, gumbel, opt_cap(2, cap)?, None, false)
         }
         SPEC_REQ_TREE_TAG => {
-            let chunk = r.u32()? as usize;
-            let flags = r.u32()?;
-            let gumbel = (flags & 1) != 0;
-            let raw_cap = f32::from_bits(r.u32()?);
-            let cap = if (flags & 2) != 0 {
-                if !raw_cap.is_finite() || raw_cap < 0.0 {
-                    return None;
-                }
-                Some(raw_cap)
-            } else {
-                None
-            };
+            let (chunk, flags, raw) = (r.u32()? as usize, r.u32()?, f32::from_bits(r.u32()?));
+            let cap = opt_cap(flags, raw)?;
             let budget = r.u32()? as usize;
             let max_width = r.u32()? as usize;
             let max_depth = r.u32()? as usize;
@@ -213,19 +189,11 @@ fn decode_req<T>(
                 min_prob: min_prob.clamp(0.0, 1.0),
                 cost_prune,
             };
-            (chunk, gumbel, cap, Some(cfg), false)
+            (chunk, (flags & 1) != 0, cap, Some(cfg), false)
         }
         SPEC_REQ_GUIDED_TAG => {
-            let (chunk, flags, raw_cap) = (r.u32()? as usize, r.u32()?, f32::from_bits(r.u32()?));
-            let cap = if (flags & 2) != 0 {
-                if !raw_cap.is_finite() || raw_cap < 0.0 {
-                    return None;
-                }
-                Some(raw_cap)
-            } else {
-                None
-            };
-            (chunk, (flags & 1) != 0, cap, None, true)
+            let (chunk, flags, raw) = (r.u32()? as usize, r.u32()?, f32::from_bits(r.u32()?));
+            (chunk, (flags & 1) != 0, opt_cap(flags, raw)?, None, true)
         }
         _ => return None,
     };
@@ -239,6 +207,8 @@ fn decode_req<T>(
         draft_temp_cap,
         tree,
         guided,
+        overlap: false,
+        pools: Vec::new(),
     };
     r.is_empty().then_some((req, patches, policy))
 }
@@ -254,30 +224,21 @@ pub(crate) fn decode_told<T>(
     decode(told).ok_or(Error::Wire).map(Some)
 }
 
-/// Shared follower outer loop receiving SPMD speculative requests.
-pub(crate) fn follow_loop<T>(
+/// Receives one SPMD speculative request and agrees rank metadata.
+pub(crate) fn recv_req<T>(
     target: &mut dyn Hooks,
+    meta: &SoloMeta,
     mut decode: impl FnMut(&mut Reader) -> Option<T>,
-    mut run: impl FnMut(&mut dyn Hooks, SpecReq, T) -> Result<(), Error>,
-) -> Result<(), Error> {
-    loop {
-        let mine = target.take_held().map_or_else(Vec::new, |p| p.to_bytes());
-        let Some(told) = target.told(&mine)? else {
-            return Ok(());
-        };
-        let decoded = decode_told(&told, |b| decode_req(b, &mut decode))?;
-        let Some((req, patches, policy)) = decoded else {
-            return Ok(());
-        };
-        if let Some(lanes) = target.lanes_mut()
-            && !patches.is_empty()
-        {
-            lanes.apply(&patches);
-        }
-        let res = run(target, req, policy);
-        target.clear_slot_visual_local(0);
-        res?;
-    }
+) -> Result<Option<(SpecReq, T)>, Error> {
+    let Some((told, overlap, pools)) = meta.exchange_follow(target)? else {
+        return Ok(None);
+    };
+    let Some((mut req, _patches, policy)) = decode_told(&told, |b| decode_req(b, &mut decode))?
+    else {
+        return Ok(None);
+    };
+    (req.overlap, req.pools) = (overlap, pools);
+    Ok(Some((req, policy)))
 }
 
 struct LoopState {
@@ -328,7 +289,20 @@ pub(crate) enum DraftProposal {
 pub(crate) trait SoloDraft {
     /// Draft state for one request.
     type State;
-
+    /// Clamps drafter context to the agreed target row cap.
+    fn set_max_ctx(&mut self, _max_ctx: usize) {}
+    /// Agrees drafter KV pool capacity across ranks for this request.
+    fn init_pool(
+        &mut self,
+        _target: &mut dyn Hooks,
+        target_max_ctx: usize,
+        _pools: &[SoloPool],
+    ) -> Result<(), Error> {
+        self.set_max_ctx(target_max_ctx);
+        Ok(())
+    }
+    /// Toggles solo pool growth management on the underlying drafter.
+    fn set_managed_pool(&mut self, _managed: bool) {}
     /// Takes one prefill chunk and its taps.
     fn on_chunk(
         &mut self,
@@ -338,10 +312,8 @@ pub(crate) trait SoloDraft {
         len: usize,
         taps: TapsBuf,
     ) -> Result<(), Error>;
-
     /// Makes the draft state after the first anchor.
     fn init(&mut self, target: &mut dyn Hooks, at: Prefilled<'_>) -> Result<Self::State, Error>;
-
     /// Drafts tokens after the anchor, or `None` for no draft.
     fn draft(
         &mut self,
@@ -350,7 +322,6 @@ pub(crate) trait SoloDraft {
         meta: DraftMeta,
         gkey: Option<GumbelKey>,
     ) -> Result<Option<Vec<u32>>, Error>;
-
     /// Proposes a linear chain or speculative tree after the anchor.
     fn draft_proposal(
         &mut self,
@@ -364,7 +335,6 @@ pub(crate) trait SoloDraft {
             None => DraftProposal::None,
         })
     }
-
     /// Takes the verified tokens and their taps.
     fn advance(
         &mut self,
@@ -375,22 +345,20 @@ pub(crate) trait SoloDraft {
         stats: &mut SpecStats,
         logits: Option<(&[f32], usize)>,
     ) -> Result<(), Error>;
-
     /// Arms tap overlap for the next verify step.
     fn prep_overlap(
         &mut self,
+        _target: &mut dyn Hooks,
         _state: &Self::State,
         _start: usize,
         _rows: usize,
     ) -> Result<bool, Error> {
         Ok(false)
     }
-
     /// Takes the tap address when verify taps are ready.
     fn on_taps(&mut self, _addr: u64) -> Result<(), Error> {
         Ok(())
     }
-
     /// Splits verified counts into drafter and suffix parts.
     fn split_spec(
         &self,
@@ -404,6 +372,18 @@ pub(crate) trait SoloDraft {
 
 /// Shared SPMD speculative decode loop for one sequence.
 pub(crate) fn run_solo<D: SoloDraft>(
+    target: &mut dyn Hooks,
+    drafter: &mut D,
+    spec_req: SpecReq,
+    emit: &mut dyn FnMut(Event) -> bool,
+) -> Result<SpecStats, Error> {
+    drafter.set_managed_pool(true);
+    let res = run_solo_inner(target, drafter, spec_req, emit);
+    drafter.set_managed_pool(false);
+    res
+}
+
+fn run_solo_inner<D: SoloDraft>(
     target: &mut dyn Hooks,
     drafter: &mut D,
     spec_req: SpecReq,
@@ -459,10 +439,11 @@ pub(crate) fn run_solo<D: SoloDraft>(
                 prompt.extend(forced);
             }
         }
-        let cap = target.lanes().map_or(target.context(), |l| {
-            target.context().min(l.pages() * l.page)
-        });
-        if prompt.len() > cap {
+        let mut pools = spec_req.pools.into_iter();
+        let mut pool = pools.next().ok_or(Error::Wire)?;
+        let rest: Vec<SoloPool> = pools.collect();
+        drafter.init_pool(target, pool.max_ctx, &rest)?;
+        if prompt.len() > pool.max_ctx || !pool.ensure(target, prompt.len())? {
             break 'run Some(Reason::Context);
         }
         let n = prompt.len();
@@ -636,27 +617,29 @@ pub(crate) fn run_solo<D: SoloDraft>(
         let mut state = drafter.init(target, at)?;
         let mut start = n;
         let mut round = 0usize;
-        let max_ctx = solo_max_ctx(target);
         let q_cap = spec_req
             .chunk
             .unwrap_or(tessera_engine_settings::FAST_MAX_ROWS)
             .min(tessera_lower::RING_CHUNK)
-            .min(max_ctx)
+            .min(pool.max_ctx)
             .saturating_sub(1)
             .max(1);
         while st.sim_emitted < request.max_tokens {
             let fixed = guided.as_ref().map_or(0, |g| g.queue().len());
-            if start + fixed >= max_ctx {
+            if start + fixed >= pool.max_ctx {
                 break 'run Some(Reason::Context);
             }
             let remaining = request.max_tokens - st.sim_emitted;
             if let Some(g) = &mut guided
                 && g.queue().len() > q_cap
             {
+                let take_n = q_cap.min(g.queue().len() - 1).max(1);
                 if remaining > 1 {
                     let _ = drafter.draft(target, &mut state, (start, anchor, 0), None)?;
                 }
-                let take_n = q_cap.min(g.queue().len() - 1).max(1);
+                if !pool.ensure(target, start + take_n)? {
+                    break 'run Some(Reason::Context);
+                }
                 let chunk = g.drain_front(take_n);
                 let mut rows = Vec::with_capacity(take_n);
                 span(
@@ -685,19 +668,21 @@ pub(crate) fn run_solo<D: SoloDraft>(
                 .is_none_or(|g| g.can_speculate(target, sampling));
             let draft_rem = if speculate {
                 remaining
-            } else if remaining > 1 {
-                0
             } else {
-                1
+                usize::from(remaining <= 1)
             };
             let gkey = st.sampler.gumbel_key(0);
             let proposal =
                 drafter.draft_proposal(target, &mut state, (start, anchor, draft_rem), gkey)?;
-            if let DraftProposal::Tree(ref tree) = proposal
-                && target.has_tree_verify()
-                && guided.is_none()
-                && request.min_tokens == 0
-            {
+            let tree_fit = match &proposal {
+                DraftProposal::Tree(tree)
+                    if target.has_tree_verify() && guided.is_none() && request.min_tokens == 0 =>
+                {
+                    pool.fit_tree(target, start + tree.len(), |c| drafter.set_max_ctx(c))?
+                }
+                _ => false,
+            };
+            if tree_fit && let DraftProposal::Tree(ref tree) = proposal {
                 let need_taps = remaining > 1;
                 let tr = verify_tree_round(
                     target,
@@ -763,17 +748,36 @@ pub(crate) fn run_solo<D: SoloDraft>(
             };
             let unguided_cap = remaining
                 .saturating_sub(1)
-                .min(max_ctx.saturating_sub(start + 1));
+                .min(pool.max_ctx.saturating_sub(start + 1));
             let max_block = unguided_cap.min(MAX_FF_BLOCK);
             let min_left = request.min_tokens.saturating_sub(st.sim_emitted);
             let ban_stop = request.think.is_none();
-            let (plan, guided_head) = solo_plan(
+            let (mut plan, mut guided_head) = solo_plan(
                 target,
                 guided.as_ref(),
                 drafts.as_deref(),
                 (unguided_cap, max_block, min_left),
                 (&request.stop, ban_stop, sampling),
             )?;
+            let want = start + 1 + plan.tokens.len();
+            let Some(avail) =
+                pool.shrink_on_oom(target, (start, fixed, want), |c| drafter.set_max_ctx(c))?
+            else {
+                break 'run Some(Reason::Context);
+            };
+            if avail < usize::MAX {
+                let shrunk = avail - start - 1;
+                (plan, guided_head) = solo_plan(
+                    target,
+                    guided.as_ref(),
+                    drafts.as_deref(),
+                    (shrunk, shrunk.min(max_block), min_left),
+                    (&request.stop, ban_stop, sampling),
+                )?;
+                if start + 1 + plan.tokens.len() > avail {
+                    break 'run Some(Reason::Context);
+                }
+            }
             let block = &plan.tokens;
             let has_spec = plan.has_spec();
             let need_taps = remaining > 1;
@@ -786,9 +790,9 @@ pub(crate) fn run_solo<D: SoloDraft>(
             );
             let (pick_rows, pick_rules) = plan.pick_rows(0);
             let armed = need_taps
-                && target.runner().supports_overlap()
+                && spec_req.overlap
                 && (sampling || has_spec || guided.is_none())
-                && drafter.prep_overlap(&state, start, verify.len())?;
+                && drafter.prep_overlap(target, &state, start, verify.len())?;
             let mut cb = |addr| drafter.on_taps(addr);
             let tcb = armed.then_some(&mut cb as tessera_engine_hooks::TapCb<'_>);
             let verify_t0 = Instant::now();

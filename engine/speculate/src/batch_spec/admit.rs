@@ -1,14 +1,14 @@
 //! Whether a batch takes one more request.
 
 use super::{Admitted, BatchMtp, PrefillPhase, SeqMode};
-use tessera_engine_hooks::{CoalesceCfg, CoalesceLeader, pick_waiting};
+use tessera_engine_hooks::{CoalesceCfg, CoalesceLeader, Error, pick_waiting};
 pub(crate) use tessera_speculate_core::admit::{Admit, Ask, Headroom};
 
 impl BatchMtp<'_> {
     /// Admits waiting requests, coalescing shared cold prefixes.
-    pub(crate) fn admit_coalesced(&mut self) -> Vec<Admitted> {
+    pub(crate) fn admit_coalesced(&mut self) -> Result<Vec<Admitted>, Error> {
         if self.active.iter().any(|s| s.seq.cancelled) || self.has_paused() || self.has_sliced() {
-            return Vec::new();
+            return Ok(Vec::new());
         }
         let mut out: Vec<Admitted> = Vec::new();
         let (reuse, exact) = (self.can_reuse(), self.exact());
@@ -54,7 +54,11 @@ impl BatchMtp<'_> {
             let (picked, need) = pick_waiting(q, &ls, cuts, cfg, reuse, &mut ok);
             let Some((idx, ad, _)) = picked else {
                 if need > 0 && pregrow {
-                    let _ = self.grow_kv_pool(need, false);
+                    if let Err(e) = self.grow_kv_pool(need, false)
+                        && !crate::batch_dual::is_capacity_err(&e)
+                    {
+                        return Err(e);
+                    }
                     pregrow = false;
                     continue;
                 }
@@ -64,6 +68,6 @@ impl BatchMtp<'_> {
             out.push(self.core.pop_admitted(idx, ad.slot, ad));
             (start, pregrow) = (idx, true);
         }
-        out
+        Ok(out)
     }
 }

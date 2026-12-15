@@ -463,6 +463,7 @@ struct DynamicKvHooks<'a> {
     view: tessera_engine_hooks::Lanes,
     min_pages: usize,
     max_pages: usize,
+    fail_over: usize,
     resizes: Vec<usize>,
 }
 
@@ -477,6 +478,7 @@ impl<'a> DynamicKvHooks<'a> {
             view,
             min_pages,
             max_pages,
+            fail_over: usize::MAX,
             resizes: Vec::new(),
         }
     }
@@ -515,6 +517,7 @@ impl tessera_engine_hooks::Hooks for DynamicKvHooks<'_> {
         fn edited(&self, a: &[&tessera_engine_hooks::Allowed], e: &[&[tessera_engine_hooks::Edit]]) -> Result<tessera_engine_hooks::Head, tessera_engine_hooks::Error>;
         fn settle(&mut self) -> Result<(), tessera_engine_hooks::Error>;
         fn told(&mut self, m: &[u8]) -> Result<Option<Vec<u8>>, tessera_engine_hooks::Error>;
+        fn told_meta(&mut self, m: &[u8], meta: &[u8]) -> Result<Option<tessera_engine_hooks::ToldMeta>, tessera_engine_hooks::Error>;
         fn set_slot_visual(&mut self, s: u32, v: Option<tessera_engine_hooks::VisualPrompt>) -> ();
         fn set_slot_visual_local(&mut self, s: u32, v: Option<tessera_engine_hooks::VisualPrompt>) -> ();
         fn take_slot_visual_local(&mut self, s: u32) -> Option<tessera_engine_hooks::VisualPrompt>;
@@ -551,6 +554,13 @@ impl tessera_engine_hooks::Hooks for DynamicKvHooks<'_> {
         &mut self,
         target_pages: usize,
     ) -> Result<usize, tessera_engine_hooks::Error> {
+        if target_pages > self.fail_over {
+            return Err(tessera_run::Error::OverBudget {
+                planned: target_pages as u64,
+                budget: self.fail_over as u64,
+            }
+            .into());
+        }
         let got = target_pages.clamp(self.min_pages, self.max_pages);
         self.view = tessera_engine_hooks::Lanes::new(
             self.view.page,
@@ -634,7 +644,7 @@ fn dflash_grows_kv_pool() {
         let mut lead = BatchDFlash::new(&mut hooks_l, &mut dr_l).unwrap();
         let mut follower = BatchDFlash::new(&mut hooks_f, &mut dr_f).unwrap();
         lead.submit(req(&p_long, 4), Box::new(|_| true));
-        let admitted = SlotDraft::admit_local(&mut lead, false);
+        let admitted = SlotDraft::admit_local(&mut lead, false).unwrap();
         assert_eq!(admitted.len(), 1);
         SlotDraft::admit(&mut follower, admitted, true).unwrap();
     }
@@ -664,6 +674,7 @@ fn tp_spec_kv_resize() {
         ..Recipe::default()
     };
     recipe.shape.parse("kv:keep_percent=100").unwrap();
+    recipe.shape.parse("kv:grow_percent=400").unwrap();
     let p_edge: Vec<u32> = (0..14).map(|i| (i % 7) + 1).collect();
     let p_long: Vec<u32> = (0..22).map(|i| ((i * 3) % 7) + 1).collect();
     let settings = host_settings();
@@ -680,10 +691,10 @@ fn tp_spec_kv_resize() {
         gen_ids(&mut base, req(&p_edge, 8)),
         gen_ids(&mut base, req(&p_long, 6)),
     ];
-    let run_df = |f_cap: Option<(usize, &[u32])>| {
+    let run_df = |f_cap: Option<(usize, &[u32], bool)>| {
         let [[s0, s1], [c0, c1]] = loopback_links();
         let (tg_f, dg_f, r_f, s_f) = (tg.clone(), dg.clone(), recipe.clone(), settings.clone());
-        let cap_f = f_cap.map(|(c, _)| c);
+        let cap_f = f_cap.map(|(c, _, b)| (c, b));
         let f = std::thread::spawn(move || {
             let (tw_f, dw_f) = (float_weights(&tg_f, 197), float_weights(&dg_f, 199));
             let [ts, ds] = Drafter::share_transport(Box::new(s1));
@@ -704,8 +715,12 @@ fn tp_spec_kv_resize() {
             .unwrap();
             dr.load(&dw_f).unwrap();
             let mut h = DynamicKvHooks::new(&mut te, 1);
-            if let Some(cap) = cap_f {
-                h.max_pages = cap;
+            if let Some((cap, fail)) = cap_f {
+                if fail {
+                    h.fail_over = cap;
+                } else {
+                    h.max_pages = cap;
+                }
             }
             let res = BatchDFlash::new(&mut h, &mut dr).unwrap().follow();
             (res, h.resizes)
@@ -737,10 +752,14 @@ fn tp_spec_kv_resize() {
         let mut h = DynamicKvHooks::new(&mut te, 1);
         let lead_out = {
             let mut b = BatchDFlash::new(&mut h, &mut dr).unwrap().with_knobs(knob);
-            if let Some((_, p)) = f_cap {
-                b.submit(req(p, 8), Box::new(|_| true));
+            if let Some((_, p, busy)) = f_cap {
                 let mut res = Ok(Vec::new());
-                while let Ok(true) = b.step().map_err(|e| res = Err(e)) {}
+                if busy {
+                    b.submit(req(&[1, 2, 3, 4], 8), Box::new(|_| true));
+                    let _ = b.step().map_err(|e| res = Err(e));
+                }
+                b.submit(req(p, 8), Box::new(|_| true));
+                while res.is_ok() && matches!(b.step().map_err(|e| res = Err(e)), Ok(true)) {}
                 res
             } else {
                 Ok(ids_of(&run_each(
@@ -765,10 +784,25 @@ fn tp_spec_kv_resize() {
         "{f_rs:?}"
     );
     for p in [&p_long[..], &p_edge[..]] {
-        let (err_l, l_rs, err_f, f_rs) = run_df(Some((1, p)));
+        let (err_l, l_rs, err_f, f_rs) = run_df(Some((1, p, false)));
         assert!(err_l.is_err() && err_f.is_err());
         assert!(l_rs.last().is_none_or(|&n| n == 1) && f_rs.last().is_none_or(|&n| n == 1));
     }
+    // Asymmetric caps clamp leader growth to agreed cap.
+    let (ok_l, l_rs, ok_f, f_rs) = run_df(Some((3, &p_long[..], false)));
+    assert!(ok_l.is_ok() && ok_f.is_ok());
+    assert!(l_rs.contains(&3) && f_rs.contains(&3));
+    // Busy-batch rollback restores pool and reports NoRoom everywhere.
+    let (err_l, l_rs, err_f, f_rs) = run_df(Some((1, &p_long[..], true)));
+    assert!(matches!(
+        err_l,
+        Err(tessera_engine::Error::Kept(tessera_kv::Error::NoRoom(_)))
+    ));
+    assert!(matches!(
+        err_f,
+        Err(tessera_engine::Error::Kept(tessera_kv::Error::NoRoom(_)))
+    ));
+    assert!(l_rs.last() == Some(&1) && f_rs.last().is_none_or(|&n| n == 1));
 
     // Ranked paged BatchMtp: grow, idle shrink, and cap rejection.
     let mut mc = mla::Config::glm53_small();
@@ -825,7 +859,7 @@ fn tp_spec_kv_resize() {
         let lead_out = {
             let mut b = BatchMtp::new(&mut h, &mut dr, 2).unwrap().with_knobs(knob);
             if let Some((_, p)) = f_cap {
-                b.submit(req(p, 8), Box::new(|_| true));
+                b.submit(req(p, 6), Box::new(|_| true));
                 let mut res = Ok(Vec::new());
                 while let Ok(true) = b.step().map_err(|e| res = Err(e)) {}
                 res
@@ -856,4 +890,107 @@ fn tp_spec_kv_resize() {
         assert!(err_l.is_err() && err_f.is_err());
         assert!(l_rs.last().is_none_or(|&n| n == 1) && f_rs.last().is_none_or(|&n| n == 1));
     }
+}
+
+#[test]
+fn tp_open_mismatch() {
+    use tessera_engine::testing::{open_ranked_target, two_place};
+    use tessera_engine::{Recipe, Weight};
+    use tessera_engine_hooks::TapsIn;
+    use tessera_models::{mla, mtp};
+    use tessera_speculate::{Drafter, MtpDrafter};
+
+    let mut mc = mla::Config::glm53_small();
+    (mc.stack.max_seqs, mc.stack.max_context) = (1, 64);
+    mc.stack.taps = vec![mtp::tap_layer(&mc)];
+    let tg = mla::stepper::<mla::Moe>(&mc);
+    let mg = mtp::stepper::<mla::Moe>(&mtp::config(&mc, false));
+    let h1 = vec![0.1f32; mc.stack.hidden as usize];
+
+    // Paged vs dense mismatch fails on both ranks.
+    let [[s0, s1], _] = loopback_links();
+    let mg_f = mg.clone();
+    let f = std::thread::spawn(move || {
+        let s = host_settings();
+        MtpDrafter::open_ranked(mg_f, 64, (&Recipe::default(), &s), two_place(true), s1).err()
+    });
+    let s = host_settings();
+    let paged = Recipe {
+        kept: &tessera_lower::kept::PAGED16,
+        ..Recipe::default()
+    };
+    let r0 = MtpDrafter::open_ranked(mg.clone(), 64, (&paged, &s), two_place(true), s0).err();
+    let r1 = f.join().unwrap();
+    assert!(matches!(r0, Some(tessera_engine_hooks::Error::Rows)));
+    assert!(matches!(r1, Some(tessera_engine_hooks::Error::Rows)));
+
+    // Different contexts agree 32 so pos 32 rejects both.
+    let [[s0, s1], [c0, c1]] = loopback_links();
+    let (tg_f, mg_f, h1_f) = (tg.clone(), mg.clone(), h1.clone());
+    let run_ctx = |ctx: usize,
+                   tg: tessera_graph::Graph,
+                   mg: tessera_graph::Graph,
+                   h1: Vec<f32>,
+                   (sums, ctl): (
+        Box<dyn tessera_engine::comm::Transport>,
+        Box<dyn tessera_engine::comm::Transport>,
+    )| {
+        let tw: Vec<Weight> = weights(&tg, &mut Noise(211))
+            .into_iter()
+            .map(Weight::Floats)
+            .collect();
+        let mw: Vec<Weight> = weights(&mg, &mut Noise(223))
+            .into_iter()
+            .map(Weight::Floats)
+            .collect();
+        let s = host_settings();
+        let r = Recipe {
+            kept: &tessera_lower::kept::PAGED16,
+            ..Recipe::default()
+        };
+        let [ts, ms] = Drafter::share_transport(sums);
+        let mut t = open_ranked_target(tg, 64, &s, two_place(true), (ts, ctl), &tw);
+        let mut d = MtpDrafter::open_ranked(mg, ctx, (&r, &s), two_place(true), ms).unwrap();
+        d.load(&mw).unwrap();
+        assert_eq!(d.context(), 32);
+        let wants = d.wants();
+        d.run_taps(&mut t, (0, 32), &[1], TapsIn::Host(&h1), wants, true)
+    };
+    let f = std::thread::spawn(move || run_ctx(32, tg_f, mg_f, h1_f, (Box::new(s1), Box::new(c1))));
+    let e0 = run_ctx(64, tg, mg.clone(), h1, (Box::new(s0), Box::new(c0)));
+    let e1 = f.join().unwrap();
+    assert!(matches!(e0, Err(tessera_engine_hooks::Error::RowPlace)));
+    assert!(matches!(e1, Err(tessera_engine_hooks::Error::RowPlace)));
+
+    // Pre-sync open failure on one rank wakes the peer.
+    let [[s0, s1], _] = loopback_links();
+    let mg_f = mg.clone();
+    let f = std::thread::spawn(move || {
+        let s = host_settings();
+        MtpDrafter::open_ranked(mg_f, 1, (&Recipe::default(), &s), two_place(true), s1).err()
+    });
+    let r0 = MtpDrafter::open_ranked(mg, 64, (&Recipe::default(), &s), two_place(true), s0).err();
+    let r1 = f.join().unwrap();
+    assert!(matches!(r0, Some(tessera_engine_hooks::Error::Run(_))));
+    assert!(matches!(r1, Some(tessera_engine_hooks::Error::Rows)));
+
+    // Multi-slot underfilled unmanaged paged DFlash is rejected.
+    let mut dc = Config::toy(2, 64);
+    (dc.tied, dc.stack.taps) = (false, vec![1, 2]);
+    let spec = target_spec(dc.stack.vocab, dc.stack.hidden, dc.stack.layers, false);
+    let dtg = stepper::<Norm, Swiglu>(&dc);
+    let ddg = dflash::stepper::<Norm>(&dflash::Config::toy(&spec, 4, 0, 2, 64));
+    let pr = Recipe {
+        kept: &tessera_lower::kept::PAGED16,
+        kept_rows: Some(64),
+        ..Recipe::default()
+    };
+    let mut dte =
+        tessera_engine::testing::open_engine(&dtg, &weights(&dtg, &mut Noise(227)), 64, &pr, &s);
+    let mut ddr = Drafter::open(ddg, 64, 4, 0, &pr, &s).unwrap();
+    assert!(ddr.lanes().is_some_and(|l| l.shared()));
+    assert!(matches!(
+        BatchDFlash::new(&mut dte, &mut ddr),
+        Err(tessera_engine_hooks::Error::Stateful)
+    ));
 }

@@ -12,9 +12,7 @@ use crate::spec_len::SpecLen;
 use crate::speculate::D2dCopy;
 use crate::speculate::{DraftCore, draft_methods};
 use tessera_engine_comm::Transport;
-use tessera_engine_hooks::{
-    Error, Hooks, Lanes, Place, TapsBuf, TapsIn, context_bucket, open_rank,
-};
+use tessera_engine_hooks::{Error, Hooks, Place, TapsBuf, TapsIn, context_bucket, open_rank};
 use tessera_graph::DimName::{Context, Hidden, Picks, Rows, Segments, Seqs};
 use tessera_graph::{Graph, Role};
 use tessera_interp::Tensor;
@@ -56,7 +54,7 @@ fn mtp_conf_k(graph: &Graph) -> Option<usize> {
 
 /// Runs an MTP one-layer drafter with kept KV caches.
 pub struct MtpDrafter {
-    core: DraftCore,
+    pub(crate) core: DraftCore,
     hidden: usize,
     unembed: usize,
     has_head: bool,
@@ -89,8 +87,15 @@ impl MtpDrafter {
         place.rank = sums.rank();
         let grid = place.grid.take();
         place.settle(grid.as_deref(), &recipe.pins);
-        let run = |plan| open_rank(plan, settings, sums, grid);
-        Self::placed(graph, context, recipe, settings, Some(&place), run)
+        let [run_sums, mut sync_sums] = crate::Drafter::share_transport(Box::new(sums));
+        let run = |plan| open_rank(plan, settings, run_sums, grid);
+        let res = Self::placed(graph, context, recipe, settings, Some(&place), run);
+        DraftCore::sync_open(&mut sync_sums, res, |d| {
+            let sig = u64::from(d.has_head)
+                | (u64::from(d.has_ple) << 1)
+                | ((d.conf_k.unwrap_or(0) as u64) << 2);
+            (&mut d.core, sig)
+        })
     }
 
     fn placed(
@@ -191,23 +196,6 @@ impl MtpDrafter {
         self.unembed
     }
 
-    /// Read-only access to the drafter's paged KV map.
-    pub fn lanes(&self) -> Option<&Lanes> {
-        self.core.lanes.as_ref()
-    }
-
-    pub fn lanes_mut(&mut self) -> Option<&mut Lanes> {
-        self.core.lanes.as_mut()
-    }
-
-    pub fn max_pool_pages(&self) -> usize {
-        self.core.max_pool_pages
-    }
-
-    pub fn resize_kv_pool(&mut self, target_pages: usize) -> Result<usize, Error> {
-        self.core.resize_kv_pool(target_pages)
-    }
-
     /// Number of cached plan hits in the MTP drafter.
     pub fn plan_hits(&self) -> usize {
         self.core.plans.hits
@@ -239,40 +227,51 @@ impl MtpDrafter {
     /// Warms MTP drafter plans across decode and catchup row buckets.
     pub fn warm(&mut self, max_rows: usize) -> Result<(), Error> {
         let _trim = tessera_run::TrimGuard;
+        let max_rows = self.core.runner.sync_min(max_rows)?;
         let cap = mtp_row_bucket(max_rows.min(self.core.context)).min(self.core.context);
         let mut want_list = vec![Wants::NONE, self.wants()];
         want_list.extend(self.wants_conf().map(|(w, _)| w));
-        let (mut plans, mut jobs) = (Vec::new(), Vec::new());
+        let has_head = self.has_head;
         let c = &mut self.core;
-        for filled in mtp_buckets(cap).into_iter().rev() {
-            for &wants in &want_list {
-                let cap_p = match self.has_head && wants != Wants::NONE {
-                    true => mtp_row_bucket(c.slots.min(filled)).min(filled),
-                    false => 1,
-                };
-                for picks in mtp_buckets(cap_p) {
-                    let sizes = [
-                        (Seqs, c.slots as u64),
-                        (Rows, filled as u64),
-                        (Context, context_bucket(filled, c.context)),
-                        (Segments, 1),
-                        (Picks, picks as u64),
-                    ];
-                    let sz = &sizes[..if self.has_head { 5 } else { 4 }];
-                    let (p, _) = c.plans.wanting_shared(
-                        &c.graph,
-                        0,
-                        wants,
-                        sz,
-                        &[Context, Segments],
-                        &c.device,
-                    )?;
-                    c.runner.gather(&p, &mut jobs);
-                    plans.push(p);
+        let ready: Result<Vec<_>, Error> = (|| {
+            let (mut plans, mut jobs) = (Vec::new(), Vec::new());
+            for filled in mtp_buckets(cap).into_iter().rev() {
+                for &wants in &want_list {
+                    let cap_p = match has_head && wants != Wants::NONE {
+                        true => mtp_row_bucket(c.slots.min(filled)).min(filled),
+                        false => 1,
+                    };
+                    for picks in mtp_buckets(cap_p) {
+                        let sizes = [
+                            (Seqs, c.slots as u64),
+                            (Rows, filled as u64),
+                            (Context, context_bucket(filled, c.context)),
+                            (Segments, 1),
+                            (Picks, picks as u64),
+                        ];
+                        let sz = &sizes[..if has_head { 5 } else { 4 }];
+                        let (p, _) = c.plans.wanting_shared(
+                            &c.graph,
+                            0,
+                            wants,
+                            sz,
+                            &[Context, Segments],
+                            &c.device,
+                        )?;
+                        c.runner.gather(&p, &mut jobs);
+                        plans.push(p);
+                    }
                 }
             }
-        }
-        c.runner.build(jobs)?;
+            c.runner.build(jobs)?;
+            Ok(plans)
+        })();
+        let all_ok = c.sync_same_ok(ready.as_ref().ok().map(Vec::len))?;
+        let plans = match ready {
+            Ok(plans) if all_ok => plans,
+            Ok(_) => return Err(tessera_run::Error::RankOrder.into()),
+            Err(e) => return Err(e),
+        };
         for plan in plans {
             c.runner.replan_shared(plan)?;
         }
@@ -329,12 +328,13 @@ impl MtpDrafter {
         let sizes = [
             (Seqs, self.core.slots as u64),
             (Rows, filled as u64),
-            (Context, context_bucket(max_end, self.core.context)),
+            (Context, context_bucket(max_end, self.core.effective_ctx())),
             (Segments, segments as u64),
             (Picks, picks as u64),
         ];
         let n_dim = if self.has_head { 5 } else { 4 };
-        self.core.exec_tap(feeds, d2d, &sizes[..n_dim], wants, wait)
+        self.core
+            .exec_tap(feeds, d2d, &sizes[..n_dim], max_end, wants, wait)
     }
 
     pub fn run_taps(
@@ -367,18 +367,19 @@ impl MtpDrafter {
         if m == 0 {
             return Err(Error::Rows);
         }
+        let ctx = self.core.effective_ctx();
         let mut max_end = 0usize;
         for s in spans {
             if s.tokens.is_empty() {
                 return Err(Error::Rows);
             }
             let end = s.start_pos as usize + s.tokens.len();
-            if s.slot as usize >= self.core.slots || end > self.core.context {
+            if s.slot as usize >= self.core.slots || end > ctx {
                 return Err(Error::RowPlace);
             }
             max_end = max_end.max(end);
         }
-        let filled = mtp_row_bucket(m).min(self.core.context);
+        let filled = mtp_row_bucket(m).min(ctx);
         let mut tok_buf = Vec::with_capacity(filled);
         let mut pos_buf = Vec::with_capacity(filled);
         let mut slot_buf = Vec::with_capacity(filled);
@@ -508,14 +509,15 @@ impl MtpDrafter {
         if m == 0 || positions.len() != m || tok_addrs.len() != m || hid_addrs.len() != m {
             return Err(Error::Rows);
         }
+        let ctx = self.core.effective_ctx();
         let mut max_end = 0usize;
         for (&slot, &pos) in slots.iter().zip(positions) {
-            if slot as usize >= self.core.slots || pos as usize + 1 > self.core.context {
+            if slot as usize >= self.core.slots || pos as usize + 1 > ctx {
                 return Err(Error::RowPlace);
             }
             max_end = max_end.max(pos as usize + 1);
         }
-        let filled = mtp_row_bucket(m).min(self.core.context);
+        let filled = mtp_row_bucket(m).min(ctx);
         let mut pos_buf = Vec::with_capacity(filled);
         let mut slot_buf = Vec::with_capacity(filled);
         let mut scale_buf = Vec::with_capacity(filled);

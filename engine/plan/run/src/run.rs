@@ -464,25 +464,20 @@ pub trait Run {
     fn open_host_kv(&mut self, _n: usize, _page: usize, _by: Backed) -> Result<HostPool, Error> {
         Ok(HostPool::None)
     }
-
     /// Extracts any active or stashed host KV pool.
     fn take_host_kv(&mut self) -> Option<SavedKv> {
         None
     }
-
     /// Stashes `pool` for reuse on the next `open_host_kv`.
     fn stash_host_kv(&mut self, _pool: Option<SavedKv>) {}
-
     /// Moves `(vram_phys, host_phys)` sparse KV page pairs as `kind` says.
     fn move_kv_pages(&mut self, _kind: Move, _pairs: &[(u32, u32)]) -> Result<bool, Error> {
         Ok(false)
     }
-
     /// Whether `sample_rows` can draw on the device.
     fn can_sample_rows(&self) -> bool {
         false
     }
-
     /// Draws one token per row from F32 logits on device.
     fn sample_rows(
         &mut self,
@@ -492,7 +487,6 @@ pub trait Run {
     ) -> Result<Option<Vec<u32>>, Error> {
         Ok(None)
     }
-
     /// Queues row sampling into device pointer `dst` without sync.
     fn sample_rows_into(
         &mut self,
@@ -568,7 +562,6 @@ pub trait Run {
         }
         Ok(true)
     }
-
     /// Whether `src`'s `snap` snapshot matches `dst`'s active state.
     fn has_state_snap(&self, dst: u32, src: u32, snap: u32) -> bool {
         let (buf, total) = (
@@ -577,18 +570,15 @@ pub trait Run {
         );
         snap != u32::MAX && (total == 0 || buf.is_some_and(|v| v.len() == total))
     }
-
     /// Drops `slot`'s host-backed landmark snapshots but `keep`.
     fn clear_state_snaps(&mut self, slot: u32, keep: &[u32]) {
         let snaps = &mut self.base_mut().host_snaps;
         snaps.retain(|&(s, id), _| s != slot || keep.contains(&id));
     }
-
     /// Copies transient `(buffer, offset, bytes)` spans into a stash.
     fn stash_spans(&mut self, _spans: &[(u32, usize, usize)]) -> Result<Option<u64>, Error> {
         Ok(None)
     }
-
     /// Restores spans stashed under `token` into active plan buffers.
     fn restore_spans(&mut self, _token: u64, _spans: &[(u32, usize, usize)]) -> Result<(), Error> {
         Err(Error::Sizing)
@@ -608,6 +598,16 @@ pub trait Run {
     /// Takes up a shared plan, avoiding deep clones when supported.
     fn replan_shared(&mut self, plan: Arc<Plan>) -> Result<(), Error> {
         self.replan(&plan)
+    }
+    /// Votes fatal replan failure after local lowering fails.
+    fn abort_replan(&mut self) -> Result<(), Error> {
+        Ok(())
+    }
+    /// Enables unconditional rank replan agreement on this runner.
+    fn require_replan_vote(&mut self) {}
+    /// Synchronizes the minimum of `value` across all ranks.
+    fn sync_min(&mut self, value: usize) -> Result<usize, Error> {
+        Ok(value)
     }
     /// Adds the uncached kernels of `plan` to `jobs`.
     fn gather(&mut self, _plan: &Plan, _jobs: &mut Vec<Pending>) {}

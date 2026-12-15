@@ -117,4 +117,15 @@ fn policy_sends_depth_probe() {
     let cut = decode_told(&round[..round.len() - 1], decode_round);
     assert!(matches!(cut, Err(Error::Wire)));
     assert!(decode_told(&[], decode_round).unwrap().is_none());
+    let grow = super::wire::encode_grow(9, 4);
+    let dec = |b: &[u8]| decode_told(b, super::wire::decode_batch_msg);
+    assert!(matches!(
+        dec(&grow),
+        Ok(Some(super::wire::BatchMsg::Grow(9, 4)))
+    ));
+    assert!(matches!(
+        dec(&super::wire::encode_grow(9, 0)),
+        Err(Error::Wire)
+    ));
+    assert!(matches!(dec(&grow[..grow.len() - 1]), Err(Error::Wire)));
 }

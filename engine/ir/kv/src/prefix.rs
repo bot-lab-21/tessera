@@ -3,6 +3,7 @@
 use crate::{Pool, RunId, Tag};
 use std::collections::HashMap;
 
+#[derive(Clone)]
 struct Entry {
     run: RunId,
     history: Vec<u128>,
@@ -10,6 +11,7 @@ struct Entry {
 }
 
 /// Edge storage that avoids `HashMap` allocations on low-fanout nodes.
+#[derive(Clone)]
 enum Edges {
     Small(Vec<(u64, usize)>),
     Many(HashMap<u64, Vec<usize>>),
@@ -94,6 +96,7 @@ impl Edges {
 }
 
 /// One compressed edge in the chunk prefix trie.
+#[derive(Clone)]
 struct Node {
     owner: usize,
     start: usize,
@@ -104,6 +107,7 @@ struct Node {
 }
 
 /// The tokens of retained runs, indexed by chunk prefixes.
+#[derive(Clone)]
 pub struct Prefixes {
     grid: usize,
     kept: Vec<Entry>,

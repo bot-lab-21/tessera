@@ -152,7 +152,7 @@ impl Drafter {
             self.block,
             self.mask_token,
             self.core.slots,
-            self.core.context,
+            self.core.effective_ctx(),
         );
         let inp = pack_cached_inputs(slots, base_start, forks, dims).ok_or(Error::RowPlace)?;
         let (picks, total, wants, n) = (
@@ -183,7 +183,9 @@ impl Drafter {
             feeds.push(Some(a));
         }
         let sizes = cached_sizes(dims.2, context_bucket(inp.max_end, dims.3), picks);
-        let out = self.core.exec_entry(1, &feeds, &[], &sizes, wants, true)?;
+        let out = self
+            .core
+            .exec_entry((1, inp.max_end), &feeds, &[], &sizes, wants, true)?;
         self.beam.note_launch(picks);
         let role = |r| self.slot_in(1, wants, &out, |_, o| o == r);
         let mut ids = self
@@ -217,8 +219,9 @@ impl Drafter {
         avail: usize,
     ) -> Result<BeamTree, Error> {
         let mut plan = plan_pass2(self.beam.cfg, p1_ids, p1_lps, p1_top1, self.draft_k, avail);
+        let cap = self.core.beam_ctx();
         plan.forks
-            .retain(|f| d_start + f.pos_offset + self.block <= self.core.context);
+            .retain(|f| d_start + f.pos_offset + self.block <= cap);
         if self.beam_enabled()
             && let Some(c) = self.comm.as_mut()
         {

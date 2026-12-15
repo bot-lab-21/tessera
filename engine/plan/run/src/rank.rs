@@ -398,6 +398,8 @@ pub struct Rank<T: Transport> {
     queued_sums: bool,
     /// Whether any device tap stage allocation succeeded across ranks.
     ever_staged: bool,
+    /// Whether every replan must vote across ranks.
+    vote_replan: bool,
     /// Whether crossing sums may request programmatic dependent launch.
     pdl: bool,
     /// Cached cluster check for whether any rank is integrated.
@@ -472,6 +474,7 @@ impl<T: Transport> Rank<T> {
             host_gathers: (0, Vec::new()),
             queued_sums: false,
             ever_staged: false,
+            vote_replan: false,
             pdl: Launching::default().pdl,
             any_integrated: None,
         }
@@ -759,12 +762,12 @@ impl<T: Transport> Rank<T> {
         Ok(())
     }
     fn agree_replan(&mut self, res: Result<(), Error>) -> Result<(), Error> {
-        if !self.ever_staged || self.transport.ranks() <= 1 {
+        if !(self.ever_staged || self.vote_replan) || self.transport.ranks() <= 1 {
             return res;
         }
         let tag = match &res {
             Ok(()) => 0u8,
-            Err(Error::OverBudget { .. }) => 1,
+            Err(e) if e.is_oom() => 1,
             Err(_) => 2,
         };
         let votes = self.transport.exchange(&[tag])?;
@@ -773,7 +776,7 @@ impl<T: Transport> Rank<T> {
         }
         if votes.iter().any(|v| v.first() == Some(&2)) {
             return match res {
-                Err(e) if !matches!(e, Error::OverBudget { .. }) => Err(e),
+                Err(e) if !e.is_oom() => Err(e),
                 _ => Err(Error::RankOrder),
             };
         }

@@ -10,10 +10,12 @@ pub trait Evict: Send {
     fn gone(&mut self, at: usize);
     /// The retained run to end.
     fn victim(&mut self) -> Option<usize>;
+    /// Clones this eviction policy state.
+    fn clone_box(&self) -> Box<dyn Evict>;
 }
 
 /// Ends the run retained first.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Oldest {
     /// Each slot's retirement number. Zero: not retained.
     stamps: Vec<u64>,
@@ -40,5 +42,9 @@ impl Evict for Oldest {
     fn victim(&mut self) -> Option<usize> {
         let held = self.stamps.iter().enumerate().filter(|(_, s)| **s > 0);
         held.min_by_key(|(_, s)| **s).map(|(at, _)| at)
+    }
+
+    fn clone_box(&self) -> Box<dyn Evict> {
+        Box::new(self.clone())
     }
 }

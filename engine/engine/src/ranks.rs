@@ -297,35 +297,28 @@ impl Engine {
                 return Ok(Heard::Launch(told));
             }
             let (tag, rest) = told.split_first_chunk::<4>().ok_or(Error::Wire)?;
-            match u32::from_le_bytes(*tag) {
+            let tag = u32::from_le_bytes(*tag);
+            match tag {
                 LAUNCH if !rest.is_empty() => return Ok(Heard::Launch(rest.to_vec())),
                 TUNE => return Ok(Heard::Tune(rest.to_vec())),
-                SET_VISUAL => self.apply_visual(rest),
-                BOUNDED_OPS => self.apply_bounded(rest)?,
-                RESIZE_KV => self.apply_kv_resize(rest)?,
-                KV_MOVES => self.apply_kv_moves(rest)?,
-                STATE_OPS => {
-                    self.replay_state_ops(&hooks::decode_state_frame(rest).ok_or(Error::Wire)?)?
-                }
-                tag @ (PROFILE_ON | PROFILE_OFF) => self.profile_ranked(tag == PROFILE_ON, rest),
+                _ if self.apply_control(tag, rest)? => {}
                 _ => return Err(Error::Wire),
             }
-            mine = self
-                .held
-                .take()
-                .map_or_else(Vec::new, |(_, p)| p.to_bytes());
+            mine = self.take_held_profile();
         }
     }
 
     /// One exchange. Rank 0 prints its held profile.
     pub(crate) fn round(&mut self, mine: &[u8]) -> Result<Vec<u8>, Error> {
-        self.sync_owned_attn()?;
-        let Some(control) = &mut self.control else {
+        if self.control.is_none() {
+            self.sync_owned_attn()?;
             return Ok(Vec::new());
-        };
-        let mut parts = control.exchange(mine).map_err(tessera_run::Error::from)?;
-        if control.rank() == 0 {
-            self.gather(parts[1..].iter().map(|p| Profile::from_bytes(p)));
+        }
+        let mut parts = self.exchange_parts(mine)?;
+        if self.control.as_ref().is_some_and(|c| c.rank() == 0) {
+            self.gather(parts[1..].iter().map(|p| {
+                Profile::from_bytes(hooks::lanes::split_follower_frame(p, FOLLOWER_META).1)
+            }));
         }
         Ok(parts.swap_remove(0))
     }
@@ -914,6 +907,8 @@ pub(crate) const RESIZE_KV: u32 = 5;
 const STATE_OPS: u32 = 6;
 pub(crate) const BOUNDED_OPS: u32 = 7;
 pub(crate) const KV_MOVES: u32 = 8;
+const LAUNCH_META: u32 = 9;
+const FOLLOWER_META: u32 = u32::MAX;
 
 /// One word from rank 0 to another rank.
 enum Heard {

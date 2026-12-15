@@ -2,6 +2,7 @@
 
 mod beam;
 mod dfly_draft;
+pub mod guided_wire;
 mod launch;
 mod mtp_draft;
 mod mtp_headless;
@@ -10,6 +11,11 @@ mod mtp_headless_test;
 mod overlap;
 #[cfg(test)]
 mod overlap_test;
+pub mod peer_pool;
+mod pool;
+pub mod solo_pool;
+#[cfg(test)]
+mod solo_pool_test;
 mod speculate;
 #[cfg(test)]
 mod speculate_test;

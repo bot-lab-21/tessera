@@ -102,11 +102,15 @@ pub trait SlotDraft<'a>: Sized {
     fn parked(&self) -> usize {
         0
     }
+    /// Current physical page count of any paged drafter pool.
+    fn peer_pages(&self) -> Option<usize> {
+        None
+    }
     /// Resizes any paged drafter pool alongside the target.
     fn resize_peer(&mut self, target: usize) -> Result<usize, Error> {
         Ok(target)
     }
-    fn admit_local(r: &mut Round<'a, Self>, busy: bool) -> Vec<Admitted>;
+    fn admit_local(r: &mut Round<'a, Self>, busy: bool) -> Res<Vec<Admitted>>;
     /// Starts prefill for each admitted answer.
     fn admit(r: &mut Round<'a, Self>, admitted: Vec<Admitted>, follower: bool) -> Res<()>;
     /// Runs one prefill step. Gives the rows it fed.
@@ -155,8 +159,20 @@ pub trait RoundDraft<'a>: SlotDraft<'a> {
     fn tail_split(_r: &Round<'a, Self>) -> usize {
         0
     }
-    /// Grows KV pages for `rows` and drafter rows to `ends`.
-    fn grow(r: &mut Round<'a, Self>, rows: &[Row], ends: &[(u32, usize)]) -> Res<()>;
+    /// Grows KV pages for `rows`.
+    fn grow(r: &mut Round<'a, Self>, rows: &[Row]) -> Res<()>;
+    /// Grows KV pages before one prefill step.
+    fn grow_prefill(
+        r: &mut Round<'a, Self>,
+        rows: &[Row],
+        _packed: &[Packed<Self::Pre>],
+    ) -> Res<()> {
+        Self::grow(r, rows)
+    }
+    /// Grows KV pages before one verify step.
+    fn grow_verify(r: &mut Round<'a, Self>, rows: &[Row], _spans: &[(usize, usize)]) -> Res<()> {
+        Self::grow(r, rows)
+    }
     /// Runs the target. Gives `None` after a plain fill.
     fn launch(
         r: &mut Round<'a, Self>,
@@ -289,6 +305,16 @@ impl<'a, D: RoundDraft<'a>> Round<'a, D> {
         Some((act, d))
     }
 
+    fn drop_packed<I>(&mut self, packed: I)
+    where
+        I: IntoIterator<Item = Packed<D::Pre>>,
+        I::IntoIter: DoubleEndedIterator,
+    {
+        for s in packed.into_iter().rev() {
+            D::free(self, s.seq.slot, Vec::new(), 0);
+        }
+    }
+
     /// Runs one packed prefill chunk and starts finished prompts.
     pub fn prefill_round(&mut self) -> Result<usize, Error> {
         let tail = D::tail_split(self);
@@ -300,30 +326,46 @@ impl<'a, D: RoundDraft<'a>> Round<'a, D> {
             |s| (s.slot, s.pos, s.request.tokens.len(), D::fast(s)),
             |s| &s.request.tokens,
         );
-        let ends: Vec<_> = packed
-            .iter()
-            .map(|s| (s.seq.slot, s.pos0 + s.len))
-            .collect();
-        D::grow(self, &rows, &ends)?;
+        if let Err(e) = D::grow_prefill(self, &rows, &packed) {
+            self.drop_packed(packed);
+            return Err(e);
+        }
         hint_prefill_ple(
             self.core.target,
             (&packed, !self.prefilling.is_empty()),
             chunk,
             |s| (s.slot, &s.request.tokens),
         );
-        let Some((ids, taps, mut logits)) = D::launch(self, &rows, &packed)? else {
-            for mut s in packed {
-                D::feed(self, &s, None)?;
+        let launched = match D::launch(self, &rows, &packed) {
+            Ok(v) => v,
+            Err(e) => {
+                self.drop_packed(packed);
+                return Err(e);
+            }
+        };
+        let Some((ids, taps, mut logits)) = launched else {
+            let mut rest = packed.into_iter();
+            while let Some(mut s) = rest.next() {
+                if let Err(e) = D::feed(self, &s, None) {
+                    self.drop_packed(rest);
+                    D::free(self, s.seq.slot, Vec::new(), 0);
+                    return Err(e);
+                }
                 s.seq.pos = s.pos0 + s.len;
                 self.prefilling.push_back(s.seq);
             }
             return Ok(rows.len());
         };
         let (mut pick_i, mut jobs, mut host) = (0usize, Vec::new(), None);
-        for mut s in packed {
+        let mut rest = packed.into_iter();
+        while let Some(mut s) = rest.next() {
             let end = s.pos0 + s.len;
             if end < s.seq.request.tokens.len() {
-                D::feed(self, &s, Some(&taps))?;
+                if let Err(e) = D::feed(self, &s, Some(&taps)) {
+                    self.drop_packed(rest);
+                    D::free(self, s.seq.slot, Vec::new(), 0);
+                    return Err(e);
+                }
                 s.seq.pos = end;
                 self.prefilling.push_back(s.seq);
                 continue;
@@ -339,7 +381,17 @@ impl<'a, D: RoundDraft<'a>> Round<'a, D> {
             pick_i += 1;
             let at = (s.pos0, s.off, s.len);
             if let Some((act, pre)) = self.accept(s.seq, sampler, (anchor, lp)) {
-                jobs.extend(D::activate(self, act, pre, at, &taps, &mut host)?);
+                let slot = act.slot;
+                match D::activate(self, act, pre, at, &taps, &mut host) {
+                    Ok(job) => jobs.extend(job),
+                    Err(e) => {
+                        self.drop_packed(rest);
+                        if !self.active.iter().any(|a| a.seq.slot == slot) {
+                            D::free(self, slot, Vec::new(), 0);
+                        }
+                        return Err(e);
+                    }
+                }
             }
         }
         if !jobs.is_empty() {
@@ -384,12 +436,7 @@ impl<'a, D: RoundDraft<'a>> Round<'a, D> {
         }
         let (rows, spans, picks) = loop {
             let (rows, spans, picks) = verify_rows(&self.active, max_ctx, |s| &s.seq);
-            let ends: Vec<_> = self
-                .active
-                .iter()
-                .map(|s| (s.seq.slot, s.seq.start))
-                .collect();
-            match D::grow(self, &rows, &ends) {
+            match D::grow_verify(self, &rows, &spans) {
                 Ok(()) => break (rows, spans, picks),
                 Err(Error::Kept(tessera_kv::Error::NoRoom(_) | tessera_kv::Error::TierFull))
                     if D::trim(self) => {}
@@ -478,6 +525,7 @@ pub(crate) trait PromptLpHost<'a, D: SlotDraft<'a>> {
         end: usize,
     ) -> Res<Option<Prefill<D::Pre>>>;
     fn retire(r: &mut Round<'a, D>, seq: Prefill<D::Pre>, end: usize);
+    fn abort_seq(r: &mut Round<'a, D>, seq: Prefill<D::Pre>);
     fn feed(
         r: &mut Round<'a, D>,
         seq: Prefill<D::Pre>,
@@ -505,7 +553,10 @@ pub(crate) fn run_prompt_lp<'a, D: SlotDraft<'a>, H: PromptLpHost<'a, D>>(
     let seq = r.prefilling.remove(idx).expect("prompt logprobs seq");
     let top_n = seq.request.prompt_logprobs.unwrap_or(0);
     let (n, pos0) = (seq.request.tokens.len(), seq.pos);
-    let vocab = r.core.target.vocab().ok_or(Error::Scores)?;
+    let Some(vocab) = r.core.target.vocab() else {
+        H::abort_seq(r, seq);
+        return Err(Error::Scores);
+    };
     let mib = r
         .core
         .target
@@ -532,21 +583,27 @@ pub(crate) fn run_prompt_lp<'a, D: SlotDraft<'a>, H: PromptLpHost<'a, D>>(
     }
     let need_taps = H::need_taps(&seq.request);
     let picks = plan.picks();
-    let (mut logits, taps) = if picks.is_empty() {
-        let taps = match need_taps {
-            true => Some(r.core.target.step_taps_only(&rows)?),
-            false => {
-                r.core.target.fill_local(&rows)?;
-                None
-            }
-        };
-        (Vec::new(), taps)
+    let res = if picks.is_empty() {
+        match need_taps {
+            true => r
+                .core
+                .target
+                .step_taps_only(&rows)
+                .map(|t| (Vec::new(), Some(t))),
+            false => r.core.target.fill_local(&rows).map(|()| (Vec::new(), None)),
+        }
     } else {
-        let (l, _, t) = r
-            .core
+        r.core
             .target
-            .logits_local(&rows, &picks, need_taps, false)?;
-        (l, t)
+            .logits_local(&rows, &picks, need_taps, false)
+            .map(|(l, _, t)| (l, t))
+    };
+    let (mut logits, taps) = match res {
+        Ok(v) => v,
+        Err(e) => {
+            H::abort_seq(r, seq);
+            return Err(e);
+        }
     };
     let scored_n = plan.scored();
     let ok = if scored_n > 0 {
@@ -600,11 +657,24 @@ impl<'a, D: RoundDraft<'a>> PromptLpHost<'a, D> for RoundHost {
         rows: &[Row],
         end: usize,
     ) -> Res<Option<Prefill<D::Pre>>> {
-        D::grow(r, rows, &[(seq.slot, end)])?;
-        Ok(Some(seq))
+        let len = rows.len();
+        let slice = PackedSlice {
+            seq,
+            pos0: end - len,
+            off: 0,
+            len,
+        };
+        if let Err(e) = D::grow_prefill(r, rows, std::slice::from_ref(&slice)) {
+            D::free(r, slice.seq.slot, Vec::new(), 0);
+            return Err(e);
+        }
+        Ok(Some(slice.seq))
     }
     fn retire(r: &mut Round<'a, D>, seq: Prefill<D::Pre>, end: usize) {
         D::free(r, seq.slot, seq.request.tokens, end);
+    }
+    fn abort_seq(r: &mut Round<'a, D>, seq: Prefill<D::Pre>) {
+        D::free(r, seq.slot, Vec::new(), 0);
     }
     fn feed(
         r: &mut Round<'a, D>,
@@ -618,7 +688,10 @@ impl<'a, D: RoundDraft<'a>> PromptLpHost<'a, D> for RoundHost {
             off: 0,
             len,
         };
-        D::feed(r, &slice, taps.as_ref())?;
+        if let Err(e) = D::feed(r, &slice, taps.as_ref()) {
+            D::free(r, slice.seq.slot, Vec::new(), 0);
+            return Err(e);
+        }
         slice.seq.pos = pos0 + len;
         Ok(slice.seq)
     }
@@ -633,9 +706,16 @@ impl<'a, D: RoundDraft<'a>> PromptLpHost<'a, D> for RoundHost {
         let (anchor, lp) = sampler.draw_lp(logits, None, &[], seq.request.logprobs);
         let mut host = None;
         if let Some((act, pre)) = r.accept(seq, sampler, (anchor, lp)) {
-            let taps = taps.expect("taps requested");
-            if let Some(job) = D::activate(r, act, pre, (pos0, 0, len), &taps, &mut host)? {
-                D::draft(r, vec![job], &taps, host)?;
+            let (slot, taps) = (act.slot, taps.expect("taps requested"));
+            match D::activate(r, act, pre, (pos0, 0, len), &taps, &mut host) {
+                Ok(Some(job)) => D::draft(r, vec![job], &taps, host)?,
+                Ok(None) => {}
+                Err(e) => {
+                    if !r.active.iter().any(|a| a.seq.slot == slot) {
+                        D::free(r, slot, Vec::new(), 0);
+                    }
+                    return Err(e);
+                }
             }
         }
         Ok(())

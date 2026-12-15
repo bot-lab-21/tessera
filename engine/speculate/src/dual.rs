@@ -1,6 +1,7 @@
 //! Online dual-drafter selection combining DFlash and native MTP.
 
 use crate::solo::{Prefilled, SoloDraft, SpecReq, run_solo};
+use crate::solo_pool::SoloPool;
 use crate::spec_len::{CostModel, SpecLen, SpecStats};
 use crate::spec_loop::spec_entry;
 use std::sync::Arc;
@@ -364,6 +365,8 @@ pub(crate) struct DualStep {
     pub room: usize,
     pub depth: usize,
     pub max_ctx: usize,
+    pub d_ctx: usize,
+    pub can_mtp: bool,
     pub chunk: usize,
 }
 
@@ -476,8 +479,12 @@ impl DualState {
     ) -> Result<(Vec<u32>, Option<usize>), Error> {
         let block = dflash.block();
         let d_start = step.start - self.d_base;
-        let can_dflash = step.start + block <= step.max_ctx && d_start + block <= dflash.context();
-        let (use_mtp, switched) = self.selector.decide_next(can_dflash);
+        let can_dflash = step.start + block <= step.max_ctx && d_start + block <= step.d_ctx;
+        let (use_mtp, switched) = if step.can_mtp {
+            self.selector.decide_next(can_dflash)
+        } else {
+            (false, self.selector.set_use_mtp(false))
+        };
         self.round_mtp = use_mtp;
         self.switched = switched;
         self.last_mtp_d1 = None;
@@ -485,7 +492,7 @@ impl DualState {
         let total = d_w + m_w;
         if !use_mtp {
             let mut mtp_valid = None;
-            let probe_mtp = self.selector.should_probe_mtp();
+            let probe_mtp = step.can_mtp && self.selector.should_probe_mtp();
             let live_dev = match live {
                 Some((TapsBuf::Device { slot, addr, .. }, commit)) if self.d_pending.is_empty() => {
                     Some((slot, addr, commit))
@@ -717,6 +724,10 @@ impl<'a> DualSpeculate<'a> {
         self.selector = selector;
         self
     }
+
+    pub(crate) fn solo_meta(&self) -> crate::solo_pool::SoloMeta {
+        crate::solo_pool::SoloMeta::two(self.target, self.dflash, self.mtp)
+    }
 }
 
 spec_entry!(
@@ -745,13 +756,16 @@ fn run_dual_req(
         d_width,
         m_width,
         total: d_width + m_width,
-        max_ctx: target.context().min(mtp.context()),
+        max_ctx: target.context(),
+        m_max_ctx: target.context().min(mtp.context()),
         d_ctx: dflash.context(),
         drop_before: win.map_or(0, |w| req.request.tokens.len().saturating_sub(w)),
         depth,
         selector: Some(selector),
         dflash,
         mtp,
+        d_pool: None,
+        m_pool: None,
     };
     solo.dflash.ttt.reset_slot(0);
     let res = run_solo(target, &mut solo, req, emit);
@@ -768,13 +782,61 @@ struct DualSolo<'a> {
     m_width: usize,
     total: usize,
     max_ctx: usize,
+    m_max_ctx: usize,
     d_ctx: usize,
     drop_before: usize,
     depth: usize,
+    d_pool: Option<SoloPool>,
+    m_pool: Option<SoloPool>,
+}
+
+impl DualSolo<'_> {
+    fn ensure_dflash(&mut self, target: &mut dyn Hooks, need: usize) -> Result<bool, Error> {
+        SoloPool::ensure_capped(&mut self.d_pool, target, self.dflash, &mut self.d_ctx, need)
+    }
+
+    fn ensure_mtp(&mut self, target: &mut dyn Hooks, need: usize) -> Result<bool, Error> {
+        SoloPool::ensure_capped(
+            &mut self.m_pool,
+            target,
+            self.mtp,
+            &mut self.m_max_ctx,
+            need,
+        )
+    }
 }
 
 impl SoloDraft for DualSolo<'_> {
     type State = DualState;
+
+    fn set_max_ctx(&mut self, max_ctx: usize) {
+        self.max_ctx = self.max_ctx.min(max_ctx);
+        self.m_max_ctx = self.m_max_ctx.min(max_ctx);
+    }
+
+    fn init_pool(
+        &mut self,
+        _target: &mut dyn Hooks,
+        target_max_ctx: usize,
+        pools: &[SoloPool],
+    ) -> Result<(), Error> {
+        self.set_max_ctx(target_max_ctx);
+        let [dp, mp] = pools else {
+            return Err(Error::Wire);
+        };
+        let d_pool = SoloPool::bind_drafter(self.dflash, *dp);
+        let m_pool = SoloPool::bind_drafter(self.mtp, *mp);
+        self.d_ctx = self.d_ctx.min(d_pool.max_ctx);
+        self.m_max_ctx = self.m_max_ctx.min(m_pool.max_ctx);
+        self.d_pool = Some(d_pool);
+        self.m_pool = Some(m_pool);
+        Ok(())
+    }
+
+    fn set_managed_pool(&mut self, managed: bool) {
+        self.dflash.set_managed_pool(managed);
+        self.mtp.set_managed_pool(managed);
+    }
 
     fn on_chunk(
         &mut self,
@@ -784,25 +846,26 @@ impl SoloDraft for DualSolo<'_> {
         len: usize,
         taps: TapsBuf,
     ) -> Result<(), Error> {
-        let (dflash, mtp) = (&mut *self.dflash, &mut *self.mtp);
         let (block, d_width, m_width, total) = (self.block, self.d_width, self.m_width, self.total);
-        let (max_ctx, d_ctx, drop_before) = (self.max_ctx, self.d_ctx, self.drop_before);
+        let drop_before = self.drop_before;
         let raw = taps.into_host(target.runner(), total)?;
         let (d_taps, m_taps) = split_taps(&raw, len, d_width, m_width);
         let end = pos + len;
-        if end > drop_before && (prompt.len() - drop_before) + block <= d_ctx {
+        let d_need = (prompt.len() - drop_before) + block;
+        if end > drop_before && d_need <= self.d_ctx && self.ensure_dflash(target, d_need)? {
             let skip = drop_before.saturating_sub(pos);
             let (d_end, d_pos) = (end - drop_before, pos + skip - drop_before);
             let (in_t, w) = (
                 TapsIn::Host(&d_taps[skip * d_width..]),
-                dflash.draft_wants(),
+                self.dflash.draft_wants(),
             );
-            dflash.run_taps(0, prompt[end], d_end, d_pos, in_t, w)?;
+            self.dflash
+                .run_taps(0, prompt[end], d_end, d_pos, in_t, w)?;
         }
-        if prompt.len() <= max_ctx {
+        if prompt.len() <= self.m_max_ctx && self.ensure_mtp(target, prompt.len())? {
             let shifted = &prompt[pos + 1..end + 1];
-            let wants = mtp.wants();
-            mtp.run_taps(
+            let wants = self.mtp.wants();
+            self.mtp.run_taps(
                 target,
                 (0, pos as u32),
                 shifted,
@@ -839,12 +902,23 @@ impl SoloDraft for DualSolo<'_> {
         (start, anchor, remaining): (usize, u32, usize),
         _: Option<GumbelKey>,
     ) -> Result<Option<Vec<u32>>, Error> {
-        let (dflash, mtp) = (&mut *self.dflash, &mut *self.mtp);
-        let (depth, max_ctx) = (self.depth, self.max_ctx);
         let room = remaining
             .saturating_sub(1)
-            .min(max_ctx.saturating_sub(start + 1));
+            .min(self.max_ctx.saturating_sub(start + 1));
         if room == 0 {
+            return Ok(None);
+        }
+        let d_need = (start - self.drop_before) + self.block;
+        let can_dflash = start + self.block <= self.max_ctx
+            && d_need <= self.d_ctx
+            && self.ensure_dflash(target, d_need)?;
+        let mut m_room = room.min(self.m_max_ctx.saturating_sub(start + 1));
+        let mut can_mtp = m_room > 0;
+        if can_mtp && !self.ensure_mtp(target, start + self.depth.min(m_room))? {
+            m_room = room.min(self.m_max_ctx.saturating_sub(start + 1));
+            can_mtp = m_room > 0 && self.ensure_mtp(target, start + self.depth.min(m_room))?;
+        }
+        if !can_dflash && !can_mtp {
             return Ok(None);
         }
         let step = DualStep {
@@ -852,11 +926,13 @@ impl SoloDraft for DualSolo<'_> {
             start,
             anchor,
             room,
-            depth,
-            max_ctx,
+            depth: self.depth.min(m_room),
+            max_ctx: self.max_ctx,
+            d_ctx: self.d_ctx,
+            can_mtp,
             chunk: usize::MAX,
         };
-        let (drafts, _) = st.draft(target, dflash, mtp, step)?;
+        let (drafts, _) = st.draft(target, &mut *self.dflash, &mut *self.mtp, step)?;
         Ok(Some(drafts))
     }
 

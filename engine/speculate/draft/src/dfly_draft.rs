@@ -2,7 +2,7 @@
 
 use crate::speculate::{DraftCore, draft_methods};
 use tessera_engine_comm::Transport;
-use tessera_engine_hooks::{Error, Lanes, Place, open_rank};
+use tessera_engine_hooks::{Error, Place, open_rank};
 use tessera_graph::{Graph, Role};
 use tessera_lower::{Recipe, Settings, Wants, Weight};
 use tessera_run::{Run, open};
@@ -45,9 +45,11 @@ impl DflyDrafter {
         place.rank = sums.rank();
         let grid = place.grid.take();
         place.settle(grid.as_deref(), &opts.0.pins);
-        Self::build(graph, context, mask_token, opts, Some(&place), |p| {
-            open_rank(p, opts.1, sums, grid)
-        })
+        let [run_sums, mut sync_sums] = crate::Drafter::share_transport(Box::new(sums));
+        let res = Self::build(graph, context, mask_token, opts, Some(&place), |p| {
+            open_rank(p, opts.1, run_sums, grid)
+        });
+        DraftCore::sync_open(&mut sync_sums, res, |d| (&mut d.core, d.draft_k as u64))
     }
 
     fn build(
@@ -72,22 +74,6 @@ impl DflyDrafter {
             kv_width,
             hidden,
         })
-    }
-
-    pub fn lanes(&self) -> Option<&Lanes> {
-        self.core.lanes.as_ref()
-    }
-
-    pub fn lanes_mut(&mut self) -> Option<&mut Lanes> {
-        self.core.lanes.as_mut()
-    }
-
-    pub fn max_pool_pages(&self) -> usize {
-        self.core.max_pool_pages
-    }
-
-    pub fn resize_kv_pool(&mut self, target: usize) -> Result<usize, Error> {
-        self.core.resize_kv_pool(target)
     }
 
     pub fn copy_kept_pages(
@@ -128,18 +114,32 @@ impl DflyDrafter {
         wants: Wants,
         wait: bool,
     ) -> Result<Vec<Vec<u32>>, Error> {
+        let ctx = self.core.effective_ctx();
         let packed = pack_step_batch(DflyBatchArgs {
             slots: self.core.slots,
-            context: self.core.context,
+            context: ctx,
             draft_k: self.draft_k,
             mask_token: self.mask_token,
             kv_width: self.kv_width,
             hidden: self.hidden,
             seqs,
         })?;
-        let outs = self
-            .core
-            .exec_tap(&packed.feeds, &packed.copies, &packed.sizes, wants, wait)?;
+        let actual_rows = seqs
+            .iter()
+            .map(|s| {
+                (s.ctx_start as usize + s.ctx_len)
+                    .max((s.anchor_pos as usize + self.draft_k + 1).min(ctx))
+            })
+            .max()
+            .unwrap_or(0);
+        let outs = self.core.exec_tap(
+            &packed.feeds,
+            &packed.copies,
+            &packed.sizes,
+            actual_rows,
+            wants,
+            wait,
+        )?;
         let n = seqs.len();
         let mut per_seq = vec![Vec::with_capacity(outs.len()); n];
         if !outs.is_empty() {

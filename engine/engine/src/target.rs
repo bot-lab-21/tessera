@@ -642,6 +642,15 @@ impl Hooks for Engine {
         Engine::told(self, mine)
     }
 
+    fn told_meta(
+        &mut self,
+        mine: &[u8],
+        meta: &[u8],
+    ) -> Result<Option<tessera_engine_hooks::ToldMeta>, Error> {
+        self.require_synced()?;
+        Engine::told_meta(self, mine, meta)
+    }
+
     fn set_slot_visual(&mut self, slot: u32, visual: Option<crate::VisualPrompt>) {
         Engine::set_slot_visual(self, slot, visual);
     }

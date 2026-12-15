@@ -14,7 +14,7 @@ use tessera_engine::kv::KvConfig;
 use tessera_engine_hooks::lanes::Lanes;
 use tessera_engine_hooks::sample::Sampler;
 use tessera_engine_hooks::{
-    Allowed, Edit, Error, Head, Hooks, Kept, Pick, Row, TapsBuf, VerifyOut, VisualPrompt,
+    Allowed, Edit, Error, Head, Hooks, Kept, Pick, Row, TapsBuf, ToldMeta, VerifyOut, VisualPrompt,
 };
 use tessera_lower::Slot;
 use tessera_run::{Profile, Run};
@@ -79,6 +79,7 @@ impl Hooks for FaultHooks<'_> {
         fn edited(&self, allowed: &[&Allowed], edits: &[&[Edit]]) -> Result<Head, Error>;
         fn settle(&mut self) -> Result<(), Error>;
         fn told(&mut self, mine: &[u8]) -> Result<Option<Vec<u8>>, Error>;
+        fn told_meta(&mut self, mine: &[u8], meta: &[u8]) -> Result<Option<ToldMeta>, Error>;
         fn set_slot_visual(&mut self, slot: u32, visual: Option<VisualPrompt>) -> ();
         fn set_slot_visual_local(&mut self, slot: u32, visual: Option<VisualPrompt>) -> ();
         fn take_slot_visual_local(&mut self, slot: u32) -> Option<VisualPrompt>;

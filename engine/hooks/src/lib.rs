@@ -529,6 +529,9 @@ pub fn mtp_buckets(cap: usize) -> Vec<usize> {
 /// Callback fired with the device tap address once taps finish.
 pub type TapCb<'a> = &'a mut dyn FnMut(u64) -> Result<(), Error>;
 
+/// Rank 0 launch bytes together with every rank's metadata payload.
+pub type ToldMeta = (Vec<u8>, Vec<Vec<u8>>);
+
 /// The engine calls that speculative decoders make.
 pub trait Hooks {
     /// Maximum sequence length in tokens.
@@ -642,6 +645,8 @@ pub trait Hooks {
     fn settle(&mut self) -> Result<(), Error>;
     /// Sends `mine` to the other ranks. Returns rank 0's bytes.
     fn told(&mut self, mine: &[u8]) -> Result<Option<Vec<u8>>, Error>;
+    /// Sends `mine` and `meta` across ranks, returning all metas.
+    fn told_meta(&mut self, mine: &[u8], meta: &[u8]) -> Result<Option<ToldMeta>, Error>;
     /// Sets or clears visual embeddings for `slot` across ranks.
     fn set_slot_visual(&mut self, _slot: u32, _visual: Option<VisualPrompt>) {}
     /// Sets visual embeddings for `slot` on this rank only.

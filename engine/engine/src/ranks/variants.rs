@@ -355,3 +355,84 @@ pub(super) fn merge_ranks(
         (a, b) => a.or(b),
     }
 }
+
+impl crate::Engine {
+    pub(super) fn apply_control(&mut self, tag: u32, rest: &[u8]) -> Result<bool, crate::Error> {
+        match tag {
+            super::SET_VISUAL => self.apply_visual(rest),
+            super::BOUNDED_OPS => self.apply_bounded(rest)?,
+            super::RESIZE_KV => self.apply_kv_resize(rest)?,
+            super::KV_MOVES => self.apply_kv_moves(rest)?,
+            super::STATE_OPS => {
+                let ops =
+                    tessera_engine_hooks::decode_state_frame(rest).ok_or(crate::Error::Wire)?;
+                self.replay_state_ops(&ops)?;
+            }
+            super::PROFILE_ON | super::PROFILE_OFF => {
+                self.profile_ranked(tag == super::PROFILE_ON, rest)
+            }
+            _ => return Ok(false),
+        }
+        Ok(true)
+    }
+
+    pub(super) fn take_held_profile(&mut self) -> Vec<u8> {
+        self.held
+            .take()
+            .map_or_else(Vec::new, |(_, p)| p.to_bytes())
+    }
+
+    pub(super) fn exchange_parts(&mut self, wire: &[u8]) -> Result<Vec<Vec<u8>>, crate::Error> {
+        self.sync_owned_attn()?;
+        let control = self.control.as_mut().expect("ranked control");
+        Ok(control.exchange(wire).map_err(tessera_run::Error::from)?)
+    }
+
+    /// Exchanges rank 0 launch bytes and all ranks' metadata together.
+    pub(crate) fn told_meta(
+        &mut self,
+        mine: &[u8],
+        meta: &[u8],
+    ) -> Result<Option<tessera_engine_hooks::ToldMeta>, crate::Error> {
+        use tessera_engine_hooks::lanes;
+        let Some(control) = &self.control else {
+            return Ok(None);
+        };
+        if control.rank() == 0 {
+            if mine.is_empty() {
+                self.round(&[])?;
+                return Ok(Some((Vec::new(), Vec::new())));
+            }
+            let wire = lanes::pack_meta_frame(super::LAUNCH_META, meta, mine);
+            let parts = self.exchange_parts(&wire)?;
+            self.gather(parts[1..].iter().map(|p| {
+                let prof = lanes::split_follower_frame(p, super::FOLLOWER_META).1;
+                tessera_run::Profile::from_bytes(prof)
+            }));
+            let metas = lanes::collect_rank_metas(meta, &parts[1..], super::FOLLOWER_META);
+            return Ok(Some((mine.to_vec(), metas)));
+        }
+        let mut prof = mine.to_vec();
+        loop {
+            let wire = lanes::pack_meta_frame(super::FOLLOWER_META, meta, &prof);
+            let parts = self.exchange_parts(&wire)?;
+            let told = &parts[0];
+            if told.is_empty() {
+                return Ok(Some((Vec::new(), Vec::new())));
+            }
+            let (tag, rest) = told.split_first_chunk::<4>().ok_or(crate::Error::Wire)?;
+            let tag = u32::from_le_bytes(*tag);
+            match tag {
+                super::LAUNCH_META => {
+                    let (r0, launch) = lanes::split_meta_frame(rest).ok_or(crate::Error::Wire)?;
+                    let metas = lanes::collect_rank_metas(r0, &parts[1..], super::FOLLOWER_META);
+                    return Ok(Some((launch.to_vec(), metas)));
+                }
+                super::LAUNCH if !rest.is_empty() => return Ok(Some((rest.to_vec(), Vec::new()))),
+                _ if self.apply_control(tag, rest)? => {}
+                _ => return Err(crate::Error::Wire),
+            }
+            prof = self.take_held_profile();
+        }
+    }
+}

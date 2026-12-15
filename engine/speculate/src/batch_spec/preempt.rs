@@ -103,15 +103,15 @@ impl PrefillSeq {
 
 impl BatchCore<'_> {
     /// Expands the target paged KV pool when `front_len` needs headroom.
-    pub(crate) fn grow_target_kv(&mut self, front_len: usize) {
+    pub(crate) fn grow_target_kv(&mut self, front_len: usize) -> Result<(), Error> {
         let Some(need) = self
             .kept
             .as_ref()
             .and_then(|k| k.grow_needed_for_admit(front_len))
         else {
-            return;
+            return Ok(());
         };
-        let _ = crate::batch_dual::dual_grow_kv_pool(self, &mut (), need, false);
+        crate::batch_dual::dual_grow_best_effort(self, &mut (), need, false)
     }
 
     /// Retains visual keys when admission uses them.
@@ -548,7 +548,11 @@ impl BatchMtp<'_> {
         false
     }
 
-    fn try_admit_paused(&mut self, tokens: &[u32], reuse_ok: bool) -> Option<ExactAdopt> {
+    fn try_admit_paused(
+        &mut self,
+        tokens: &[u32],
+        reuse_ok: bool,
+    ) -> Result<Option<ExactAdopt>, Error> {
         let (paged, exact) = (self.core.target.lanes().is_some(), self.exact());
         let busy = !self.active.is_empty() || !self.prefilling.is_empty();
         if let Some(need) = self
@@ -556,11 +560,13 @@ impl BatchMtp<'_> {
             .kept
             .as_ref()
             .and_then(|k| k.grow_needed_for_admit(tokens.len()))
+            && let Err(e) = self.grow_kv_pool(need, true)
+            && !crate::batch_dual::is_capacity_err(&e)
         {
-            let _ = self.grow_kv_pool(need, true);
+            return Err(e);
         }
         let Some(kept) = &mut self.core.kept else {
-            return self.core.free.pop().map(|slot| ExactAdopt::plain(slot, 0));
+            return Ok(self.core.free.pop().map(|slot| ExactAdopt::plain(slot, 0)));
         };
         let limit = usize::from(reuse_ok) * tokens.len().saturating_sub(1);
         let extra = kept.admit_need(tokens, limit, usize::from(reuse_ok));
@@ -570,9 +576,9 @@ impl BatchMtp<'_> {
                 .admit
                 .admit(admit::Ask::of(kept.totals().pool, busy, extra))
         {
-            return None;
+            return Ok(None);
         }
-        kept.admit_mtp(tokens, reuse_ok, exact)
+        Ok(kept.admit_mtp(tokens, reuse_ok, exact))
     }
 
     pub(super) fn finish_resumed(
@@ -652,7 +658,7 @@ impl BatchMtp<'_> {
                 front.resume.history.clone(),
                 can_reuse && front.visual.is_none(),
             );
-            let Some(adopt) = self.try_admit_paused(&tokens, reuse_req) else {
+            let Some(adopt) = self.try_admit_paused(&tokens, reuse_req)? else {
                 return Ok(());
             };
             let p = self.draft.paused_active.pop_front().expect("paused");
@@ -678,7 +684,7 @@ impl BatchMtp<'_> {
                 front.request.tokens.clone(),
                 can_reuse && front.visual.is_none() && front.request.prompt_logprobs.is_none(),
             );
-            let Some(adopt) = self.try_admit_paused(&tokens, reuse_req) else {
+            let Some(adopt) = self.try_admit_paused(&tokens, reuse_req)? else {
                 return Ok(());
             };
             let p = self.draft.paused_prefill.pop_front().expect("paused");

@@ -63,6 +63,7 @@ pub struct BatchCore<'a> {
     pub(crate) admit: Box<dyn admit::Admit>,
     /// KV pool growth, then idle pool size, as percents.
     pub(crate) pool: [usize; 2],
+    pub(crate) pool_cap: Option<usize>,
     pub(crate) suffix: SuffixCfg,
     pub(crate) gumbel_coupled: bool,
     pub(crate) draft_temp_cap_milli: usize,
@@ -109,6 +110,7 @@ impl<'a> BatchCore<'a> {
             kept,
             admit: Box::new(admit::Headroom::default()),
             pool: [200, 200],
+            pool_cap: None,
             suffix: SuffixCfg::default(),
             gumbel_coupled: false,
             draft_temp_cap_milli: 0,
@@ -188,7 +190,6 @@ impl<'a> BatchCore<'a> {
 
     pub(crate) fn pop_admitted(&mut self, idx: usize, slot: u32, adopt: ExactAdopt) -> Admitted {
         let (mut request, sink) = self.waiting.remove(idx).expect("waiting request");
-        tessera_engine_settings::metrics::PROMPT.add(request.tokens.len() as u64);
         request.sampling = request.sampling.seeded();
         let guided = request.is_guided();
         Admitted {
@@ -396,19 +397,14 @@ impl<'a> Mtp<'a> {
         if let Some(lanes) = drafter.lanes_mut() {
             lanes.reset();
         }
-        match (target.lanes(), drafter.lanes()) {
-            (Some(tl), Some(dl)) if tl.page != dl.page || tl.pages() != dl.pages() => {
-                return Err(Error::Rows);
-            }
-            (Some(_), None) | (None, Some(_)) => return Err(Error::Rows),
-            _ => {}
-        }
+        crate::batch_dual::check_peer_paged_layout(target, drafter.lanes(), true)?;
         let slots = target.slots().min(drafter.slots());
         let spec_len = SpecLen::fixed(depth)
             .with_cost(CostModel::mtp())
             .with_mtp_seeds();
         let cfg = DualCfg::of(spec_len, target.moe_shape());
         let mut core = BatchCore::new(target, slots, max_ctx, true);
+        core.sync_pool_cap(drafter)?;
         core.visual_reuse = core.target.rank().is_none();
         let draft = Self {
             drafter,
@@ -477,15 +473,19 @@ impl<'a> SlotDraft<'a> for Mtp<'a> {
     fn parked(&self) -> usize {
         self.paused_active.len() + self.paused_prefill.len()
     }
+    fn peer_pages(&self) -> Option<usize> {
+        self.drafter.lanes().map(tessera_engine_hooks::Lanes::pages)
+    }
     fn resize_peer(&mut self, target: usize) -> Result<usize, Error> {
-        match self.drafter.lanes().is_some() {
-            true => self.drafter.resize_kv_pool(target),
-            false => Ok(target),
+        if self.drafter.lanes().is_some() {
+            self.drafter.resize_kv_pool(target)
+        } else {
+            Ok(target)
         }
     }
-    fn admit_local(r: &mut BatchMtp<'a>, _busy: bool) -> Vec<Admitted> {
+    fn admit_local(r: &mut BatchMtp<'a>, _busy: bool) -> Res<Vec<Admitted>> {
         if r.has_paused() {
-            return Vec::new();
+            return Ok(Vec::new());
         }
         if r.draft.dual.is_some() {
             r.core.waiting.retain_mut(|(req, sink)| {

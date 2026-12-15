@@ -48,6 +48,28 @@ impl<T: Transport> Run for Rank<T> {
         self.agree_replan(res)
     }
 
+    fn abort_replan(&mut self) -> Result<(), Error> {
+        self.agree_replan(Err(Error::RankOrder))
+    }
+
+    fn require_replan_vote(&mut self) {
+        self.vote_replan = true;
+    }
+
+    fn sync_min(&mut self, value: usize) -> Result<usize, Error> {
+        if self.transport.ranks() <= 1 {
+            return Ok(value);
+        }
+        let mine = value.min(u32::MAX as usize) as u32;
+        let msgs = self.transport.exchange(&mine.to_le_bytes())?;
+        let mut lo = mine;
+        for m in msgs {
+            let bytes: [u8; 4] = m.try_into().map_err(|_| Error::RankOrder)?;
+            lo = lo.min(u32::from_le_bytes(bytes));
+        }
+        Ok(lo as usize)
+    }
+
     fwd_run!(mut gather(plan: &Plan, jobs: &mut Vec<crate::kernels::Pending>) -> ());
     fwd_run!(pause build(jobs: Vec<crate::kernels::Pending>) -> Result<(), Error>);
     fwd_run!(pause stage_weights(plan: &Plan) -> Result<(), Error>);
@@ -174,7 +196,8 @@ impl<T: Transport> Run for Rank<T> {
                 }
                 let tag = match &local {
                     Ok(TapStageOut::Addr { .. }) => 1u8,
-                    Ok(_) | Err(Error::OverBudget { .. }) => 0,
+                    Ok(_) => 0,
+                    Err(e) if e.is_oom() => 0,
                     Err(_) => 2,
                 };
                 let votes = self.transport.exchange(&[tag])?;
@@ -190,7 +213,7 @@ impl<T: Transport> Run for Rank<T> {
                 }
                 if votes.iter().any(|v| v.first() == Some(&2)) {
                     return match local {
-                        Err(e) if !matches!(e, Error::OverBudget { .. }) => Err(e),
+                        Err(e) if !e.is_oom() => Err(e),
                         _ => Err(Error::RankOrder),
                     };
                 }

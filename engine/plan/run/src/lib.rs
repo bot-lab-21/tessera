@@ -172,6 +172,17 @@ pub enum Error {
     InputShape(usize),
 }
 
+impl Error {
+    /// True when this error is a budget or allocator OOM.
+    pub fn is_oom(&self) -> bool {
+        match self {
+            Self::OverBudget { .. } => true,
+            Self::Gpu(e) => e.is_oom(),
+            _ => false,
+        }
+    }
+}
+
 use std::sync::Arc;
 use tessera_codegen::ir::Param;
 use tessera_engine_comm::Pinning;

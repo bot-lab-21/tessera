@@ -109,6 +109,13 @@ impl<'a> BatchMtp<'a> {
             return Err(Error::Rows);
         }
         dflash.ttt.reset_all();
+        check_unmanaged_pool(
+            target,
+            true,
+            dflash.slots(),
+            dflash.lanes(),
+            dflash.max_pool_pages(),
+        )?;
         let width = target.draft_taps()?;
         if depth.max(dflash.draft_k()) > target.exact_tail_slack() {
             return Err(Error::Stateful);
@@ -375,6 +382,8 @@ impl<'a> BatchMtp<'a> {
             room,
             depth: draft.depth,
             max_ctx: self.core.max_ctx,
+            d_ctx: peer.dflash.context(),
+            can_mtp: true,
             chunk: self.core.prefill_chunk,
         };
         let (tgt, dr) = (&mut *self.core.target, &mut *draft.drafter);

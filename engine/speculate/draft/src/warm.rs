@@ -1,6 +1,6 @@
 //! Startup plan warming and parallel kernel prebuild for DFlash drafters.
 
-use crate::speculate::{Drafter, VARY};
+use crate::speculate::{DraftCore, Drafter, VARY};
 use std::sync::Arc;
 use tessera_engine_hooks::{Error, context_bucket};
 use tessera_graph::DimName::{self, Context, Picks, Rows, Segments, Seqs};
@@ -74,6 +74,7 @@ impl Drafter {
     /// Warms drafter plans across solo, batched, sampled, and deep-context buckets.
     pub fn warm(&mut self, max_prefill: usize) -> Result<(), Error> {
         let _trim = tessera_run::TrimGuard;
+        let max_prefill = self.core.runner.sync_min(max_prefill)?;
         let (block, slots, max_ctx) = (self.block, self.core.slots, self.core.context);
         let max_rows = max_ctx.max(slots * block);
         let per_slot = self.warm_per_slot(max_rows);
@@ -127,26 +128,55 @@ impl Drafter {
                 }
             }
         }
-        self.push_ctx_pre_items(&prefill_buckets, &mut items);
-        self.push_cached_warm_items(&mut items);
-        self.push_overlap_warm_items(&solo_wants, &mut items);
+        let can_ctx = self.has_ctx_pre() && !self.ttt.active();
+        if self.core.runner.sync_min(usize::from(can_ctx))? > 0 {
+            self.push_ctx_pre_items(&prefill_buckets, &mut items);
+        }
+        if self
+            .core
+            .runner
+            .sync_min(usize::from(self.beam_enabled()))?
+            > 0
+        {
+            self.push_cached_warm_items(&mut items);
+        }
+        if self
+            .core
+            .runner
+            .sync_min(usize::from(self.supports_overlap()))?
+            > 0
+        {
+            self.push_overlap_warm_items(&solo_wants, &mut items);
+        }
 
         let graph = &self.core.graph;
         let specs: Vec<PlanSpec<'_>> = items
             .into_iter()
             .map(|(entry, wants, sz)| PlanSpec::new(graph, entry, wants, sz, &VARY))
             .collect();
-        let mut built: Vec<Arc<Plan>> = Vec::with_capacity(specs.len());
-        let mut jobs = Vec::new();
-        for chunk in specs.chunks(16) {
-            for plan in tessera_run::wanting_batch(&mut self.core.plans, chunk, &self.core.device) {
-                let plan = plan?;
-                self.core.runner.gather(&plan, &mut jobs);
-                built.push(plan);
-            }
+        if !DraftCore::sync_same(&mut *self.core.runner, specs.len())? {
+            return Err(tessera_run::Error::RankOrder.into());
         }
-        self.core.runner.build(jobs)?;
-        for plan in built {
+        let built: Result<Vec<Arc<Plan>>, Error> = (|| {
+            let mut built = Vec::with_capacity(specs.len());
+            let mut jobs = Vec::new();
+            for chunk in specs.chunks(16) {
+                for plan in
+                    tessera_run::wanting_batch(&mut self.core.plans, chunk, &self.core.device)
+                {
+                    let plan = plan?;
+                    self.core.runner.gather(&plan, &mut jobs);
+                    built.push(plan);
+                }
+            }
+            self.core.runner.build(jobs)?;
+            Ok(built)
+        })();
+        if self.core.runner.sync_min(usize::from(built.is_ok()))? == 0 {
+            let _ = built?;
+            return Err(tessera_run::Error::RankOrder.into());
+        }
+        for plan in built? {
             self.core.runner.replan_shared(plan)?;
         }
         Ok(())

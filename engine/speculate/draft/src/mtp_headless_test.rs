@@ -370,3 +370,52 @@ fn qwen4_dual_width_chain() {
     );
     check_qwen4_tp2(&dense_cfg);
 }
+
+#[test]
+fn ranked_paged_mtp_cap() {
+    let mut mc = mla::Config::glm53_small();
+    (mc.stack.max_seqs, mc.stack.max_context) = (1, 64);
+    mc.stack.taps = vec![mtp::tap_layer(&mc)];
+    let tg = mla::stepper::<mla::Moe>(&mc);
+    let mg = mtp::stepper::<mla::Moe>(&mtp::config(&mc, false));
+    let hidden = mc.stack.hidden as usize;
+    let h16 = noise_taps(181, 16 * hidden);
+    let h1 = noise_taps(191, hidden);
+    let toks16: Vec<u32> = (1..=16).collect();
+    let run_rank = move |rank: usize, (sums, ctl): (Link, Link)| {
+        let (tw, mw) = (weights(&tg, &mut Noise(173)), weights(&mg, &mut Noise(179)));
+        let s = host_settings();
+        let r = Recipe {
+            kept: &tessera_lower::kept::PAGED16,
+            ..Recipe::default()
+        };
+        let [ts, ms] = Drafter::share_transport(sums);
+        let mut t = open_ranked_target(tg.clone(), 64, &s, two_place(true), (ts, ctl), &ws(&tw));
+        let mut d = MtpDrafter::open_ranked(mg.clone(), 64, (&r, &s), two_place(true), ms).unwrap();
+        d.load(&ws(&mw)).unwrap();
+        d.core.min_pool_pages = 1;
+        assert_eq!(d.resize_kv_pool(1).unwrap(), 1);
+        let wants = d.wants();
+        d.run_taps(&mut t, (0, 0), &toks16, TapsIn::Host(&h16), wants, true)
+            .unwrap();
+        let sym = d.run_taps(&mut t, (0, 16), &[1], TapsIn::Host(&h1), wants, true);
+        assert!(matches!(sym, Err(tessera_engine_hooks::Error::RowPlace)));
+        assert_eq!(d.resize_kv_pool(2).unwrap(), 2);
+        d.run_taps(&mut t, (0, 16), &[1], TapsIn::Host(&h1), wants, true)
+            .unwrap();
+        assert_eq!(
+            d.resize_kv_pool(if rank == 0 { 2 } else { 1 }).unwrap(),
+            2 - rank
+        );
+        let asym = d.run_taps(&mut t, (0, 16), &[1], TapsIn::Host(&h1), wants, true);
+        assert!(matches!(asym, Err(tessera_engine_hooks::Error::RowPlace)));
+        assert_eq!(d.resize_kv_pool(2).unwrap(), 2);
+        d.run_taps(&mut t, (0, 16), &[1], TapsIn::Host(&h1), wants, true)
+            .unwrap();
+    };
+    let [[s0, s1], [c0, c1]] = loopback_links();
+    let f_run = run_rank.clone();
+    let f = std::thread::spawn(move || f_run(1, (Box::new(s1), Box::new(c1))));
+    run_rank(0, (Box::new(s0), Box::new(c0)));
+    f.join().unwrap();
+}

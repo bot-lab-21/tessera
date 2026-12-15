@@ -221,12 +221,12 @@ pub fn grow_kept(
 
 /// Encodes a `KV_MOVES` control frame.
 pub fn encode_kv_moves(kind: tessera_kv::Move, pairs: &[(u32, u32)]) -> Vec<u8> {
-    crate::kv_pool::encode_kv_moves(kind, pairs)
+    tessera_engine_hooks::lanes::encode_kv_moves(crate::ranks::KV_MOVES, kind, pairs)
 }
 
 /// Decodes a `KV_MOVES` payload past its tag.
 pub fn decode_kv_moves(bytes: &[u8]) -> Option<(tessera_kv::Move, Vec<(u32, u32)>)> {
-    crate::kv_pool::decode_kv_moves(bytes)
+    tessera_engine_hooks::lanes::decode_kv_moves(bytes)
 }
 
 /// Whether `engine` has no queued COW page copies.

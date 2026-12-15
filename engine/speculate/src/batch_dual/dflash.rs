@@ -113,7 +113,7 @@ impl ChunkTaps<DFlashJob> for DFlashTaps<'_> {
     }
 
     fn retry(&mut self, drafter: &mut Drafter, rest: &[DFlashJob], e: Error) -> Result<(), Error> {
-        let over = matches!(e, Error::Run(tessera_run::Error::OverBudget { .. }));
+        let over = matches!(&e, Error::Run(r) if r.is_oom());
         if !over || !spill_stages(self.active, drafter, self.tap_w)? {
             return Err(e);
         }
@@ -471,7 +471,7 @@ impl<'a> SlotDraft<'a> for DFlash<'a> {
         Some(&mut self.drafter.ttt)
     }
 
-    fn admit_local(r: &mut Round<'a, Self>, busy: bool) -> Vec<Admitted> {
+    fn admit_local(r: &mut Round<'a, Self>, busy: bool) -> Res<Vec<Admitted>> {
         admit_kept_queue(&mut r.core, &mut (), busy, r.reuse)
     }
 
@@ -540,8 +540,16 @@ impl<'a> RoundDraft<'a> for DFlash<'a> {
         drafter: &'a mut Drafter,
     ) -> Res<(BatchCore<'a>, DualCfg, Self)> {
         drafter.ttt.reset_all();
+        super::check_peer_paged_layout(target, None, false)?;
+        super::check_unmanaged_pool(
+            target,
+            true,
+            drafter.slots(),
+            drafter.lanes(),
+            drafter.max_pool_pages(),
+        )?;
         let (draft_ctx, block, slots) = (drafter.context(), drafter.block(), drafter.slots());
-        let (core, mut cfg) = DualCfg::open(
+        let (mut core, mut cfg) = DualCfg::open(
             target,
             drafter.tap_width(),
             slots,
@@ -549,6 +557,7 @@ impl<'a> RoundDraft<'a> for DFlash<'a> {
             drafter.draft_k(),
             CostModel::dflash(),
         )?;
+        core.sync_pool_cap(&())?;
         crate::spec_loop::drop_all_stages(drafter);
         let sl = cfg.spec_len.clone().with_block_draft();
         cfg.set_spec_len(sl);
@@ -566,7 +575,7 @@ impl<'a> RoundDraft<'a> for DFlash<'a> {
         usize::from(r.exact_reuse()) * EXACT_TAIL_SPLIT
     }
 
-    fn grow(r: &mut Round<'a, Self>, rows: &[Row], _ends: &[(u32, usize)]) -> Res<()> {
+    fn grow(r: &mut Round<'a, Self>, rows: &[Row]) -> Res<()> {
         r.ensure_pages(rows)
     }
 
@@ -616,8 +625,9 @@ impl<'a> RoundDraft<'a> for DFlash<'a> {
                 .ingest_prefill_taps(seq.slot, tok, d_end, d_start, taps_in)
             {
                 Ok(()) => return Ok(()),
-                Err(Error::Run(tessera_run::Error::OverBudget { .. }))
-                    if spill_stages(&mut r.active, r.draft.drafter, r.cfg.tap_width)? => {}
+                Err(Error::Run(e))
+                    if e.is_oom()
+                        && spill_stages(&mut r.active, r.draft.drafter, r.cfg.tap_width)? => {}
                 Err(e) => return Err(e),
             }
         }
@@ -671,7 +681,7 @@ impl<'a> RoundDraft<'a> for DFlash<'a> {
         };
         let exact = r.exact_reuse();
         if follower && r.core.target.rank().is_none() {
-            r.core.grow_target_kv(request.tokens.len());
+            r.core.grow_target_kv(request.tokens.len())?;
         }
         let adopt = if !follower {
             told

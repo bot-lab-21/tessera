@@ -166,17 +166,17 @@ fn decoding(seqs: &[Seq]) -> usize {
 
 impl Batch<'_> {
     /// Ends each answer whose next row lies past the context.
-    pub(super) fn fit(&mut self) -> bool {
+    pub(super) fn fit(&mut self) -> Result<bool, Error> {
         let (context, before, mut i) = (self.engine.context, self.active.len(), 0);
         while i < self.active.len() {
             if self.active[i].fed + self.active[i].pending() <= context {
                 i += 1;
             } else {
                 (self.active[i].sink)(Event::Done(Reason::Context));
-                self.finish(i);
+                self.finish(i)?;
             }
         }
-        self.active.len() < before
+        Ok(self.active.len() < before)
     }
 
     /// Answers that feed one decode row next step.
@@ -244,6 +244,35 @@ impl Batch<'_> {
             kept.expand(got);
         }
         Ok(got > cur)
+    }
+
+    pub(super) fn best_effort_grow(&mut self, min_pages: usize) -> Result<(), Error> {
+        match self.grow_kv_pool(min_pages) {
+            Ok(_) => Ok(()),
+            Err(e) if crate::kv_pool::capacity_err(&e) => Ok(()),
+            Err(e) => Err(e),
+        }
+    }
+
+    pub(super) fn maybe_shrink_kv_pool(&mut self) -> Result<(), Error> {
+        let (keep, min) = (self.engine.keep_percent(), self.engine.min_pool_pages());
+        if self.busy()
+            || !self.reading.is_empty()
+            || !self.kept.as_ref().is_some_and(|k| k.oversized(min, keep))
+        {
+            return Ok(());
+        }
+        match self.engine.sync_kv_pool(min) {
+            Ok(got) if got == min => {
+                if let Some(kept) = &mut self.kept {
+                    kept.shrink(min);
+                }
+                Ok(())
+            }
+            Ok(_) => Ok(()),
+            Err(e) if crate::kv_pool::capacity_err(&e) => Ok(()),
+            Err(e) => Err(e),
+        }
     }
 
     /// Target position before `prompt_len` for exact prefix reuse.
@@ -744,7 +773,7 @@ impl Batch<'_> {
             }
             (seq.sink)(Event::Scores(scores));
             (seq.sink)(Event::Done(Reason::Stop));
-            self.retire(seq);
+            self.retire(seq)?;
         }
         Ok(ran)
     }
@@ -779,7 +808,7 @@ impl Batch<'_> {
         if plan.pick_n == 0 || (plan.is_last && !plan.need_gen && plan.scored() == 0) {
             let mut seq = self.active.swap_remove(at);
             (seq.sink)(Event::Done(Reason::Length));
-            self.retire(seq);
+            self.retire(seq)?;
             return Ok(true);
         }
         let picks = plan.picks();
@@ -817,7 +846,7 @@ impl Batch<'_> {
                 Reason::Stop
             };
             (seq.sink)(Event::Done(reason));
-            self.retire(seq);
+            self.retire(seq)?;
             return Ok(true);
         }
         if !plan.is_last {
@@ -840,7 +869,7 @@ impl Batch<'_> {
         if let Some(reason) = seq.advance(n, picked.target(0), gen_lp) {
             (seq.sink)(Event::Done(reason));
             self.save_points(at, false)?;
-            self.finish(at);
+            self.finish(at)?;
         } else {
             self.save_points(at, true)?;
         }

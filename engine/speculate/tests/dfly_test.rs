@@ -334,7 +334,7 @@ fn dfly_follower_slot_err() {
     let mut batch = open_batch_dfly(&mut target, &mut drafter, dcfg.draft_k as usize);
     batch.submit(req(&[1, 3, 5], 4), Box::new(|_| true));
     // Rank 0 holds one slot. The follower picks the other.
-    let admitted = SlotDraft::admit_local(&mut batch, false);
+    let admitted = SlotDraft::admit_local(&mut batch, false).unwrap();
     let res = SlotDraft::admit(&mut batch, admitted, true);
     assert!(
         matches!(res, Err(tessera_engine::Error::RowPlace)),
@@ -345,6 +345,18 @@ fn dfly_follower_slot_err() {
     let dense = DflyDrafter::open(dense_g, 32, dcfg.mask_token, &Recipe::default(), &settings);
     let mut dense = dense.unwrap();
     assert!(!open_batch_dfly(&mut target, &mut dense, dcfg.draft_k as usize).reuse());
+    // A paged drafter with a smaller initial pool is rejected.
+    let small_g = dfly_pair_win(hy4::Config::hy4_small(), 32, (2048, 2)).2;
+    let mut small_d = DflyDrafter::open(small_g, 32, dcfg.mask_token, &paged(), &settings).unwrap();
+    small_d.lanes_mut().unwrap().set_pool(1);
+    assert_ne!(
+        target.lanes().unwrap().pages(),
+        small_d.lanes().unwrap().pages()
+    );
+    assert!(matches!(
+        BatchDfly::new(&mut target, &mut small_d),
+        Err(tessera_engine::Error::Rows)
+    ));
 }
 
 fn paged() -> Recipe {

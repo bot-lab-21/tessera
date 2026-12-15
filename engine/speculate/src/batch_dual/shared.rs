@@ -1,78 +1,26 @@
 use super::interleave::{Cooldown, Interleave};
 use crate::batch_spec::{ActiveSeq, Admitted, BatchCore};
+pub(crate) use crate::peer_pool::{
+    KeptPeer, check_peer_paged_layout, check_unmanaged_pool, grow_dual, is_capacity_err,
+};
 use crate::spec_len::{CostModel, SpecLen};
 use tessera_engine_hooks::{Error, ExactAdopt, Hooks, Kept, Lanes, Row, TapsBuf, TapsIn};
 use tessera_speculate_core::adaptive::{BatchAdaptive, SlotRates};
-use tessera_speculate_draft::{DflyDrafter, MtpDrafter};
-
-/// Paged drafter peer synchronized with target kept KV growth.
-pub trait KeptPeer {
-    fn peer_lanes(&self) -> Option<&Lanes>;
-    fn peer_lanes_mut(&mut self) -> Option<&mut Lanes>;
-    fn peer_max_pages(&self) -> usize;
-    fn peer_resize(&mut self, target: usize) -> Result<usize, Error>;
-    fn peer_copy_pages(
-        &mut self,
-        page: usize,
-        copies: &[tessera_kv::PageCopy],
-    ) -> Result<(), Error>;
-}
-
-macro_rules! impl_kept_peer {
-    ($ty:ty) => {
-        impl crate::batch_dual::KeptPeer for $ty {
-            fn peer_lanes(&self) -> Option<&Lanes> {
-                self.lanes()
-            }
-            fn peer_lanes_mut(&mut self) -> Option<&mut Lanes> {
-                self.lanes_mut()
-            }
-            fn peer_max_pages(&self) -> usize {
-                self.max_pool_pages()
-            }
-            fn peer_resize(&mut self, target: usize) -> Result<usize, Error> {
-                self.resize_kv_pool(target)
-            }
-            fn peer_copy_pages(
-                &mut self,
-                page: usize,
-                copies: &[tessera_kv::PageCopy],
-            ) -> Result<(), Error> {
-                self.copy_kept_pages(page, copies).map(|_| ())
-            }
-        }
-    };
-}
-
-impl_kept_peer!(MtpDrafter);
-impl_kept_peer!(DflyDrafter);
-
-impl KeptPeer for () {
-    fn peer_lanes(&self) -> Option<&Lanes> {
-        None
-    }
-    fn peer_lanes_mut(&mut self) -> Option<&mut Lanes> {
-        None
-    }
-    fn peer_max_pages(&self) -> usize {
-        usize::MAX
-    }
-    fn peer_resize(&mut self, target: usize) -> Result<usize, Error> {
-        Ok(target)
-    }
-    fn peer_copy_pages(
-        &mut self,
-        _page: usize,
-        _copies: &[tessera_kv::PageCopy],
-    ) -> Result<(), Error> {
-        Ok(())
-    }
-}
 
 pub(crate) fn dual_max_pool_pages(core: &BatchCore<'_>, peer: &impl KeptPeer) -> usize {
     let base = core.target.max_pool_pages();
     peer.peer_lanes()
         .map_or(base, |_| base.min(peer.peer_max_pages()))
+}
+
+impl BatchCore<'_> {
+    pub(crate) fn sync_pool_cap(&mut self, peer: &impl KeptPeer) -> Result<(), Error> {
+        if self.kept.is_some() && self.target.rank().is_some() {
+            let local = dual_max_pool_pages(self, peer);
+            self.pool_cap = Some(self.target.sync_min(local)?);
+        }
+        Ok(())
+    }
 }
 
 pub(crate) fn dual_grow_kv_pool(
@@ -85,7 +33,7 @@ pub(crate) fn dual_grow_kv_pool(
     let max = if sync {
         core.target.sync_min(local_max)?
     } else {
-        local_max
+        core.pool_cap.map_or(local_max, |c| local_max.min(c))
     };
     let pct = core.pool[0];
     let Some((cur, target)) = core
@@ -95,42 +43,30 @@ pub(crate) fn dual_grow_kv_pool(
     else {
         return Ok(false);
     };
-    let t_res = core.target.resize_kv_pool(target);
-    let p_res = match &t_res {
-        Ok(got) if *got == target && peer.peer_lanes().is_some() => Some(peer.peer_resize(*got)),
-        _ => None,
-    };
-    let ok = t_res.as_ref().is_ok_and(|&g| g == target)
-        && p_res
-            .as_ref()
-            .is_none_or(|r| r.as_ref().is_ok_and(|&g| g >= target));
-    let agreed = if sync {
-        core.target.sync_min(usize::from(ok))? > 0
+    let ranked = core.target.rank().is_some();
+    let grown = if ranked && !sync {
+        true
     } else {
-        ok
+        grow_dual(core.target, peer, cur, target, ranked)?
     };
-    if agreed {
-        if let Some(kept) = &mut core.kept {
-            kept.expand(target);
-        }
+    if grown {
+        core.kept.iter_mut().for_each(|k| k.expand(target));
         return Ok(target > cur);
     }
-    if t_res.as_ref().is_ok_and(|&g| g != cur) && cur > 0 {
-        let _ = core.target.resize_kv_pool(cur);
-    }
-    if let Some(Ok(g)) = &p_res
-        && *g != cur
-        && cur > 0
-    {
-        let _ = peer.peer_resize(cur);
-    }
-    if !sync || core.target.rank().is_none() {
-        t_res?;
-        if let Some(r) = p_res {
-            r?;
-        }
-    }
     Ok(false)
+}
+
+pub(crate) fn dual_grow_best_effort(
+    core: &mut BatchCore<'_>,
+    peer: &mut impl KeptPeer,
+    min_pages: usize,
+    sync: bool,
+) -> Result<(), Error> {
+    match dual_grow_kv_pool(core, peer, min_pages, sync) {
+        Ok(_) => Ok(()),
+        Err(e) if is_capacity_err(&e) => Ok(()),
+        Err(e) => Err(e),
+    }
 }
 
 pub(crate) fn dual_with_growth<P: KeptPeer>(
@@ -236,7 +172,7 @@ pub(crate) fn admit_dual_queue<T: Default>(
     already_busy: bool,
     reuse: bool,
     mut try_admit: impl FnMut(&mut Kept, &[u32], usize) -> Option<(u32, T)>,
-) -> Vec<(Admitted, T)> {
+) -> Result<Vec<(Admitted, T)>, Error> {
     let mut out = Vec::new();
     while let Some(front_len) = core.waiting.front().map(|(r, _)| r.tokens.len()) {
         if let Some(need) = core
@@ -244,7 +180,7 @@ pub(crate) fn admit_dual_queue<T: Default>(
             .as_ref()
             .and_then(|k| k.grow_needed_for_admit(front_len))
         {
-            let _ = dual_grow_kv_pool(core, peer, need, false);
+            dual_grow_best_effort(core, peer, need, false)?;
         }
         let (busy, gated) = (
             already_busy || !out.is_empty(),
@@ -265,7 +201,7 @@ pub(crate) fn admit_dual_queue<T: Default>(
         };
         out.push((core.pop_admitted(0, slot, ExactAdopt::plain(slot, 0)), meta));
     }
-    out
+    Ok(out)
 }
 
 /// Admits waiting requests with their kept adopts.
@@ -274,17 +210,17 @@ pub(crate) fn admit_kept_queue(
     peer: &mut impl KeptPeer,
     busy: bool,
     reuse: bool,
-) -> Vec<Admitted> {
+) -> Result<Vec<Admitted>, Error> {
     let exact = reuse && core.target.exact_tail_reusable();
     let rows = admit_dual_queue(core, peer, busy, reuse, |kept, tokens, limit| {
         kept.admit_any(tokens, limit, (exact, 0))
             .map(|a| (a.slot, a))
-    });
+    })?;
     let mut out = Vec::with_capacity(rows.len());
     for (item, adopt) in rows {
         out.push(Admitted { adopt, ..item });
     }
-    out
+    Ok(out)
 }
 
 /// Feeds one verified round to the draft trackers.

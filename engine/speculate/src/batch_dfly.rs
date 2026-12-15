@@ -104,6 +104,13 @@ impl Dfly<'_> {
 
     /// Keeps rows and snaps up to the drafter's fed end.
     fn free_slot(r: &mut BatchDfly<'_>, slot: u32, mut history: Vec<u32>) {
+        if history.is_empty() {
+            r.draft.fed[slot as usize] = 0;
+            r.draft.peak[slot as usize] = 0;
+            r.draft.snaps.take(slot);
+            r.core.retire(slot, Vec::new(), None);
+            return;
+        }
         let (len, fed) = (history.len(), r.draft.fed[slot as usize]);
         assert!(fed <= len, "drafter fed {fed} rows past history {len}");
         let written = r.draft.peak[slot as usize].max(len);
@@ -119,21 +126,6 @@ impl Dfly<'_> {
         let exact = Self::exact(r).then_some((snaps, 0, written));
         let history = if r.reuse { history } else { Vec::new() };
         r.core.retire(slot, history, exact);
-    }
-
-    fn ensure_slot_pages(
-        r: &mut BatchDfly<'_>,
-        ends: impl Iterator<Item = (u32, usize)>,
-    ) -> Result<(), Error> {
-        if r.draft.drafter.lanes().is_none() {
-            return Ok(());
-        }
-        let block = r.draft.drafter.draft_k() + 1;
-        for (slot, end) in ends {
-            let need = (end + block).min(r.core.max_ctx);
-            dual_ensure_slot_pages(&mut r.core, r.draft.drafter, slot, need)?;
-        }
-        Ok(())
     }
 }
 
@@ -152,14 +144,18 @@ impl<'a> SlotDraft<'a> for Dfly<'a> {
         p.request.fast_greedy()
     }
 
+    fn peer_pages(&self) -> Option<usize> {
+        self.drafter.lanes().map(tessera_engine_hooks::Lanes::pages)
+    }
     fn resize_peer(&mut self, target: usize) -> Result<usize, Error> {
-        match self.drafter.lanes().is_some() {
-            true => self.drafter.resize_kv_pool(target),
-            false => Ok(target),
+        if self.drafter.lanes().is_some() {
+            self.drafter.resize_kv_pool(target)
+        } else {
+            Ok(target)
         }
     }
 
-    fn admit_local(r: &mut BatchDfly<'a>, busy: bool) -> Vec<Admitted> {
+    fn admit_local(r: &mut BatchDfly<'a>, busy: bool) -> Res<Vec<Admitted>> {
         admit_kept_queue(&mut r.core, r.draft.drafter, busy, r.reuse)
     }
 
@@ -197,6 +193,18 @@ impl<'a> RoundDraft<'a> for Dfly<'a> {
         if drafter.draft_k() > target.exact_tail_slack() {
             return Err(Error::Stateful);
         }
+        let dense = target.lanes().is_none();
+        crate::batch_dual::check_peer_paged_layout(target, drafter.lanes(), false)?;
+        crate::batch_dual::check_unmanaged_pool(
+            target,
+            dense,
+            drafter.slots(),
+            drafter.lanes(),
+            drafter.max_pool_pages(),
+        )?;
+        if !dense && let Some(lanes) = drafter.lanes_mut() {
+            lanes.reset();
+        }
         let ring = dfly_ring_slack(drafter);
         let slack = target.exact_tail_slack().min(ring);
         // Exact reuse needs slack for one block past the tail.
@@ -215,6 +223,7 @@ impl<'a> RoundDraft<'a> for Dfly<'a> {
             drafter.draft_k(),
             CostModel::mtp(),
         )?;
+        core.sync_pool_cap(drafter)?;
         core.cap_slack(slack);
         let slots = drafter.slots();
         let draft = Self {
@@ -231,9 +240,49 @@ impl<'a> RoundDraft<'a> for Dfly<'a> {
         usize::from(Self::exact(r)) * EXACT_TAIL_SPLIT
     }
 
-    fn grow(r: &mut BatchDfly<'a>, rows: &[Row], ends: &[(u32, usize)]) -> Res<()> {
-        dual_ensure_pages(&mut r.core, r.draft.drafter, rows)?;
-        Self::ensure_slot_pages(r, ends.iter().copied())
+    fn grow(r: &mut BatchDfly<'a>, rows: &[Row]) -> Res<()> {
+        dual_ensure_pages(&mut r.core, r.draft.drafter, rows)
+    }
+
+    fn grow_prefill(r: &mut BatchDfly<'a>, rows: &[Row], packed: &[Packed<i32>]) -> Res<()> {
+        Self::grow(r, rows)?;
+        if r.draft.drafter.lanes().is_none() {
+            return Ok(());
+        }
+        let (dk, max_ctx) = (r.draft.drafter.draft_k(), r.core.max_ctx);
+        for s in packed {
+            let (end, toks) = (s.pos0 + s.len, s.seq.request.tokens.len());
+            let need = if end < toks {
+                (toks <= max_ctx && s.len > 0 && end + dk <= max_ctx).then_some(end + dk)
+            } else {
+                (s.seq.request.max_tokens >= 3 && end + dk < max_ctx).then_some(end + dk + 1)
+            };
+            if let Some(n) = need {
+                dual_ensure_slot_pages(&mut r.core, r.draft.drafter, s.seq.slot, n)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn grow_verify(r: &mut BatchDfly<'a>, rows: &[Row], spans: &[(usize, usize)]) -> Res<()> {
+        Self::grow(r, rows)?;
+        if r.draft.drafter.lanes().is_none() {
+            return Ok(());
+        }
+        let (dk, max_ctx, reuse) = (r.draft.drafter.draft_k(), r.core.max_ctx, r.reuse);
+        for (s, &(_, k)) in r.active.iter().zip(spans) {
+            let ctx_cap = max_ctx.saturating_sub(s.seq.start + dk + 1);
+            let tok_cap = match reuse {
+                true => usize::MAX,
+                false => s.seq.request.max_tokens.saturating_sub(s.seq.emitted + 2),
+            };
+            let keep = (1 + k).min(ctx_cap).min(tok_cap);
+            if keep > 0 {
+                let n = s.seq.start + keep + dk + 1;
+                dual_ensure_slot_pages(&mut r.core, r.draft.drafter, s.seq.slot, n)?;
+            }
+        }
+        Ok(())
     }
 
     fn launch(
@@ -265,7 +314,10 @@ impl<'a> RoundDraft<'a> for Dfly<'a> {
         let taps = taps.expect("DFly prefill always has taps");
         let end = s.pos0 + s.len;
         Self::save_snap(r, s.seq.slot, (end, s.seq.request.tokens.len()))?;
-        if s.seq.request.tokens.len() <= r.core.max_ctx && s.len > 0 {
+        if s.seq.request.tokens.len() <= r.core.max_ctx
+            && s.len > 0
+            && end + r.draft.drafter.draft_k() <= r.core.max_ctx
+        {
             let seq = DflySeq {
                 slot: s.seq.slot,
                 ctx_start: s.pos0 as u32,

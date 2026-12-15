@@ -3,7 +3,7 @@
 use crate::{Error, Kept};
 use tessera_engine_comm::{Reader, Writer};
 pub use tessera_kv::Lanes;
-use tessera_kv::{PageCopy, RunId};
+use tessera_kv::{Move, PageCopy, RunId};
 use tessera_lower::{Device, Recipe};
 
 /// Writes dirty table patches to `w`.
@@ -118,4 +118,85 @@ impl Kept {
         self.pending_copies = copies;
         self.pending_deferred = deferred;
     }
+}
+
+/// Packs a tagged metadata frame `(tag, meta_len, meta, body)`.
+pub fn pack_meta_frame(tag: u32, meta: &[u8], body: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(8 + meta.len() + body.len());
+    out.extend_from_slice(&tag.to_le_bytes());
+    out.extend_from_slice(&(meta.len() as u32).to_le_bytes());
+    out.extend_from_slice(meta);
+    out.extend_from_slice(body);
+    out
+}
+
+/// Splits a `(meta_len, meta, body)` payload past its tag.
+pub fn split_meta_frame(rest: &[u8]) -> Option<(&[u8], &[u8])> {
+    let (len, tail) = rest.split_first_chunk::<4>()?;
+    tail.split_at_checked(u32::from_le_bytes(*len) as usize)
+}
+
+/// Extracts optional follower metadata and trailing profile bytes.
+pub fn split_follower_frame(bytes: &[u8], tag: u32) -> (Option<&[u8]>, &[u8]) {
+    if let Some((head, rest)) = bytes.split_first_chunk::<4>()
+        && u32::from_le_bytes(*head) == tag
+        && let Some((m, p)) = split_meta_frame(rest)
+    {
+        return (Some(m), p);
+    }
+    (None, bytes)
+}
+
+/// Collects rank 0 metadata followed by follower metadata slices.
+pub fn collect_rank_metas(r0: &[u8], others: &[Vec<u8>], tag: u32) -> Vec<Vec<u8>> {
+    std::iter::once(r0.to_vec())
+        .chain(
+            others
+                .iter()
+                .map(|p| split_follower_frame(p, tag).0.unwrap_or(&[]).to_vec()),
+        )
+        .collect()
+}
+
+/// Encodes a `KV_MOVES` control message with wire `tag`.
+pub fn encode_kv_moves(tag: u32, kind: Move, pairs: &[(u32, u32)]) -> Vec<u8> {
+    let code = match kind {
+        Move::Promote => 0,
+        Move::Demote => 1,
+        Move::Depart => 2,
+        Move::Settle => 3,
+    };
+    let mut w = Writer(Vec::with_capacity(12 + pairs.len() * 8));
+    w.u32(tag).u32(code).u32(pairs.len() as u32);
+    for &(vram, host) in pairs {
+        w.u32(vram).u32(host);
+    }
+    w.0
+}
+
+/// Decodes a `KV_MOVES` payload past its tag.
+pub fn decode_kv_moves(bytes: &[u8]) -> Option<(Move, Vec<(u32, u32)>)> {
+    let mut r = Reader(bytes);
+    let kind = match r.u32()? {
+        0 => Move::Promote,
+        1 => Move::Demote,
+        2 => Move::Depart,
+        3 => Move::Settle,
+        _ => return None,
+    };
+    let count = r.u32()? as usize;
+    let raw = r.take(count.checked_mul(8)?)?;
+    if !r.is_empty() || (kind == Move::Settle) != (count == 0) {
+        return None;
+    }
+    let (chunks, _) = raw.as_chunks::<8>();
+    let pairs = chunks
+        .iter()
+        .map(|c| {
+            let v = u32::from_le_bytes([c[0], c[1], c[2], c[3]]);
+            let h = u32::from_le_bytes([c[4], c[5], c[6], c[7]]);
+            (v, h)
+        })
+        .collect();
+    Some((kind, pairs))
 }

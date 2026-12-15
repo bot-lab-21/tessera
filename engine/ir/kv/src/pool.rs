@@ -42,6 +42,7 @@ pub enum Error {
     TierFull,
 }
 
+#[derive(Clone)]
 struct Run {
     tag: Tag,
     pages: Vec<u32>,
@@ -51,7 +52,7 @@ struct Run {
     retained: bool,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Slot {
     generation: u32,
     run: Option<Run>,
@@ -84,6 +85,22 @@ pub struct Pool {
     freed: Vec<u32>,
     slots: Vec<Slot>,
     evict: Box<dyn Evict>,
+}
+
+impl Clone for Pool {
+    fn clone(&self) -> Self {
+        Self {
+            page: self.page,
+            live: self.live.clone(),
+            kept: self.kept.clone(),
+            active: self.active,
+            reclaimable: self.reclaimable,
+            free: self.free.clone(),
+            freed: self.freed.clone(),
+            slots: self.slots.clone(),
+            evict: self.evict.clone_box(),
+        }
+    }
 }
 
 impl Pool {
