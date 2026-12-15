@@ -302,7 +302,11 @@ static __device__ __forceinline__ void fg_mx64_sub_mma(
 #pragma unroll
     for (u32 blk = 0u; blk < 2u; blk++) {
         u32 b_off = row_shift + ((sub << 1u) + blk) * 33u, e0 = sb0[b_off], e1 = sb1[b_off];
-#if !FG_W8_PRESCALE
+#if FG_E4M3_SPLIT
+        float pre0, sc0, pre1, sc1; fg_e4m3_split(e0, pre0, sc0); fg_e4m3_split(e1, pre1, sc1);
+        if constexpr (TINY) { sc0 *= U64; sc1 *= U64; }
+        float tmp[4][4] = {};
+#elif !FG_W8_PRESCALE
         float sc0 = __uint_as_float(e0 == 0u ? 0x00400000u : (e0 == 0xFFu ? 0x7FC00000u : (e0 << 23u)));
         float sc1 = __uint_as_float(e1 == 0u ? 0x00400000u : (e1 == 0xFFu ? 0x7FC00000u : (e1 << 23u)));
         if constexpr (TINY) { sc0 *= U64; sc1 *= U64; }
@@ -317,6 +321,8 @@ static __device__ __forceinline__ void fg_mx64_sub_mma(
             u16 q3 = blk ? *reinterpret_cast<const u16*>(sb1 + q_off + 8u) : fg_u16_odd(sw1, q_off + 8u);
 #if FG_W8_PRESCALE
             a[0] = fg_w8_scaled(q0, e0); a[1] = fg_w8_scaled(q1, e1); a[2] = fg_w8_scaled(q2, e0); a[3] = fg_w8_scaled(q3, e1);
+#elif FG_E4M3_SPLIT
+            a[0] = fg_e4m3_scaled(q0, pre0); a[1] = fg_e4m3_scaled(q1, pre1); a[2] = fg_e4m3_scaled(q2, pre0); a[3] = fg_e4m3_scaled(q3, pre1);
 #else
             a[0] = fg_w8_unscaled(q0); a[1] = fg_w8_unscaled(q1); a[2] = fg_w8_unscaled(q2); a[3] = fg_w8_unscaled(q3);
 #endif
@@ -329,6 +335,9 @@ static __device__ __forceinline__ void fg_mx64_sub_mma(
                 float* dst = tmp[ti];
 #endif
                 dl_mma_bf16(dst, a, bh);
+#if !defined(X_BF16) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+                u32 bm[2] = {sm.sxm[xr][xu], sm.sxm[xr][xu + 4u]}; dl_mma_bf16(dst, a, bm);
+#endif
 #if !defined(X_BF16)
                 u32 bl[2] = {sm.sxl[xr][xu], sm.sxl[xr][xu + 4u]}; dl_mma_bf16(dst, a, bl);
 #endif
@@ -454,7 +463,9 @@ static __device__ __forceinline__ void fg_mx64_accum(
 #pragma unroll
             for (u32 dr = 0u; dr < 64u; dr += 16u) {
                 u32 r = xr0 + dr; uint2 hi = make_uint2(0u, 0u);
-#if !defined(X_BF16)
+#if !defined(X_BF16) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+                uint2 mi = make_uint2(0u, 0u), lo = make_uint2(0u, 0u);
+#elif !defined(X_BF16)
                 uint2 lo = make_uint2(0u, 0u);
 #endif
                 if (r0 + r < m) {
@@ -465,14 +476,17 @@ static __device__ __forceinline__ void fg_mx64_accum(
                     hi = make_uint2(mma::f32x2_to_f16x2(xv.x, xv.y), mma::f32x2_to_f16x2(xv.z, xv.w));
 #elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
                     float4 xv = mma::load_x4(x + u64(r0 + r) * k + k_sub + xc);
-                    dl_hilo2_norm(make_float2(xv.x, xv.y), hi.x, lo.x, tiny);
-                    dl_hilo2_norm(make_float2(xv.z, xv.w), hi.y, lo.y, tiny);
+                    dl_hilo3_norm(make_float2(xv.x, xv.y), hi.x, mi.x, lo.x, tiny);
+                    dl_hilo3_norm(make_float2(xv.z, xv.w), hi.y, mi.y, lo.y, tiny);
 #else
                     float4 xv = mma::load_x4(x + u64(r0 + r) * k + k_sub + xc);
                     dl_hilo2(make_float2(xv.x, xv.y), hi.x, lo.x); dl_hilo2(make_float2(xv.z, xv.w), hi.y, lo.y);
 #endif
                 }
                 *reinterpret_cast<uint2*>(&sm.sxh[r][xw]) = hi;
+#if !defined(X_BF16) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+                *reinterpret_cast<uint2*>(&sm.sxm[r][xw]) = mi;
+#endif
 #if !defined(X_BF16)
                 *reinterpret_cast<uint2*>(&sm.sxl[r][xw]) = lo;
 #endif
@@ -484,13 +498,9 @@ static __device__ __forceinline__ void fg_mx64_accum(
                 prim::block_sync();
 #pragma unroll
                 for (u32 dr = 0u; dr < 64u; dr += 16u) {
-                    u32 r = xr0 + dr; uint2 hi = make_uint2(0u, 0u), lo = make_uint2(0u, 0u);
-                    if (r0 + r < m) {
-                        float4 xv = mma::load_x4(x + u64(r0 + r) * k + k_sub + xc);
-                        dl_hilo2_tiny(make_float2(xv.x, xv.y), hi.x, lo.x);
-                        dl_hilo2_tiny(make_float2(xv.z, xv.w), hi.y, lo.y);
-                    }
-                    *reinterpret_cast<uint2*>(&sm.sxh[r][xw]) = hi; *reinterpret_cast<uint2*>(&sm.sxl[r][xw]) = lo;
+                    u32 r = xr0 + dr; uint2 hi = make_uint2(0u, 0u), mi = make_uint2(0u, 0u), lo = make_uint2(0u, 0u);
+                    if (r0 + r < m) { float4 xv = mma::load_x4(x + u64(r0 + r) * k + k_sub + xc); dl_hilo3_tiny(make_float2(xv.x, xv.y), hi.x, mi.x, lo.x); dl_hilo3_tiny(make_float2(xv.z, xv.w), hi.y, mi.y, lo.y); }
+                    *reinterpret_cast<uint2*>(&sm.sxh[r][xw]) = hi; *reinterpret_cast<uint2*>(&sm.sxm[r][xw]) = mi; *reinterpret_cast<uint2*>(&sm.sxl[r][xw]) = lo;
                 }
                 prim::block_sync();
                 fg_mx64_sub_mma<true>(sm, sw0, sw1, sb0, sb1, row_shift, sub, m_base, g, t, acc);

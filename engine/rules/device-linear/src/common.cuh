@@ -14,6 +14,7 @@ static __device__ __forceinline__ u16 fg_u16_s(const u32* s, u32 byte_off) {
 }
 #if defined(W_I8) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
 #define FG_W8_PRESCALE 1
+#define FG_E4M3_SPLIT 0
 static __device__ __forceinline__ u32 fg_w8_scaled(u16 q, u32 eb) {
 #if __CUDA_ARCH__ >= 900
     if (eb <= 246u) {
@@ -29,22 +30,24 @@ static __device__ __forceinline__ u32 fg_w8_scaled(u16 q, u32 eb) {
 #endif
     return mma::f32x2_to_bf16x2(float(static_cast<signed char>(q & 0xFFu)) * sc, float(static_cast<signed char>(q >> 8u)) * sc);
 }
+#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#define FG_W8_PRESCALE 0
+#define FG_E4M3_SPLIT 1
+// Split E8M0 into normal-BF16 pre-scale and post-scale.
+static __device__ __forceinline__ void fg_e4m3_split(u32 e, float& pre, float& post) {
+    if (e == 0xFFu) { pre = __uint_as_float(0x7FC00000u); post = 1.0f; }
+    else if (e < 10u) { pre = __uint_as_float((e + 64u) << 23u); post = 5.421010862427522e-20f; }
+    else if (e > 246u) { pre = __uint_as_float((e - 16u) << 23u); post = 65536.0f; }
+    else { pre = __uint_as_float(e << 23u); post = 1.0f; }
+}
+static __device__ __forceinline__ u32 fg_e4m3_scaled(u16 q, float pre) {
+    u32 h = mma::w8x2_to_f16x2(q);
+    return mma::f32x2_to_bf16x2(mma::f16_to_f32(h & 0xFFFFu) * pre, mma::f16_to_f32(h >> 16u) * pre);
+}
 #else
 #define FG_W8_PRESCALE 0
-// Unscaled 8-bit weight pair to BF16x2 or F16x2.
-static __device__ __forceinline__ u32 fg_w8_unscaled(u16 q) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
-    u32 h = mma::w8x2_to_f16x2(q), x = (h & 0x80008000u) | ((h >> 3u) & 0x0FFF0FFFu), w;
-    u32 nan = ((h & 0x7FFF7FFFu) + 0x04000400u) & 0x80008000u;
-    asm("mul.rn.bf16x2 %0, %1, %2;" : "=r"(w) : "r"(x), "r"(0x77807780u));
-    return w | (nan - (nan >> 10u));
-#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-    u32 h = mma::w8x2_to_f16x2(q);
-    return mma::f32x2_to_bf16x2(mma::f16_to_f32(h & 0xFFFFu), mma::f16_to_f32(h >> 16u));
-#else
-    return mma::w8x2_to_f16x2(q);
-#endif
-}
+#define FG_E4M3_SPLIT 0
+static __device__ __forceinline__ u32 fg_w8_unscaled(u16 q) { return mma::w8x2_to_f16x2(q); }
 #endif
 static __device__ __forceinline__ void dl_mma_bf16(float d[4], const u32 a[4], const u32 b[2]) { mma::mma_staged_m16n8k16(d, a, b); }
 static __device__ __forceinline__ uint4 dl_bf16_u4(uint4 v) {
@@ -55,17 +58,18 @@ static __device__ __forceinline__ uint4 dl_bf16_u4(uint4 v) {
 #endif
 }
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-// RN BF16 split normally, truncating near f32::MAX.
-static __device__ __forceinline__ void dl_hilo1_bf16(float v, u16& h, u16& l) {
+// Exact 3-BF16 downward split for all 24 F32 mantissa bits.
+static __device__ __forceinline__ void dl_hilo3_1(float v, u16& h, u16& m, u16& l) {
     u32 u = __float_as_uint(v), au = u & 0x7FFFFFFFu;
-    if (au >= 0x7F7F8000u) {
-        if (au >= 0x7F800000u) { h = (au > 0x7F800000u) ? u16(0x7FC0u) : u16(u >> 16u); l = 0u; return; }
-        u32 hb = u & 0xFFFF0000u;
-        h = u16(hb >> 16u); l = u16(__float_as_uint(__fsub_rn(v, __uint_as_float(hb))) >> 16u);
-        return;
-    }
-    u32 hp = mma::f32x2_to_bf16x2(v, 0.0f);
-    h = u16(hp); l = u16(mma::f32x2_to_bf16x2(__fsub_rn(v, __uint_as_float(hp << 16u)), 0.0f));
+    if (au >= 0x7F800000u) { h = (au > 0x7F800000u) ? u16(0x7FC0u) : u16(u >> 16u); m = l = 0u; return; }
+    u32 hb = u & 0xFFFF0000u; h = u16(hb >> 16u);
+    float r1 = __fsub_rn(v, __uint_as_float(hb));
+    u32 mb = __float_as_uint(r1) & 0xFFFF0000u; m = u16(mb >> 16u);
+    l = u16(__float_as_uint(__fsub_rn(r1, __uint_as_float(mb))) >> 16u);
+}
+static __device__ __forceinline__ void dl_hilo3(float2 v, u32& hi, u32& mi, u32& lo) {
+    u16 h0, m0, l0, h1, m1, l1; dl_hilo3_1(v.x, h0, m0, l0); dl_hilo3_1(v.y, h1, m1, l1);
+    hi = u32(h0) | (u32(h1) << 16u); mi = u32(m0) | (u32(m1) << 16u); lo = u32(l0) | (u32(l1) << 16u);
 }
 // Scale tiny F32 (< 2^-102) by 2^64, FTZ-safe.
 static __device__ __forceinline__ float dl_tiny_up(float v) {
@@ -74,10 +78,13 @@ static __device__ __forceinline__ float dl_tiny_up(float v) {
     if (au < 0x00800000u) return __uint_as_float((u & 0x80000000u) | __float_as_uint(float(au) * __uint_as_float(0x15000000u)));
     return __uint_as_float(u + (64u << 23u));
 }
-static __device__ __forceinline__ void dl_hilo2_tiny(float2 v, u32& hi, u32& lo) {
-    float a = dl_tiny_up(v.x), b = dl_tiny_up(v.y); hi = mma::f32x2_to_bf16x2(a, b);
-    lo = mma::f32x2_to_bf16x2(__fsub_rn(a, __uint_as_float(hi << 16u)), __fsub_rn(b, __uint_as_float(hi & 0xFFFF0000u)));
+static __device__ __forceinline__ void dl_hilo3_norm(float2 v, u32& hi, u32& mi, u32& lo, bool& tiny) {
+    u32 ax = __float_as_uint(v.x) & 0x7FFFFFFFu, ay = __float_as_uint(v.y) & 0x7FFFFFFFu;
+    bool tx = ax != 0u && ax < 0x0C800000u, ty = ay != 0u && ay < 0x0C800000u;
+    if (tx || ty) tiny = true;
+    dl_hilo3(make_float2(tx ? 0.0f : v.x, ty ? 0.0f : v.y), hi, mi, lo);
 }
+static __device__ __forceinline__ void dl_hilo3_tiny(float2 v, u32& hi, u32& mi, u32& lo) { dl_hilo3(make_float2(dl_tiny_up(v.x), dl_tiny_up(v.y)), hi, mi, lo); }
 #endif
 static __device__ __forceinline__ void dl_hilo2(float2 v, u32& hi, u32& lo) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
@@ -86,21 +93,11 @@ static __device__ __forceinline__ void dl_hilo2(float2 v, u32& hi, u32& lo) {
         lo = mma::f32x2_to_bf16x2(__fsub_rn(v.x, __uint_as_float(hi << 16u)), __fsub_rn(v.y, __uint_as_float(hi & 0xFFFF0000u)));
         return;
     }
-    u16 h0, l0, h1, l1; dl_hilo1_bf16(v.x, h0, l0); dl_hilo1_bf16(v.y, h1, l1);
-    hi = u32(h0) | (u32(h1) << 16u); lo = u32(l0) | (u32(l1) << 16u);
+    u32 mi; dl_hilo3(v, hi, mi, lo); lo = mi;
 #else
-    hi = prim::to_fp16x2(v.x, v.y);
-    lo = prim::to_fp16x2(v.x - mma::f16_to_f32(hi & 0xFFFFu), v.y - mma::f16_to_f32(hi >> 16u));
+    hi = prim::to_fp16x2(v.x, v.y); lo = prim::to_fp16x2(v.x - mma::f16_to_f32(hi & 0xFFFFu), v.y - mma::f16_to_f32(hi >> 16u));
 #endif
 }
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-static __device__ __forceinline__ void dl_hilo2_norm(float2 v, u32& hi, u32& lo, bool& tiny) {
-    u32 ax = __float_as_uint(v.x) & 0x7FFFFFFFu, ay = __float_as_uint(v.y) & 0x7FFFFFFFu;
-    bool tx = ax != 0u && ax < 0x0C800000u, ty = ay != 0u && ay < 0x0C800000u;
-    if (tx || ty) tiny = true;
-    dl_hilo2(make_float2(tx ? 0.0f : v.x, ty ? 0.0f : v.y), hi, lo);
-}
-#endif
 #if defined(X_BF16) || defined(X_F16)
 static __device__ __forceinline__ void dl_stage_bf16_x4(const u16* xp, bool ok, u32* dst_h) {
     uint2 v = ok ? *reinterpret_cast<const uint2*>(xp) : make_uint2(0u, 0u);
@@ -294,12 +291,8 @@ static __device__ __forceinline__ void fg_bf16_load_row(
 #endif
 }
 #if !defined(X_BF16) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-static __device__ __forceinline__ void fg_mx_load_norm(const mma::x_t* xp, u32& h0, u32& h2, u32& l0, u32& l2, bool& tiny) {
-    dl_hilo2_norm(mma::load_x2(xp), h0, l0, tiny); dl_hilo2_norm(mma::load_x2(xp + 8u), h2, l2, tiny);
-}
-static __device__ __forceinline__ void fg_mx_load_tiny(const mma::x_t* xp, u32& h0, u32& h2, u32& l0, u32& l2) {
-    dl_hilo2_tiny(mma::load_x2(xp), h0, l0); dl_hilo2_tiny(mma::load_x2(xp + 8u), h2, l2);
-}
+static __device__ __forceinline__ void fg_mx_load3_norm(const mma::x_t* xp, u32 h[2], u32 m[2], u32 l[2], bool& tiny) { dl_hilo3_norm(mma::load_x2(xp), h[0], m[0], l[0], tiny); dl_hilo3_norm(mma::load_x2(xp + 8u), h[1], m[1], l[1], tiny); }
+static __device__ __forceinline__ void fg_mx_load3_tiny(const mma::x_t* xp, u32 h[2], u32 m[2], u32 l[2]) { dl_hilo3_tiny(mma::load_x2(xp), h[0], m[0], l[0]); dl_hilo3_tiny(mma::load_x2(xp + 8u), h[1], m[1], l[1]); }
 #endif
 
 template <bool SPLIT>
@@ -475,6 +468,9 @@ struct alignas(16) fg_mx64_smem {
     u32 sw[64][72];
 #endif
     u32 sxh[64][36];
+#if !defined(X_BF16) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    u32 sxm[64][36];
+#endif
 #if !defined(X_BF16)
     u32 sxl[64][36];
 #endif
@@ -672,54 +668,76 @@ static __device__ __forceinline__ void fg_mx_mma_blk(
     }
 #else
     (void)lane;
-    u32 e0 = sb0[b_off], e1 = sb1[b_off], k_base = k_col - (t << 2) + (t << 1);
-#if !FG_W8_PRESCALE
-    float sc0 = __uint_as_float(e0 == 0u ? 0x00400000u : (e0 == 0xFFu ? 0x7FC00000u : (e0 << 23)));
-    float sc1 = __uint_as_float(e1 == 0u ? 0x00400000u : (e1 == 0xFFu ? 0x7FC00000u : (e1 << 23)));
-#endif
-    u32 bh0_0[2] = {0u, 0u}, bh1_0[2] = {0u, 0u}, bl0_0[2] = {0u, 0u}, bl1_0[2] = {0u, 0u};
-    bool tiny0 = false;
-    // Avoid hoisted x registers so r32 has zero spills.
-    if constexpr (NT < 4u) {
-        if (r0 + g < m) {
-            const mma::x_t* xp = x + u64(r0 + g) * k + k_base;
-#if !defined(X_BF16) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-            fg_mx_load_norm(xp, bh0_0[0], bh0_0[1], bl0_0[0], bl0_0[1], tiny0);
-            fg_mx_load_norm(xp + 16u, bh1_0[0], bh1_0[1], bl1_0[0], bl1_0[1], tiny0);
-#else
-            fg_bf16_load_row(xp, bh0_0[0], bh0_0[1], bl0_0[0], bl0_0[1]);
-            fg_bf16_load_row(xp + 16u, bh1_0[0], bh1_0[1], bl1_0[0], bl1_0[1]);
-#endif
-        }
-    }
-    u32 q0 = b_off + 1u + (t << 1), q1 = q0 + 16u;
+    u32 e0 = sb0[b_off], e1 = sb1[b_off], k_base = k_col - (t << 2) + (t << 1), q0 = b_off + 1u + (t << 1), q1 = q0 + 16u;
 #if FG_W8_PRESCALE
     u32 a0[4] = {fg_w8_scaled(fg_u16_s(sw0, q0), e0), fg_w8_scaled(fg_u16_s(sw1, q0), e1),
                  fg_w8_scaled(fg_u16_s(sw0, q0 + 8u), e0), fg_w8_scaled(fg_u16_s(sw1, q0 + 8u), e1)};
     u32 a1[4] = {fg_w8_scaled(fg_u16_s(sw0, q1), e0), fg_w8_scaled(fg_u16_s(sw1, q1), e1),
                  fg_w8_scaled(fg_u16_s(sw0, q1 + 8u), e0), fg_w8_scaled(fg_u16_s(sw1, q1 + 8u), e1)};
+#elif FG_E4M3_SPLIT
+    float pre0, sc0, pre1, sc1; fg_e4m3_split(e0, pre0, sc0); fg_e4m3_split(e1, pre1, sc1);
+    u32 a0[4] = {fg_e4m3_scaled(fg_u16_s(sw0, q0), pre0), fg_e4m3_scaled(fg_u16_s(sw1, q0), pre1),
+                 fg_e4m3_scaled(fg_u16_s(sw0, q0 + 8u), pre0), fg_e4m3_scaled(fg_u16_s(sw1, q0 + 8u), pre1)};
+    u32 a1[4] = {fg_e4m3_scaled(fg_u16_s(sw0, q1), pre0), fg_e4m3_scaled(fg_u16_s(sw1, q1), pre1),
+                 fg_e4m3_scaled(fg_u16_s(sw0, q1 + 8u), pre0), fg_e4m3_scaled(fg_u16_s(sw1, q1 + 8u), pre1)};
 #else
+    float sc0 = __uint_as_float(e0 == 0u ? 0x00400000u : (e0 == 0xFFu ? 0x7FC00000u : (e0 << 23)));
+    float sc1 = __uint_as_float(e1 == 0u ? 0x00400000u : (e1 == 0xFFu ? 0x7FC00000u : (e1 << 23)));
     u32 a0[4] = {fg_w8_unscaled(fg_u16_s(sw0, q0)), fg_w8_unscaled(fg_u16_s(sw1, q0)),
                  fg_w8_unscaled(fg_u16_s(sw0, q0 + 8u)), fg_w8_unscaled(fg_u16_s(sw1, q0 + 8u))};
     u32 a1[4] = {fg_w8_unscaled(fg_u16_s(sw0, q1)), fg_w8_unscaled(fg_u16_s(sw1, q1)),
                  fg_w8_unscaled(fg_u16_s(sw0, q1 + 8u)), fg_w8_unscaled(fg_u16_s(sw1, q1 + 8u))};
 #endif
+#if !defined(X_BF16) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#pragma unroll
+    for (u32 ti = 0u; ti < NT; ti++) {
+        u32 tok = r0 + (ti << 3u) + g; bool tiny = false;
+        auto mma3 = [&](float dst[4], bool is_tiny) {
+            u32 h[2] = {0u, 0u}, md[2] = {0u, 0u}, l[2] = {0u, 0u};
+            if (tok < m) { const mma::x_t* xp = x + u64(tok) * k + k_base; if (is_tiny) fg_mx_load3_tiny(xp, h, md, l); else fg_mx_load3_norm(xp, h, md, l, tiny); }
+            dl_mma_bf16(dst, a0, h); dl_mma_bf16(dst, a0, md); dl_mma_bf16(dst, a0, l);
+            h[0] = h[1] = md[0] = md[1] = l[0] = l[1] = 0u;
+            if (tok < m) { const mma::x_t* xp = x + u64(tok) * k + k_base + 16u; if (is_tiny) fg_mx_load3_tiny(xp, h, md, l); else fg_mx_load3_norm(xp, h, md, l, tiny); }
+            dl_mma_bf16(dst, a1, h); dl_mma_bf16(dst, a1, md); dl_mma_bf16(dst, a1, l);
+        };
+#if FG_W8_PRESCALE
+        mma3(acc[ti], false);
+#else
+        float tmp[4] = {0.0f, 0.0f, 0.0f, 0.0f}; mma3(tmp, false);
+        acc[ti][0] = fmaf(sc0, tmp[0], acc[ti][0]); acc[ti][1] = fmaf(sc0, tmp[1], acc[ti][1]);
+        acc[ti][2] = fmaf(sc1, tmp[2], acc[ti][2]); acc[ti][3] = fmaf(sc1, tmp[3], acc[ti][3]);
+#endif
+        if (__any_sync(0xFFFFFFFFu, tiny)) {
+            float st[4] = {0.0f, 0.0f, 0.0f, 0.0f}; mma3(st, true);
+#if FG_W8_PRESCALE
+            constexpr float s0 = 5.421010862427522e-20f, s1 = s0;
+#else
+            float s0 = sc0 * 5.421010862427522e-20f, s1 = sc1 * 5.421010862427522e-20f;
+#endif
+            acc[ti][0] = fmaf(s0, st[0], acc[ti][0]); acc[ti][1] = fmaf(s0, st[1], acc[ti][1]);
+            acc[ti][2] = fmaf(s1, st[2], acc[ti][2]); acc[ti][3] = fmaf(s1, st[3], acc[ti][3]);
+        }
+    }
+#else
+    u32 bh0_0[2] = {0u, 0u}, bh1_0[2] = {0u, 0u}, bl0_0[2] = {0u, 0u}, bl1_0[2] = {0u, 0u};
+    // Avoid hoisted x registers so r32 has zero spills.
+    if constexpr (NT < 4u) {
+        if (r0 + g < m) {
+            const mma::x_t* xp = x + u64(r0 + g) * k + k_base;
+            fg_bf16_load_row(xp, bh0_0[0], bh0_0[1], bl0_0[0], bl0_0[1]);
+            fg_bf16_load_row(xp + 16u, bh1_0[0], bh1_0[1], bl1_0[0], bl1_0[1]);
+        }
+    }
 #pragma unroll
     for (u32 ti = 0u; ti < NT; ti++) {
         u32 tok = r0 + (ti << 3u) + g, bh0[2] = {0u, 0u}, bh1[2] = {0u, 0u}, bl0[2] = {0u, 0u}, bl1[2] = {0u, 0u};
-        bool tiny = (NT < 4u && ti == 0u) ? tiny0 : false;
         if (NT < 4u && ti == 0u) {
             bh0[0] = bh0_0[0]; bh0[1] = bh0_0[1]; bh1[0] = bh1_0[0]; bh1[1] = bh1_0[1];
             bl0[0] = bl0_0[0]; bl0[1] = bl0_0[1]; bl1[0] = bl1_0[0]; bl1[1] = bl1_0[1];
         } else if (tok < m) {
             const mma::x_t* xp = x + u64(tok) * k + k_base;
-#if !defined(X_BF16) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-            fg_mx_load_norm(xp, bh0[0], bh0[1], bl0[0], bl0[1], tiny);
-            fg_mx_load_norm(xp + 16u, bh1[0], bh1[1], bl1[0], bl1[1], tiny);
-#else
             fg_bf16_load_row(xp, bh0[0], bh0[1], bl0[0], bl0[1]);
             fg_bf16_load_row(xp + 16u, bh1[0], bh1[1], bl1[0], bl1[1]);
-#endif
         }
 #if FG_W8_PRESCALE
         dl_mma_bf16(acc[ti], a0, bh0); dl_mma_bf16(acc[ti], a1, bh1);
@@ -735,27 +753,8 @@ static __device__ __forceinline__ void fg_mx_mma_blk(
         acc[ti][0] = fmaf(sc0, tmp[0], acc[ti][0]); acc[ti][1] = fmaf(sc0, tmp[1], acc[ti][1]);
         acc[ti][2] = fmaf(sc1, tmp[2], acc[ti][2]); acc[ti][3] = fmaf(sc1, tmp[3], acc[ti][3]);
 #endif
-#if !defined(X_BF16) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-        if (__any_sync(0xFFFFFFFFu, tiny)) {
-            u32 sh0[2] = {0u, 0u}, sh1[2] = {0u, 0u}, sl0[2] = {0u, 0u}, sl1[2] = {0u, 0u};
-            if (tok < m) {
-                const mma::x_t* xp = x + u64(tok) * k + k_base;
-                fg_mx_load_tiny(xp, sh0[0], sh0[1], sl0[0], sl0[1]); fg_mx_load_tiny(xp + 16u, sh1[0], sh1[1], sl1[0], sl1[1]);
-            }
-            float st[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-            dl_mma_bf16(st, a0, sh0); dl_mma_bf16(st, a1, sh1); dl_mma_bf16(st, a0, sl0); dl_mma_bf16(st, a1, sl1);
-#if FG_W8_PRESCALE
-            float s0 = 5.421010862427522e-20f, s1 = 5.421010862427522e-20f;
-#else
-            float s0 = sc0 * 5.421010862427522e-20f, s1 = sc1 * 5.421010862427522e-20f;
-#endif
-            acc[ti][0] = fmaf(s0, st[0], acc[ti][0]); acc[ti][1] = fmaf(s0, st[1], acc[ti][1]);
-            acc[ti][2] = fmaf(s1, st[2], acc[ti][2]); acc[ti][3] = fmaf(s1, st[3], acc[ti][3]);
-        }
-#endif
-        (void)tiny;
     }
-    (void)tiny0;
+#endif
 #endif
 }
 
