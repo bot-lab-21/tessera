@@ -6,6 +6,56 @@ const VOCAB_FLOOR: usize = 65_536;
 /// Alignment step for widening the draft vocabulary prefix.
 const VOCAB_STEP: usize = 16_384;
 
+/// Block-cyclic stripe width in rows per rank per cycle.
+pub const CYCLIC_STRIPE: usize = 256;
+
+/// Maps `global_id` to `(rank, local_id)` under block-cyclic sharding.
+pub fn cyclic_owner(global_id: usize, ranks: usize, stripe: usize) -> (usize, usize) {
+    let ranks = ranks.max(1);
+    let stripe = stripe.max(1);
+    let block = global_id / stripe;
+    let rank = block % ranks;
+    let local = (block / ranks) * stripe + (global_id % stripe);
+    (rank, local)
+}
+
+/// Maps `(rank, local_id)` back to its global vocabulary id.
+pub fn cyclic_global(rank: usize, local_id: usize, ranks: usize, stripe: usize) -> usize {
+    let ranks = ranks.max(1);
+    let stripe = stripe.max(1);
+    let block = (local_id / stripe) * ranks + rank;
+    block * stripe + (local_id % stripe)
+}
+
+/// Number of rows owned by `rank` in `0..vocab`.
+pub fn cyclic_rank_rows(vocab: usize, rank: usize, ranks: usize, stripe: usize) -> usize {
+    let ranks = ranks.max(1);
+    let stripe = stripe.max(1);
+    if rank >= ranks || vocab == 0 {
+        return 0;
+    }
+    let cycle = ranks * stripe;
+    let full = (vocab / cycle) * stripe;
+    let rem = vocab % cycle;
+    full + rem.saturating_sub(rank * stripe).min(stripe)
+}
+
+/// Extracts `rank`'s block-cyclic slice from a draft-to-target table.
+pub fn cyclic_d2t_shard(d2t: &[u32], rank: usize, ranks: usize, stripe: usize) -> Vec<u32> {
+    let ranks = ranks.max(1);
+    let stripe = stripe.max(1);
+    let rows = cyclic_rank_rows(d2t.len(), rank, ranks, stripe);
+    let mut out = Vec::with_capacity(rows);
+    let cycle = ranks * stripe;
+    let mut base = rank * stripe;
+    while base < d2t.len() {
+        let end = (base + stripe).min(d2t.len());
+        out.extend_from_slice(&d2t[base..end]);
+        base += cycle;
+    }
+    out
+}
+
 /// Rounds `max_id` up to an aligned draft-vocab prefix bucket.
 pub(crate) fn draft_vocab_bucket(max_id: usize, full: usize) -> usize {
     if full <= VOCAB_FLOOR {
@@ -59,6 +109,12 @@ impl DraftVocabState {
     /// Current active draft-vocab prefix width, if bounded.
     pub fn limit(&self) -> Option<usize> {
         (self.width > 0).then_some(self.width)
+    }
+
+    /// Active prefix row count owned by `rank` under cyclic sharding.
+    pub fn rank_limit(&self, rank: usize, ranks: usize) -> Option<usize> {
+        self.limit()
+            .map(|w| cyclic_rank_rows(w, rank, ranks, CYCLIC_STRIPE))
     }
 
     /// Updates prefix width after committing `committed` target tokens.

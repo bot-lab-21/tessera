@@ -494,6 +494,18 @@ fn l2_persist_knobs() {
         vec![(4096, 64, 4 * mib)]
     );
 
+    // Smaller scratch need keeps full buffer window.
+    let mut small = lane_plan();
+    small.batch_rows = Some(1);
+    small.buffers = vec![32; 3];
+    r.replan(&small).unwrap();
+    r.ctx.reset(0, false);
+    r.submit(0..1).unwrap();
+    assert_eq!(
+        *r.ctx.0.l2_persist.lock().unwrap(),
+        vec![(4096, 64, 4 * mib)]
+    );
+
     r.replan(&prefill).unwrap();
     r.ctx.reset(0, false);
     r.submit(0..1).unwrap();
@@ -820,4 +832,68 @@ fn stage_upload_download() {
     let mut uni = IoStage::new(ctx);
     assert!(!uni.upload(4096, &data).unwrap());
     assert_eq!(ctx.0.pin_calls.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn cached_swap_skips_ready() {
+    use std::sync::atomic::AtomicUsize;
+    use tessera_lower::Resident;
+    use tessera_run::grid::{Grid, Item, KeptDesc, Layout};
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    struct ResKernel;
+    impl Kernel for ResKernel {
+        fn name(&self) -> &'static str {
+            "res"
+        }
+        fn source(&self) -> Source {
+            Source::Fixed {
+                entry: "res",
+                text: ByBackend::only(Backend::Cuda, "mock"),
+            }
+        }
+        fn launches(&self, _: &Step) -> Vec<Launch> {
+            vec![Launch {
+                args: Vec::new(),
+                shape: Shape::Line(1),
+            }]
+        }
+        fn resident(&self) -> Option<Resident> {
+            Some(Resident {
+                threads: 32,
+                shared: 0,
+                scratch: 0,
+                lanes: Vec::new(),
+            })
+        }
+    }
+    struct CountGrid(Arc<AtomicUsize>);
+    impl Grid for CountGrid {
+        fn open(&mut self, _: &KernelRef, _: Layout) -> Result<(), RunError> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+        fn launch(
+            &mut self,
+            _: &KernelRef,
+            _: &[Item],
+            _: &[KeptDesc],
+            _: &[u32],
+        ) -> Result<(), RunError> {
+            Ok(())
+        }
+    }
+    let _guard = MOCK_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut e0 = lane_plan();
+    e0.steps[0].kernel = KernelRef::new(ResKernel);
+    let e1 = lane_plan();
+    let (e0, e1) = (Arc::new(e0), Arc::new(e1));
+    let opens = Arc::new(AtomicUsize::new(0));
+    let mut r = Runner::<LaneMock>::new((*e0).clone(), &Settings::default()).unwrap();
+    r.persist(Box::new(CountGrid(Arc::clone(&opens)))).unwrap();
+    assert_eq!(opens.load(Ordering::SeqCst), 1);
+    for _ in 0..4 {
+        r.replan_shared(Arc::clone(&e1)).unwrap();
+        r.replan_shared(Arc::clone(&e0)).unwrap();
+    }
+    assert_eq!(opens.load(Ordering::SeqCst), 1);
 }

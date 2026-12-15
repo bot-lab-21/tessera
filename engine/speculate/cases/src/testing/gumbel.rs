@@ -251,4 +251,13 @@ fn check_bpe_drift_gain() {
         gumbel::exchange_shard_pick(&mut tr, &[-0.0, 2.5], 1, 0, None).unwrap(),
         vec![1]
     );
+    use tessera_speculate_core::draft_vocab as dv;
+    let st = dv::DraftVocabState::new(&[1, 2, 3], Some(157_184));
+    assert_eq!(st.rank_limit(0, 4), Some(16_384));
+    let (r, l) = dv::cyclic_owner(1025, 4, dv::CYCLIC_STRIPE);
+    assert_eq!(dv::cyclic_global(r, l, 4, dv::CYCLIC_STRIPE), 1025);
+    assert_eq!(
+        dv::cyclic_d2t_shard(&[10; 1024], 3, 4, dv::CYCLIC_STRIPE).len(),
+        dv::cyclic_rank_rows(1024, 3, 4, dv::CYCLIC_STRIPE)
+    );
 }

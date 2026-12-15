@@ -284,6 +284,27 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
         );
     }
 
+    /// Opens the grid for each resident step of `plan`.
+    pub(super) fn ready(&mut self, plan: &Plan) -> Result<(), Error> {
+        let Some(grid) = self.grid.get_mut().as_mut() else {
+            return Ok(());
+        };
+        if !self.resident.contains(&true) {
+            return Ok(());
+        }
+        let key = (plan.id, self.swaps, self.base.profile.is_some());
+        if plan.id != 0 && self.grid_plan == Some(key) {
+            return Ok(());
+        }
+        for (i, step) in plan.steps.iter().enumerate() {
+            if self.resident[i] {
+                grid.open(&step.kernel, tessera_run::grid::step_layout(plan, step))?;
+            }
+        }
+        self.grid_plan = (plan.id != 0).then_some(key);
+        Ok(())
+    }
+
     /// Finishes switching to a plan whose kernels are already built.
     fn rebind(&mut self, plan: &Plan, stale: bool) -> Result<(), Error> {
         if self.base.plan.buffers != plan.buffers {
@@ -355,18 +376,24 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
             let prev_beside = self.base.beside;
             self.stash_plan(prev_bound, prev_ptrs, prev_gen, prev_beside);
             let stale = self.restore_plan(cached, true);
-            self.kv.bind(&self.base.plan);
+            if !self.base.plan.kept.is_empty() {
+                self.kv.bind(&self.base.plan);
+            }
             if stale {
                 self.apply();
-            }
-            if (stale && self.overrides.is_some()) || self.grid.get_mut().is_some() {
-                let active = Arc::clone(&self.base.plan);
-                if stale && self.overrides.is_some() {
+                if self.overrides.is_some() {
+                    let active = Arc::clone(&self.base.plan);
                     self.read_attrs(&active, None);
                 }
-                self.ready(&active)?;
             }
-            self.sync_grid();
+            if self.grid.get_mut().is_some() && self.resident.contains(&true) {
+                let active = Arc::clone(&self.base.plan);
+                let key = (active.id, self.swaps, self.base.profile.is_some());
+                if stale || active.id == 0 || self.grid_plan != Some(key) {
+                    self.sync_grid();
+                    self.ready(&active)?;
+                }
+            }
             return Ok(());
         }
         if plan.zoned() {

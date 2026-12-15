@@ -320,7 +320,7 @@ impl Engine {
         let wants = Wants::roles(&self.graph, entry, roles);
         let (plan, bound) =
             self.plans
-                .wanting(&self.graph, entry, wants, &sizes, &[], &self.device)?;
+                .wanting_shared(&self.graph, entry, wants, &sizes, &[], &self.device)?;
         let (in_slot, out_slot) = (plan.inputs[0], plan.outputs[0].slot);
         let logits_slot = want_logits.then(|| plan.outputs[1].slot);
         let cur = self.runner.plan();
@@ -331,7 +331,7 @@ impl Engine {
         if !cur.kept.is_empty() && !same {
             self.kept_plan = Some(cur.clone());
         }
-        self.runner.replan(plan)?;
+        self.runner.replan_shared(plan)?;
         if had_commit && let Some(v) = &mut self.verified {
             v.stale = true;
         }
@@ -714,13 +714,24 @@ impl Hooks for Engine {
         if self.lanes.is_none() {
             return Ok(());
         }
-        self.ensure_kept_plan()?;
         let lanes = self.lanes.as_mut().expect("lanes");
         let lead = self.control.as_ref().is_some_and(|c| c.rank() == 0);
-        let runner = &mut self.runner;
+        let (runner, kept_plan) = (&mut self.runner, &self.kept_plan);
+        let restore = |r: &mut Box<dyn Run>| -> Result<(), Error> {
+            if r.plan().kept.is_empty()
+                && let Some(p) = kept_plan
+            {
+                r.replan(p)?;
+            }
+            Ok(())
+        };
         let copies = kept.grow_rows_tiered(rows, lanes, &mut |kind, pairs| {
+            restore(runner)?;
             Ok(runner.move_kv_pages(kind, pairs)?)
         })?;
+        if !copies.is_empty() {
+            restore(runner)?;
+        }
         for &(page, copy, sparse) in &copies {
             if !runner.copy_kept_pages(page, &[copy], sparse)? {
                 return Err(Error::RowPlace);
