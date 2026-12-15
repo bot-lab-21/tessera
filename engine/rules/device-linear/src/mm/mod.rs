@@ -760,8 +760,8 @@ fn check_mm(tree: &Tree, mat: T, allow_mx8: bool) -> Option<Result<MmSite, Strin
         f @ ("mxfp8" | "mxint8") if n.is_multiple_of(16) && k.is_multiple_of(256) => {
             let set = fit_splits(Mxfp8SkTune::at(&tree.knobs, target).splits(), k / 256);
             let mx_tune = Mxfp8Tune::at(&tree.knobs, target);
-            // The f16 path spills at 32 rows: tiles take over.
-            if f == "mxint8" && m > 16 {
+            // Above 64 rows, 128-wide MXINT8 tiles take over.
+            if f == "mxint8" && m > 64 {
                 let steps = k / 32;
                 let ks = fit_splits(Bf16SkTune::at(&tree.knobs, target).splits(), steps)
                     .unwrap_or_else(|| mxi8_ks(m, n, steps));

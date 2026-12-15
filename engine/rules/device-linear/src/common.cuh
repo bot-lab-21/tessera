@@ -4,6 +4,41 @@ using namespace tessera;
 
 #if defined(TESSERA_CUDA)
 
+static __device__ __forceinline__ u16 fg_u16_odd(const u32* s, u32 byte_off) {
+    u32 w = byte_off >> 2u, out;
+    asm("shf.r.clamp.b32 %0, %1, %2, %3;" : "=r"(out) : "r"(s[w]), "r"(s[w + 1u]), "r"((byte_off & 3u) << 3u));
+    return static_cast<u16>(out);
+}
+
+static __device__ __forceinline__ u16 fg_u16_s(const u32* s, u32 byte_off) {
+    if ((byte_off & 1u) == 0u)
+        return *reinterpret_cast<const u16*>(reinterpret_cast<const u8*>(s) + byte_off);
+    return fg_u16_odd(s, byte_off);
+}
+
+static __device__ __forceinline__ u32 fg_w8_bf16(u16 q) {
+#if defined(W_I8) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    // Exact signed int8 to BF16x2 in 4 ops.
+    u32 p, out;
+    asm("prmt.b32 %0, %1, 0, 0x4140;" : "=r"(p) : "r"(u32(q)));
+    u32 h = (p & 0x007F007Fu) | 0x43004300u, b = (p & 0x00800080u) | 0xC300C300u;
+    asm("add.rn.bf16x2 %0, %1, %2;" : "=r"(out) : "r"(h), "r"(b));
+    return out;
+#else
+    u32 h = mma::w8x2_to_f16x2(q);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    u32 x = (h & 0x80008000u) | ((h >> 3u) & 0x0FFF0FFFu), out;
+    u32 nan = ((h & 0x7FFF7FFFu) + 0x04000400u) & 0x80008000u;
+    asm("mul.rn.bf16x2 %0, %1, %2;" : "=r"(out) : "r"(x), "r"(0x77807780u));
+    return out | (nan - (nan >> 10u));
+#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    return mma::f32x2_to_bf16x2(mma::f16_to_f32(h & 0xFFFFu), mma::f16_to_f32(h >> 16u));
+#else
+    return h;
+#endif
+#endif
+}
+
 static __device__ __forceinline__ void dl_mma_bf16(float d[4], const u32 a[4], const u32 b[2]) {
     mma::mma_staged_m16n8k16(d, a, b);
 }
@@ -310,6 +345,39 @@ static __device__ __forceinline__ void fg_bf16_coal16(
     }
 }
 
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+static __device__ __forceinline__ void fg_mx64_cp16_ca(void* dst, const void* src, bool ok) {
+    u32 a = static_cast<u32>(__cvta_generic_to_shared(dst));
+    u32 bytes = ok ? 16u : 0u;
+    asm volatile("cp.async.ca.shared.global [%0], [%1], 16, %2;\n"
+                 :: "r"(a), "l"(src), "r"(bytes) : "memory");
+}
+
+static __device__ __forceinline__ void fg_mx64_load_sw256(
+    u32 (*sw_buf)[68], const u8* w, u32 n, u32 n0, u64 row_bytes, u32 ch, u32 tid) {
+    u32 wr_row = tid >> 4u, wr_col = tid & 15u;
+    u64 w_total = u64(n) * row_bytes, ch_off = u64(ch) * 264ull;
+#pragma unroll
+    for (u32 i = 0u; i < 4u; i++) {
+        u32 nr = wr_row + (i << 4u);
+        bool ok = n0 + nr < n;
+        u64 aligned = (u64(n0 + nr) * row_bytes + ch_off) & ~15ull;
+        fg_mx64_cp16_ca(&sw_buf[nr][wr_col << 2u],
+                        ok ? (w + aligned + (u64(wr_col) << 4u)) : w, ok);
+    }
+    if (tid < 64u) {
+        bool ok = n0 + tid < n;
+        u64 aligned = (u64(n0 + tid) * row_bytes + ch_off) & ~15ull;
+        if (ok && aligned + 272ull > w_total) {
+            matmul::cp8(&sw_buf[tid][64u], w + aligned + 256u, true);
+        } else {
+            fg_mx64_cp16_ca(&sw_buf[tid][64u], ok ? (w + aligned + 256u) : w, ok);
+        }
+    }
+    matmul::cp_commit();
+}
+#endif
+
 #if defined(TESSERA_MX_NATIVE)
 union alignas(16) fg_mx64_smem {
     struct {
@@ -345,37 +413,6 @@ static __device__ __forceinline__ void fg_mx64_load_sw(
         u64 aligned = (u64(n0 + tid) * row_bytes + st_off) & ~15ull;
         if (ok && aligned + 144ull > w_total) matmul::cp8(&sw_buf[tid][32u], w + aligned + 128u, true);
         else matmul::cp16(&sw_buf[tid][32u], w + aligned + 128u, ok);
-    }
-    matmul::cp_commit();
-}
-
-static __device__ __forceinline__ void fg_mx64_cp16_ca(void* dst, const void* src, bool ok) {
-    u32 a = static_cast<u32>(__cvta_generic_to_shared(dst));
-    u32 bytes = ok ? 16u : 0u;
-    asm volatile("cp.async.ca.shared.global [%0], [%1], 16, %2;\n"
-                 :: "r"(a), "l"(src), "r"(bytes) : "memory");
-}
-
-static __device__ __forceinline__ void fg_mx64_load_sw256(
-    u32 (*sw_buf)[68], const u8* w, u32 n, u32 n0, u64 row_bytes, u32 ch, u32 tid) {
-    u32 wr_row = tid >> 4u, wr_col = tid & 15u;
-    u64 w_total = u64(n) * row_bytes, ch_off = u64(ch) * 264ull;
-#pragma unroll
-    for (u32 i = 0u; i < 4u; i++) {
-        u32 nr = wr_row + (i << 4u);
-        bool ok = n0 + nr < n;
-        u64 aligned = (u64(n0 + nr) * row_bytes + ch_off) & ~15ull;
-        fg_mx64_cp16_ca(&sw_buf[nr][wr_col << 2u],
-                        ok ? (w + aligned + (u64(wr_col) << 4u)) : w, ok);
-    }
-    if (tid < 64u) {
-        bool ok = n0 + tid < n;
-        u64 aligned = (u64(n0 + tid) * row_bytes + ch_off) & ~15ull;
-        if (ok && aligned + 272ull > w_total) {
-            matmul::cp8(&sw_buf[tid][64u], w + aligned + 256u, true);
-        } else {
-            fg_mx64_cp16_ca(&sw_buf[tid][64u], ok ? (w + aligned + 256u) : w, ok);
-        }
     }
     matmul::cp_commit();
 }
@@ -434,7 +471,11 @@ static __device__ __forceinline__ void fg_mx64_quant_dbuf(
 }
 #else
 struct alignas(16) fg_mx64_smem {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    u32 sw[2][64][68];
+#else
     u32 sw[64][72];
+#endif
     u32 sxh[64][36];
 };
 #endif

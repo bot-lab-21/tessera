@@ -233,3 +233,67 @@ fn cuda_mxint8_parity() {
         }
     }
 }
+
+#[test]
+fn mxint8_m_cliff() {
+    // Exhaustive check of 4-op signed int8 to BF16 conversion.
+    for q in 0u16..=255 {
+        let h = f32::from_bits((((q & 0x7F) | 0x4300) as u32) << 16);
+        let b = f32::from_bits((((q & 0x80) | 0xC300) as u32) << 16);
+        let got = h + b;
+        assert_eq!(got.to_bits(), f32::from(q as u8 as i8).to_bits());
+        assert_eq!(got.to_bits() & 0xFFFF, 0);
+    }
+    let rows = [Dim::bounded(Rows, 256)];
+    let form = named("mxint8").expect("mxint8 form");
+    let mut pins = Pins::all(form);
+    (pins.activations, pins.outputs) = (BF16_FORM, BF16_FORM);
+    let dev = spark_dev(pins.clone());
+    for &(n, k) in &[(2048u64, 4096u64), (4096, 2048), (10256, 4096)] {
+        let g = opt_bf16_x(linear(&rows, k, n), true);
+        for &(m, want) in &[
+            (1u64, "tessera_gemv_mxfp8"),
+            (3, "cuda_mxfp8_dec_"),
+            (8, "tessera_mm_mxfp8_r8"),
+            (16, "tessera_mm_mxfp8_r16"),
+            (24, "tessera_mm_mxfp8_r32"),
+            (32, "tessera_mm_mxfp8_r32"),
+            (40, "tessera_mm_mxfp8_r64"),
+            (64, "tessera_mm_mxfp8_r64"),
+        ] {
+            let plan = lower(&g, 0, &[(Rows, m)], &dev).expect("lowers");
+            let entry = step_entry(&plan.steps[0]);
+            assert!(entry.starts_with(want), "{m}x{n}x{k}: {entry}");
+            assert!(step_text(&plan.steps[0]).contains("W_I8"));
+            if (17..=32).contains(&m) {
+                assert_eq!(entry, "tessera_mm_mxfp8_r32");
+            }
+        }
+        let big = lower(&g, 0, &[(Rows, 128)], &dev).expect("m=128");
+        assert!(
+            big.steps
+                .iter()
+                .any(|s| step_entry(s).starts_with("tessera_mm_mxi8"))
+        );
+    }
+    let Some(settings) = cuda_settings() else {
+        return;
+    };
+    let (mut rng, live) = (Noise(0x4C1F_F121), Device::guess(&settings).pinned(pins));
+    for &(n, k) in &[(2048u64, 4096u64), (4096, 2048), (10256, 4096)] {
+        let base_g = linear(&rows, k, n);
+        let g = opt_bf16_x(linear(&rows, k, n), true);
+        let raw: Vec<f32> = (0..n * k).map(|_| rng.draw() * 0.5).collect();
+        let w = Tensor::f32(vec![n as usize, k as usize], form.roundtrip(&raw));
+        for &m in &[1u64, 3, 8, 16, 24, 32, 40, 64] {
+            let xs: Vec<f32> = (0..m * k).map(|_| rng.draw()).collect();
+            let xr = Tensor::f32(vec![m as usize, k as usize], BF16_FORM.roundtrip(&xs));
+            let xg = act_in(vec![m as usize, k as usize], &xs, true);
+            let want = ref_out(&base_g, std::slice::from_ref(&w), std::slice::from_ref(&xr));
+            let plan = lower(&g, 0, &[(Rows, m)], &live).unwrap();
+            let got = gpu_out(plan, &settings, &[&w], &[xg]);
+            let cos = cosine_f32(&got, &want);
+            assert!(cos >= 0.9999, "mxint8 {m}x{n}x{k}: cos={cos}");
+        }
+    }
+}
