@@ -82,11 +82,17 @@ fn pad_meta(src: &[u32], rows: usize, filled: usize) -> Vec<u32> {
     out
 }
 
-/// Validates per-slot rooted tree masks and decodes parent rows.
+/// Validates per-slot rooted tree masks, bases, and parent rows.
 fn validate_tree_parents(rows: &[Row], tree_meta: &[u32]) -> Result<Vec<u32>, Error> {
     let mut masks = Vec::with_capacity(rows.len());
     let mut parents = Vec::with_capacity(rows.len());
     for i in 0..rows.len() {
+        let base = tree_meta[i * 3];
+        if base.checked_add(i as u32) != Some(rows[i].position)
+            || (0..i).any(|j| rows[j].slot == rows[i].slot && tree_meta[j * 3] != base)
+        {
+            return Err(Error::Rows);
+        }
         let lo = u64::from(tree_meta[i * 3 + 1]);
         let hi = u64::from(tree_meta[i * 3 + 2]);
         let mask = (hi << 32) | lo;

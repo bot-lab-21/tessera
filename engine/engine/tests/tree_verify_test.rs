@@ -392,16 +392,26 @@ fn tree_node_limits() {
     ) = (2, 48, true);
     let bg = bailing::stepper::<BMoe>(&bcfg);
     check(&bg, 48, 41, 32);
-    // Reject cross-slot parent, DAG non-path mask, and missing-self/forward bits.
+    // Reject cross-slot, DAG, bad-bit, and mismatched-base tree masks.
     let mut beng = open_engine(&bg, &weights(&bg, &mut Noise(41)), 48, &recipe, &settings);
-    let bad_cases: [(&[Row], &[u32], &[u32]); 3] = [
-        (&[row(0, 5, 0), row(1, 6, 0)], &[0, 0], &[0, 1, 0, 0, 3, 0]),
+    let bad_cases: [(&[Row], &[u32], &[u32]); 5] = [
+        (&[row(0, 5, 0), row(1, 6, 1)], &[0, 1], &[0, 1, 0, 0, 3, 0]),
         (
             &[row(0, 5, 0), row(0, 6, 1), row(0, 7, 2), row(0, 8, 3)],
             &[0, 1, 1, 2],
             &[0, 1, 0, 0, 3, 0, 0, 5, 0, 0, 15, 0],
         ),
         (&[row(0, 5, 0)], &[0], &[0, 2, 0]),
+        (
+            &[row(0, 5, 0), row(0, 6, 1), row(0, 7, 2)],
+            &[0, 1, 1],
+            &[0, 1, 0, 0, 3, 0, 3, 5, 0],
+        ),
+        (
+            &[row(0, 5, 0), row(0, 6, 1), row(0, 7, 5)],
+            &[0, 1, 1],
+            &[0, 1, 0, 0, 3, 0, 3, 5, 0],
+        ),
     ];
     for (rs, rp, m) in bad_cases {
         let pk = vec![Pick::Top; rs.len()];

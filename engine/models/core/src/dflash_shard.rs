@@ -484,8 +484,6 @@ fn split_markov_head(tried: &mut Graph, head_w: NodeId) -> bool {
     if ats.is_empty() {
         return false;
     }
-    ats.sort_unstable_by_key(|a| std::cmp::Reverse(a.0));
-    ats.dedup();
     let has_out_topk = ats.iter().any(|&at| {
         tried
             .entries
@@ -493,6 +491,18 @@ fn split_markov_head(tried: &mut Graph, head_w: NodeId) -> bool {
             .flat_map(|e| &e.outputs)
             .any(|o| o.node == at)
     });
+    if has_out_topk {
+        ats.extend(
+            tried
+                .entries
+                .iter()
+                .flat_map(|e| &e.outputs)
+                .filter(|o| o.role == tessera_graph::Role::Logits)
+                .map(|o| o.node),
+        );
+    }
+    ats.sort_unstable_by_key(|a| std::cmp::Reverse(a.0));
+    ats.dedup();
     for at in ats {
         let is_out = tried
             .entries

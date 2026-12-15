@@ -88,44 +88,72 @@ pub(crate) fn dual_grow_kv_pool(
         local_max
     };
     let pct = core.pool[0];
-    let Some((cur, target)) = core
+    let plan = core
         .kept
         .as_ref()
-        .and_then(|k| k.grow_target(min_pages, max, pct))
-    else {
+        .and_then(|k| k.grow_target(min_pages, max, pct));
+    if sync {
+        if core.target.sync_min(usize::from(plan.is_none()))? > 0 {
+            return Ok(false);
+        }
+    } else if plan.is_none() {
         return Ok(false);
+    }
+    let (t_res, p_res, ok) = match plan {
+        Some((_, target)) => {
+            let t_res = core.target.resize_kv_pool(target);
+            let p_res = match &t_res {
+                Ok(got) if *got == target && peer.peer_lanes().is_some() => {
+                    Some(peer.peer_resize(*got))
+                }
+                _ => None,
+            };
+            let ok = t_res.as_ref().is_ok_and(|&g| g == target)
+                && p_res
+                    .as_ref()
+                    .is_none_or(|r| r.as_ref().is_ok_and(|&g| g >= target));
+            (Some(t_res), p_res, ok)
+        }
+        None => {
+            let ok = core
+                .kept
+                .as_ref()
+                .is_none_or(|k| k.pool_pages() >= min_pages);
+            (None, None, ok)
+        }
     };
-    let t_res = core.target.resize_kv_pool(target);
-    let p_res = match &t_res {
-        Ok(got) if *got == target && peer.peer_lanes().is_some() => Some(peer.peer_resize(*got)),
-        _ => None,
-    };
-    let ok = t_res.as_ref().is_ok_and(|&g| g == target)
-        && p_res
-            .as_ref()
-            .is_none_or(|r| r.as_ref().is_ok_and(|&g| g >= target));
     let agreed = if sync {
         core.target.sync_min(usize::from(ok))? > 0
     } else {
         ok
     };
     if agreed {
-        if let Some(kept) = &mut core.kept {
+        if let Some((_, target)) = plan
+            && let Some(kept) = &mut core.kept
+        {
             kept.expand(target);
         }
-        return Ok(target > cur);
+        return Ok(plan.is_none_or(|(cur, target)| target > cur));
     }
-    if t_res.as_ref().is_ok_and(|&g| g != cur) && cur > 0 {
-        let _ = core.target.resize_kv_pool(cur);
-    }
-    if let Some(Ok(g)) = &p_res
-        && *g != cur
-        && cur > 0
-    {
-        let _ = peer.peer_resize(cur);
+    if let Some((cur, _)) = plan {
+        if t_res
+            .as_ref()
+            .is_some_and(|r| r.as_ref().is_ok_and(|&g| g != cur))
+            && cur > 0
+        {
+            let _ = core.target.resize_kv_pool(cur);
+        }
+        if let Some(Ok(g)) = &p_res
+            && *g != cur
+            && cur > 0
+        {
+            let _ = peer.peer_resize(cur);
+        }
     }
     if !sync || core.target.rank().is_none() {
-        t_res?;
+        if let Some(t) = t_res {
+            t?;
+        }
         if let Some(r) = p_res {
             r?;
         }
@@ -138,17 +166,41 @@ pub(crate) fn dual_with_growth<P: KeptPeer>(
     peer: &mut P,
     mut grow: impl FnMut(&mut BatchCore<'_>, &mut P) -> Result<(), Error>,
 ) -> Result<(), Error> {
+    let ranked = core.target.rank().is_some();
     loop {
-        match grow(core, peer) {
-            Ok(()) => return Ok(()),
+        if !ranked {
+            match grow(core, peer) {
+                Ok(()) => return Ok(()),
+                Err(Error::Kept(tessera_kv::Error::NoRoom(extra))) => {
+                    let cur = core.kept.as_ref().map_or(0, Kept::pool_pages);
+                    let target = core.grown(cur).max(cur + extra);
+                    if !dual_grow_kv_pool(core, peer, target, false)? {
+                        return Err(Error::Kept(tessera_kv::Error::NoRoom(extra)));
+                    }
+                }
+                Err(e) => return Err(e),
+            }
+            continue;
+        }
+        let (status, target, err) = match grow(core, peer) {
+            Ok(()) => (3usize, 0usize, None),
             Err(Error::Kept(tessera_kv::Error::NoRoom(extra))) => {
                 let cur = core.kept.as_ref().map_or(0, Kept::pool_pages);
-                let target = core.grown(cur).max(cur + extra);
-                if !dual_grow_kv_pool(core, peer, target, true)? {
-                    return Err(Error::Kept(tessera_kv::Error::NoRoom(extra)));
+                (2, core.grown(cur).max(cur + extra), None)
+            }
+            Err(Error::Kept(tessera_kv::Error::TierFull)) => (1, 0, None),
+            Err(e) => (0, 0, Some(e)),
+        };
+        match core.target.sync_min(status)? {
+            3 => return Ok(()),
+            0 => return Err(err.unwrap_or(Error::RowPlace)),
+            1 => return Err(Error::Kept(tessera_kv::Error::TierFull)),
+            _ => {
+                let min_pages = usize::MAX - core.target.sync_min(usize::MAX - target)?;
+                if !dual_grow_kv_pool(core, peer, min_pages, true)? {
+                    return Err(Error::Kept(tessera_kv::Error::NoRoom(1)));
                 }
             }
-            Err(e) => return Err(e),
         }
     }
 }

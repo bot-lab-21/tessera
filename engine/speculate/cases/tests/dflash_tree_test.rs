@@ -46,40 +46,34 @@ macro_rules! fwd {
 
 impl Hooks for TreeHooks<'_> {
     fwd! {
-        fn context(&self) -> usize; fn slots(&self) -> usize; fn words(&self) -> Option<usize>;
-        fn edits_fit(&self, n: usize) -> bool; fn stateful(&self) -> bool;
-        fn tap_width(&self) -> Option<usize>; fn draft_taps(&self) -> Result<usize, Error>;
-        fn draft_vocab_cap(&self) -> Option<usize>; fn rank(&self) -> Option<u32>;
-        fn lanes(&self) -> Option<&Lanes>; fn lanes_mut(&mut self) -> Option<&mut Lanes>;
-        fn min_pool_pages(&self) -> usize; fn max_pool_pages(&self) -> usize;
-        fn resize_kv_pool(&mut self, t: usize) -> Result<usize, Error>; fn runner(&self) -> &dyn Run;
-        fn copy_from(&mut self, d: Slot, o: usize, s: u64, b: usize) -> Result<(), Error>;
-        fn edited(&self, a: &[&Allowed], e: &[&[Edit]]) -> Result<Head, Error>; fn settle(&mut self) -> Result<(), Error>;
-        fn told(&mut self, m: &[u8]) -> Result<Option<Vec<u8>>, Error>; fn sync_min(&mut self, v: usize) -> Result<usize, Error>;
+        fn context(&self) -> usize; fn slots(&self) -> usize; fn words(&self) -> Option<usize>; fn edits_fit(&self, n: usize) -> bool; fn stateful(&self) -> bool;
+        fn tap_width(&self) -> Option<usize>; fn draft_taps(&self) -> Result<usize, Error>; fn draft_vocab_cap(&self) -> Option<usize>; fn rank(&self) -> Option<u32>;
+        fn lanes(&self) -> Option<&Lanes>; fn lanes_mut(&mut self) -> Option<&mut Lanes>; fn min_pool_pages(&self) -> usize; fn max_pool_pages(&self) -> usize;
+        fn resize_kv_pool(&mut self, t: usize) -> Result<usize, Error>; fn runner(&self) -> &dyn Run; fn copy_from(&mut self, d: Slot, o: usize, s: u64, b: usize) -> Result<(), Error>;
+        fn edited(&self, a: &[&Allowed], e: &[&[Edit]]) -> Result<Head, Error>; fn settle(&mut self) -> Result<(), Error>; fn told(&mut self, m: &[u8]) -> Result<Option<Vec<u8>>, Error>; fn sync_min(&mut self, v: usize) -> Result<usize, Error>;
         fn set_slot_visual(&mut self, s: u32, v: Option<VisualPrompt>) -> (); fn set_slot_visual_local(&mut self, s: u32, v: Option<VisualPrompt>) -> ();
-        fn take_slot_visual_local(&mut self, s: u32) -> Option<VisualPrompt>; fn clear_slot_visual_local(&mut self, s: u32) -> ();
-        fn has_slot_visual(&self, s: u32) -> bool; fn slot_visual_cut(&self, s: u32, l: usize) -> usize;
-        fn take_held(&mut self) -> Option<Profile>; fn sync(&mut self, s: bool, h: u32) -> Result<bool, Error>;
-        fn commit(&mut self, r: usize) -> Result<(), Error>; fn commit_rows(&mut self, k: &[bool]) -> Result<(), Error>;
+        fn take_slot_visual_local(&mut self, s: u32) -> Option<VisualPrompt>; fn clear_slot_visual_local(&mut self, s: u32) -> (); fn has_slot_visual(&self, s: u32) -> bool; fn slot_visual_cut(&self, s: u32, l: usize) -> usize;
+        fn take_held(&mut self) -> Option<Profile>; fn sync(&mut self, s: bool, h: u32) -> Result<bool, Error>; fn commit(&mut self, r: usize) -> Result<(), Error>; fn commit_rows(&mut self, k: &[bool]) -> Result<(), Error>;
         fn copy_kept_pages(&mut self, p: usize, c: &[tessera_kv::PageCopy], sp: Option<bool>) -> Result<(), Error>;
-        fn restore_kv(&mut self, k: Option<&mut Kept>, s: u32, t: &[u32], sk: usize, l: bool) -> Result<usize, Error>;
-        fn spill_kv(&mut self, k: Option<&Kept>, s: u32, h: &[u32], l: bool) -> ();
-        fn kv_prefix_local(&self, t: &[u32], s: usize) -> Option<(usize, usize)>;
-        fn fill_local(&mut self, r: &[Row]) -> Result<(), Error>; fn step_taps_only(&mut self, r: &[Row]) -> Result<TapsBuf, Error>;
-        fn step_verify_rows(&mut self, r: &[Row], p: &[Pick]) -> Result<(VerifyOut, TapsBuf), Error>;
-        fn prefill_pick(&mut self, r: &[Row], s: &mut Sampler) -> Result<(u32, TapsBuf), Error>;
+        fn restore_kv(&mut self, k: Option<&mut Kept>, s: u32, t: &[u32], sk: usize, l: bool) -> Result<usize, Error>; fn spill_kv(&mut self, k: Option<&Kept>, s: u32, h: &[u32], l: bool) -> ();
+        fn kv_prefix_local(&self, t: &[u32], s: usize) -> Option<(usize, usize)>; fn fill_local(&mut self, r: &[Row]) -> Result<(), Error>; fn step_taps_only(&mut self, r: &[Row]) -> Result<TapsBuf, Error>;
+        fn step_verify_rows(&mut self, r: &[Row], p: &[Pick]) -> Result<(VerifyOut, TapsBuf), Error>; fn prefill_pick(&mut self, r: &[Row], s: &mut Sampler) -> Result<(u32, TapsBuf), Error>;
         fn logits_local(&mut self, r: &[Row], p: &[u32], t: bool, pk: bool) -> Result<(Vec<f32>, usize, Option<TapsBuf>), Error>;
         fn launch_local(&mut self, r: &[Row], p: &[u32], h: Head, t: bool, pk: bool) -> Result<(Vec<u32>, Option<TapsBuf>), Error>;
-        fn pick_last(&mut self, r: &[Row], rl: &Rules, t: bool) -> Result<(u32, Option<TapsBuf>), Error>;
-        fn has_tree_verify(&self) -> bool; fn compact_kv(&mut self, s: &[u32], a: &[u32], b: &[u32]) -> Result<(), Error>;
+        fn pick_last(&mut self, r: &[Row], rl: &Rules, t: bool) -> Result<(u32, Option<TapsBuf>), Error>; fn has_tree_verify(&self) -> bool; fn compact_kv(&mut self, s: &[u32], a: &[u32], b: &[u32]) -> Result<(), Error>;
     }
     fn grow_kept(&mut self, kept: &mut Kept, rows: &[Row]) -> Result<(), Error> {
-        if self.1 != 0 && rows.len() > 4 && rows[0].position > 0 {
+        let hit = match self.1 {
+            0 => false,
+            4 => rows[0].position > 0 && rows.iter().any(|r| r.position >= 16),
+            _ => rows.len() > 4 && rows[0].position > 0,
+        };
+        if hit {
             let n = self.2.hits.fetch_add(1, Ordering::SeqCst);
             if self.1 != 3 || n == 0 {
                 return Err(match self.1 {
                     1 => Error::Kept(tessera_kv::Error::TierFull),
-                    3 => Error::Kept(tessera_kv::Error::NoRoom(1)),
+                    3 | 4 => Error::Kept(tessera_kv::Error::NoRoom(1)),
                     _ => Error::Wire,
                 });
             }
@@ -106,12 +100,8 @@ impl Hooks for TreeHooks<'_> {
 
 fn tree_pair(seqs: u64, ctx: u64) -> (Graph, Graph) {
     let mut c = mla::Config::glm53_small();
-    (
-        c.stack.max_seqs,
-        c.stack.max_context,
-        c.stack.taps,
-        c.tree_verify,
-    ) = (seqs, ctx, vec![2], true);
+    (c.stack.max_seqs, c.stack.max_context, c.stack.taps) = (seqs, ctx, vec![2]);
+    c.tree_verify = true;
     let spec = target_spec(c.stack.vocab, c.stack.hidden, c.stack.layers, false);
     let mut d = dflash::Config::toy(&spec, 4, 0, seqs, ctx);
     d.target_layers = vec![2];
@@ -171,11 +161,13 @@ fn solo_run(g: &(Graph, Graph), seeds: (u64, u64), prompt: &[u32], max: usize) -
 
 fn run_tp_fault(fault: u8) {
     let graphs = tree_pair(2, 48);
-    // Crosses PAGED16 page 0 for 8-node tree, not linear.
-    let (p1, p2) = ([3u32, 9, 4, 11, 2, 7, 5, 12, 14, 1, 8, 6], [7u32, 2, 12, 5]);
-    let want1 = solo_run(&graphs, (211, 223), &p1, 6);
-    let want2 = solo_run(&graphs, (211, 223), &p2, 6);
-    let (done_tx, done_rx) = mpsc::channel();
+    // Fault 4 crosses page 0 for tree and linear.
+    let p1 =
+        &[3u32, 9, 4, 11, 2, 7, 5, 12, 14, 1, 8, 6, 3, 9, 4][..if fault == 4 { 15 } else { 12 }];
+    let p2 = [7u32, 2, 12, 5];
+    let want = |p| (fault != 2 && fault != 4).then(|| solo_run(&graphs, (211, 223), p, 6));
+    let ((want1, want2), p1, (done_tx, done_rx)) =
+        ((want(p1), want(&p2)), p1.to_vec(), mpsc::channel());
     std::thread::spawn(move || {
         let [[s0, s1], [c0, c1]] = loopback_links();
         let (spy0, spy1) = (Arc::new(Spy::default()), Arc::new(Spy::default()));
@@ -188,8 +180,10 @@ fn run_tp_fault(fault: u8) {
                 .with_knobs(tree_knob)
                 .follow()
         });
+        let ld = |a: &AtomicUsize| a.load(Ordering::SeqCst);
         let (mut te, mut dr) = open_tp(&graphs, (Box::new(s0), Box::new(c0)));
-        let (res0, ids1, ids2) = {
+        let (mut ids1, mut ids2, mut b1) = (Vec::new(), Vec::new(), (0, 0));
+        let res0 = {
             let mut h = TreeHooks(&mut te, 0, spy0.clone());
             let mut b = BatchDFlash::new(&mut h, &mut dr)
                 .unwrap()
@@ -200,42 +194,44 @@ fn run_tp_fault(fault: u8) {
                 while b.step()? {}
                 Ok(collect_ids(&rx.try_iter().collect::<Vec<_>>()))
             };
-            match run(&mut b, &p1) {
-                Ok(a) if fault == 3 => match run(&mut b, &p2) {
-                    Ok(c) => (Ok(()), a, c),
-                    Err(e) => (Err(e), a, Vec::new()),
-                },
-                Ok(a) => (Ok(()), a, Vec::new()),
-                Err(e) => (Err(e), Vec::new(), Vec::new()),
-            }
+            run(&mut b, &p1).and_then(|a| {
+                ids1 = a;
+                if fault == 3 {
+                    b1 = (ld(&spy0.big), ld(&spy1.big));
+                    ids2 = run(&mut b, &p2)?;
+                }
+                Ok(())
+            })
         };
         if res0.is_ok() {
             te.dismiss().unwrap();
         }
         let res1 = follower.join().unwrap();
-        let ld = |a: &AtomicUsize| a.load(Ordering::SeqCst);
-        let big = (ld(&spy0.big), ld(&spy1.big));
-        let calls = (ld(&spy0.calls), ld(&spy1.calls));
-        let _ = done_tx.send((res0, res1, ids1, ids2, ld(&spy1.hits), big, calls));
+        let (big, calls) = (
+            (ld(&spy0.big), ld(&spy1.big)),
+            (ld(&spy0.calls), ld(&spy1.calls)),
+        );
+        let big2 = (big.0 - b1.0, big.1 - b1.1);
+        let _ = done_tx.send((res0, res1, ids1, ids2, ld(&spy1.hits), big, big2, calls));
     });
-    let (res0, res1, ids1, ids2, hits, big, calls) = done_rx
+    let (res0, res1, ids1, ids2, hits, big, big2, calls) = done_rx
         .recv_timeout(Duration::from_secs(20))
         .expect("distributed tree fallback timed out");
     assert!(
         hits >= 1 && big.0 == big.1 && calls.0 == calls.1,
         "hits={hits} big={big:?} calls={calls:?}"
     );
-    if fault == 2 {
-        assert!(res0.is_err() && res1.is_err() && big == (0, 0));
+    if fault == 2 || fault == 4 {
+        assert!(res0.is_err() && res1.is_err() && big == (0, 0) && (fault != 4 || hits >= 2));
     } else {
         res0.and(res1).unwrap();
-        assert_eq!(ids1, want1);
+        assert_eq!(Some(ids1), want1);
         if fault == 1 {
             assert_eq!(big, (0, 0));
         } else {
             assert!(
-                ids2 == want2 && big.0 >= 1,
-                "tree did not recover after NoRoom"
+                Some(ids2) == want2 && big2.0 >= 1 && big2.0 == big2.1,
+                "req2 big={big2:?}"
             );
         }
     }
@@ -243,16 +239,16 @@ fn run_tp_fault(fault: u8) {
 
 #[test]
 fn tp_tree_fallback_sync() {
-    run_tp_fault(1);
-    run_tp_fault(2);
-    run_tp_fault(3);
+    (1..=4).for_each(run_tp_fault);
 }
 
 #[test]
 fn slot_transition_nonzero_tree() {
     let (graphs, p0, p1) = (tree_pair(2, 48), [3u32, 9, 4, 11], [7u32, 2, 12, 5]);
-    let want0 = solo_run(&graphs, (227, 229), &p0, 8);
-    let want1 = solo_run(&graphs, (227, 229), &p1, 18);
+    let (want0, want1) = (
+        solo_run(&graphs, (227, 229), &p0, 8),
+        solo_run(&graphs, (227, 229), &p1, 18),
+    );
     let ((mut te, mut dr), spy) = (open_local(&graphs, (227, 229)), Arc::new(Spy::default()));
     let mut h = TreeHooks(&mut te, 0, spy.clone());
     let mut b = BatchDFlash::new(&mut h, &mut dr)
@@ -260,21 +256,21 @@ fn slot_transition_nonzero_tree() {
         .with_knobs(tree_knob);
     let ((tx0, rx0), (tx1, rx1)) = (sink(), sink());
     b.submit(req(&p0, 8), tx0);
-    let (mut evs0, mut evs1) = (Vec::new(), Vec::new());
-    while spy.calls.load(Ordering::SeqCst) == 0 {
+    let (mut evs0, mut evs1, calls) = (Vec::new(), Vec::new(), || spy.calls.load(Ordering::SeqCst));
+    while calls() == 0 {
         assert!(b.step().unwrap());
         evs0.extend(rx0.try_iter());
     }
     let done = |evs: &[Event]| evs.iter().any(|e| matches!(e, Event::Done(_)));
     assert!(!done(&evs0), "req 0 finished before overlap");
-    let before_p1 = spy.calls.load(Ordering::SeqCst);
+    let before_p1 = calls();
     b.submit(req(&p1, 18), tx1);
     let mut after_p0 = None;
     while b.step().unwrap() {
         evs0.extend(rx0.try_iter());
         evs1.extend(rx1.try_iter());
         if after_p0.is_none() && done(&evs0) {
-            after_p0 = Some(spy.calls.load(Ordering::SeqCst));
+            after_p0 = Some(calls());
         }
     }
     evs0.extend(rx0.try_iter());
@@ -282,11 +278,10 @@ fn slot_transition_nonzero_tree() {
     let (after_p0, slots) = (after_p0.unwrap(), spy.slots.lock().unwrap().clone());
     assert!(
         before_p1 >= 1 && after_p0 == before_p1 && slots.len() > after_p0,
-        "before={before_p1} after={after_p0} slots={slots:?}"
+        "slots={slots:?}"
     );
     assert!(
-        slots[..before_p1].iter().all(|&s| s == 0) && slots[after_p0..].iter().all(|&s| s == 1),
-        "slots={slots:?}"
+        slots[..before_p1].iter().all(|&s| s == 0) && slots[after_p0..].iter().all(|&s| s == 1)
     );
     assert_eq!((collect_ids(&evs0), collect_ids(&evs1)), (want0, want1));
 }
