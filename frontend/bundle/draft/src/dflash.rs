@@ -860,7 +860,17 @@ pub fn load(
     let draft_dir = baked.as_ref();
     let mut target_offer = offer_for(target_dir, manifest, overrides)?;
     let has_en = target_offer.slices().iter().any(|s| is_embed_norm(&s.name));
-    let draft_over = overrides.under("draft");
+    let mut draft_over = overrides.under("draft");
+    let plain = match (&df2p, &melded) {
+        (None, None) => Some(offer(draft_dir, None)?),
+        _ => None,
+    };
+    // A markov_rank without markov tensors is a stale config key.
+    if let Some(o) = &plain
+        && !o.slices().iter().any(|s| s.name.contains("markov_head."))
+    {
+        draft_over.set("config.json", "markov_rank", 0.into());
+    }
     let mut config = match (&df2p, &melded) {
         (Some(pack), _) => pack.config(target_dir, &spec, has_en, [slots, context])?,
         (None, Some(file)) => melded_config(file, &spec, has_en, [slots, context])?,
@@ -873,6 +883,11 @@ pub fn load(
             cfg
         }
     };
+    if let Ok(Some(q)) = draft_over.read("config.json", None, |k| {
+        k.prefer::<Option<String>>(&["draft_quant", "dflash_config.quant"], None)
+    }) {
+        config.quant = DraftQuant::parse(&q).ok_or_else(|| format!("unknown draft quant `{q}`"))?;
+    }
     let spec_defaults = tessera_engine::parse_spec_defaults(&config.knobs)?;
     let mut target_overrides = overrides.clone();
     let target_vocab = match &config.target_vocab {
@@ -890,7 +905,10 @@ pub fn load(
     let (draft_exlr8, draft_offer): (bool, Box<dyn Offer>) = match (df2p, melded) {
         (Some(pack), _) => (false, Box::new(pack)),
         (None, Some(file)) => (false, Box::new(MeldedOffer::new(file)?)),
-        (None, None) => (exlr8::is_release(draft_dir), offer(draft_dir, None)?),
+        (None, None) => (
+            exlr8::is_release(draft_dir),
+            plain.map_or_else(|| offer(draft_dir, None), Ok)?,
+        ),
     };
     let draft_slices = draft_offer.slices();
     if let Some(s) = draft_slices.iter().find(|s| {

@@ -181,6 +181,9 @@ fn config_and_names() {
     let claims4 = names::resolve(&g4, &ov4.slices(), &[&rules4]).unwrap();
     assert_eq!(claims4.len(), g4.weights.len());
     assert_eq!(claims4[0].name, "tok_embeddings.weight");
+    let ling = [sl("model.word_embeddings.weight", &[256, 64])];
+    let ling_rule = ("embed".into(), "model.word_embeddings".into());
+    assert_eq!(shared_rules(&ling), vec![ling_rule]);
     let pins4 = draft_pins(&g4, &ov4, cfg4.stack.layers, &[&rules4], DraftQuant::MxFp8).unwrap();
     for dot in [
         "markov_head.markov_w1",
@@ -266,8 +269,14 @@ fn mxfp8_quant() {
     ] {
         let got = p(q);
         assert_eq!(
-            (pin_form(&g, &got, "fc"), pin_form(&g, &got, "layers.0.q")),
-            (Some(fc), Some(l0))
+            (
+                pin_form(&g, &got, "fc"),
+                pin_form(&g, &got, "candidate_selector.hidden_projection"),
+                pin_form(&g, &got, "layers.0.q"),
+                pin_form(&g, &got, "layers.0.attention_conv.kernel_projection"),
+                pin_form(&g, &got, "candidate_selector.predecessor_codebook"),
+            ),
+            (Some(fc), Some(fc), Some(l0), Some(l0), Some("bf16"))
         );
     }
     let (d2, mut t2) = mxfp8_slices();

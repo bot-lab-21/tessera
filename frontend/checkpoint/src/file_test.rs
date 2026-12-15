@@ -68,6 +68,16 @@ fn widens_f16() {
 }
 
 #[test]
+fn accepts_null_metadata() {
+    let header = r#"{"__metadata__":null,"h":{"dtype":"F16","shape":[3],"data_offsets":[0,6]}}"#;
+    let path = write("null-meta", header, &[0x00, 0x3c, 0x66, 0x2e, 0x80, 0xc2]);
+    let f = File::open(&path).unwrap();
+    assert_eq!(f.floats("h").unwrap(), [1.0, 0.099_975_586, -3.25]);
+    assert!(f.meta("format").is_none());
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
 fn reads_filed_spans() {
     // Two reader threads, starting off a block boundary.
     let bytes = 10 << 20;

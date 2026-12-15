@@ -209,3 +209,58 @@ fn d2t_stepper_runs() {
     assert_eq!(cands.len(), 12);
     assert!(cands.iter().all(|&id| id < 16));
 }
+
+#[test]
+fn tp4_conv_proj_parity() {
+    use tessera_graph::{DType, Parts, PathSeg, Placement};
+    use tessera_interp::{run, run_ranks};
+    let spec = TargetSpec {
+        vocab: 32,
+        hidden: 32,
+        layers: 2,
+        tied: false,
+    };
+    let mut cfg = Config::toy(&spec, 4, 31, 1, 32);
+    let s = &mut cfg.stack;
+    (s.hidden, s.heads, cfg.kv_heads, s.head_dim, s.ffn) = (32, 4, 4, 8, 64);
+    cfg.conv = Some(ConvConfig {
+        taps: 2,
+        group_size: 4,
+    });
+    cfg.selector = Some(SelectorConfig {
+        rank: 8,
+        top_k: 4,
+        svd_rank: None,
+    });
+    let (g, parts) = (stepper::<Norm>(&cfg), Parts::even(4));
+    let sg = tessera_models_core::dflash_shard::shard(&g, &parts, &|_, _, _, _| true)
+        .unwrap()
+        .graph
+        .wired(DType::F32);
+    let mut n = 0;
+    for w in &sg.weights {
+        if PathSeg::dotted(&w.path).ends_with(".kernel_projection") {
+            assert!(matches!(w.ty.placement, Placement::Split { axis: 0, .. }));
+            let r = w.ty.shape.0[0].value(&sg.dims, &|_| None).unwrap() as usize;
+            assert_eq!(parts.counts(r).unwrap()[0] * 4, r);
+            n += 1;
+        }
+    }
+    assert_eq!(n, 2);
+    let ws = tessera_testkit::weights(&g, &mut tessera_testkit::Noise(42));
+    let (pos, tw): (Vec<u32>, usize) = ((4..8).collect(), cfg.tap_width() as usize);
+    let feeds = [
+        Tensor::u32(vec![4], vec![3, 31, 31, 31]),
+        Tensor::u32(vec![4], pos.clone()),
+        Tensor::u32(vec![4], vec![0; 4]),
+        Tensor::u32(vec![4], pos),
+        Tensor::f32(vec![4, tw], vec![0.125; 4 * tw]),
+        Tensor::u32(vec![8], (0..8).collect()),
+        Tensor::u32(vec![8], vec![0; 8]),
+    ];
+    let r0 = run(&g, &ws, 0, &feeds).unwrap();
+    let r4 = run_ranks(&sg, &ws, 0, &feeds, 4).unwrap();
+    assert_eq!(r0[0].indices().unwrap(), r4[0].indices().unwrap());
+    let (a, b) = (r0[1].floats().unwrap(), r4[1].floats().unwrap());
+    assert!(a.iter().zip(b).all(|(x, y)| (x - y).abs() < 1e-4));
+}

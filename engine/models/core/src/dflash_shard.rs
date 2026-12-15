@@ -639,6 +639,45 @@ pub fn shard(g: &Graph, parts: &Parts, shares: &Shares) -> Result<Sharded, Verif
                     }
                 }
             }
+            "kernel_projection" => {
+                let others: Vec<NodeId> = (0..out.nodes.len())
+                    .filter(|&k| k + 1 != i)
+                    .map(|k| NodeId(k as u32))
+                    .filter(|&k| {
+                        out.node(k)
+                            .args
+                            .iter()
+                            .any(|a| out.node(*a).op == Op::Weight(w))
+                    })
+                    .collect();
+                let mut mms = vec![id];
+                let mut ok = true;
+                for &k in &others {
+                    let n = out.node(k);
+                    if n.op == Op::Matmul
+                        && n.args
+                            .get(1)
+                            .is_some_and(|a| out.node(*a).op == Op::Weight(w))
+                    {
+                        mms.push(k);
+                    } else {
+                        ok = false;
+                        break;
+                    }
+                }
+                if !ok || !split_weight(&mut tried, w_node, 0) {
+                    continue;
+                }
+                mms.sort_unstable_by_key(|a| std::cmp::Reverse(a.0));
+                for m in mms {
+                    let at = if rotated {
+                        rotated_out(&mut tried, m)
+                    } else {
+                        m
+                    };
+                    insert_stage(&mut tried, at, Stage::AllGather);
+                }
+            }
             "o" | "down" => {
                 let mut mms: Vec<NodeId> = (0..out.nodes.len())
                     .map(|k| NodeId(k as u32))
