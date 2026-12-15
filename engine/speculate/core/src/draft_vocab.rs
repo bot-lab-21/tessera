@@ -9,32 +9,42 @@ const VOCAB_STEP: usize = 16_384;
 /// Block-cyclic stripe width in rows per rank per cycle.
 pub const CYCLIC_STRIPE: usize = 256;
 
+/// Checked cycle width for nonzero block-cyclic geometry.
+fn cyclic_cycle(ranks: usize, stripe: usize) -> Option<usize> {
+    (ranks > 0 && stripe > 0)
+        .then(|| ranks.checked_mul(stripe))
+        .flatten()
+}
+
 /// Maps `global_id` to `(rank, local_id)` under block-cyclic sharding.
-pub fn cyclic_owner(global_id: usize, ranks: usize, stripe: usize) -> (usize, usize) {
-    let ranks = ranks.max(1);
-    let stripe = stripe.max(1);
+pub fn cyclic_owner(global_id: usize, ranks: usize, stripe: usize) -> Option<(usize, usize)> {
+    cyclic_cycle(ranks, stripe)?;
     let block = global_id / stripe;
     let rank = block % ranks;
-    let local = (block / ranks) * stripe + (global_id % stripe);
-    (rank, local)
+    let local = (block / ranks)
+        .checked_mul(stripe)?
+        .checked_add(global_id % stripe)?;
+    Some((rank, local))
 }
 
 /// Maps `(rank, local_id)` back to its global vocabulary id.
-pub fn cyclic_global(rank: usize, local_id: usize, ranks: usize, stripe: usize) -> usize {
-    let ranks = ranks.max(1);
-    let stripe = stripe.max(1);
-    let block = (local_id / stripe) * ranks + rank;
-    block * stripe + (local_id % stripe)
+pub fn cyclic_global(rank: usize, local_id: usize, ranks: usize, stripe: usize) -> Option<usize> {
+    if rank >= ranks {
+        return None;
+    }
+    cyclic_cycle(ranks, stripe)?;
+    let block = (local_id / stripe).checked_mul(ranks)?.checked_add(rank)?;
+    block.checked_mul(stripe)?.checked_add(local_id % stripe)
 }
 
 /// Number of rows owned by `rank` in `0..vocab`.
 pub fn cyclic_rank_rows(vocab: usize, rank: usize, ranks: usize, stripe: usize) -> usize {
-    let ranks = ranks.max(1);
-    let stripe = stripe.max(1);
-    if rank >= ranks || vocab == 0 {
+    let Some(cycle) = (rank < ranks && vocab > 0)
+        .then(|| cyclic_cycle(ranks, stripe))
+        .flatten()
+    else {
         return 0;
-    }
-    let cycle = ranks * stripe;
+    };
     let full = (vocab / cycle) * stripe;
     let rem = vocab % cycle;
     full + rem.saturating_sub(rank * stripe).min(stripe)
@@ -42,16 +52,22 @@ pub fn cyclic_rank_rows(vocab: usize, rank: usize, ranks: usize, stripe: usize) 
 
 /// Extracts `rank`'s block-cyclic slice from a draft-to-target table.
 pub fn cyclic_d2t_shard(d2t: &[u32], rank: usize, ranks: usize, stripe: usize) -> Vec<u32> {
-    let ranks = ranks.max(1);
-    let stripe = stripe.max(1);
+    let Some(cycle) = (rank < ranks && !d2t.is_empty())
+        .then(|| cyclic_cycle(ranks, stripe))
+        .flatten()
+    else {
+        return Vec::new();
+    };
     let rows = cyclic_rank_rows(d2t.len(), rank, ranks, stripe);
     let mut out = Vec::with_capacity(rows);
-    let cycle = ranks * stripe;
     let mut base = rank * stripe;
     while base < d2t.len() {
-        let end = (base + stripe).min(d2t.len());
+        let end = base.saturating_add(stripe).min(d2t.len());
         out.extend_from_slice(&d2t[base..end]);
-        base += cycle;
+        let Some(next) = base.checked_add(cycle) else {
+            break;
+        };
+        base = next;
     }
     out
 }
@@ -113,6 +129,10 @@ impl DraftVocabState {
 
     /// Active prefix row count owned by `rank` under cyclic sharding.
     pub fn rank_limit(&self, rank: usize, ranks: usize) -> Option<usize> {
+        if rank >= ranks {
+            return None;
+        }
+        cyclic_cycle(ranks, CYCLIC_STRIPE)?;
         self.limit()
             .map(|w| cyclic_rank_rows(w, rank, ranks, CYCLIC_STRIPE))
     }

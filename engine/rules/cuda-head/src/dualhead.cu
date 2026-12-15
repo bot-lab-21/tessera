@@ -345,7 +345,7 @@ extern "C" __global__ __launch_bounds__(DH_THREADS) void dh_rescore(
     }
 }
 
-// Fold: row best pair as value or global vocab index.
+// Fold: row best as value, global id, or pair.
 extern "C" __global__ __launch_bounds__(DH_FIN_THREADS) void dh_fold(
     const u32* pairs, u32* out, u32 rows, u32 n, u32 tiles, u32 skip, u32 values, u32 first,
     u32 whole) {
@@ -361,7 +361,12 @@ extern "C" __global__ __launch_bounds__(DH_FIN_THREADS) void dh_fold(
     dh_block_best<DH_FIN_WARPS>(bv, bi, sv, si);
     if (threadIdx.x == 0u) {
         u32 id = bi < n ? first + bi : whole;
-        out[r] = values != 0u ? __float_as_uint(bv) : id;
+        if (values == 2u) {
+            out[2u * r] = __float_as_uint(bv);
+            out[2u * r + 1u] = id;
+        } else {
+            out[r] = values != 0u ? __float_as_uint(bv) : id;
+        }
     }
 }
 

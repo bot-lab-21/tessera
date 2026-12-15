@@ -3290,7 +3290,12 @@ dependencies = [
  "scattered-collect",
  "serde",
  "serde_json",
+ "tessera-cuda-head",
  "tessera-graph",
+ "tessera-lower",
+ "tessera-mem",
+ "tessera-rules",
+ "tessera-testkit",
  "tessera-trace",
 ]
 

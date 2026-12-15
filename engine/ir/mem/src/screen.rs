@@ -38,10 +38,24 @@ pub const RECORD_BYTES: usize = RECORD / 2 + RECORD / GROUP * 3;
 pub struct Int4Bf16;
 
 impl Int4Bf16 {
+    /// Checked byte size for `elements` records plus BF16 rows.
+    fn checked_bytes(elements: usize) -> Option<usize> {
+        elements
+            .checked_mul(2)?
+            .checked_add(Screen::checked_bytes(elements)?)
+    }
+
+    /// Checked BF16 row offset from the serialized header count.
+    fn checked_rows_at(bytes: &[u8]) -> Option<usize> {
+        let head: [u8; 8] = bytes.get(..8)?.try_into().ok()?;
+        let n = usize::try_from(u64::from_le_bytes(head)).ok()?;
+        let at = Screen::checked_bytes(n)?;
+        (at <= bytes.len()).then_some(at)
+    }
+
     /// Where the BF16 rows start, from the head's count.
     fn rows_at(bytes: &[u8]) -> usize {
-        let n = u64::from_le_bytes(bytes[..8].try_into().expect("a head"));
-        Screen.bytes(n as usize)
+        Self::checked_rows_at(bytes).expect("a valid head")
     }
 }
 
@@ -49,6 +63,10 @@ impl Int4Bf16 {
 pub struct Screen;
 
 impl Screen {
+    /// Checked byte size for `elements` packed screen records.
+    fn checked_bytes(elements: usize) -> Option<usize> {
+        HEAD.checked_add(elements.div_ceil(RECORD).checked_mul(RECORD_BYTES)?)
+    }
     /// One block's codes, scale and error code.
     fn group(data: &[f32], codes: &mut [u8], scale: &mut [u8]) -> u8 {
         // Bound the error of the BF16 values that rescoring reads.
@@ -145,7 +163,7 @@ impl Form for Int4Bf16 {
     }
     /// The BF16 rows, then the records, both borrowed.
     fn split<'a>(&self, bytes: &'a [u8]) -> Option<Vec<Cow<'a, [u8]>>> {
-        let (records, rows) = bytes.split_at(Self::rows_at(bytes));
+        let (records, rows) = bytes.split_at(Self::checked_rows_at(bytes)?);
         Some(vec![Cow::Borrowed(rows), Cow::Borrowed(records)])
     }
     /// Slices `[outer, whole, inner]` and updates header count and `wmax`.
@@ -166,8 +184,8 @@ impl Form for Int4Bf16 {
         if [row, at, len].iter().any(|n| !n.is_multiple_of(RECORD)) {
             return None;
         }
-        let split_at = Self::rows_at(bytes);
-        if split_at != Screen.bytes(total_in)
+        let split_at = Self::checked_rows_at(bytes)?;
+        if split_at != Screen::checked_bytes(total_in)?
             || bytes.len() != split_at.checked_add(total_in.checked_mul(2)?)?
         {
             return None;
@@ -191,7 +209,7 @@ impl Form for Int4Bf16 {
     fn count(&self, bytes: &[u8]) -> Option<usize> {
         let head: [u8; 8] = bytes.get(..8)?.try_into().ok()?;
         let n = usize::try_from(u64::from_le_bytes(head)).ok()?;
-        (bytes.len() == self.bytes(n)).then_some(n)
+        (Self::checked_bytes(n) == Some(bytes.len())).then_some(n)
     }
 }
 
@@ -258,7 +276,7 @@ impl Form for Screen {
     fn count(&self, bytes: &[u8]) -> Option<usize> {
         let head: [u8; 8] = bytes.get(..8)?.try_into().ok()?;
         let n = usize::try_from(u64::from_le_bytes(head)).ok()?;
-        (bytes.len() == self.bytes(n)).then_some(n)
+        (Self::checked_bytes(n) == Some(bytes.len())).then_some(n)
     }
     /// Slices `[outer, whole, inner]` and updates header element count.
     fn share(
@@ -278,10 +296,10 @@ impl Form for Screen {
         if [row, at, len].iter().any(|n| !n.is_multiple_of(RECORD)) {
             return None;
         }
-        if bytes.len() < self.bytes(total_in) {
+        if bytes.len() < Self::checked_bytes(total_in)? {
             return None;
         }
-        let mut out = Vec::with_capacity(self.bytes(total_out));
+        let mut out = Vec::with_capacity(Self::checked_bytes(total_out)?);
         out.extend_from_slice(&(total_out as u64).to_le_bytes());
         out.extend_from_slice(&bytes[8..HEAD]);
         for o in 0..outer {

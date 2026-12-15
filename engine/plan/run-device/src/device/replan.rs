@@ -296,6 +296,8 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
         if plan.id != 0 && self.grid_plan == Some(key) {
             return Ok(());
         }
+        // Invalidate before mutating grid state on multi-step opens.
+        self.grid_plan = None;
         for (i, step) in plan.steps.iter().enumerate() {
             if self.resident[i] {
                 grid.open(&step.kernel, tessera_run::grid::step_layout(plan, step))?;
@@ -369,6 +371,8 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
                 c.bound_gen == Some(self.base.held.generation()) && c.beside == self.base.beside
             })
         {
+            // Stay dirty until cached grid setup succeeds.
+            self.dirty = true;
             let cached = self.plans.remove(&plan.id).expect("cached plan present");
             let prev_bound = self.base.held.bound_indices().to_vec();
             let prev_ptrs = std::mem::take(&mut self.ptrs);
@@ -394,6 +398,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
                     self.ready(&active)?;
                 }
             }
+            self.dirty = false;
             return Ok(());
         }
         if plan.zoned() {

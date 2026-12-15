@@ -199,8 +199,8 @@ pub fn unpack_max_id(key: u64, fallback: u32) -> u32 {
     if key == 0 { fallback } else { !(key as u32) }
 }
 
-/// Elementwise associative `u64::max` across all ranks.
-pub fn maxed_u64<'a>(parts: impl Iterator<Item = &'a [u64]>) -> Vec<u64> {
+/// Elementwise associative maximum across all ranks.
+pub fn maxed<'a, T: Copy + Ord + 'a>(parts: impl Iterator<Item = &'a [T]>) -> Vec<T> {
     let mut iter = parts;
     let first = iter.next().expect("a rank");
     let mut out = first.to_vec();
@@ -228,6 +228,52 @@ pub fn exchange_max_u64<T: Transport + ?Sized>(t: &mut T, mine: &[u64]) -> Resul
     for part in &parts {
         for (dst, &b) in out.iter_mut().zip(part.as_chunks::<8>().0) {
             *dst = (*dst).max(u64::from_le_bytes(b));
+        }
+    }
+    Ok(out)
+}
+
+/// Packs `(v, id)` so `u128::max` picks highest `f64`, smallest id.
+pub fn pack_max_f64(v: f64, id: u32) -> u128 {
+    let b = v.to_bits();
+    let mag = b & 0x7fff_ffff_ffff_ffffu64;
+    let valid = mag <= 0x7ff0_0000_0000_0000u64 && b != 0xfff0_0000_0000_0000u64;
+    if !valid {
+        return 0;
+    }
+    let ord = if mag == 0 {
+        0x8000_0000_0000_0000u64
+    } else if (b & 0x8000_0000_0000_0000u64) != 0 {
+        !b
+    } else {
+        b ^ 0x8000_0000_0000_0000u64
+    };
+    (u128::from(ord) << 32) | u128::from(!id)
+}
+
+/// Unpacks the winning token id from a packed `f64` key.
+pub fn unpack_max_f64(key: u128, fallback: u32) -> u32 {
+    if key == 0 { fallback } else { !(key as u32) }
+}
+
+/// Exchanges 16-byte `u128` keys over `t` and takes `u128::max`.
+pub fn exchange_max_u128<T: Transport + ?Sized>(
+    t: &mut T,
+    mine: &[u128],
+) -> Result<Vec<u128>, Error> {
+    let mut wire = Vec::with_capacity(mine.len() * 16);
+    for &k in mine {
+        wire.extend_from_slice(&k.to_le_bytes());
+    }
+    let parts = t.exchange(&wire)?;
+    let want = wire.len();
+    if parts.is_empty() || parts.iter().any(|p| p.len() != want) {
+        return Err(Error::Fit("u128 max exchange length mismatch".into()));
+    }
+    let mut out = vec![0u128; mine.len()];
+    for part in &parts {
+        for (dst, &b) in out.iter_mut().zip(part.as_chunks::<16>().0) {
+            *dst = (*dst).max(u128::from_le_bytes(b));
         }
     }
     Ok(out)

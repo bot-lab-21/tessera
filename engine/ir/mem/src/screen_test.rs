@@ -71,4 +71,15 @@ fn share_tp4_slice() {
             .is_none()
     );
     assert!(Int4Bf16.share(&whole, [1, vocab, k], [vocab, 1]).is_none());
+    // Overflowing serialized counts return None without panicking.
+    for huge in [1u64 << (usize::BITS - 1), u64::MAX] {
+        let bad = huge.to_le_bytes();
+        assert_eq!(Int4Bf16.count(&bad), None);
+        assert_eq!(Screen.count(&bad), None);
+        assert!(Int4Bf16.split(&bad).is_none());
+        let mut bad16 = [0u8; HEAD];
+        bad16[..8].copy_from_slice(&bad);
+        assert!(Int4Bf16.share(&bad16, [1, 1, RECORD], [0, 1]).is_none());
+        assert!(Screen.share(&bad16, [1, 1, RECORD], [0, 1]).is_none());
+    }
 }
