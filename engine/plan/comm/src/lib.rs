@@ -199,6 +199,22 @@ pub fn unpack_max_id(key: u64, fallback: u32) -> u32 {
     if key == 0 { fallback } else { !(key as u32) }
 }
 
+/// Unpacks the winning `f32` value from a packed max key.
+pub fn unpack_max_val(key: u64) -> Option<f32> {
+    if key == 0 {
+        return None;
+    }
+    let ord = (key >> 32) as u32;
+    let bits = if ord == 0x8000_0000u32 {
+        0
+    } else if (ord & 0x8000_0000u32) != 0 {
+        ord ^ 0x8000_0000u32
+    } else {
+        !ord
+    };
+    Some(f32::from_bits(bits))
+}
+
 /// Elementwise associative maximum across all ranks.
 pub fn maxed<'a, T: Copy + Ord + 'a>(parts: impl Iterator<Item = &'a [T]>) -> Vec<T> {
     let mut iter = parts;
@@ -224,13 +240,18 @@ pub fn exchange_max_u64<T: Transport + ?Sized>(t: &mut T, mine: &[u64]) -> Resul
     if parts.is_empty() || parts.iter().any(|p| p.len() != want) {
         return Err(Error::Fit("u64 max exchange length mismatch".into()));
     }
-    let mut out = vec![0u64; mine.len()];
-    for part in &parts {
-        for (dst, &b) in out.iter_mut().zip(part.as_chunks::<8>().0) {
-            *dst = (*dst).max(u64::from_le_bytes(b));
-        }
-    }
-    Ok(out)
+    let decoded: Vec<Vec<u64>> = parts
+        .iter()
+        .map(|p| {
+            p.as_chunks::<8>()
+                .0
+                .iter()
+                .copied()
+                .map(u64::from_le_bytes)
+                .collect()
+        })
+        .collect();
+    Ok(maxed(decoded.iter().map(Vec::as_slice)))
 }
 
 /// Packs `(v, id)` so `u128::max` picks highest `f64`, smallest id.
@@ -270,13 +291,18 @@ pub fn exchange_max_u128<T: Transport + ?Sized>(
     if parts.is_empty() || parts.iter().any(|p| p.len() != want) {
         return Err(Error::Fit("u128 max exchange length mismatch".into()));
     }
-    let mut out = vec![0u128; mine.len()];
-    for part in &parts {
-        for (dst, &b) in out.iter_mut().zip(part.as_chunks::<16>().0) {
-            *dst = (*dst).max(u128::from_le_bytes(b));
-        }
-    }
-    Ok(out)
+    let decoded: Vec<Vec<u128>> = parts
+        .iter()
+        .map(|p| {
+            p.as_chunks::<16>()
+                .0
+                .iter()
+                .copied()
+                .map(u128::from_le_bytes)
+                .collect()
+        })
+        .collect();
+    Ok(maxed(decoded.iter().map(Vec::as_slice)))
 }
 
 #[derive(Debug, thiserror::Error)]

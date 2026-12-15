@@ -3295,6 +3295,7 @@ dependencies = [
  "tessera-lower",
  "tessera-mem",
  "tessera-rules",
+ "tessera-run",
  "tessera-testkit",
  "tessera-trace",
 ]

@@ -35,51 +35,41 @@ fn elements_invert_bytes() {
 
 #[test]
 fn share_tp4_slice() {
-    use crate::screen::Screen;
-    let (vocab, k, ranks) = (1024usize, 256usize, 4usize);
-    let per = vocab / ranks;
-    let data: Vec<f32> = (0..vocab * k)
+    use crate::screen::Screen as S;
+    let (ib, v, k, rks) = (Int4Bf16, 1024usize, 256usize, 4usize);
+    let per = v / rks;
+    let data: Vec<f32> = (0..v * k)
         .map(|i| ((i as f32 * 0.137).sin()) * 0.05 * (1.0 + (i / k / per) as f32))
         .collect();
-    let whole = Int4Bf16.pack(&data);
-    let parts = Int4Bf16.split(&whole).unwrap();
-    assert_eq!(Int4Bf16.count(&whole), Some(vocab * k));
-    assert_eq!(Screen.count(&parts[1]), Some(vocab * k));
-    for r in 0..ranks {
-        let first = r * per;
-        let sl = Int4Bf16.share(&whole, [1, vocab, k], [first, per]).unwrap();
-        let rp = Int4Bf16.pack(&data[first * k..(first + per) * k]);
-        assert_eq!(sl, rp);
-        assert_eq!(Int4Bf16.count(&sl), Some(per * k));
-        let sc = Screen
-            .share(&parts[1], [1, vocab, k], [first, per])
-            .unwrap();
-        assert_eq!(Screen.count(&sc), Some(per * k));
-        let wmax = |b: &[u8]| f32::from_le_bytes(b[8..12].try_into().unwrap());
-        assert_eq!(wmax(&sc), wmax(&parts[1]));
-        assert!(wmax(&sc) >= wmax(&rp));
-        assert_eq!(&sc[HEAD..], &Int4Bf16.split(&rp).unwrap()[1][HEAD..]);
+    let wh = ib.pack(&data);
+    let pts = ib.split(&wh).unwrap();
+    let wmax = |b: &[u8]| f32::from_le_bytes(b[8..12].try_into().unwrap());
+    assert!(ib.count(&wh) == Some(v * k) && S.count(&pts[1]) == Some(v * k));
+    for r in 0..rks {
+        let f = r * per;
+        let sl = ib.share(&wh, [1, v, k], [f, per]).unwrap();
+        let rp = ib.pack(&data[f * k..(f + per) * k]);
+        let sc = S.share(&pts[1], [1, v, k], [f, per]).unwrap();
+        assert!(sl == rp && ib.count(&sl) == Some(per * k) && S.count(&sc) == Some(per * k));
+        assert!(wmax(&sc) == wmax(&pts[1]) && wmax(&sc) >= wmax(&rp));
+        assert_eq!(&sc[HEAD..], &ib.split(&rp).unwrap()[1][HEAD..]);
     }
-    assert!(
-        Int4Bf16
-            .share(&whole, [1, vocab * 2, 128], [0, 1])
-            .is_none()
-    );
-    assert!(
-        Screen
-            .share(&parts[1], [1, vocab * 2, 128], [0, 1])
-            .is_none()
-    );
-    assert!(Int4Bf16.share(&whole, [1, vocab, k], [vocab, 1]).is_none());
+    let (gb, g0, gr) = ([1, v * 2, 128], [1, 1, RECORD], [1, RECORD, 1]);
+    assert!(ib.share(&wh, gb, [0, 1]).is_none() && S.share(&pts[1], gb, [0, 1]).is_none());
+    assert!(ib.share(&wh, [1, v, k], [v, 1]).is_none());
     // Overflowing serialized counts return None without panicking.
     for huge in [1u64 << (usize::BITS - 1), u64::MAX] {
-        let bad = huge.to_le_bytes();
-        assert_eq!(Int4Bf16.count(&bad), None);
-        assert_eq!(Screen.count(&bad), None);
-        assert!(Int4Bf16.split(&bad).is_none());
-        let mut bad16 = [0u8; HEAD];
-        bad16[..8].copy_from_slice(&bad);
-        assert!(Int4Bf16.share(&bad16, [1, 1, RECORD], [0, 1]).is_none());
-        assert!(Screen.share(&bad16, [1, 1, RECORD], [0, 1]).is_none());
+        let (bad, mut b16) = (huge.to_le_bytes(), [0u8; HEAD]);
+        b16[..8].copy_from_slice(&bad);
+        assert!(ib.count(&bad).is_none() && S.count(&bad).is_none() && ib.split(&bad).is_none());
+        assert!(ib.share(&b16, g0, [0, 1]).is_none() && S.share(&b16, g0, [0, 1]).is_none());
     }
+    // Truncated body, mismatched header count, and trailing bytes return None.
+    let one = S.pack(&vec![0.25f32; RECORD]);
+    let (mut zh, mut es, mut ew) = (one.clone(), one, wh);
+    zh[..8].copy_from_slice(&0u64.to_le_bytes());
+    [&mut es, &mut ew].into_iter().for_each(|b| b.push(0));
+    assert!(ib.split(&zh).is_none() && S.share(&zh, gr, [0, RECORD]).is_none());
+    assert!(ib.split(&es[..es.len() - 1]).is_none() && S.share(&es, gr, [0, RECORD]).is_none());
+    assert!(ib.split(&ew).is_none() && ib.share(&ew, [1, v, k], [0, per]).is_none());
 }

@@ -213,8 +213,14 @@ fn socket_large_put() {
 
 #[test]
 fn max_u64_exchange() {
-    use crate::{exchange_max_u64 as ex, maxed, pack_max_key as pk, unpack_max_id as id};
-    assert!(pk(f32::NAN, 0) == 0 && pk(f32::NEG_INFINITY, 0) == 0);
+    use crate::{
+        exchange_max_u64 as ex, maxed, pack_max_key as pk, unpack_max_id as id,
+        unpack_max_val as val,
+    };
+    assert!(pk(f32::NAN, 0) == 0 && pk(f32::NEG_INFINITY, 0) == 0 && val(0).is_none());
+    for v in [-f32::MAX, -1.5, -0.0, 0.0, 1.5, f32::MAX, f32::INFINITY] {
+        assert_eq!(val(pk(v, 3)), Some(if v == 0.0 { 0.0 } else { v }));
+    }
     assert!(pk(-0.0, 5) > pk(0.0, 9) && pk(0.0, 5) > pk(-0.0, 9));
     assert!(pk(f32::INFINITY, 2) > pk(f32::MAX, 0) && pk(-1.0, 1) > pk(-2.0, 0));
     let keys = [

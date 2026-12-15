@@ -45,12 +45,10 @@ impl Int4Bf16 {
             .checked_add(Screen::checked_bytes(elements)?)
     }
 
-    /// Checked BF16 row offset from the serialized header count.
+    /// Checked BF16 row offset from a fully validated buffer.
     fn checked_rows_at(bytes: &[u8]) -> Option<usize> {
-        let head: [u8; 8] = bytes.get(..8)?.try_into().ok()?;
-        let n = usize::try_from(u64::from_le_bytes(head)).ok()?;
-        let at = Screen::checked_bytes(n)?;
-        (at <= bytes.len()).then_some(at)
+        let n = Int4Bf16.count(bytes)?;
+        Screen::checked_bytes(n)
     }
 
     /// Where the BF16 rows start, from the head's count.
@@ -184,12 +182,10 @@ impl Form for Int4Bf16 {
         if [row, at, len].iter().any(|n| !n.is_multiple_of(RECORD)) {
             return None;
         }
-        let split_at = Self::checked_rows_at(bytes)?;
-        if split_at != Screen::checked_bytes(total_in)?
-            || bytes.len() != split_at.checked_add(total_in.checked_mul(2)?)?
-        {
+        if self.count(bytes) != Some(total_in) {
             return None;
         }
+        let split_at = Screen::checked_bytes(total_in)?;
         let (records, rows) = bytes.split_at(split_at);
         let mut out = Screen.share(records, [outer, whole, inner], [first, count])?;
         out.reserve(total_out.checked_mul(2)?);
@@ -296,7 +292,7 @@ impl Form for Screen {
         if [row, at, len].iter().any(|n| !n.is_multiple_of(RECORD)) {
             return None;
         }
-        if bytes.len() < Self::checked_bytes(total_in)? {
+        if self.count(bytes) != Some(total_in) {
             return None;
         }
         let mut out = Vec::with_capacity(Self::checked_bytes(total_out)?);

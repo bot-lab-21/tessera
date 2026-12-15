@@ -485,12 +485,18 @@ fn match_pad_mask(tree: &Tree, t: T, idx_f: T, whole: usize) -> bool {
 }
 
 /// Extracts `(all_idx_f, pad_id)` from `idx_ext` of `shard_topk_from`.
-fn match_idx_ext(tree: &Tree, t: T) -> Option<(T, Option<usize>)> {
+fn match_idx_ext(tree: &Tree, t: T, rows: usize, ranks: usize) -> Option<(T, usize)> {
     let n = tree.node(t);
-    if n.term != Term::Op(Op::View(View::Concat)) || n.args.len() != 2 {
-        return Some((t, None));
+    if n.term != Term::Op(Op::View(View::Concat))
+        || n.args.len() != 2
+        || n.shape != [rows, ranks + 1]
+    {
+        return None;
     }
     let (all_idx_f, pad_col) = (n.args[0], n.args[1]);
+    if tree.node(all_idx_f).shape != [rows, ranks] || tree.node(pad_col).shape != [rows, 1] {
+        return None;
+    }
     let Term::Stage(GStage::Shift(pad_id)) = tree.node(pad_col).term else {
         return None;
     };
@@ -505,7 +511,11 @@ fn match_idx_ext(tree: &Tree, t: T) -> Option<(T, Option<usize>)> {
     if !pad_id.is_finite() || pad_id < 0.0 || pad_id > u32::MAX as f32 {
         return None;
     }
-    Some((all_idx_f, Some(pad_id as usize)))
+    let pad = pad_id as usize;
+    if (pad as u32 as f32) != pad_id {
+        return None;
+    }
+    Some((all_idx_f, pad))
 }
 
 /// Matches a `shard_topk` global top-1 reduction over a screened head.
@@ -540,7 +550,7 @@ fn propose_global(
     if ranks < 2 || ranks != tree.ranks() || pick_whole != ranks || tree.elements(at) != rows {
         return None;
     }
-    let (all_idx_f, pad_opt) = match_idx_ext(tree, idx_ext)?;
+    let (all_idx_f, pad) = match_idx_ext(tree, idx_ext, rows, ranks)?;
     let gathered = slice_col(tree, peel_reshapes(tree, all_val), 0)?;
     if slice_col(tree, peel_reshapes(tree, all_idx_f), 1) != Some(gathered) {
         return None;
@@ -579,28 +589,25 @@ fn propose_global(
     let even_ranks = width < whole && tree.even_parts() && whole == width * ranks;
     if mrows != rows
         || !even_ranks
+        || whole > (1usize << 24)
+        || pad < whole
         || tree.node(mat).term != Term::Op(Op::Matmul)
         || tree.node(mat).form.name() != "f32"
     {
         return None;
     }
-    let pad = match pad_opt {
-        Some(p) if p >= whole => p,
-        Some(_) => return None,
-        None => whole,
-    };
     let val_src = peel_reshapes(tree, cat.args[0]);
     let is_take = |t: T| {
         let tn = tree.node(t);
         tn.term == Term::Op(Op::Select(Select::Take)) && tn.args == [mat, local_idx]
     };
-    let val_ok = is_take(val_src)
-        || (tree.node(val_src).term == Term::Stage(GStage::Add)
-            && tree.node(val_src).args.len() == 2
-            && ((is_take(tree.node(val_src).args[0])
-                && match_pad_mask(tree, tree.node(val_src).args[1], local_idx_f, whole))
-                || (is_take(tree.node(val_src).args[1])
-                    && match_pad_mask(tree, tree.node(val_src).args[0], local_idx_f, whole))));
+    let val_node = tree.node(val_src);
+    let val_ok = val_node.term == Term::Stage(GStage::Add)
+        && val_node.args.len() == 2
+        && ((is_take(val_node.args[0])
+            && match_pad_mask(tree, val_node.args[1], local_idx_f, whole))
+            || (is_take(val_node.args[1])
+                && match_pad_mask(tree, val_node.args[0], local_idx_f, whole)));
     if !val_ok {
         return None;
     }

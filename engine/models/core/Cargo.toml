@@ -18,4 +18,5 @@ tessera-cuda-head = { workspace = true }
 tessera-lower = { workspace = true }
 tessera-mem = { workspace = true }
 tessera-rules = { workspace = true }
+tessera-run = { workspace = true }
 tessera-testkit = { workspace = true }

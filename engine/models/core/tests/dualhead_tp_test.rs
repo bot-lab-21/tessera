@@ -111,21 +111,35 @@ fn sim_dualhead_tp(
 
 #[test]
 fn shard_topk_dualhead_tp4() {
+    use tessera_graph::{NodeId, Op, Output, Select, Stage as St};
     let (form, v, k, rks) = (named("int4_g32_bf16").unwrap(), 157_184, 4096, 4);
-    let m = Model::new(vec![Dim::bounded(Rows, 64)]);
-    let xty = TT::new(vec![Rows.into(), (k as u64).into()], F32);
-    let wty = TT::new(vec![(v as u64).into(), (k as u64).into()], F32);
-    let [x] = m.entry(
-        Forward,
-        [Port {
-            role: Role::Logits,
-            ty: xty,
-        }],
-    );
-    let w = m.weight(&[Field("head".into())], wty);
-    let g = m.finish([(Role::Tokens, &x.matmul(&Linear::of(w)).top_k(1u64))]);
-    let pins = Pins::all(form);
-    let sharded = shard(&g, &Parts::even(rks), &pins.shares(&g)).unwrap();
+    let head_g = |vv: u64, kk: u64, lim: u64| {
+        let m = Model::new(vec![Dim::bounded(Rows, lim)]);
+        let [x] = m.entry(
+            Forward,
+            [Port {
+                role: Role::Logits,
+                ty: TT::new(vec![Rows.into(), kk.into()], F32),
+            }],
+        );
+        let w = m.weight(
+            &[Field("head".into())],
+            TT::new(vec![vv.into(), kk.into()], F32),
+        );
+        m.finish([(Role::Tokens, &x.matmul(&Linear::of(w)).top_k(1u64))])
+    };
+    let (g, pins) = (head_g(v as u64, k as u64, 64), Pins::all(form));
+    let sh = shard(&g, &Parts::even(rks), &pins.shares(&g)).unwrap();
+    let mut lk = sh.graph.clone();
+    let av_i = lk
+        .nodes
+        .iter()
+        .rposition(|n| matches!(n.op, Op::Select(Select::TopK { .. })))
+        .unwrap();
+    lk.entries[0].outputs.push(Output {
+        role: Role::Logits,
+        node: lk.nodes[av_i].args[0],
+    });
     let dev = Device::default()
         .on(Platform::preset("cuda", "sm_121").unwrap())
         .pinned(pins)
@@ -135,25 +149,19 @@ fn shard_topk_dualhead_tp4() {
     let (mut kn, mut dgf) = (Knobs::default(), dev.clone());
     kn.parse("dualhead:global_floor=1").unwrap();
     dgf.set_knobs(&kn);
+    let names = |gr, d: &Device, r| {
+        lower(gr, 0, &[(Rows, 4)], &d.clone().as_rank(r as u32))
+            .unwrap()
+            .steps
+            .into_iter()
+            .map(|s| s.kernel.name())
+            .collect::<Vec<_>>()
+    };
     for r in 0..rks {
-        let p_loc = lower(
-            &sharded.graph,
-            0,
-            &[(Rows, 4)],
-            &dev.clone().as_rank(r as u32),
-        )
-        .unwrap();
-        let kl: Vec<_> = p_loc.steps.iter().map(|s| s.kernel.name()).collect();
+        assert!(!names(&lk, &dgf, r).contains(&SK));
+        let (kl, kg) = (names(&sh.graph, &dev, r), names(&sh.graph, &dgf, r));
         assert!(kl.contains(&SK) && kl.contains(&SD));
         assert_eq!(kl.iter().filter(|&&n| n == "all_gather").count(), 1);
-        let p_gf = lower(
-            &sharded.graph,
-            0,
-            &[(Rows, 4)],
-            &dgf.clone().as_rank(r as u32),
-        )
-        .unwrap();
-        let kg: Vec<_> = p_gf.steps.iter().map(|s| s.kernel.name()).collect();
         let ags: Vec<_> = kg
             .iter()
             .enumerate()
@@ -171,10 +179,9 @@ fn shard_topk_dualhead_tp4() {
     let (loc_ce, glob_l, _) = sim_dualhead_tp(&p_ce, &x_ce, sv, sk, rks, false);
     let (loc_g, glob_g, res_g) = sim_dualhead_tp(&p_ce, &x_ce, sv, sk, rks, true);
     let expect_loc: Vec<_> = (0..rks).map(|r| vec![(r * sper) as u32]).collect();
-    assert_eq!(loc_ce, expect_loc);
-    assert_eq!(
-        loc_g,
-        vec![vec![0], vec![sv as u32], vec![sv as u32], vec![sv as u32]]
+    assert!(
+        loc_ce == expect_loc
+            && loc_g == vec![vec![0], vec![sv as u32], vec![sv as u32], vec![sv as u32]]
     );
     assert_eq!(
         (glob_l, glob_g, &res_g[1..]),
@@ -187,15 +194,15 @@ fn shard_topk_dualhead_tp4() {
     for r in [0, sper + 17, 3 * sper + 5, 2 * sper + 9] {
         w_mr[r * sk..(r + 1) * sk].fill(0.0);
     }
-    w_mr[0] = 6.0;
-    w_mr[(sper + 17) * sk + 1] = 6.25;
-    w_mr[(3 * sper + 5) * sk + 1] = 6.25;
-    w_mr[(2 * sper + 9) * sk + 2] = 5.5;
+    (
+        w_mr[0],
+        w_mr[(sper + 17) * sk + 1],
+        w_mr[(3 * sper + 5) * sk + 1],
+        w_mr[(2 * sper + 9) * sk + 2],
+    ) = (6.0, 6.25, 6.25, 5.5);
     let mut x_mr = vec![0.0f32; 4 * sk];
     (x_mr[0], x_mr[sk + 1], x_mr[2 * sk + 2]) = (1.0, 1.0, 1.0);
-    for c in 0..sk {
-        x_mr[3 * sk + c] = (rng.draw() * 4.0).round() / 16.0;
-    }
+    (0..sk).for_each(|c| x_mr[3 * sk + c] = (rng.draw() * 4.0).round() / 16.0);
     let p_mr = Int4Bf16.pack(&w_mr);
     let (loc_mr, gl_mr, _) = sim_dualhead_tp(&p_mr, &x_mr, sv, sk, rks, false);
     let (_, gg_mr, _) = sim_dualhead_tp(&p_mr, &x_mr, sv, sk, rks, true);
@@ -231,4 +238,49 @@ fn shard_topk_dualhead_tp4() {
     x_nf[0] = f32::NAN;
     let (_, gg_nf, res_nf) = sim_dualhead_tp(&p_ce, &x_nf, sv, sk, rks, true);
     assert!(gg_nf == [sv as u32] && res_nf.iter().all(|&c| c == sper));
+    // Rank-0 -inf dots pick rank 1's first id.
+    let (mut w_inf, mut x_inf) = (vec![0.0f32; sv * sk], vec![0.0f32; sk]);
+    (0..sper).for_each(|r| w_inf[r * sk] = -2.0);
+    (sper..sv).for_each(|r| w_inf[r * sk + 1] = -1.0);
+    (x_inf[0], x_inf[1]) = (f32::MAX, 1.0);
+    let p_inf = Int4Bf16.pack(&w_inf);
+    let (loc_il, glob_il, _) = sim_dualhead_tp(&p_inf, &x_inf, sv, sk, rks, false);
+    let (_, glob_ig, _) = sim_dualhead_tp(&p_inf, &x_inf, sv, sk, rks, true);
+    assert!(loc_il[0] == [sv as u32] && glob_il == [sper as u32] && glob_ig == [sper as u32]);
+    // Unfused Loopback TP4 on canonical masked vs unmasked counterexample.
+    let sm = shard(&head_g(16, 4, 8), &Parts::even(rks), &|_, _, _, _| true)
+        .unwrap()
+        .graph;
+    let mut su = sm.clone();
+    let ai = su
+        .nodes
+        .iter()
+        .position(|n| matches!(&n.op, Op::Row(r) if r.0 == [St::Add]))
+        .unwrap();
+    let raw = su.nodes[ai].args[0];
+    for n in &mut su.nodes[ai + 1..] {
+        n.args
+            .iter_mut()
+            .filter(|a| **a == NodeId(ai as u32))
+            .for_each(|a| *a = raw);
+    }
+    let hd = Device::guess(&tessera_run::testing::host())
+        .zoned(Cluster::mesh(rks, ZoneKind::Cpu))
+        .ranked(vec![0, 1, 2, 3]);
+    let mut wm = vec![0.0f32; 64];
+    (0..4).for_each(|i| wm[i * 4] = -2.0);
+    (4..16).for_each(|i| wm[i * 4 + 1] = -1.0);
+    let (wt, xt) = (
+        tessera_mem::Tensor::f32(vec![16, 4], wm),
+        tessera_mem::Tensor::f32(vec![1, 4], vec![f32::MAX, 1., 0., 0.]),
+    );
+    let exec = |gr| {
+        let ps: Vec<_> = (0..rks)
+            .map(|r| lower(gr, 0, &[(Rows, 1)], &hd.clone().as_rank(r as u32)).unwrap())
+            .collect();
+        let mut lb = tessera_run::Loopback::open(&ps, &Default::default()).unwrap();
+        lb.load(0, wt.view()).unwrap();
+        lb.run(&[xt.view()]).unwrap()[0].indices().unwrap().to_vec()
+    };
+    assert_eq!((exec(&su), exec(&sm)), (vec![16], vec![4]));
 }

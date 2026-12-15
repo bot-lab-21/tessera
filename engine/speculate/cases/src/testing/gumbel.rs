@@ -252,9 +252,9 @@ fn check_bpe_drift_gain() {
             ranks: 1,
             stripe: 2,
         },
-        1.0,
-        0,
-        0,
+        &[2.0],
+        2,
+        (1.0, 0, 0),
     )
     .unwrap();
     let _ = tessera_engine::comm::maxed([gk.as_slice()].into_iter());

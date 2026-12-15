@@ -112,7 +112,7 @@ fn screened_head_cuda() {
 fn tp_head_graph(v: usize, k: usize, rks: usize, mode: u8) -> tessera_graph::Graph {
     use tessera_graph::{
         DType::U32, Dim, DimExpr as E, DimName::Rows, Node, NodeId, Numerics, Op, PathSeg::Field,
-        Placement, Row, Select, Shape, Stage, TensorType as TT, View, verify,
+        Placement, Row, Select as Sel, Shape, Stage as St, TensorType as TT, View, verify,
     };
     let m = Model::new(vec![Dim::bounded(Rows, 64)]);
     let xty = TT::new(vec![Rows.into(), (k as u64).into()], F32);
@@ -124,10 +124,9 @@ fn tp_head_graph(v: usize, k: usize, rks: usize, mode: u8) -> tessera_graph::Gra
     g.weights[0].ty.placement = sp0;
     if mode == 0 {
         for n in &mut g.nodes {
-            match n.op {
-                Op::Weight(0) => n.ty.placement = sp0,
-                Op::Matmul | Op::Select(_) => n.ty.placement = sp1,
-                _ => {}
+            let p = if n.op == Op::Weight(0) { sp0 } else { sp1 };
+            if matches!(n.op, Op::Weight(0) | Op::Matmul | Op::Select(_)) {
+                n.ty.placement = p;
             }
         }
         return g;
@@ -135,8 +134,10 @@ fn tp_head_graph(v: usize, k: usize, rks: usize, mode: u8) -> tessera_graph::Gra
     let mm = NodeId(g.nodes.iter().position(|n| n.op == Op::Matmul).unwrap() as u32);
     g.nodes.truncate(mm.0 as usize + 1);
     let wi = g.node(mm).args[1].0 as usize;
-    g.nodes[wi].ty.placement = sp0;
-    g.nodes[mm.0 as usize].ty.placement = sp1;
+    (
+        g.nodes[wi].ty.placement,
+        g.nodes[mm.0 as usize].ty.placement,
+    ) = (sp0, sp1);
     let (rk, u) = (E::Const(rks as u64), E::Const(1));
     let (re, two) = (E::from(Rows), E::Const(2));
     let sh = [
@@ -145,16 +146,16 @@ fn tp_head_graph(v: usize, k: usize, rks: usize, mode: u8) -> tessera_graph::Gra
         vec![re.clone(), two.clone(), rk.clone()],
         vec![re.clone(), u.clone()],
         vec![re.clone(), u.clone(), rk.clone()],
-        vec![re, rk.clone(), two],
+        vec![re.clone(), rk.clone(), two],
+        vec![re, E::Const(rks as u64 + 1)],
     ];
-    let mut p = |op, args: &[NodeId], si: usize, dt, sp: i8| {
+    let mut p = |op, a: &[NodeId], si: usize, dt, sp: i8| {
         let mut ty = TT::new(sh[si].clone(), dt);
         if sp >= 0 {
             ty.placement = Placement::split(sp as u32);
         }
         let id = NodeId(g.nodes.len() as u32);
-        let numerics = (sp < -1).then(Numerics::default);
-        let args = args.into();
+        let (args, numerics) = (a.into(), (sp < -1).then(Numerics::default));
         g.nodes.push(Node {
             op,
             args,
@@ -163,34 +164,41 @@ fn tp_head_graph(v: usize, k: usize, rks: usize, mode: u8) -> tessera_graph::Gra
         });
         id
     };
-    let sl = |st: u64| {
+    let sl = |s: u64| {
         Op::View(View::Slice {
             axis: 1,
-            start: st.into(),
+            start: s.into(),
             len: 1u64.into(),
         })
     };
     let rs = |si: usize| Op::View(View::Reshape(Shape(sh[si].clone())));
-    let li = p(Op::Select(Select::TopK { k: rk }), &[mm], 0, U32, 1);
-    let lv = p(Op::Select(Select::Take), &[mm, li], 0, F32, 1);
+    let rw = |s| Op::Row(Row(s));
+    let li = p(Op::Select(Sel::TopK { k: rk }), &[mm], 0, U32, 1);
+    let raw = p(Op::Select(Sel::Take), &[mm, li], 0, F32, 1);
     let i_f = p(Op::Cast(F32), &[li], 0, F32, 1);
-    let v3 = p(rs(1), &[lv], 1, F32, 1);
-    let i3 = p(rs(1), &[i_f], 1, F32, 1);
+    let mut lv = raw;
+    if mode == 2 {
+        let mut ms = vec![St::Shift(-((v - 1) as f32)), St::Max(0.), St::Min(1.)];
+        ms.extend([St::Scale(-1e30), St::Scale(1e10)]);
+        let pm = p(rw(ms), &[i_f], 0, F32, 1);
+        lv = p(rw(vec![St::Add]), &[raw, pm], 0, F32, 1);
+    }
+    let (v3, i3) = (p(rs(1), &[lv], 1, F32, 1), p(rs(1), &[i_f], 1, F32, 1));
     let b3 = p(Op::View(View::Concat), &[v3, i3], 5, F32, 1);
     let bo = p(Op::View(View::Permute(vec![0, 2, 1])), &[b3], 2, F32, 2);
-    let ga = p(Op::Row(Row(vec![Stage::AllGather])), &[bo], 2, F32, -2);
-    let s0 = p(sl(0), &[ga], 4, F32, -1);
-    let av = p(rs(0), &[s0], 0, F32, -1);
-    let s1 = p(sl(1), &[ga], 4, F32, -1);
-    let aif = p(rs(0), &[s1], 0, F32, -1);
-    let pk = p(Op::Select(Select::TopK { k: u }), &[av], 3, U32, -1);
-    let gi = p(Op::Select(Select::Take), &[aif, pk], 3, F32, -1);
-    let outs = &mut g.entries[0].outputs;
-    outs[0].node = p(Op::Cast(U32), &[gi], 3, U32, -1);
+    let ga = p(rw(vec![St::AllGather]), &[bo], 2, F32, -2);
+    let (s0, s1) = (p(sl(0), &[ga], 4, F32, -1), p(sl(1), &[ga], 4, F32, -1));
+    let (av, aif) = (p(rs(0), &[s0], 0, F32, -1), p(rs(0), &[s1], 0, F32, -1));
+    let pk = p(Op::Select(Sel::TopK { k: u }), &[av], 3, U32, -1);
+    let mut ix = aif;
     if mode == 2 {
-        let node = p(Op::Select(Select::Take), &[av, pk], 3, F32, -1);
-        outs.push(tessera_graph::Output { role: L, node });
+        let fi = p(sl(0), &[aif], 3, F32, -1);
+        let s = rw(vec![St::Scale(0.), St::Shift(v as f32)]);
+        let pc = p(s, &[fi], 3, F32, -1);
+        ix = p(Op::View(View::Concat), &[aif, pc], 6, F32, -1);
     }
+    let gi = p(Op::Select(Sel::Take), &[ix, pk], 3, F32, -1);
+    g.entries[0].outputs[0].node = p(Op::Cast(U32), &[gi], 3, U32, -1);
     verify(&g).unwrap();
     g
 }
@@ -201,43 +209,37 @@ fn tp4_head_screen() {
     use tessera_lower::{Cluster, Knobs, Platform, ZoneKind};
     let (form, v, k, rks) = (named("int4_g32_bf16").unwrap(), 157_184, 4096, 4);
     let [g0, g1, g2] = [0, 1, 2].map(|m| tp_head_graph(v, k, rks, m));
+    let g_hi = tp_head_graph(16_777_224, 256, rks, 2);
     let (per, pins) = (v / rks, Pins::all(form));
     assert!(pins.shares(&g0)(0, &[v, k], 0, per) && !pins.shares(&g0)(0, &[v, k], 1, k / 4));
-    let dev = Device::default()
-        .on(Platform::preset("cuda", "sm_121").unwrap())
-        .pinned(pins)
+    let plat = Platform::preset("cuda", "sm_121").unwrap();
+    let d0 = Device::default().on(plat).pinned(pins);
+    let dev = d0
         .favoring("cuda_screened_head")
-        .zoned(Cluster::mesh(rks, ZoneKind::Gpu))
-        .ranked(vec![0, 1, 2, 3]);
+        .zoned(Cluster::mesh(rks, ZoneKind::Gpu));
+    let dev = dev.ranked(vec![0, 1, 2, 3]);
     let (mut kn, mut dgf) = (Knobs::default(), dev.clone());
     kn.parse("dualhead:global_floor=1").unwrap();
     dgf.set_knobs(&kn);
-    let names = |g, d: &Device, r| {
+    let ks = |g, d: &Device, r| {
         let p = lower(g, 0, &[(Rows, 4)], &d.clone().as_rank(r as u32)).unwrap();
-        let ks: Vec<_> = p.steps.iter().map(|s| s.kernel.name()).collect();
-        (p, ks)
+        let n: Vec<_> = p.steps.iter().map(|s| s.kernel.name()).collect();
+        (p, n)
     };
+    let ags = |a: &[&str]| a.iter().filter(|&&n| n == "all_gather").count();
     for r in 0..rks {
-        let (p0, k0) = names(&g0, &dgf, r);
+        let (p0, k0) = ks(&g0, &dgf, r);
         let need = [SK, SD, "cuda_dh_rescore", "cuda_dh_fold"];
-        assert!(need.iter().all(|x| k0.contains(x)) && !k0.contains(&"all_gather"));
+        assert!(need.iter().all(|x| k0.contains(x)) && ags(&k0) == 0 && p0.weights.len() == 2);
         let want = Some((0, r * per, per, v, k));
-        assert!(p0.weights.len() == 2);
-        assert!(p0.weights.iter().all(|l| {
-            l.share
-                .map(|s| (s.axis, s.first, s.count, s.whole, s.inner))
-                == want
-        }));
-        let (_, k1) = names(&g1, &dev, r);
-        assert!(k1.contains(&SK) && k1.iter().filter(|&&n| n == "all_gather").count() == 1);
-        let (_, kg) = names(&g1, &dgf, r);
+        let sh = |s: tessera_lower::Share| (s.axis, s.first, s.count, s.whole, s.inner);
+        assert!(p0.weights.iter().all(|l| l.share.map(sh) == want));
+        assert!(!ks(&g1, &dev, r).1.contains(&SK) && !ks(&g1, &dgf, r).1.contains(&SK));
+        let ((_, k2), (_, kg)) = (ks(&g2, &dev, r), ks(&g2, &dgf, r));
+        assert!(k2.contains(&SK) && ags(&k2) == 1 && kg.contains(&SK) && ags(&kg) == 2);
         let at = |s| kg.iter().position(|&x| x == s).unwrap();
-        let (ag0, ag1) = (
-            at("all_gather"),
-            kg.iter().rposition(|&x| x == "all_gather").unwrap(),
-        );
-        assert!(kg.contains(&SK) && kg.iter().filter(|&&n| n == "all_gather").count() == 2);
-        assert!(at(SD) < ag0 && ag0 < at("cuda_dh_rescore") && at("cuda_dh_rescore") < ag1);
-        assert!(!names(&g2, &dgf, r).1.contains(&SK));
+        assert!(at(SD) < at("all_gather") && at("all_gather") < at("cuda_dh_rescore"));
+        assert!(at("cuda_dh_rescore") < kg.iter().rposition(|&x| x == "all_gather").unwrap());
+        assert!(!ks(&g_hi, &dev, r).1.contains(&SK));
     }
 }
