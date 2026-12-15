@@ -13,6 +13,9 @@ mod ec_mxfp8_test;
 pub mod form;
 mod layout;
 pub mod mxfp8;
+pub mod mxint8_soa;
+#[cfg(test)]
+mod mxint8_soa_test;
 pub mod ops;
 pub mod screen;
 #[cfg(test)]

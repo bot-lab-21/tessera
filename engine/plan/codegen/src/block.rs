@@ -9,6 +9,7 @@ use tessera_graph::{E2M1, E4M3, E8M0, F16};
 use tessera_mem::block::{Block, Crumb, Encode, F32Scale, I8, I8Sym, Nibble, Scale};
 use tessera_mem::ec_mxfp8::EcMxfp8;
 use tessera_mem::form::{MlaInt4, MlaInt4NoPe};
+use tessera_mem::mxint8_soa::Mxint8Soa;
 use tessera_mem::screen::{Int4Bf16, Screen};
 
 /// A code, typed for kernel text.
@@ -406,7 +407,62 @@ impl Load for EcMxfp8 {
     }
 }
 
+/// Element `i` of an `mxint8_soa` buffer, for generic reads.
+#[helper("form_mxint8_soa")]
+fn mxint8_soa_elem(p: Buf<U8>, i: u64) -> f32 {
+    let q_off = p.word(16) as u64 | ((p.word(20) as u64) << 32);
+    let s_off = p.word(24) as u64 | ((p.word(28) as u64) << 32);
+    let eb = p[s_off + (i >> 5)] as u32;
+    let sc = f32::from_bits(if eb == 0 {
+        0x0040_0000
+    } else if eb == 255 {
+        0x7FC0_0000
+    } else {
+        eb << 23
+    });
+    let q = p[q_off + i] as u32;
+    sc * q.signed(0, 8)
+}
+
+/// Elements `i..i+4` of an `mxint8_soa` buffer.
+#[helper("form_mxint8_soa_x4")]
+fn mxint8_soa_four(p: Buf<U8>, i: u64) -> F32x4 {
+    let q_off = p.word(16) as u64 | ((p.word(20) as u64) << 32);
+    let s_off = p.word(24) as u64 | ((p.word(28) as u64) << 32);
+    let eb = p[s_off + (i >> 5)] as u32;
+    let sc = f32::from_bits(if eb == 0 {
+        0x0040_0000
+    } else if eb == 255 {
+        0x7FC0_0000
+    } else {
+        eb << 23
+    });
+    let w = (p + (q_off + i)).word(0);
+    F32x4::new(
+        sc * w.signed(0, 8),
+        sc * w.signed(8, 8),
+        sc * w.signed(16, 8),
+        sc * w.signed(24, 8),
+    )
+}
+
+impl Load for Mxint8Soa {
+    fn header(&self) -> Vec<Helper> {
+        vec![mxint8_soa_elem_ir(), mxint8_soa_four_ir()]
+    }
+    fn load4(&self, name: &str, index: &str) -> String {
+        format!("form_mxint8_soa_x4({name}, {index})")
+    }
+    fn load(&self, name: &str, index: &str) -> String {
+        format!("form_mxint8_soa({name}, {index})")
+    }
+    fn ty(&self) -> &'static str {
+        "u8"
+    }
+}
+
 form!(EcMxfp8);
+form!(Mxint8Soa);
 form!(Int4Bf16);
 form!(Screen);
 

@@ -183,21 +183,30 @@ fn dec_accepts(k: &CudaMxfp8Decode, input: usize, form: &dyn Stored) -> bool {
     }
 }
 
-fn dec_launches(k: &CudaMxfp8Decode, step: &Step) -> Vec<Launch> {
-    let o = step.read(if has_other(k.mode) { 2 } else { 0 });
+pub(crate) fn decode_launches(
+    mode: u32,
+    dims: [usize; 3],
+    shape: Option<Shape>,
+    step: &Step,
+) -> Vec<Launch> {
+    let o = step.read(if has_other(mode) { 2 } else { 0 });
     let args = vec![
         step.read(0),
         step.read(1),
         o,
         step.out(),
-        Arg::count(k.dims[1]),
-        Arg::count(k.dims[2]),
-        Arg::value(&k.mode),
+        Arg::count(dims[1]),
+        Arg::count(dims[2]),
+        Arg::value(&mode),
     ];
     vec![Launch {
         args,
-        shape: k.shape().expect("a grid"),
+        shape: shape.expect("a grid"),
     }]
+}
+
+fn dec_launches(k: &CudaMxfp8Decode, step: &Step) -> Vec<Launch> {
+    decode_launches(k.mode, k.dims, k.shape(), step)
 }
 
 fn dec_load(k: &CudaMxfp8Decode, _: usize) -> Option<Load> {
@@ -289,7 +298,12 @@ fn pick_mm_site(tree: &Tree, mat: T) -> Option<DecSite> {
     Some(DecSite(s))
 }
 
-fn dec_mid_bf16(tree: &Tree, at: T, skip: [Option<T>; 3], c: u32) -> Option<(bool, bool)> {
+pub(crate) fn dec_mid_bf16(
+    tree: &Tree,
+    at: T,
+    skip: [Option<T>; 3],
+    c: u32,
+) -> Option<(bool, bool)> {
     if c == EPI_SILU_MUL {
         let act = tree
             .node(at)
