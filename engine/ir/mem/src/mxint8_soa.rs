@@ -306,12 +306,17 @@ impl Form for Mxint8Soa {
             (whole, inner)
         };
         let total_src = rows.checked_mul(cols)?;
-        if !valid_buffer(bytes, Some(&[rows, cols]), total_src) {
+        if u32::try_from(rows).is_err()
+            || u32::try_from(cols).is_err()
+            || !valid_buffer(bytes, Some(&[rows, cols]), total_src)
+        {
             return None;
         }
         if inner == 1 {
             return share_cols(bytes, &hdr, rows, cols, first, count);
         }
+        u32::try_from(count).ok()?;
+        u32::try_from(inner).ok()?;
         if count == 0 || inner == 0 {
             return Some(pack_mxint8(&[], count, inner));
         }
@@ -351,6 +356,8 @@ fn share_cols(
     if !cols.is_multiple_of(BLOCK) || !first.is_multiple_of(BLOCK) || !count.is_multiple_of(BLOCK) {
         return None;
     }
+    u32::try_from(rows).ok()?;
+    u32::try_from(count).ok()?;
     if rows == 0 || count == 0 {
         return Some(pack_mxint8(&[], rows, count));
     }

@@ -124,33 +124,26 @@ struct CudaMxint8Soa {
 }
 
 fn soa_source(k: &CudaMxint8Soa) -> Source {
-    let flags = [
+    let mut defs = vec![("W_I8", 1)];
+    for (on, name) in [
         (k.mode == 0, "SOA_PLAIN"),
         (k.mid_bf16, "SOA_MID_BF16"),
         (k.act_bf16, "SOA_ACT_BF16"),
         (k.early, "SOA_EARLY"),
-    ];
-    let mut defs: Vec<_> = flags
-        .into_iter()
-        .filter(|f| f.0)
-        .map(|f| (f.1, 1))
-        .collect();
-    defs.push(("W_I8", 1));
-    defs.extend(k.evict.map(|v| ("SOA_EVICT", v as usize)));
-    let wide = k.kind == SoaKind::Wide && k.wide_warps != WIDE_WARPS;
-    defs.extend(wide.then_some(("SOA_WIDE_WARPS", k.wide_warps)));
-    if let Some(blk) = k.min_blocks {
-        let name = if k.kind == SoaKind::Wide {
-            "SOA_WIDE_BLK"
-        } else {
-            "SOA_NAR4_BLK"
-        };
-        defs.push((name, blk as usize));
+    ] {
+        if on {
+            defs.push((name, 1));
+        }
     }
-    mxint8_soa_source_with(
-        k.kind.entry(k.dims[0]),
-        io_defs(defs, k.bf16[0], k.bf16[1], k.bf16[2]),
-    )
+    defs.extend(k.evict.map(|v| ("SOA_EVICT", v as usize)));
+    let wide = k.kind == SoaKind::Wide;
+    if wide && k.wide_warps != WIDE_WARPS {
+        defs.push(("SOA_WIDE_WARPS", k.wide_warps));
+    }
+    let bk = ["SOA_NAR4_BLK", "SOA_WIDE_BLK"][usize::from(wide)];
+    defs.extend(k.min_blocks.map(|v| (bk, v as usize)));
+    let io = io_defs(defs, k.bf16[0], k.bf16[1], k.bf16[2]);
+    mxint8_soa_source_with(k.kind.entry(k.dims[0]), io)
 }
 
 fn soa_accepts(k: &CudaMxint8Soa, input: usize, form: &dyn Stored) -> bool {
@@ -169,26 +162,24 @@ fn soa_load(k: &CudaMxint8Soa, _: usize) -> Option<Load> {
         [40.0, 46.0, 46.0, 48.0, 48.0, 64.0, 48.0, 64.0],
         [48.0, 48.0, 48.0, 47.0, 48.0, 48.0, 48.0, 48.0],
     ];
-    let (m, n, kk) = (k.dims[0], k.dims[1], k.dims[2]);
-    let (x_bf16, y_bf16, o_bf16) = (k.bf16[0], k.bf16[1], k.bf16[2]);
-    let (groups, threads) = (
+    let ([m, n, kk], [x_bf16, y_bf16, o_bf16]) = (k.dims, k.bf16);
+    let (groups, group) = (
         k.kind.groups(n, k.wide_warps),
         k.kind.warps(k.wide_warps) * 32,
     );
     let (x_e, y_e) = (if x_bf16 { 2 } else { 4 }, if y_bf16 { 2 } else { 4 });
     let mut reads = vec![k.form.bytes(n * kk) as f64, (x_e * m * kk) as f64];
     push_epi_reads(&mut reads, k.mode, o_bf16, m, n);
-    let (ki, step_k) = match k.kind {
-        SoaKind::Wide => (0, 512.0),
-        SoaKind::Nar4 => (1, 2048.0),
+    let (ki, step_k) = if k.kind == SoaKind::Wide {
+        (0, 512.0)
+    } else {
+        (1, 2048.0)
     };
     let held = HELD[ki][(m - 1).min(3) * 2 + usize::from(!x_bf16)];
-    let trips = ((kk as f64) / step_k).max(0.125);
-    let x_vl = 0.03125 * m as f64;
     let trip = Ops {
         float: (20 * m) as f64,
         int: 12.0,
-        loads: 1.03125 + x_vl,
+        loads: 1.03125 + 0.03125 * m as f64,
         width: 16.0,
         fresh: 1.0,
         shared: 0.0,
@@ -196,9 +187,9 @@ fn soa_load(k: &CudaMxint8Soa, _: usize) -> Option<Load> {
         ..Ops::default()
     };
     Some(Load {
-        threads: groups * threads,
-        group: threads,
-        trips,
+        threads: groups * group,
+        group,
+        trips: ((kk as f64) / step_k).max(0.125),
         trip,
         reads,
         written: (y_e * m * n) as f64,
@@ -268,18 +259,17 @@ fn draft_soa(
 fn propose_soa<const NARROW: bool>(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let (site, epi) = match_cuda_site(tree, at, pick_soa_site)?;
     let (m, n, k) = (site.0.m, site.0.n, site.0.k);
-    let t = Target {
-        rows: m as u64,
-        chip: &tree.chip,
-    };
-    let tune = SoaTune::at(&tree.knobs, t);
+    let tune = SoaTune::at(
+        &tree.knobs,
+        Target {
+            rows: m as u64,
+            chip: &tree.chip,
+        },
+    );
     (m <= tune.max_rows()).then_some(())?;
     let is_narrow = m >= 2 && k >= tune.narrow_min_k() && n <= tune.narrow_max_n();
-    let kind = if NARROW {
-        is_narrow.then_some(SoaKind::Nar4)?
-    } else {
-        (!is_narrow).then_some(SoaKind::Wide)?
-    };
+    let kind =
+        (NARROW == is_narrow).then_some(if NARROW { SoaKind::Nar4 } else { SoaKind::Wide })?;
     draft_soa(tree, at, site, epi, kind, tune)
 }
 

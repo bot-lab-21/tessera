@@ -9,16 +9,13 @@ static __device__ __forceinline__ u16 fg_u16_odd(const u32* s, u32 byte_off) {
     asm("shf.r.clamp.b32 %0, %1, %2, %3;" : "=r"(out) : "r"(s[w]), "r"(s[w + 1u]), "r"((byte_off & 3u) << 3u));
     return static_cast<u16>(out);
 }
-
 static __device__ __forceinline__ u16 fg_u16_s(const u32* s, u32 byte_off) {
-    if ((byte_off & 1u) == 0u)
-        return *reinterpret_cast<const u16*>(reinterpret_cast<const u8*>(s) + byte_off);
-    return fg_u16_odd(s, byte_off);
+    return (byte_off & 1u) ? fg_u16_odd(s, byte_off) : *reinterpret_cast<const u16*>(reinterpret_cast<const u8*>(s) + byte_off);
 }
-
-// Pre-scaled 8-bit weight pair to BF16x2 (or F16x2 pre-SM80).
+#if defined(W_I8) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#define FG_W8_PRESCALE 1
 static __device__ __forceinline__ u32 fg_w8_scaled(u16 q, u32 eb) {
-#if defined(W_I8) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+#if __CUDA_ARCH__ >= 900
     if (eb <= 246u) {
         u32 e7 = (eb + 7u) << 7u, eh = e7 | (e7 << 16u), p, out;
         asm("prmt.b32 %0, %1, 0, 0x4140;" : "=r"(p) : "r"(u32(q)));
@@ -27,54 +24,52 @@ static __device__ __forceinline__ u32 fg_w8_scaled(u16 q, u32 eb) {
         return out;
     }
     float sc = __uint_as_float(eb == 0xFFu ? 0x7FC00000u : (eb << 23u));
-    return mma::f32x2_to_bf16x2(float(static_cast<signed char>(q & 0xFFu)) * sc,
-                                 float(static_cast<signed char>(q >> 8u)) * sc);
-#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
-    u32 h = mma::w8x2_to_f16x2(q), x = (h & 0x80008000u) | ((h >> 3u) & 0x0FFF0FFFu), w, out;
+#else
+    float sc = __uint_as_float(eb == 0u ? 0x00400000u : (eb == 0xFFu ? 0x7FC00000u : (eb << 23u)));
+#endif
+    return mma::f32x2_to_bf16x2(float(static_cast<signed char>(q & 0xFFu)) * sc, float(static_cast<signed char>(q >> 8u)) * sc);
+}
+#else
+#define FG_W8_PRESCALE 0
+// Unscaled 8-bit weight pair to BF16x2 or F16x2.
+static __device__ __forceinline__ u32 fg_w8_unscaled(u16 q) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    u32 h = mma::w8x2_to_f16x2(q), x = (h & 0x80008000u) | ((h >> 3u) & 0x0FFF0FFFu), w;
     u32 nan = ((h & 0x7FFF7FFFu) + 0x04000400u) & 0x80008000u;
     asm("mul.rn.bf16x2 %0, %1, %2;" : "=r"(w) : "r"(x), "r"(0x77807780u));
-    w |= nan - (nan >> 10u);
-    u32 s16 = (eb == 0u) ? 0x0040u : (eb == 0xFFu ? 0x7FC0u : (eb << 7u));
-    asm("mul.rn.bf16x2 %0, %1, %2;" : "=r"(out) : "r"(w), "r"(s16 | (s16 << 16u)));
-    return out;
+    return w | (nan - (nan >> 10u));
 #elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-    float sc = __uint_as_float(eb == 0u ? 0x00400000u : (eb == 0xFFu ? 0x7FC00000u : (eb << 23u)));
-#if defined(W_I8)
-    return mma::f32x2_to_bf16x2(float(static_cast<signed char>(q & 0xFFu)) * sc,
-                                 float(static_cast<signed char>(q >> 8u)) * sc);
-#else
     u32 h = mma::w8x2_to_f16x2(q);
-    return mma::f32x2_to_bf16x2(mma::f16_to_f32(h & 0xFFFFu) * sc,
-                                 mma::f16_to_f32(h >> 16u) * sc);
-#endif
+    return mma::f32x2_to_bf16x2(mma::f16_to_f32(h & 0xFFFFu), mma::f16_to_f32(h >> 16u));
 #else
-    (void)eb;
     return mma::w8x2_to_f16x2(q);
 #endif
 }
-
-static __device__ __forceinline__ void dl_mma_bf16(float d[4], const u32 a[4], const u32 b[2]) {
-    mma::mma_staged_m16n8k16(d, a, b);
-}
-
+#endif
+static __device__ __forceinline__ void dl_mma_bf16(float d[4], const u32 a[4], const u32 b[2]) { mma::mma_staged_m16n8k16(d, a, b); }
 static __device__ __forceinline__ uint4 dl_bf16_u4(uint4 v) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     return v;
 #else
-    return make_uint4(mma::bf16x2_to_f16x2(v.x), mma::bf16x2_to_f16x2(v.y),
-                      mma::bf16x2_to_f16x2(v.z), mma::bf16x2_to_f16x2(v.w));
+    return make_uint4(mma::bf16x2_to_f16x2(v.x), mma::bf16x2_to_f16x2(v.y), mma::bf16x2_to_f16x2(v.z), mma::bf16x2_to_f16x2(v.w));
 #endif
 }
-
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+// Truncating BF16 split: same sign, bounded magnitude.
+static __device__ __forceinline__ void dl_hilo1_bf16(float v, u16& h, u16& l) {
+    u32 u = __float_as_uint(v), au = u & 0x7FFFFFFFu;
+    if (au >= 0x7F800000u) { h = (au > 0x7F800000u) ? u16(0x7FC0u) : u16(u >> 16u); l = 0u; return; }
+    u32 hb = u & 0xFFFF0000u;
+    h = u16(hb >> 16u); l = u16(__float_as_uint(__fsub_rn(v, __uint_as_float(hb))) >> 16u);
+}
+#endif
 static __device__ __forceinline__ void dl_hilo2(float2 v, u32& hi, u32& lo) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-    hi = mma::f32x2_to_bf16x2(v.x, v.y);
-    lo = mma::f32x2_to_bf16x2(v.x - __uint_as_float(hi << 16u),
-                              v.y - __uint_as_float(hi & 0xFFFF0000u));
+    u16 h0, l0, h1, l1; dl_hilo1_bf16(v.x, h0, l0); dl_hilo1_bf16(v.y, h1, l1);
+    hi = u32(h0) | (u32(h1) << 16u); lo = u32(l0) | (u32(l1) << 16u);
 #else
     hi = prim::to_fp16x2(v.x, v.y);
-    lo = prim::to_fp16x2(v.x - mma::f16_to_f32(hi & 0xFFFFu),
-                         v.y - mma::f16_to_f32(hi >> 16u));
+    lo = prim::to_fp16x2(v.x - mma::f16_to_f32(hi & 0xFFFFu), v.y - mma::f16_to_f32(hi >> 16u));
 #endif
 }
 #if defined(X_BF16) || defined(X_F16)
@@ -695,12 +690,11 @@ static __device__ __forceinline__ void fg_mx_mma_blk(
     }
 #else
     (void)lane;
-    u32 e0 = sb0[b_off], e1 = sb1[b_off];
-#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ < 800
+    u32 e0 = sb0[b_off], e1 = sb1[b_off], k_base = k_col - (t << 2) + (t << 1);
+#if !FG_W8_PRESCALE
     float sc0 = __uint_as_float(e0 == 0u ? 0x00400000u : (e0 == 0xFFu ? 0x7FC00000u : (e0 << 23)));
     float sc1 = __uint_as_float(e1 == 0u ? 0x00400000u : (e1 == 0xFFu ? 0x7FC00000u : (e1 << 23)));
 #endif
-    u32 k_base = k_col - (t << 2) + (t << 1);
     u32 bh0_0[2] = {0u, 0u}, bh1_0[2] = {0u, 0u}, bl0_0[2] = {0u, 0u}, bl1_0[2] = {0u, 0u};
     // Avoid hoisted x registers so r32 has zero spills.
     if constexpr (NT < 4u) {
@@ -711,43 +705,41 @@ static __device__ __forceinline__ void fg_mx_mma_blk(
         }
     }
     u32 q0 = b_off + 1u + (t << 1), q1 = q0 + 16u;
+#if FG_W8_PRESCALE
     u32 a0[4] = {fg_w8_scaled(fg_u16_s(sw0, q0), e0), fg_w8_scaled(fg_u16_s(sw1, q0), e1),
                  fg_w8_scaled(fg_u16_s(sw0, q0 + 8u), e0), fg_w8_scaled(fg_u16_s(sw1, q0 + 8u), e1)};
     u32 a1[4] = {fg_w8_scaled(fg_u16_s(sw0, q1), e0), fg_w8_scaled(fg_u16_s(sw1, q1), e1),
                  fg_w8_scaled(fg_u16_s(sw0, q1 + 8u), e0), fg_w8_scaled(fg_u16_s(sw1, q1 + 8u), e1)};
+#else
+    u32 a0[4] = {fg_w8_unscaled(fg_u16_s(sw0, q0)), fg_w8_unscaled(fg_u16_s(sw1, q0)),
+                 fg_w8_unscaled(fg_u16_s(sw0, q0 + 8u)), fg_w8_unscaled(fg_u16_s(sw1, q0 + 8u))};
+    u32 a1[4] = {fg_w8_unscaled(fg_u16_s(sw0, q1)), fg_w8_unscaled(fg_u16_s(sw1, q1)),
+                 fg_w8_unscaled(fg_u16_s(sw0, q1 + 8u)), fg_w8_unscaled(fg_u16_s(sw1, q1 + 8u))};
+#endif
 #pragma unroll
     for (u32 ti = 0u; ti < NT; ti++) {
         u32 bh0[2] = {0u, 0u}, bh1[2] = {0u, 0u}, bl0[2] = {0u, 0u}, bl1[2] = {0u, 0u};
         if (NT < 4u && ti == 0u) {
             bh0[0] = bh0_0[0]; bh0[1] = bh0_0[1]; bh1[0] = bh1_0[0]; bh1[1] = bh1_0[1];
             bl0[0] = bl0_0[0]; bl0[1] = bl0_0[1]; bl1[0] = bl1_0[0]; bl1[1] = bl1_0[1];
-        } else {
-            u32 tok = r0 + (ti << 3u) + g;
-            if (tok < m) {
-                const mma::x_t* xp = x + u64(tok) * k + k_base;
-                fg_bf16_load_row(xp, bh0[0], bh0[1], bl0[0], bl0[1]);
-                fg_bf16_load_row(xp + 16u, bh1[0], bh1[1], bl1[0], bl1[1]);
-            }
+        } else if (u32 tok = r0 + (ti << 3u) + g; tok < m) {
+            const mma::x_t* xp = x + u64(tok) * k + k_base;
+            fg_bf16_load_row(xp, bh0[0], bh0[1], bl0[0], bl0[1]);
+            fg_bf16_load_row(xp + 16u, bh1[0], bh1[1], bl1[0], bl1[1]);
         }
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-        dl_mma_bf16(acc[ti], a0, bh0);
-        dl_mma_bf16(acc[ti], a1, bh1);
+#if FG_W8_PRESCALE
+        dl_mma_bf16(acc[ti], a0, bh0); dl_mma_bf16(acc[ti], a1, bh1);
 #if !defined(X_BF16)
-        dl_mma_bf16(acc[ti], a0, bl0);
-        dl_mma_bf16(acc[ti], a1, bl1);
+        dl_mma_bf16(acc[ti], a0, bl0); dl_mma_bf16(acc[ti], a1, bl1);
 #endif
 #else
         float tmp[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-        dl_mma_bf16(tmp, a0, bh0);
-        dl_mma_bf16(tmp, a1, bh1);
+        dl_mma_bf16(tmp, a0, bh0); dl_mma_bf16(tmp, a1, bh1);
 #if !defined(X_BF16)
-        dl_mma_bf16(tmp, a0, bl0);
-        dl_mma_bf16(tmp, a1, bl1);
+        dl_mma_bf16(tmp, a0, bl0); dl_mma_bf16(tmp, a1, bl1);
 #endif
-        acc[ti][0] = fmaf(sc0, tmp[0], acc[ti][0]);
-        acc[ti][1] = fmaf(sc0, tmp[1], acc[ti][1]);
-        acc[ti][2] = fmaf(sc1, tmp[2], acc[ti][2]);
-        acc[ti][3] = fmaf(sc1, tmp[3], acc[ti][3]);
+        acc[ti][0] = fmaf(sc0, tmp[0], acc[ti][0]); acc[ti][1] = fmaf(sc0, tmp[1], acc[ti][1]);
+        acc[ti][2] = fmaf(sc1, tmp[2], acc[ti][2]); acc[ti][3] = fmaf(sc1, tmp[3], acc[ti][3]);
 #endif
     }
 #endif

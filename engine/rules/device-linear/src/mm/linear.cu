@@ -442,40 +442,40 @@ static __device__ __forceinline__ void fg_mx64_accum(
 #pragma unroll
             for (u32 blk = 0u; blk < 2u; blk++) {
                 u32 b_off = row_shift + ((sub << 1u) + blk) * 33u, e0 = sb0[b_off], e1 = sb1[b_off];
-#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ < 800
+#if !FG_W8_PRESCALE
                 float sc0 = __uint_as_float(e0 == 0u ? 0x00400000u : (e0 == 0xFFu ? 0x7FC00000u : (e0 << 23u)));
                 float sc1 = __uint_as_float(e1 == 0u ? 0x00400000u : (e1 == 0xFFu ? 0x7FC00000u : (e1 << 23u)));
                 float tmp[4][4] = {};
 #endif
 #pragma unroll
                 for (u32 ks_i = 0u; ks_i < 2u; ks_i++) {
-                    u32 q_off = b_off + 1u + (ks_i << 4u) + (t << 1u), a[4];
+                    u32 q_off = b_off + 1u + (ks_i << 4u) + (t << 1u), a[4], xu = (blk << 4u) + (ks_i << 3u) + t;
                     u16 q0 = blk ? *reinterpret_cast<const u16*>(sb0 + q_off) : fg_u16_odd(sw0, q_off);
                     u16 q1 = blk ? *reinterpret_cast<const u16*>(sb1 + q_off) : fg_u16_odd(sw1, q_off);
                     u16 q2 = blk ? *reinterpret_cast<const u16*>(sb0 + q_off + 8u) : fg_u16_odd(sw0, q_off + 8u);
                     u16 q3 = blk ? *reinterpret_cast<const u16*>(sb1 + q_off + 8u) : fg_u16_odd(sw1, q_off + 8u);
-                    a[0] = fg_w8_scaled(q0, e0); a[1] = fg_w8_scaled(q1, e1);
-                    a[2] = fg_w8_scaled(q2, e0); a[3] = fg_w8_scaled(q3, e1);
-                    u32 xu = (blk << 4u) + (ks_i << 3u) + t;
+#if FG_W8_PRESCALE
+                    a[0] = fg_w8_scaled(q0, e0); a[1] = fg_w8_scaled(q1, e1); a[2] = fg_w8_scaled(q2, e0); a[3] = fg_w8_scaled(q3, e1);
+#else
+                    a[0] = fg_w8_unscaled(q0); a[1] = fg_w8_unscaled(q1); a[2] = fg_w8_unscaled(q2); a[3] = fg_w8_unscaled(q3);
+#endif
 #pragma unroll
                     for (u32 ti = 0u; ti < 4u; ti++) {
                         u32 xr = m_base + (ti << 3u) + g, bh[2] = {sm.sxh[xr][xu], sm.sxh[xr][xu + 4u]};
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if FG_W8_PRESCALE
                         dl_mma_bf16(acc[ti], a, bh);
 #if !defined(X_BF16)
-                        u32 bl[2] = {sm.sxl[xr][xu], sm.sxl[xr][xu + 4u]};
-                        dl_mma_bf16(acc[ti], a, bl);
+                        u32 bl[2] = {sm.sxl[xr][xu], sm.sxl[xr][xu + 4u]}; dl_mma_bf16(acc[ti], a, bl);
 #endif
 #else
                         dl_mma_bf16(tmp[ti], a, bh);
 #if !defined(X_BF16)
-                        u32 bl[2] = {sm.sxl[xr][xu], sm.sxl[xr][xu + 4u]};
-                        dl_mma_bf16(tmp[ti], a, bl);
+                        u32 bl[2] = {sm.sxl[xr][xu], sm.sxl[xr][xu + 4u]}; dl_mma_bf16(tmp[ti], a, bl);
 #endif
 #endif
                     }
                 }
-#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ < 800
+#if !FG_W8_PRESCALE
 #pragma unroll
                 for (u32 ti = 0u; ti < 4u; ti++) {
                     acc[ti][0] = fmaf(sc0, tmp[ti][0], acc[ti][0]); acc[ti][1] = fmaf(sc0, tmp[ti][1], acc[ti][1]);
