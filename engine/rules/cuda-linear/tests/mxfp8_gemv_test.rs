@@ -8,6 +8,7 @@ use tessera_rule_cases::testing::cuda::{
 
 use std::io::Write;
 use std::process::{Command, Stdio};
+use std::slice::from_ref;
 use tessera_cuda_linear as _;
 use tessera_device_linear as _;
 
@@ -244,22 +245,14 @@ fn w8_scaled_bf16(q: u8, eb: u8) -> u16 {
         let b = fb(((u32::from(q) & 0x80) + (eh | 0x8000)) << 16);
         return pk(h + b);
     }
-    let sc = if eb == 0xFF {
-        f32::NAN
-    } else {
-        fb(u32::from(eb) << 23)
-    };
+    let sc = [fb(u32::from(eb) << 23), f32::NAN][usize::from(eb == 0xFF)];
     pk(f32::from(q as i8) * sc)
 }
 
 fn dl_hilo3_1(v: f32) -> (f32, f32, f32) {
     let (u, au, fb) = (v.to_bits(), v.to_bits() & 0x7FFF_FFFF, f32::from_bits);
     if au >= 0x7F80_0000 {
-        let h = if au > 0x7F80_0000 {
-            0x7FC0_0000
-        } else {
-            u & 0xFFFF_0000
-        };
+        let h = [u & 0xFFFF_0000, 0x7FC0_0000][usize::from(au > 0x7F80_0000)];
         return (fb(h), 0.0, 0.0);
     }
     let h = fb(u & 0xFFFF_0000);
@@ -302,25 +295,31 @@ fn dl_dot_blocks(blks: &[(&[f32], &[f32], u8)], is_fp8: bool) -> f32 {
             }
             t
         };
-        let au = acc.to_bits() & 0x7FFF_FFFF;
-        let (sd, t_in) = match (sc < 1.0, sc > 1.0) {
-            (false, false) => (true, acc),
-            (true, _) if au < 0x5F80_0000 => (true, acc * p2(64)),
-            (_, true) if au == 0 || (0x0880_0000..0x7F80_0000).contains(&au) => {
-                (true, acc * p2(-16))
+        let seed = |a: f32, s: f32| {
+            let (su, au) = (s.to_bits(), a.to_bits() & 0x7FFF_FFFF);
+            if s == 1.0 {
+                return (true, a);
             }
-            _ => (false, 0.0),
+            let hi = au == 0 || (su.saturating_sub(0x3F00_0000)..0x7F80_0000).contains(&au);
+            let lo = au < su.saturating_add(0x4000_0000);
+            let ok =
+                (0x0080_0000..0x7F80_0000).contains(&su) && [hi, lo][usize::from(su < 0x3F80_0000)];
+            (ok, if ok { a * fb(0x7F00_0000 - su) } else { 0.0 })
         };
+        let (sd, t_in) = seed(acc, sc);
         let t0 = run(t_in, false, false, &mut any_t);
-        let v = if sd { t0 * sc } else { t0.mul_add(sc, acc) };
-        let fin = acc.is_finite() && !v.is_finite();
-        acc = if fin {
+        let v = [t0.mul_add(sc, acc), if sc == 1.0 { t0 } else { t0 * sc }][usize::from(sd)];
+        let ovf = acc.is_finite() && !v.is_finite();
+        acc = if ovf {
             run(0.0, true, false, &mut any_t).mul_add(ps, acc)
         } else {
             v
         };
         if any_t {
-            acc = run(0.0, false, true, &mut any_t).mul_add(sc * p2(-64), acc);
+            let st = sc * p2(-64);
+            let (sdt, tt_in) = seed(acc, st);
+            let tt = run(tt_in, false, true, &mut any_t);
+            acc = [tt.mul_add(st, acc), tt * st][usize::from(sdt)];
         }
     }
     acc
@@ -337,11 +336,9 @@ fn e4m3_split(e: u8) -> (f32, f32) {
 }
 
 fn has_fixed(p: &tessera_lower::Plan, w: &str) -> bool {
-    let fixed =
+    let f =
         |s: &tessera_lower::Step| matches!(s.kernel.source(), tessera_lower::Source::Fixed { .. });
-    p.steps
-        .iter()
-        .any(|s| fixed(s) && step_entry(s).starts_with(w))
+    p.steps.iter().any(|s| f(s) && step_entry(s).starts_with(w))
 }
 
 #[test]
@@ -370,17 +367,11 @@ fn mxint8_m_cliff() {
     for eb in 0u8..=254 {
         let pre = e4m3_split(eb).0;
         for q in (0u8..=255).filter(|q| (q & 0x7F) != 0x7F) {
-            let (s, e, m) = (
-                [1.0, -1.0][usize::from(q >= 128)],
-                (q >> 3) & 15,
-                f32::from(q & 7),
-            );
+            let (s, e) = ([1.0, -1.0][usize::from(q > 127)], (q >> 3) & 15);
+            let m = (q & 7) as f32;
             let b = [m * p2(-9), (1.0 + m / 8.0) * p2(i32::from(e) - 7)][usize::from(e > 0)];
             let wp = BF16_FORM.roundtrip(&[s * b * pre])[0];
-            assert!(
-                wp == s * b * pre
-                    && (wp == 0.0 || (wp.is_finite() && wp.abs() >= f32::MIN_POSITIVE))
-            );
+            assert!(wp == s * b * pre && (wp == 0.0 || wp.abs() >= f32::MIN_POSITIVE));
         }
     }
     let ((p_lo, s_lo), (p_hi, s_hi)) = (e4m3_split(1), e4m3_split(125));
@@ -420,18 +411,23 @@ fn mxint8_m_cliff() {
         }
         assert_eq!(dl_dot_blocks(&blks, true), y);
     }
-    let z0 = [
-        (&[p2(6)][..], &[p2(-126)][..], 1u8),
-        (&[0.0], &[p2(120)], 247),
-    ];
-    let z1 = [
-        (&[1.0][..], &[p2(100)][..], 227u8),
-        (&[0.0], &[p2(-126)], 1),
-    ];
-    assert_eq!(
-        (dl_dot_blocks(&z0, true), dl_dot_blocks(&z1, true)),
-        (p2(-120), p2(100))
-    );
+    let (mut btx, mut btw) = ([0.0f32; 32], [0.0f32; 32]);
+    (btx[0], btx[16], btw[0], btw[16]) = (p2(-103), p2(-123), b, p2(114));
+    assert!((p2(81) + p2(55)) == p2(81));
+    for (eb, fp) in [(241u8, false), (247, true)] {
+        let blks = [(&[-p2(-103)][..], &[b][..], eb), (&btx, &btw, eb)];
+        assert_eq!(dl_dot_blocks(&blks, fp), p2(-9));
+    }
+    for (x0, w0, e0, x1, w1, e1, fp, y) in [
+        (p2(6), p2(-126), 1u8, 0.0, b, 247u8, true, p2(-120)),
+        (1.0, p2(100), 227, 0.0, p2(-126), 1, true, p2(100)),
+        (1.0, 1.0, 127, p2(-103), p2(-126), 1, true, 1.0),
+        (1.0, p2(64), 191, p2(-103), b, 241, false, p2(64)),
+        (1.0, p2(80), 207, p2(-103), b, 247, true, p2(80)),
+    ] {
+        let blks = [(&[x0][..], &[w0][..], e0), (&[x1][..], &[w1][..], e1)];
+        assert_eq!(dl_dot_blocks(&blks, fp), y);
+    }
     let (rows, form) = ([Dim::bounded(Rows, 256)], named("mxint8").unwrap());
     for bf16 in [false, true] {
         let af = if bf16 { BF16_FORM } else { F32_FORM };
@@ -496,6 +492,7 @@ fn mxint8_range_f32() {
     let (aw, p_w2) = (448.0 * wn, [(0, w2), (1, -w2), (2, 127.0 * w2)]);
     let p_256 = [(0, 256.0), (1, a2), (32, 256.0), (33, a2), (48, 256.0)];
     let p_wn = [(0, wn), (1, aw), (32, wn), (33, aw), (48, wn)];
+    let p_tc = [(0, p2(120)), (32, p2(120)), (48, p2(114))];
     type Pt = (usize, f32);
     type Case<'a> = (u8, usize, bool, &'a [Pt], &'a [Pt], f32);
     let pks: &[(bool, &[Pt], &[u8])] = &[
@@ -512,6 +509,7 @@ fn mxint8_range_f32() {
         (true, &p_256, &[135, 0x38, 0x7E]),
         (false, &[(0, 256.0), (32, 256.0), (48, 256.0)], &[129, 64]),
         (true, &p_wn, &[1, 0x38, 0x7E]),
+        (false, &p_tc, &[241, 64]),
     ];
     for &(fp, pts, want) in pks {
         let mut b = [0.0f32; 32];
@@ -520,6 +518,12 @@ fn mxint8_range_f32() {
         }
         assert_eq!(&(if fp { fp8 } else { form }).pack(&b)[..want.len()], want);
     }
+    let (mut bt1, mut bx1) = ([0.0f32; 32], [0.0f32; 32]);
+    (bt1[0], bt1[16], bx1[0], bx1[16]) = (p2(120), p2(114), w12, w10);
+    let (pk1, rx1) = (form.pack(&bt1), fp8.roundtrip(&bx1));
+    let rb = BF16_FORM.roundtrip(&bx1);
+    assert_eq!((pk1[0], pk1[1], pk1[17]), (241, 64, 1));
+    assert_eq!((rx1[0], rx1[16], rb[16]), (w12, 0.0, w10));
     assert_eq!((p2(-9) * p2(15) * wn, 0.5 * p2(127)), (p2(-120), w12));
     let (rows, k0) = ([Dim::bounded(Rows, 64)], &["mxint8_bf16_x=0"]);
     let gf = linear(&rows, 512, 80);
@@ -531,7 +535,7 @@ fn mxint8_range_f32() {
     let de4 = no_sk(spark_dev(fp8_p.clone()));
     let a100 = cuda_sized("sm_80", "A100", 108, 1555e9, Some(false));
     let d8 = no_sk(Device::default().on(a100).pinned(fp8_p.clone()));
-    let chk_pp = |src: &str, arch: u32, want: (usize, usize, usize)| {
+    let chk_pp = |src: &str, arch: u32, want: [usize; 4]| {
         let da = format!("-D__CUDA_ARCH__={arch}");
         let mut c = Command::new("cc");
         c.args(["-E", "-P", "-x", "c++", &da, "-"])
@@ -542,43 +546,38 @@ fn mxint8_range_f32() {
         let out = ch.wait_with_output().unwrap();
         assert!(out.status.success());
         let s = String::from_utf8(out.stdout).unwrap();
-        let k = |p| s.matches(p).count();
-        assert_eq!(
-            (k("fg_mx64_sub_mma"), k("dl_ovf_fold("), k("mma::mma_mx8(")),
-            want
-        );
+        let pats = "fg_mx64_sub_mma,dl_ovf_fold(,dl_ovf_fold<false>(,mma::mma_mx8(";
+        let got: Vec<_> = pats.split(',').map(|q| s.matches(q).count()).collect();
+        assert_eq!(got, want);
     };
     for &(m, w) in &[(32u64, "r32"), (33, "r64")] {
         let want = format!("tessera_mm_mxfp8_{w}");
         let we = format!("{want}{}", if m == 33 { "_dbuf" } else { "" });
         let lw = |g, d| lower(g, 0, &[(Rows, m)], d).unwrap().steps.remove(0);
-        let (s, sb, se, s8) = (lw(&gf, &df), lw(&ge4, &db), lw(&ge4, &de4), lw(&ge4, &d8));
-        let (t, tb, te, t8) = (
-            step_text(&s),
-            step_text(&sb),
-            step_text(&se),
-            step_text(&s8),
-        );
-        assert!(step_entry(&s) == want && step_entry(&sb) == want);
-        assert!(step_entry(&se) == we && step_entry(&s8) == want);
-        assert!(t.contains("#define W_I8 1") && !t.contains("#define X_BF16 1"));
-        assert!(tb.contains("#define W_I8 1") && tb.contains("#define X_BF16 1"));
-        assert!(!te.contains("#define W_I8") && te.contains("#define X_BF16 1"));
-        assert_eq!(te.contains("#define MM_MX_W8A16 1"), m == 32);
-        assert!(!t8.contains("#define W_I8") && !t8.contains("#define MM_MX_W8A16"));
-        assert!(t8.contains("#define X_BF16 1"));
-        chk_pp(t, 1210, (3, 3, 0));
-        chk_pp(tb, 1210, (2, 3, 0));
-        chk_pp(te, 1210, if m == 32 { (0, 2, 1) } else { (0, 1, 2) });
-        chk_pp(t8, 800, (2, 3, 0));
+        let st = [lw(&gf, &df), lw(&ge4, &db), lw(&ge4, &de4), lw(&ge4, &d8)];
+        let [t, tb, te, t8] = st.each_ref().map(step_text);
+        assert!(step_entry(&st[0]) == want && step_entry(&st[1]) == want);
+        assert!(step_entry(&st[2]) == we && step_entry(&st[3]) == want);
+        let d = |s: &str, p| s.contains(p);
+        assert!(d(t, "#define W_I8 1") && !d(t, "#define X_BF16 1"));
+        assert!(d(tb, "#define W_I8 1") && d(tb, "#define X_BF16 1"));
+        assert!(!d(te, "#define W_I8") && d(te, "#define X_BF16 1"));
+        assert_eq!(d(te, "#define MM_MX_W8A16 1"), m == 32);
+        assert!(!d(t8, "#define W_I8") && !d(t8, "#define MM_MX_W8A16"));
+        assert!(d(t8, "#define X_BF16 1"));
+        chk_pp(t, 1210, [3, 3, 2, 0]);
+        chk_pp(tb, 1210, [2, 3, 1, 0]);
+        chk_pp(te, 1210, [[0, 1, 0, 2], [0, 2, 0, 1]][usize::from(m == 32)]);
+        chk_pp(t8, 800, [2, 3, 1, 0]);
     }
     let Some(set) = cuda_settings() else { return };
     let exec = |g: &Graph, m: u64, d: &Device, w: &Tensor, x: Tensor, fp: bool| {
         let p = lower(g, 0, &[(Rows, m)], d).unwrap();
         let e = step_entry(&p.steps[0]);
-        let r64 = e == "tessera_mm_mxfp8_r64" || (fp && e == "tessera_mm_mxfp8_r64_dbuf");
+        let nat = fp && e == "tessera_mm_mxfp8_r64_dbuf";
+        let r64 = e == "tessera_mm_mxfp8_r64" || nat;
         assert!((m == 32 && e == "tessera_mm_mxfp8_r32") || (m != 32 && r64));
-        gpu_out(p, &set, &[w], &[x])
+        (nat, gpu_out(p, &set, &[w], &[x]))
     };
     let (big, eps, gd) = (p2(125), p2(-10), Device::guess(&set));
     let bbf = gd.clone().pinned(Pins::all(form).activations(BF16_FORM));
@@ -600,11 +599,8 @@ fn mxint8_range_f32() {
             assert!(got[0] == big && got[1..].iter().all(|&v| v == 0.0));
         }
     }
-    let lf = no_sk(with_knobs(
-        gd.clone().pinned(Pins::all(form)),
-        "fast_mm_mxfp8",
-        k0,
-    ));
+    let fd = gd.clone().pinned(Pins::all(form));
+    let lf = no_sk(with_knobs(fd, "fast_mm_mxfp8", k0));
     let (lb, de) = (no_sk(bbf), no_sk(gd.pinned(fp8_p)));
     let mk_w = |&(fp, pts, _): &(bool, &[Pt], &[u8])| {
         let mut r = vec![0.0f32; 80 * 512];
@@ -622,43 +618,46 @@ fn mxint8_range_f32() {
         r
     };
     let (x9, xm, x0, x1) = (p2(119), -(1.0 + p2(-22)), fb(0x0000_0200), fb(0x7EFF_FFFF));
-    let (xr5, xc1) = (
-        [(0, 3.0), (1, xm), (2, 2.0)],
-        [(0, -p2(26)), (32, p2(26)), (48, 1.0)],
-    );
-    let (xe2, xeo) = (
-        [(0, -x9), (32, x9), (48, x9)],
-        [(0, x9), (32, x9), (48, -1.5 * x9)],
-    );
+    let xc1 = [(0, -p2(26)), (32, p2(26)), (48, 1.0)];
+    let xtc = [(0, -p2(-103)), (32, p2(-103)), (48, p2(-123))];
+    let xeo = [(0, x9), (32, x9), (48, -1.5 * x9)];
     let xnc = [(0, -w12), (32, w12), (48, w10)];
     let cases: &[Case<'_>] = &[
         (0, 3, false, &[(0, f32::MAX)], &[], f32::MAX * 0.5),
         (0, 5, true, &[(0, 1.0 - p2(-23)), (1, 1.0)], &[], -0.125),
         (0, 6, true, &[(0, x0)], &[(1, f32::MAX)], p2(-40)),
         (0, 7, true, &[(0, x1)], &[], f32::MAX),
-        (0, 8, true, &xr5, &[], f32::MAX),
+        (0, 8, true, &[(0, 3.0), (1, xm), (2, 2.0)], &[], f32::MAX),
         (0, 0, true, &xc1, &[], 1.0),
+        (0, 13, true, &xtc, &[], p2(-9)),
         (1, 11, true, &xeo, &[], p2(126)),
         (2, 4, false, &[(0, p2(15))], &[], p2(-120)),
         (2, 9, false, &[(0, p2(127))], &[], w12),
-        (2, 10, true, &xe2, &[], p2(127)),
+        (2, 10, true, &[(0, -x9), (32, x9), (48, x9)], &[], p2(127)),
         (2, 10, true, &xeo, &[], p2(126)),
         (2, 12, true, &xnc, &[], p2(-26)),
     ];
     for m in [32usize, 33] {
         let xr = mk_x(m, true, &[(0, 1.0 + eps), (1, 1.0)], &[]);
         let x = Tensor::f32(vec![m, 512], xr);
-        let want = ref_out(&gf, std::slice::from_ref(&ws[2]), std::slice::from_ref(&x));
-        let got = exec(&gf, m as u64, &lf, &ws[2], x, false);
+        let want = ref_out(&gf, from_ref(&ws[2]), from_ref(&x));
+        let (_, got) = exec(&gf, m as u64, &lf, &ws[2], x, false);
         assert!((got[0] - eps).abs() <= 1e-6 && (got[(m - 1) * 80] - eps).abs() <= 1e-6);
         assert_close(&want, &got, 0.9999, 1e-5, &format!("f32 cancel m={m}"));
         for &(md, wi, b, p, e, y) in cases {
-            let x = act_in(vec![m, 512], &mk_x(m, b, p, e), md > 0);
+            let xr = mk_x(m, b, p, e);
+            let x = act_in(vec![m, 512], &xr, md > 0);
             let (g, d) = [(&gf, &lf), (&ge4, &lb), (&ge4, &de)][usize::from(md)];
-            let got = exec(g, m as u64, d, &ws[wi], x, md == 2);
+            let (nat, got) = exec(g, m as u64, d, &ws[wi], x, md == 2);
             let t = (m - 1) * 80;
             let ok = |(i, &v): (usize, &f32)| i == 0 || (b && i == t) || v == 0.0;
-            assert!(got[0] == y && (!b || got[t] == y) && got.iter().enumerate().all(ok));
+            if nat && wi == 12 {
+                let xq = Tensor::f32(vec![m, 512], fp8.roundtrip(&xr));
+                let qr = ref_out(&gf, from_ref(&ws[wi]), from_ref(&xq));
+                assert!(qr[0] == 0.0 && got == qr);
+            } else {
+                assert!(got[0] == y && (!b || got[t] == y) && got.iter().enumerate().all(ok));
+            }
         }
     }
 }

@@ -331,11 +331,11 @@ static __device__ __forceinline__ void fg_mx64_sub_mma(
             u32 xr = m_base + (ti << 3u) + g, xu = (blk << 4u) + t;
             float tmp[4] = {0.0f, 0.0f, 0.0f, 0.0f};
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-            u32 sd = 0u; if constexpr (!TINY) sd = dl_ovf_init(tmp, acc[ti], sc0, sc1);
+            u32 sd = dl_ovf_init(tmp, acc[ti], sc0, sc1);
 #endif
             mma_k(tmp, a0, xr, xu); mma_k(tmp, a1, xr, xu + 8u);
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-            if constexpr (!TINY) {
+            if constexpr (TINY) { dl_ovf_fold<false>(acc[ti], tmp, sc0, sc1, sd); } else {
                 u32 ov = dl_ovf_fold(acc[ti], tmp, sc0, sc1, sd);
                 if (__any_sync(0xFFFFFFFFu, ov != 0u)) {
                     tmp[0] = tmp[1] = tmp[2] = tmp[3] = 0.0f;
@@ -346,11 +346,11 @@ static __device__ __forceinline__ void fg_mx64_sub_mma(
                     }
                     dl_ovf_fix(acc[ti], tmp, ov, dl_ovf_ps(e0, sc0), dl_ovf_ps(e1, sc1));
                 }
-                continue;
             }
-#endif
+#else
             acc[ti][0] = fmaf(sc0, tmp[0], acc[ti][0]); acc[ti][1] = fmaf(sc0, tmp[1], acc[ti][1]);
             acc[ti][2] = fmaf(sc1, tmp[2], acc[ti][2]); acc[ti][3] = fmaf(sc1, tmp[3], acc[ti][3]);
+#endif
         }
     }
 }

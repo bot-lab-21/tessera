@@ -71,16 +71,17 @@ static __device__ __forceinline__ void fg_mx_a4(const u32* sw0, const u32* sw1, 
 }
 static __device__ __forceinline__ bool dl_ovf_s1(float a, float s, float& t) {
     if (s == 1.0f) { t = a; return true; }
-    u32 au = __float_as_uint(a) & 0x7FFFFFFFu;
-    bool ok = s < 1.0f ? au < 0x5F800000u : (au == 0u || (au >= 0x08800000u && au < 0x7F800000u));
-    t = ok ? a * (s < 1.0f ? 18446744073709551616.0f : 1.52587890625e-5f) : 0.0f; return ok;
+    u32 su = __float_as_uint(s), au = __float_as_uint(a) & 0x7FFFFFFFu;
+    bool ok = su >= 0x00800000u && su < 0x7F800000u && (su < 0x3F800000u ? au < su + 0x40000000u : (au == 0u || (au >= su - 0x3F000000u && au < 0x7F800000u)));
+    t = ok ? a * __uint_as_float(0x7F000000u - su) : 0.0f; return ok;
 }
 static __device__ __forceinline__ u32 dl_ovf_init(float t4[4], const float a4[4], float s0, float s1) {
     return u32(dl_ovf_s1(a4[0], s0, t4[0])) | (u32(dl_ovf_s1(a4[1], s0, t4[1])) << 1u) | (u32(dl_ovf_s1(a4[2], s1, t4[2])) << 2u) | (u32(dl_ovf_s1(a4[3], s1, t4[3])) << 3u);
 }
-static __device__ __forceinline__ u32 dl_ovf_fold(float acc4[4], const float t4[4], float s0, float s1, u32 sd) {
+template <bool CHK = true> static __device__ __forceinline__ u32 dl_ovf_fold(float acc4[4], const float t4[4], float s0, float s1, u32 sd) {
     float v0 = (sd & 1u) ? (s0 == 1.0f ? t4[0] : t4[0] * s0) : fmaf(s0, t4[0], acc4[0]), v1 = (sd & 2u) ? (s0 == 1.0f ? t4[1] : t4[1] * s0) : fmaf(s0, t4[1], acc4[1]);
     float v2 = (sd & 4u) ? (s1 == 1.0f ? t4[2] : t4[2] * s1) : fmaf(s1, t4[2], acc4[2]), v3 = (sd & 8u) ? (s1 == 1.0f ? t4[3] : t4[3] * s1) : fmaf(s1, t4[3], acc4[3]);
+    if constexpr (!CHK) { acc4[0] = v0; acc4[1] = v1; acc4[2] = v2; acc4[3] = v3; return 0u; }
     bool b0 = dl_fin(acc4[0]) && !dl_fin(v0), b1 = dl_fin(acc4[1]) && !dl_fin(v1), b2 = dl_fin(acc4[2]) && !dl_fin(v2), b3 = dl_fin(acc4[3]) && !dl_fin(v3);
     if (!b0) acc4[0] = v0; if (!b1) acc4[1] = v1; if (!b2) acc4[2] = v2; if (!b3) acc4[3] = v3;
     return u32(b0) | (u32(b1) << 1u) | (u32(b2) << 2u) | (u32(b3) << 3u);
@@ -717,10 +718,9 @@ static __device__ __forceinline__ void fg_mx_mma_blk(
             dl_ovf_fix(acc[ti], tmp, ov, dl_ovf_ps(e0, sc0), dl_ovf_ps(e1, sc1));
         }
         if (__any_sync(0xFFFFFFFFu, tiny)) {
-            tmp[0] = tmp[1] = tmp[2] = tmp[3] = 0.0f; blk_k(tmp, false, true);
             float s0 = sc0 * 5.421010862427522e-20f, s1 = sc1 * 5.421010862427522e-20f;
-            acc[ti][0] = fmaf(s0, tmp[0], acc[ti][0]); acc[ti][1] = fmaf(s0, tmp[1], acc[ti][1]);
-            acc[ti][2] = fmaf(s1, tmp[2], acc[ti][2]); acc[ti][3] = fmaf(s1, tmp[3], acc[ti][3]);
+            u32 sdt = dl_ovf_init(tmp, acc[ti], s0, s1); blk_k(tmp, false, true);
+            dl_ovf_fold<false>(acc[ti], tmp, s0, s1, sdt);
         }
     }
 #else
