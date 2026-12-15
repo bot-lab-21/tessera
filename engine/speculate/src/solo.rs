@@ -837,13 +837,18 @@ fn verify_tree_round(
     let moves = tree
         .compact_moves(&tv.accepted_indices, start)
         .map_err(|_| Error::Rows)?;
-    // Gather accepted taps before compact_kv replans and invalidates device slots.
+    // Gather accepted taps before commit/compact_kv replan and invalidate device slots.
     let taps = if need_taps {
         let tap_w = target.tap_width().ok_or(Error::Taps)?;
         Some(raw_taps.select_rows(target.runner(), &tv.accepted_indices, tap_w)?)
     } else {
         None
     };
+    let mut keep = vec![false; n_nodes];
+    for &i in &tv.accepted_indices {
+        keep[i] = true;
+    }
+    target.commit_rows(&keep)?;
     if !moves.is_empty() {
         let slots = vec![0u32; moves.len()];
         let src: Vec<u32> = moves.iter().map(|&(s, _)| s as u32).collect();

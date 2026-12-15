@@ -41,6 +41,7 @@ mod verified;
 mod wire;
 use preempt::{PausedActive, PausedPrefill};
 pub(crate) use tessera_engine_hooks::notify_kept;
+pub(crate) use verified::commit_of;
 pub use verified::{KeepRule, Verified};
 
 /// Boundary checkpoints and peak rows of a kept tail.

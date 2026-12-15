@@ -89,6 +89,17 @@ impl Tensor {
         self.op(op, &[w, slots, positions, parents])
     }
 
+    /// Tree-topology causal filter updating kept state per slot.
+    pub fn conv_tree_rows(
+        &self,
+        w: &Taps,
+        dilation: u32,
+        state: &Kept,
+        by: [&Tensor; 3],
+    ) -> Tensor {
+        self.conv_tree_rows_raw(&w.0, dilation, state, by)
+    }
+
     /// Logits over a table's rows, for tied embeddings.
     pub fn unembed(&self, table: &Embed) -> Tensor {
         self.op(Op::Matmul, &[&table.0])

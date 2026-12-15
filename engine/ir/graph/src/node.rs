@@ -634,6 +634,8 @@ pub enum Role {
     RopePositions,
     /// Per-row `[base, mask_lo, mask_hi]` tree ancestor mask.
     TreeMeta,
+    /// Per-row parent row index (`u32::MAX` for tree root).
+    TreeParents,
     /// Source KV positions for snapshot compaction.
     CompactSrc,
     /// Destination KV positions for snapshot compaction.

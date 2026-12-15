@@ -184,6 +184,7 @@ impl<'a> Round<'a, DFlash<'a>> {
             }
             item.seq.drafts.clear();
             item.d.last_lp = None;
+            item.d.pending_tree = None;
             return Ok(None);
         };
         Ok(Some(DFlashJob {
@@ -225,6 +226,7 @@ impl<'a> Round<'a, DFlash<'a>> {
         }
         item.seq.drafts.clear();
         item.d.last_lp = None;
+        item.d.pending_tree = None;
         Ok(())
     }
 

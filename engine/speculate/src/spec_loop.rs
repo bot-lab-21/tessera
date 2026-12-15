@@ -11,7 +11,7 @@ use tessera_lower::Slot;
 use tessera_run::Error as RunError;
 use tessera_speculate_draft::Drafter;
 use tessera_speculate_tree::{
-    LogitsDraft, MarkovStep, TreeConfig, build_logits_at, build_markov_at,
+    LogitsDraft, TreeConfig, align_tree_budget, build_lattice_tree_at, build_logits_at,
 };
 
 macro_rules! spec_entry {
@@ -413,7 +413,13 @@ impl SoloDraft for DFlashCtx<'_> {
             self.last_anchor = None;
             return Ok(DraftProposal::Linear(v));
         }
-        let budget = tcfg.budget.min(max_ctx.saturating_sub(start)).min(max_rows);
+        let max_tree = if t.stateful() { 32 } else { 64 };
+        let cap = max_ctx.saturating_sub(start).min(max_rows).min(max_tree);
+        let budget = if cap < 2 {
+            cap
+        } else {
+            align_tree_budget(tcfg.budget, cap)
+        };
         let Some(avail) =
             self.prepare_step(t, st, (fits, rem, room), (gkey.is_none(), budget >= 2))?
         else {
@@ -439,26 +445,10 @@ impl SoloDraft for DFlashCtx<'_> {
                 return Ok(DraftProposal::None);
             };
             self.note_draft(t, st, t0, flushed);
-            let steps: Vec<MarkovStep> = (0..depth_n)
-                .map(|d| {
-                    let c_row = &cands[d * k..(d + 1) * k];
-                    let candidates = c_row.iter().map(|&id| (id, 0.0)).collect();
-                    let transitions = (0..k)
-                        .map(|p| scores[(d * k + p) * k..(d * k + p + 1) * k].to_vec())
-                        .collect();
-                    MarkovStep {
-                        candidates,
-                        is_logits: true,
-                        conf: None,
-                        transitions: Some(transitions),
-                        backbone: None,
-                    }
-                })
-                .collect();
             let draft_ms = st.state.spec.draft_ms(depth_n);
             let cost = |m| st.state.spec.verify_ms(m) + draft_ms;
             let cost_fn: Option<&dyn Fn(usize) -> f64> = cfg.cost_prune.then_some(&cost);
-            build_markov_at(anchor, &steps, gkey, &cfg, cost_fn)
+            build_lattice_tree_at(anchor, (k, depth_n), (&cands, &scores), gkey, &cfg, cost_fn)
         } else {
             let Some((vocab, logits, conf, backbone)) = dr.read_draft_logits(&out)? else {
                 dr.ttt.clear_cached([0]);

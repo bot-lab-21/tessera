@@ -6,7 +6,7 @@ use tessera_engine_hooks::{Pick, TapsBuf, VerifyOut, visual};
 use tessera_graph::DimName::{Context, Rows, Segments, Seqs};
 use tessera_graph::{EntryKind, Graph, Role};
 use tessera_interp::Tensor;
-use tessera_lower::{Slot, Wants};
+use tessera_lower::{PEEK, Slot, Wants};
 
 /// Discovered step entries: full, sparse, tree-verify, and KV compact.
 pub(crate) struct StepEntries {
@@ -17,7 +17,11 @@ pub(crate) struct StepEntries {
 }
 
 fn tree_fillable(role: Role) -> bool {
-    visual::fillable(role) || matches!(role, Role::RopePositions | Role::TreeMeta)
+    visual::fillable(role)
+        || matches!(
+            role,
+            Role::RopePositions | Role::TreeMeta | Role::TreeParents
+        )
 }
 
 fn compact_fillable(role: Role) -> bool {
@@ -75,6 +79,29 @@ fn pad_meta(src: &[u32], rows: usize, filled: usize) -> Vec<u32> {
     for _ in rows..filled {
         out.extend_from_slice(tail);
     }
+    out
+}
+
+/// Derives per-row parent indices from `tree_meta`.
+fn parents_from_meta(tree_meta: &[u32], rows: usize, filled: usize) -> Vec<u32> {
+    let mut out = Vec::with_capacity(filled);
+    for i in 0..rows {
+        let lo = u64::from(tree_meta[i * 3 + 1]);
+        let hi = u64::from(tree_meta[i * 3 + 2]);
+        let mask = (hi << 32) | lo;
+        let strict = if i >= 64 {
+            mask
+        } else {
+            mask & ((1u64 << i) - 1)
+        };
+        let parent = if strict == 0 {
+            u32::MAX
+        } else {
+            63 - strict.leading_zeros()
+        };
+        out.push(parent);
+    }
+    out.resize(filled, u32::MAX);
     out
 }
 
@@ -178,8 +205,11 @@ impl Engine {
         self.pending_copies.clear();
         self.grow_solo_pool(rows)?;
         let all: Vec<u32> = (0..rows.len() as u32).collect();
-        let (sizes, [filled, wanted]) =
+        let (mut sizes, [filled, wanted]) =
             launch_of(rows, &all, self.slots, self.context, self.row_bucket_ctx());
+        if self.stateful {
+            sizes.push((PEEK, 1));
+        }
         let row_at = |i: usize| rows[i.min(rows.len() - 1)];
         let column = |of: fn(&Row) -> u32| {
             let data: Vec<u32> = (0..filled).map(|i| of(&row_at(i))).collect();
@@ -196,6 +226,10 @@ impl Engine {
                 Role::TreeMeta => {
                     Tensor::u32(vec![filled, 3], pad_meta(tree_meta, rows.len(), filled))
                 }
+                Role::TreeParents => Tensor::u32(
+                    vec![filled],
+                    parents_from_meta(tree_meta, rows.len(), filled),
+                ),
                 Role::Picks => {
                     let tail = (rows.len() - 1) as u32;
                     let picked = all.iter().copied().chain(std::iter::repeat(tail));
@@ -232,6 +266,9 @@ impl Engine {
         let outputs: Vec<Slot> = plan.outputs.iter().map(|o| o.slot).collect();
         let tables = (plan.table, plan.index_table);
         self.runner.replan_shared(plan)?;
+        if let Some(v) = &mut self.verified {
+            v.stale = true;
+        }
         self.upload_tables(tables)?;
         self.runner.bind_all(&bound);
         let _ = self.fill_ple_feeds(&ple_feeds, rows, filled, None, &mut feeds)?;
@@ -241,6 +278,20 @@ impl Engine {
             tessera_run::SliceOut::Done(out) => out,
             tessera_run::SliceOut::Pending(_) => unreachable!("single slice never suspends"),
         };
+        if self.stateful {
+            let slots_port = self.graph.entries[entry]
+                .inputs
+                .iter()
+                .position(|p| p.role == Role::Slots);
+            self.verified = Some(crate::target::Verified {
+                rows: rows.len(),
+                filled,
+                solo: false,
+                stale: false,
+                slots_port,
+                slots: rows.iter().map(|r| r.slot).collect(),
+            });
+        }
         self.runner
             .note("engine: tree_verify", start.elapsed().as_secs_f64());
         Ok(out)
@@ -309,6 +360,9 @@ impl Engine {
         )?;
         let tables = (plan.table, plan.index_table);
         self.runner.replan_shared(plan)?;
+        if let Some(v) = &mut self.verified {
+            v.stale = true;
+        }
         self.upload_tables(tables)?;
         self.runner.bind_all(&bound);
         let views: Vec<_> = feeds.iter().map(Tensor::view).collect();

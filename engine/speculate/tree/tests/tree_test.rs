@@ -2,14 +2,14 @@
 
 use tessera_engine_hooks::gumbel::{GumbelKey, decode_lattice};
 use tessera_engine_hooks::sample::{Sampler, Sampling, ThinkLimit, Weights};
-use tessera_engine_hooks::{Allowed, Edit, Request};
+use tessera_engine_hooks::{Allowed, Edit, Request, row_bucket};
 use tessera_speculate_tree::eval::{direct_chi2, eval_gain, gumbel_chi2, residual_chi2};
 use tessera_speculate_tree::{
     DEFAULT_BUDGET, DEFAULT_DEPTH, DEFAULT_GUMBEL_MIX, DEFAULT_GUMBEL_TAU, DEFAULT_WIDTH,
     MAX_TREE_NODES, MarkovStep, ROOT_PARENT, ResidualTree, SampledVerify, SpecTree, TreeConfig,
-    TreeError, TreeVerify, build_gumbel, build_logits, build_markov, build_markov_at,
-    build_markov_gumbel, verify_direct, verify_greedy, verify_gumbel, verify_residual,
-    verify_sampled,
+    TreeError, TreeVerify, align_tree_budget, build_gumbel, build_logits, build_markov,
+    build_markov_at, build_markov_gumbel, verify_direct, verify_greedy, verify_gumbel,
+    verify_residual, verify_sampled,
 };
 
 fn step(candidates: Vec<(u32, f32)>) -> MarkovStep {
@@ -357,6 +357,15 @@ fn kl_zero_chi2() {
 
 #[test]
 fn prose_acc_gain() {
+    assert_eq!(align_tree_budget(10, 32), 12);
+    assert_eq!(align_tree_budget(16, 14), 12);
+    assert_eq!(align_tree_budget(12, 10), 9);
+    for c in 1..=64 {
+        for b in 1..=64 {
+            let a = align_tree_budget(b, c);
+            assert!(a >= 1 && a <= c && row_bucket(a) == a);
+        }
+    }
     for temp in [0.0f32, 0.6, 0.8, 1.0] {
         let mut prev = 0.0;
         for b in [8usize, 12, DEFAULT_BUDGET] {

@@ -589,10 +589,11 @@ pub(super) fn draft_path<'a>(
 fn open(load: &Load, settings: Settings) -> Result<(), String> {
     let o = load.options;
     let draft_dir = draft_path(load.given("--draft"), &o.model);
-    let tree_budget = if o.slots == 1 {
-        o.knobs().get("spec", "tree_budget").unwrap_or(0).min(64)
+    let raw_tree = o.knobs().get("spec", "tree_budget").unwrap_or(0).min(64);
+    let tree_budget = if raw_tree > 1 {
+        tessera_engine::row_bucket(raw_tree)
     } else {
-        0
+        raw_tree
     };
     let dual_arx = o.slots == 1
         && tree_budget <= 1

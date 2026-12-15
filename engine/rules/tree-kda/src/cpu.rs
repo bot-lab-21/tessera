@@ -3,8 +3,7 @@
 use crate::{match_conv, match_kda};
 use tessera_codegen::prelude::*;
 use tessera_lower::{
-    Arg, Draft, Extent, GUESS, Keeping, Kernel, KernelRef, Launch, Step, T, Tree, ZoneKind, small,
-    source,
+    Arg, Draft, Extent, GUESS, Keeping, Kernel, KernelRef, Launch, Step, T, Tree, small, source,
 };
 
 /// CPU tree-topology KDA/GDN recurrence with 5-slot COW buffer.
@@ -362,7 +361,6 @@ fn cpu_tree_conv_body(
     sizes = vec![self.seqs, self.rows.most(), self.heads, self.width],
     work = self.out() * self.key_width * 4,
     guess = GUESS,
-    runs_on = ZoneKind::Cpu,
     source = source("cpu_tree_kda_rows", self.body()),
     launches = kda_launches,
     commit = kda_commit,
@@ -430,7 +428,6 @@ fn kda_launches(k: &CpuTreeKda, step: &Step) -> Vec<Launch> {
     sizes = vec![self.seqs, self.rows.most(), self.width, self.taps],
     work = self.rows.most() * self.width * self.taps * 2,
     guess = GUESS,
-    runs_on = ZoneKind::Cpu,
     source = source("cpu_tree_conv_rows", cpu_tree_conv_body_ir(self.width as u32, self.taps as u32)),
     launches = conv_launches,
     commit = conv_commit,

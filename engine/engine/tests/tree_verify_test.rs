@@ -46,11 +46,13 @@ fn run_linear(
     let mut eng = open_engine(g, w, ctx, recipe, settings);
     eng.fill(&rows_at(prompt, 0)).unwrap();
     let base = prompt.len() as u32;
+    let tw = eng.tap_width().unwrap();
     let (mut ls, mut ts) = (Vec::new(), Vec::new());
     for (d, &tok) in branch.iter().enumerate() {
         let r = [row(0, tok, base + d as u32)];
-        ls.push(eng.last_logits(&r).unwrap().0);
-        ts.push(eng.step_taps(&r).unwrap().1);
+        let (l, _, t) = Hooks::logits_local(&mut eng, &r, &[0], true, false).unwrap();
+        ls.push(l);
+        ts.push(t.unwrap().into_host(eng.runner(), tw).unwrap());
     }
     (eng, ls, ts)
 }
@@ -200,5 +202,128 @@ fn mla_tree_parity() {
     for settings in runs() {
         check_tree_layout(&settings, kept::DENSE);
         check_tree_layout(&settings, &kept::PAGED16);
+    }
+}
+
+fn check_bailing_tree(settings: &Settings, layout: &'static dyn tessera_lower::kept::Layout) {
+    use tessera_models::bailing::{self, Config as BConfig, RotatedMoe as BMoe};
+    let mut cfg = BConfig::small();
+    (cfg.base.stack.max_seqs, cfg.base.stack.max_context) = (1, 32);
+    (cfg.base.stack.taps, cfg.base.tree_verify) = (vec![2], true);
+    let g = bailing::stepper::<BMoe>(&cfg);
+    let (w, ctx) = (weights(&g, &mut Noise(37)), 32usize);
+    let recipe = Recipe {
+        pins: Pins::all(F32_FORM),
+        kept: layout,
+        ..Recipe::default()
+    };
+    let (prompt, base) = ([3u32, 9, 4, 11, 2, 7], 6u32);
+    let parents = [-1i32, 0, 0, 1, 1, 2, 4];
+    let depths = [0u32, 1, 1, 2, 2, 2, 3];
+    let tokens = [5u32, 12, 14, 1, 8, 6, 13];
+    let tr = rows_at(&tokens, base);
+    let rp: Vec<u32> = depths.iter().map(|&d| base + d).collect();
+    let meta = make_meta(base, &parents);
+    let mut eng = open_engine(&g, &w, ctx, &recipe, settings);
+    assert!(Hooks::has_tree_verify(&eng));
+    eng.fill(&rows_at(&prompt, 0)).unwrap();
+    let hp = vec![Pick::Host; tokens.len()];
+    let (out, taps) = Hooks::step_tree_verify(&mut eng, &tr, &rp, &meta, &hp).unwrap();
+    let VerifyOut::Logits(tl, vocab) = out else {
+        panic!("expected host logits");
+    };
+    let tw = cfg.base.stack.hidden as usize;
+    let tt = taps.into_host(eng.runner(), tw).unwrap();
+    assert_eq!(
+        (tl.len(), tt.len()),
+        (tokens.len() * vocab, tokens.len() * tw)
+    );
+    let branches: [&[usize]; 3] = [&[0, 1, 4, 6], &[0, 1, 3], &[0, 2, 5]];
+    let mut ref_a = None;
+    for (bi, &path) in branches.iter().enumerate() {
+        let bt: Vec<u32> = path.iter().map(|&i| tokens[i]).collect();
+        let (re, rl, rt) = run_linear((&g, &w, ctx), (&recipe, settings), (&prompt, &bt));
+        for (d, &node) in path.iter().enumerate() {
+            let le = max_diff(&tl[node * vocab..(node + 1) * vocab], &rl[d]);
+            let te = max_diff(&tt[node * tw..(node + 1) * tw], &rt[d]);
+            assert!(le <= 5e-4 && te <= 5e-4, "node {node}: l={le} t={te}");
+        }
+        if bi == 0 {
+            ref_a = Some(re);
+        }
+    }
+    // Commit accepted branch A, then compact MLA KV.
+    let mut keep = vec![false; tokens.len()];
+    for &i in branches[0] {
+        keep[i] = true;
+    }
+    Hooks::commit_rows(&mut eng, &keep).unwrap();
+    let (s4, d4) = (
+        [base, base + 1, base + 4, base + 6],
+        [base, base + 1, base + 2, base + 3],
+    );
+    Hooks::compact_kv(&mut eng, &[0; 4], &s4, &d4).unwrap();
+    let mut ref_a = ref_a.unwrap();
+    for (k, &tok) in [10u32, 15, 4].iter().enumerate() {
+        let r = [row(0, tok, base + 4 + k as u32)];
+        let ((gl, _), (wl, _)) = (eng.last_logits(&r).unwrap(), ref_a.last_logits(&r).unwrap());
+        let best = |l: &[f32]| argmax_rows(l, l.len());
+        assert!(
+            max_diff(&gl, &wl) <= 5e-4 && best(&gl) == best(&wl),
+            "follow-up {k}: max_diff={}",
+            max_diff(&gl, &wl)
+        );
+    }
+    // Verify greedy Pick::Top + padded 10-node tree (row_bucket 10 -> 12).
+    let mut top = open_engine(&g, &w, ctx, &recipe, settings);
+    top.fill(&rows_at(&prompt, 0)).unwrap();
+    let tp = vec![Pick::Top; tokens.len()];
+    let (tout, _) = top.step_tree_verify(&tr, &rp, &meta, &tp, false).unwrap();
+    let VerifyOut::Ids(tids) = tout else {
+        panic!("expected greedy ids");
+    };
+    assert_eq!(tids, argmax_rows(&tl, vocab));
+    Hooks::commit_rows(&mut top, &keep).unwrap();
+    top.compact_kv(&[0; 4], &s4, &d4).unwrap();
+}
+
+#[test]
+fn bailing_tree_parity() {
+    for settings in runs() {
+        check_bailing_tree(&settings, kept::DENSE);
+        check_bailing_tree(&settings, &kept::PAGED16);
+    }
+}
+
+#[test]
+fn bailing_tree_shards() {
+    use tessera_graph::{EntryKind, MoeShard, Parts, Role, shard_mode, trim, verify};
+    use tessera_models::bailing::{self, Config as BConfig, RotatedMoe as BMoe};
+    let (parts, all) = (Parts::even(2), |_: u32, _: &[usize], _: usize, _: usize| {
+        true
+    });
+    let mut cfg = BConfig::small();
+    (cfg.base.stack.taps, cfg.base.tree_verify) = (vec![2], true);
+    let g = bailing::stepper::<BMoe>(&cfg);
+    verify(&g).unwrap();
+    let tree_at = g
+        .entries
+        .iter()
+        .position(|e| {
+            e.kind == EntryKind::Step && e.inputs.iter().any(|p| p.role == Role::TreeMeta)
+        })
+        .unwrap();
+    let comp_at = g
+        .entries
+        .iter()
+        .position(|e| {
+            e.kind == EntryKind::Step && e.inputs.iter().any(|p| p.role == Role::CompactSrc)
+        })
+        .unwrap();
+    assert!(tree_at > 0 && comp_at > tree_at);
+    let tr = trim(&trim(&g, 0).unwrap(), tree_at).unwrap();
+    for mode in [MoeShard::Tp, MoeShard::Ep] {
+        let sh = shard_mode(&tr, &parts, &all, mode).unwrap();
+        verify(&sh.graph).unwrap();
     }
 }
