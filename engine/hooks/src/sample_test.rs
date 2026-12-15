@@ -107,7 +107,7 @@ fn u64_max_tp4_exact() {
     use tessera_engine_comm::{Blocking, Memory, exchange_regions, maxed, unpack_max_f64};
     let (per, g_cfg, st) = (64usize, (0.7f32, 42u64, 17u64), 16usize);
     let mut ls: Vec<f32> = (0..4 * per)
-        .map(|i| (((i * 29) % 101) as f32 - 50.0) * 0.125)
+        .map(|i| (((i * 29) % 101) as f32 - 50.) * 0.125)
         .collect();
     (ls[per + 7], ls[3 * per + 2]) = (9.5, 9.5);
     let rng = |r| SM::Range((r * per) as u32);
@@ -152,43 +152,31 @@ fn u64_max_tp4_exact() {
     assert!(ref_noise(0, 0, 0) == noise(0, 0, 0) && ref_noise(0, 0, 1) == noise(0, 0, 1));
     assert!(ref_noise(0, 0, 1) > ref_noise(0, 0, 0));
     // Production Sampler oracle for pure-temperature Gumbel-Max.
-    let draw = |row: &[f32], (t, s, p): (f32, u64, u64)| {
-        let cfg = Sampling {
-            temperature: t,
-            ..Default::default()
-        };
-        crate::sample::Sampler::new(cfg)
+    let draw = |row: &[f32], (t, s, p)| {
+        crate::sample::Sampler::new(Sampling::default())
             .weights_with_temp(t, &mut row.to_vec(), None, &[])
             .draw_gumbel(s, p)
     };
     type Sh<'a> = (&'a [f32], SM);
     type Step<'a> = (&'a [Sh<'a>], Option<(f32, u64, u64)>);
-    let run_seq = |seq: &[Step<'_>]| {
+    let run_seq = |seq: &[Step<'_>]| -> Vec<Vec<_>> {
         let rks = seq[0].0.len() as u32;
         let regs = exchange_regions(rks, 64);
         std::thread::scope(|s| {
-            let hs: Vec<_> = Memory::ranks(rks, &regs)
-                .into_iter()
-                .enumerate()
-                .map(|(r, l)| {
-                    s.spawn(move || {
-                        let mut tr = Blocking::new(l, 64, std::time::Duration::from_secs(2));
-                        seq.iter()
-                            .map(|&(ps, g)| pick(&mut tr, ps[r].0, 1, ps[r].1, g))
-                            .collect::<Vec<_>>()
-                    })
-                })
-                .collect();
-            hs.into_iter()
-                .map(|h| h.join().unwrap())
-                .collect::<Vec<_>>()
+            let mut hs = Vec::new();
+            for (r, l) in Memory::ranks(rks, &regs).into_iter().enumerate() {
+                hs.push(s.spawn(move || {
+                    let mut tr = Blocking::new(l, 64, std::time::Duration::from_secs(2));
+                    let f = |&(ps, g): &Step<'_>| pick(&mut tr, ps[r].0, 1, ps[r].1, g);
+                    seq.iter().map(f).collect()
+                }));
+            }
+            hs.into_iter().map(|h| h.join().unwrap()).collect()
         })
     };
     let run_ex = |ps: &[Sh<'_>], g| {
-        let got: Vec<_> = run_seq(&[(ps, g)])
-            .into_iter()
-            .map(|mut v| v.pop().unwrap().unwrap())
-            .collect();
+        let f = |mut v: Vec<Result<Vec<u32>, _>>| v.pop().unwrap().unwrap();
+        let got: Vec<_> = run_seq(&[(ps, g)]).into_iter().map(f).collect();
         assert!(got.iter().all(|x| x == &got[0]));
         got[0].clone()
     };
@@ -209,8 +197,7 @@ fn u64_max_tp4_exact() {
     ] {
         assert_eq!(pair(&ce, Some((t, 0, 0))), [draw(&ce, (t, 0, 0))]);
     }
-    let uq = [0.0f32; 3];
-    assert!(draw(&uq, g2) == 2 && pair(&uq, Some(g2)) == [2]);
+    assert!(draw(&[0.; 3], g2) == 2 && pair(&[0.; 3], Some(g2)) == [2]);
     // Multi-row TP4 Gumbel matches production Sampler.
     let max_ls = ls[crate::sample::argmax(&ls, None) as usize];
     let pr: Vec<_> = (0..4)
@@ -221,31 +208,31 @@ fn u64_max_tp4_exact() {
         .collect();
     let red = maxed(pr.iter().map(Vec::as_slice));
     assert_eq!(red.len(), 2);
-    for (r, &k) in red.iter().enumerate() {
-        let g = (g_cfg.0, g_cfg.1, g_cfg.2 + r as u64);
-        assert_eq!(unpack_max_f64(k, 0), draw(&ls, g));
-    }
+    assert_eq!(unpack_max_f64(red[0], 0), draw(&ls, g_cfg));
+    assert_eq!(
+        unpack_max_f64(red[1], 0),
+        draw(&ls, (g_cfg.0, g_cfg.1, g_cfg.2 + 1))
+    );
     // Even and uneven block-cyclic TP4 match production Sampler.
-    let cm = |r: usize, s: usize| SM::Cyclic {
-        rank: r as u32,
-        ranks: 4,
-        stripe: s as u32,
+    let cyc = |rank, ranks, stripe| SM::Cyclic {
+        rank,
+        ranks,
+        stripe,
     };
-    let csplit = |row: &[f32], s: usize| -> Vec<Vec<f32>> {
-        let f = |r| {
-            (r * s..row.len())
-                .step_by(4 * s)
-                .flat_map(|b| &row[b..(b + s).min(row.len())])
-        };
-        (0..4).map(|r| f(r).copied().collect()).collect()
+    let cm = |r, s| cyc(r as u32, 4, s as u32);
+    let csplit = |row: &[f32], s: usize| {
+        let mut out = vec![Vec::new(); 4];
+        for (i, c) in row.chunks(s).enumerate() {
+            out[i % 4].extend_from_slice(c);
+        }
+        out
     };
     let csh = csplit(&ls, st);
-    let cg: Vec<_> = (0..4)
-        .map(|r| sm(&csh[r], 1, cm(r, st)).unwrap()[0])
-        .collect();
-    let cs: Vec<_> = (0..4)
-        .map(|r| sg(&csh[r], 1, cm(r, st), &[max_ls], 4 * per, g_cfg).unwrap()[0])
-        .collect();
+    let (mut cg, mut cs) = (Vec::new(), Vec::new());
+    for (r, sh) in csh.iter().enumerate() {
+        cg.push(sm(sh, 1, cm(r, st)).unwrap()[0]);
+        cs.push(sg(sh, 1, cm(r, st), &[max_ls], 4 * per, g_cfg).unwrap()[0]);
+    }
     let want_g = draw(&ls, g_cfg);
     assert!(rm(&cg, 0) == crate::sample::argmax(&ls, None) && rg(&cs, 0) == want_g);
     // 20-token cyclic stripe crosses fixed_scale boundary.
@@ -255,14 +242,21 @@ fn u64_max_tp4_exact() {
         let want = draw(row, (1.0, 1, 0));
         assert!(exp.is_none_or(|e| want == e) && run_ex(&ps, Some((1.0, 1, 0))) == [want]);
     }
-    // Malformed peer map fails collectively without stranding transports.
-    let bad_ps = [(&[0.][..], r0), (&[0.][..], SM::Range(2))];
-    let ok_ps = [(&[0.][..], r0), (&[0.][..], r1)];
-    let seq = run_seq(&[(&bad_ps, Some(g0)), (&ok_ps, Some(g0))]);
-    let chk = |v: &Vec<_>| {
-        matches!(v[0], Err(tessera_engine_comm::Error::Fit(_)))
-            && v[1].as_ref().ok() == Some(&vec![1])
-    };
+    // Malformed local or peer maps fail collectively without stranding transports.
+    let z = &[0.][..];
+    let (b1, b2, ok) = (
+        [(z, r0), (z, cyc(1, 1, 1))],
+        [(z, r0), (z, SM::Range(2))],
+        [(z, r0), (z, r1)],
+    );
+    let seq = run_seq(&[
+        (&b1, Some(g0)),
+        (&b1, None),
+        (&b2, Some(g0)),
+        (&ok, Some(g0)),
+    ]);
+    let fit = |r: &Result<_, _>| matches!(r, Err(tessera_engine_comm::Error::Fit(_)));
+    let chk = |v: &Vec<_>| v[..3].iter().all(fit) && v[3].as_ref().ok() == Some(&vec![1]);
     assert!(seq.iter().all(chk));
     // Reject invalid shapes, centering args, and id overflow.
     assert!(sm(&[1., 2., 3.], 2, r0).is_err() && sm(&[1., 2.], 0, r0).is_err());
