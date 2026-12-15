@@ -277,6 +277,82 @@ TESSERA_FN void mk_stream(const u8* __restrict__ x, const u8* __restrict__ w,
     }
 }
 
+// Coalesced 4-row-per-warp GEMV for short K <= 512 (nblk <= 16).
+template <u32 RM>
+TESSERA_FN void mk_mm_short(const u8* __restrict__ x, const u8* __restrict__ w,
+                            u8* __restrict__ out, u32 m, u32 out_cols, u32 k, u32 flags) {
+    constexpr u32 WARPS = 2u;
+    __shared__ __align__(16) u32 sm_buf[WARPS][540];
+    u32 warp = threadIdx.x >> 5u, lane = threadIdx.x & 31u;
+    u32 col0 = (blockIdx.x * WARPS + warp) * 4u, m0 = blockIdx.y * RM;
+    if (col0 >= out_cols || m0 >= m) return;
+    u32 nblk = k >> 5u, row_bytes = nblk * 33u, group_bytes = row_bytes * 4u;
+    u64 base_off = u64(col0) * u64(row_bytes), w_a_off = base_off & ~15ull;
+    u32 phase0 = u32(base_off & 15ull);
+    u64 w_rem = u64(out_cols) * u64(row_bytes) - w_a_off, pol = lu_evict_pol();
+    u32 nvecs = (phase0 + group_bytes + 15u) >> 4u;
+    u32* sm_u32 = sm_buf[warp];
+    const u8* w_a = w + w_a_off;
+    if ((flags & MK_EARLY) == 0u) TESSERA_PDL();
+#pragma unroll 1
+    for (u32 v = lane; v < nvecs; v += 32u) {
+        *reinterpret_cast<uint4*>(sm_u32 + (v << 2u)) =
+            mk_ld_evict4_safe(w_a, u64(v << 4u), w_rem, pol);
+    }
+    if ((flags & MK_EARLY) != 0u) TESSERA_PDL();
+    __syncwarp();
+    bool x_bf16 = (flags & MK_X_BF16) != 0u, y_bf16 = (flags & MK_Y_BF16) != 0u;
+    u32 sub_row = lane >> 3u, sub_lane = lane & 7u;
+    u32 row_base = phase0 + sub_row * row_bytes;
+    u32 active_m = (RM == 1u) ? 1u : min(RM, m - m0);
+    const u8* sm_u8 = reinterpret_cast<const u8*>(sm_u32);
+    const u8* x_base = x + u64(m0) * u64(k) * (x_bf16 ? 2ull : 4ull);
+    float acc[RM];
+#pragma unroll
+    for (u32 r = 0u; r < RM; r++) acc[r] = 0.0f;
+    u32 n_sub = nblk << 2u;
+#pragma unroll 1
+    for (u32 cid = sub_lane; cid < n_sub; cid += 8u) {
+        u32 blk = cid >> 2u, q_sub = cid & 3u;
+        u32 b_off = row_base + blk * 33u, q_off = b_off + 1u + (q_sub << 3u);
+        float sc = lu_e8m0(sm_u8[b_off]);
+        uint2 qw = mk_ld_sm2(sm_u32, q_off >> 2u, (q_off & 3u) << 3u);
+        u32 col_k = cid << 3u;
+        auto accum4 = [&](u32 q16, u32 d) {
+            float2 w0 = mk_scale2(mma::w8x2_to_f32x2(q16), sc);
+            float2 w1 = mk_scale2(mma::w8x2_to_f32x2(q16 >> 16u), sc);
+#pragma unroll
+            for (u32 r = 0u; r < RM; r++) {
+                u64 off = u64((RM == 1u) ? 0u : min(r, active_m - 1u)) * u64(k) + u64(col_k + d);
+                if (x_bf16) {
+                    uint2 h = __ldg(reinterpret_cast<const uint2*>(
+                        reinterpret_cast<const u16*>(x_base) + off));
+                    acc[r] = fmaf(w0.x, __uint_as_float(h.x << 16u),
+                             fmaf(w0.y, __uint_as_float(h.x & 0xFFFF0000u),
+                             fmaf(w1.x, __uint_as_float(h.y << 16u),
+                             fmaf(w1.y, __uint_as_float(h.y & 0xFFFF0000u), acc[r]))));
+                } else {
+                    const float* xf = reinterpret_cast<const float*>(x_base) + off;
+                    acc[r] = mk_dot4(acc[r], w0, w1, *reinterpret_cast<const float4*>(xf));
+                }
+            }
+        };
+        accum4(qw.x, 0u);
+        accum4(qw.y, 4u);
+    }
+#pragma unroll
+    for (u32 r = 0u; r < RM; r++) {
+        if (r < active_m) {
+            float v = acc[r];
+            v += __shfl_xor_sync(0xFFFFFFFFu, v, 4u);
+            v += __shfl_xor_sync(0xFFFFFFFFu, v, 2u);
+            v += __shfl_xor_sync(0xFFFFFFFFu, v, 1u);
+            if (sub_lane == 0u)
+                mk_st_e(out, u64(m0 + r) * u64(out_cols) + u64(col0 + sub_row), v, y_bf16);
+        }
+    }
+}
+
 template <u32 BN, u32 SW_W, u32 THREADS, u32 MAX_NB>
 TESSERA_FN void mk_stage_w(u32 (&sw)[BN][SW_W], u8 (&w_ph)[BN], const u8* w, u32 w_row0,
                            u32 row_limit, u64 row_bytes, u64 w_total, u32 b0, u32 nb, u32 tid) {
@@ -639,6 +715,17 @@ MK_STR_PAIR(m1, 1u, MK_STR_MIN)
 MK_STR_PAIR(m4, 4u, MK_M4_MIN)
 MK_STR_PAIR(m8, 8u, MK_M8_MIN)
 #undef MK_STR_PAIR
+
+#define MK_SHORT_THREADS 64
+#define MK_SHORT_MIN ((MK_STR_MIN) * 2 > 16 ? 16 : (MK_STR_MIN) * 2)
+extern "C" __global__ __launch_bounds__(MK_SHORT_THREADS, MK_SHORT_MIN) void mk_mm_s1(
+    const u8* x, const u8* w, u8* out, u32 m, u32 n, u32 k, u32 flags) {
+    mk_mm_short<1u>(x, w, out, m, n, k, flags);
+}
+extern "C" __global__ __launch_bounds__(MK_SHORT_THREADS, MK_SHORT_MIN) void mk_mm_s4(
+    const u8* x, const u8* w, u8* out, u32 m, u32 n, u32 k, u32 flags) {
+    mk_mm_short<4u>(x, w, out, m, n, k, flags);
+}
 
 extern "C" __global__ __launch_bounds__(MK_M16_THREADS, MK_M16_MIN) void mk_hc_m16(
     const u8* x, const u8* w, const u8* hn, u8* out, u32 m, u32 h, u32 k, u32 hc, u32 flags) {

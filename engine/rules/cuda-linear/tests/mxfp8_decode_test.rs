@@ -320,6 +320,7 @@ fn decode_knobs() {
     );
     let sm121 = mxfp8_dev(&cuda_gb10("sm_121"), true);
     for (m, n, k, want) in [
+        (3, 4096, 2048, "cuda_mxfp8_dec_wide_m3"),
         (3, 4096, 5120, "cuda_mxfp8_dec_nar4_m3"),
         (3, 4096, 6144, "cuda_mxfp8_dec_nar8_m3"),
         (4, 4096, 5120, "cuda_mxfp8_dec_nar4_m4"),
@@ -327,8 +328,21 @@ fn decode_knobs() {
     ] {
         let p = run_plan(&sm121, m, n, k, true, Epi::Plain);
         assert_eq!(step_entry(&p.steps[0]), want);
-        assert!(hdr(&p).contains("#define MXD_EVICT 2"));
+        assert!(hdr(&p).contains("#define MXD_EVICT 1"));
     }
+    let mxi8 = Device::default().on(cuda_gb10("sm_121")).pinned(
+        Pins::default()
+            .pin("w", named("mxint8").unwrap())
+            .activations(BF16_FORM)
+            .outputs(BF16_FORM),
+    );
+    let p_sg = run_plan(&mxi8, 3, 2560, 4096, true, Epi::SiluMul);
+    assert_eq!(
+        (p_sg.steps.len(), step_entry(&p_sg.steps[0])),
+        (1, "cuda_mxfp8_dec_nar4_m3")
+    );
+    assert!(hdr(&p_sg).contains("#define MXD_MID_BF16 1"));
+    assert!(hdr(&p_sg).contains("#define MXD_ACT_BF16 1"));
     let g = linear_graph(2048, 8192, true, Epi::Plain);
     let rep = tessera_lower::explain(&g, 0, &[(Rows, 1)], &base).unwrap();
     assert!(rep.knobs.iter().any(|k| k.kernel == "cuda_mxfp8_decode"));

@@ -464,9 +464,24 @@ fn mxfp8_k32_knobs_scope() {
 
     let g_mm_wide = mm_graph(6144, 320);
     assert_eq!(
-        [8u64, 24, 65].map(|r| step_entry(&step(&g_mm_wide, r, &base))),
-        ["mk_mm_m16", "mk_mm_tc", "mk_mm128_tc"]
+        [1u64, 3, 8, 24, 65].map(|r| step_entry(&step(&g_mm_wide, r, &base))),
+        [
+            "mk_mm_s1",
+            "mk_mm_s4",
+            "mk_mm_m16",
+            "mk_mm_tc",
+            "mk_mm128_tc"
+        ]
     );
+    let g_shared_down = mm_graph(4096, 320);
+    let sd3 = step(&g_shared_down, 3, &base);
+    assert_eq!(step_entry(&sd3), "mk_mm_s4");
+    assert_eq!(
+        sd3.kernel.shape(),
+        Some(tessera_lower::Shape::grid((512, 1), 64))
+    );
+    let g_long_k = mm_graph(256, 800);
+    assert_eq!(step_entry(&step(&g_long_k, 3, &base)), "mk_mm_m4");
     assert_eq!(step_entry(&step(&g_mm, 65, &base)), "mk_mm_tc");
 
     let base_mm128 = with_knobs(base.clone(), "mxfp8_k32", &["mm_128_min_ctas=0"]);

@@ -21,7 +21,7 @@
 #endif
 #define MXD_NAR4_THREADS 128
 #ifndef MXD_NAR4_BLK
-#define MXD_NAR4_BLK 6
+#define MXD_NAR4_BLK 8
 #endif
 #define MXD_NAR8_THREADS 256
 #ifndef MXD_NAR8_BLK
@@ -72,15 +72,13 @@ TESSERA_FN void mxd_accum8(float acc[M], const u32* sm_u32, const u8* sm_u8, con
         uint2 qw = mxd_ld_sm2(sm_u32, w0_idx + step * 66u, sh);
         u64 col = col0 + u64(step << 8);
 #if defined(X_BF16)
-        uint4 xh[M];
-#pragma unroll
-        for (u32 r = 0u; r < M; r++) xh[r] = __ldg(reinterpret_cast<const uint4*>(x + u64(r) * u64(k) + col));
         float2 wa0 = mxd_scale2(mma::w8x2_to_f32x2(qw.x), sc), wa1 = mxd_scale2(mma::w8x2_to_f32x2(qw.x >> 16u), sc);
-#pragma unroll
-        for (u32 r = 0u; r < M; r++) acc[r] = mxd_fma4(wa0, wa1, xh[r].x, xh[r].y, acc[r]);
         float2 wb0 = mxd_scale2(mma::w8x2_to_f32x2(qw.y), sc), wb1 = mxd_scale2(mma::w8x2_to_f32x2(qw.y >> 16u), sc);
 #pragma unroll
-        for (u32 r = 0u; r < M; r++) acc[r] = mxd_fma4(wb0, wb1, xh[r].z, xh[r].w, acc[r]);
+        for (u32 r = 0u; r < M; r++) {
+            uint4 xh = __ldg(reinterpret_cast<const uint4*>(x + u64(r) * u64(k) + col));
+            acc[r] = mxd_fma4(wb0, wb1, xh.z, xh.w, mxd_fma4(wa0, wa1, xh.x, xh.y, acc[r]));
+        }
 #else
         float2 wa0 = mxd_scale2(mma::w8x2_to_f32x2(qw.x), sc), wa1 = mxd_scale2(mma::w8x2_to_f32x2(qw.x >> 16u), sc);
 #pragma unroll
@@ -124,6 +122,12 @@ TESSERA_FN float mxd_epi(float v, u32 mode, const mma::o_t* __restrict__ other, 
 #endif
     u32 c = epi::code(mode);
     float o = epi::per_out(c) ? mma::load_o(other, u64(r) * u64(n) + u64(row)) : (epi::per_col(c) ? mma::load_o(other, u64(row)) : 0.0f);
+#if defined(MXD_ACT_BF16)
+    if (c == EPI_SILU_MUL) {
+        float a = __uint_as_float(u32(mma::f32_to_bf16(epi::silu(v))) << 16u);
+        return a * o;
+    }
+#endif
     return epi::apply(v, c, o);
 #endif
 }
@@ -137,7 +141,7 @@ TESSERA_FN void mxd_row_accum(float acc[M], u32* sm_u32, const mma::x_t* __restr
     u32 *sm_m_u32 = align16 ? sm_u32 : (sm_u32 + 2u), tail_lanes = align16 ? 1u : 2u;
     const u8* sm_m_u8 = reinterpret_cast<const u8*>(sm_m_u32);
 #if defined(X_BF16)
-    constexpr u32 UNR = 2u;
+    constexpr u32 UNR = (M >= 3u && PREFETCH) ? 1u : 2u;
 #else
     constexpr u32 UNR = 1u;
 #endif
