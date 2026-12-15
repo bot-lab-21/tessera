@@ -53,13 +53,19 @@ fn parse_spills(log: &str) -> Vec<(usize, usize, usize)> {
 
 fn soa_f64(pk: &[u8], x: &[f32], k: usize) -> f32 {
     let u = |o| u64::from_le_bytes(pk[o..o + 8].try_into().unwrap()) as usize;
-    let (q, s) = (&pk[u(16)..u(16) + k], &pk[u(24)..u(24) + k / 32]);
-    let f = |a: f64, c: usize| {
-        let sc = f64::from(f32::from(E8M0(s[c / 32])));
-        let g = |v: f64, j| (f64::from(q[c + j] as i8) * sc).mul_add(f64::from(x[c + j]), v);
-        (0..32).fold(a, g)
-    };
-    (0..k).step_by(32).fold(0.0, f) as f32
+    let ((q, s), mut sum, mut comp) = (
+        (&pk[u(16)..u(16) + k], &pk[u(24)..u(24) + k / 32]),
+        0.0f64,
+        0.0f64,
+    );
+    for (i, (&qv, &xv)) in q.iter().zip(&x[..k]).enumerate() {
+        let term = f64::from(qv as i8) * f64::from(f32::from(E8M0(s[i / 32]))) * f64::from(xv);
+        let t = sum + term;
+        let d = [(term - t) + sum, (sum - t) + term][usize::from(sum.abs() >= term.abs())];
+        comp += [0.0, d][usize::from(t.is_finite())];
+        sum = t;
+    }
+    (sum + comp) as f32
 }
 
 #[test]
@@ -86,9 +92,10 @@ fn mxint8_soa_ling_gb10() {
             assert_eq!(s.kernel.needs().group_bytes, sm);
             assert_eq!(s.kernel.shape(), Some(Shape::grid((gx, 1), 128)));
             let t = step_text(s);
-            assert!(t.contains("W_I8 1") && t.contains("SOA_EARLY 1") && t.contains("soa_row_f64"));
-            let ev = is_n || t.contains("SOA_EVICT 1");
-            assert!(t.contains(") * sc;") && !t.contains("bsum") && ev);
+            let has = |p| t.contains(p);
+            assert!(has("W_I8 1") && has("SOA_EARLY 1") && has("soa_row_f64"));
+            assert!(has("soa_warp_max") && has("soa_need_replay") && has("comp +="));
+            assert!(has(") * sc;") && !has("bsum") && (is_n || has("SOA_EVICT 1")));
             assert!(!(bf16 && matches!(epi, Epi::SiluMul)) || t.contains("SOA_ACT_BF16 1"));
             let ps = if bf16 { bp } else { "xf.x,xf.y,xf.z,xf.w" };
             let ix: Vec<_> = ps.split(',').map(|q| t.find(q).unwrap()).collect();
@@ -122,13 +129,21 @@ fn mxint8_soa_ling_gb10() {
     assert_eq!(soa_f64(&soa.pack(&wr), &x, 512), 1.0);
     pk[so] = 255;
     assert!(soa_f64(&pk, &vec![0.0; 512], 512).is_nan());
-    let (mut w1k, mut x1k) = (vec![0.0; 1024], vec![0.0; 1024]);
-    for (c, v) in [(0, big), (16, -big), (512, big), (544, -big), (545, 1.0)] {
-        (w1k[c], x1k[c]) = (1.0, v);
+    let w1k_cases: [&[(usize, f32)]; 3] = [
+        &[(0, big), (16, -big), (512, big), (544, -big), (545, 1.0)],
+        &[(0, big), (16, -big), (512, 1.0)],
+        &[(0, big), (16, -big), (512, big), (543, 1.0), (544, -big)],
+    ];
+    for pts in w1k_cases {
+        let (mut w1k, mut x1k) = (vec![0.0; 1024], vec![0.0; 1024]);
+        pts.iter().for_each(|&(c, v)| (w1k[c], x1k[c]) = (1.0, v));
+        let pk1k = soa.pack(&w1k);
+        assert_eq!(soa_f64(&pk1k, &x1k, 1024), 1.0);
+        assert_eq!(soa_f64(&pk1k, &BF16_FORM.roundtrip(&x1k), 1024), 1.0);
     }
-    let pk1k = soa.pack(&w1k);
-    assert_eq!(soa_f64(&pk1k, &x1k, 1024), 1.0);
-    assert_eq!(soa_f64(&pk1k, &BF16_FORM.roundtrip(&x1k), 1024), 1.0);
+    let mut xi = vec![0.0; 512];
+    xi[0] = f32::INFINITY;
+    assert_eq!(soa_f64(&soa.pack(&[1.0; 512]), &xi, 512), f32::INFINITY);
 }
 
 #[test]
@@ -212,11 +227,14 @@ fn mxint8_soa_cuda() {
         let got = ex(&cg, 2, &dev, &w, &[act_in(vec![2, 320], &rx, bf16)]);
         assert_close(&want, &got, 0.999, tol, "soa chain");
         let p5 = &[(0, big), (16, -big), (512, big), (544, -big), (545, 1.0)][..];
+        let p5c = &[(0, big), (16, -big), (512, big), (543, 1.0), (544, -big)][..];
         let ov = [
             (1u64, 512usize, &[(0, -big), (1, big), (2, big)][..], big),
             (1, 512, &[(0, big), (1, big), (2, -big)], big),
-            (1, 512, &[(0, big), (16, big), (32, -big)], big),
+            (1, 512, &[(0, big), (32, big), (16, -big)], big),
+            (1, 1024, &[(0, big), (16, -big), (512, 1.0)], 1.0),
             (1, 1024, p5, 1.0),
+            (1, 1024, p5c, 1.0),
             (2, 2560, &[(0, big), (512, big), (1024, -big)], big),
         ];
         for (m, k, pts, want) in ov {

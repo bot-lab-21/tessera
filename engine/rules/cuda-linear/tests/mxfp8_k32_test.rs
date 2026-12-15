@@ -2,20 +2,17 @@
 
 mod common;
 
-use tessera_rule_cases::testing::{
-    cuda::cuda_runner, cuda::ref_out, cuda::step_entry, cuda::step_text, names,
-};
-
+use common::{assert_close, cuda_asked, gpu_out, rand_tensor, with_knobs};
 use tessera_cuda_linear as _;
-
-use common::with_knobs;
-use common::{assert_close, cuda_asked, gpu_out, rand_tensor};
 use tessera_gpukit::platform::Platform;
 use tessera_graph::DimName::Rows;
 use tessera_graph::{Act, DType, Dim, DimExpr, Graph, PathSeg, TensorType};
 use tessera_interp::Tensor;
 use tessera_lower::form::{BF16_FORM, F32_FORM, Load as Stored, named};
-use tessera_lower::{Compute, Device, Pins, Settings, explain, lower};
+use tessera_lower::{Compute, Device, Pins, Settings, lower};
+use tessera_rule_cases::testing::{
+    cuda::cuda_runner, cuda::ref_out, cuda::step_entry, cuda::step_text, names,
+};
 use tessera_run::open;
 use tessera_testkit::{Noise, max_abs_diff};
 use tessera_trace::{EntryKind, Linear, Model, Port, Role};
@@ -34,25 +31,20 @@ fn row_dims(batch: Option<u64>, tail: &[DimExpr]) -> Vec<DimExpr> {
 }
 
 fn f32_port(d: Vec<DimExpr>) -> Port {
+    let ty = TensorType::new(d, DType::F32);
     Port {
         role: Role::Logits,
-        ty: TensorType::new(d, DType::F32),
+        ty,
     }
 }
 
 fn hc_up_graph_batch(hc: u64, h: u64, k: u64, expose_mix_w: bool, batch: Option<u64>) -> Graph {
     let m = Model::new(vec![Dim::bounded(Rows, 2048)]);
-    let up = Linear::of(m.weight(
-        &[PathSeg::Field("up".into())],
-        TensorType::new(vec![(hc * h).into(), k.into()], DType::F32),
-    ));
-    let [down, hn] = m.entry(
-        EntryKind::Forward,
-        [
-            f32_port(row_dims(batch, &[k.into()])),
-            f32_port(row_dims(batch, &[(hc * h).into()])),
-        ],
-    );
+    let ut = TensorType::new(vec![(hc * h).into(), k.into()], DType::F32);
+    let up = Linear::of(m.weight(&[PathSeg::Field("up".into())], ut));
+    let p0 = f32_port(row_dims(batch, &[k.into()]));
+    let p1 = f32_port(row_dims(batch, &[(hc * h).into()]));
+    let [down, hn] = m.entry(EntryKind::Forward, [p0, p1]);
     let mut exposed = None;
     let mut body = || {
         let gate = down.matmul(&up);
@@ -84,10 +76,8 @@ fn hc_up_graph(hc: u64, h: u64, k: u64, expose_mix_w: bool) -> Graph {
 
 fn mm_graph_batch(n: u64, k: u64, batch: Option<u64>) -> Graph {
     let m = Model::new(vec![Dim::bounded(Rows, 4096)]);
-    let w = Linear::of(m.weight(
-        &[PathSeg::Field("w".into())],
-        TensorType::new(vec![n.into(), k.into()], DType::F32),
-    ));
+    let wt = TensorType::new(vec![n.into(), k.into()], DType::F32);
+    let w = Linear::of(m.weight(&[PathSeg::Field("w".into())], wt));
     let [x] = m.entry(EntryKind::Forward, [f32_port(row_dims(batch, &[k.into()]))]);
     m.finish([(Role::Logits, &x.matmul(&w))])
 }
@@ -111,23 +101,19 @@ fn check_k32(
     (compute, act_bf16, seed): (Compute, bool, u64),
     [multi_tol, bf16_tol]: [f32; 2],
 ) {
-    let (mx8, act): (_, &'static dyn Stored) = (
-        named("mxfp8").unwrap(),
-        if act_bf16 { BF16_FORM } else { F32_FORM },
-    );
+    let mx8 = named("mxfp8").unwrap();
+    let act: &'static dyn Stored = if act_bf16 { BF16_FORM } else { F32_FORM };
     let mut rng = Noise(seed);
     let lead = g.entries[0].inputs[0].ty.shape.0.len() - 1;
-    let ins: Vec<_> = widths
-        .iter()
-        .map(|&w| {
-            rand_tensor(
-                &mut rng,
-                [vec![m], vec![2; lead - 1], vec![w]].concat(),
-                0.5,
-                act,
-            )
-        })
-        .collect();
+    let mk_in = |&w| {
+        rand_tensor(
+            &mut rng,
+            [vec![m], vec![2; lead - 1], vec![w]].concat(),
+            0.5,
+            act,
+        )
+    };
+    let ins: Vec<_> = widths.iter().map(mk_in).collect();
     let w_t = rand_tensor(&mut rng, vec![rows, widths[0]], 0.25, mx8);
     let (tol, cos) = match (m >= 2 && compute == Compute::Bf16, act_bf16) {
         (true, _) => (multi_tol, 0.995),
@@ -135,20 +121,17 @@ fn check_k32(
         _ => (1e-4, 0.999999),
     };
     let label = format!("{rule} m={m} rows={rows} {widths:?} {compute:?} bf16={act_bf16}");
+    let p = Pins::all(act).pin(w_key, mx8);
     let dev = Device::guess(s)
-        .pinned(Pins::all(act).pin(w_key, mx8))
+        .pinned(p)
         .with_compute(compute)
         .favoring(rule);
     let plan = lower(g, 0, &[(Rows, m as u64)], &dev).expect("lower k32");
     assert_eq!(
         plan.steps.len(),
         1,
-        "expected single step for {label}, got {:?}\n{:#?}",
-        plan.steps
-            .iter()
-            .map(|s| (s.rule, s.kernel.name()))
-            .collect::<Vec<_>>(),
-        explain(g, 0, &[(Rows, m as u64)], &dev).unwrap()
+        "expected 1 step for {label}, got {:?}",
+        names(&plan)
     );
     assert_eq!(plan.steps[0].rule, rule, "wrong rule for {label}");
     let want = ref_out(g, std::slice::from_ref(&w_t), &ins);
@@ -158,37 +141,36 @@ fn check_k32(
 
 #[test]
 fn mxfp8_k32_guards() {
-    let settings = Settings::default();
     let mx8 = named("mxfp8").expect("mxfp8 form");
     let gb10 = cuda_platform("sm_121", "NVIDIA GB10");
-    let cases = [
-        (gb10.clone(), true),
-        (cuda_platform("sm_70", "Tesla V100"), true),
-        (cuda_platform("sm_61", "NVIDIA GTX 1080 Ti"), false),
-    ];
+    let c0 = (gb10.clone(), true);
+    let c1 = (cuda_platform("sm_70", "Tesla V100"), true);
+    let c2 = (cuda_platform("sm_61", "NVIDIA GTX 1080 Ti"), false);
     let (g_hc, g_mm) = (hc_up_graph(4, 64, 320, false), mm_graph(256, 320));
     let has_early = |st: &tessera_lower::Step| {
         assert!(st.kernel.pdl());
         let ls = st.kernel.launches(st);
         matches!(ls[0].args.last(), Some(tessera_lower::Arg::Value(b)) if u32::from_ne_bytes(b[..4].try_into().unwrap()) & 64 != 0)
     };
-    let mk_dev = |p: &Platform, pins: &Pins, c| {
-        Device::guess(&settings)
+    let base = Device::guess(&Settings::default());
+    let mk_dev = |p: &Platform, pi: &Pins, c| {
+        base.clone()
             .on(p.clone())
-            .pinned(pins.clone())
+            .pinned(pi.clone())
             .with_compute(c)
     };
 
     for act in [F32_FORM, BF16_FORM] {
         let pins = Pins::all(act).pin("up", mx8).pin("w", mx8);
         for compute in [Compute::Exact, Compute::Bf16] {
-            for (plat, hit) in &cases {
+            for (plat, hit) in [&c0, &c1, &c2] {
                 let dev = mk_dev(plat, &pins, compute);
                 for m in [1u64, 3, 64] {
-                    for (g, rule) in [
+                    let gs = [
                         (&g_hc, "cuda_hc_up_mix_mxfp8"),
                         (&g_mm, "cuda_mm_mxfp8_k32"),
-                    ] {
+                    ];
+                    for (g, rule) in gs {
                         let p = lower(g, 0, &[(Rows, m)], &dev);
                         if *hit {
                             let p = p.expect(rule);
@@ -203,21 +185,15 @@ fn mxfp8_k32_guards() {
         }
     }
 
-    let dev = mk_dev(
-        &gb10,
-        &Pins::all(F32_FORM).pin("up", mx8).pin("w", mx8),
-        Compute::Bf16,
-    );
+    let pf = Pins::all(F32_FORM).pin("up", mx8).pin("w", mx8);
+    let dev = mk_dev(&gb10, &pf, Compute::Bf16);
     // Multi-consumer mix_w must not fuse.
     let p_exp = lower(&hc_up_graph(4, 64, 320, true), 0, &[(Rows, 3)], &dev).unwrap();
     assert!(p_exp.steps.iter().all(|s| s.rule != "cuda_hc_up_mix_mxfp8"));
-
     // K % 256 == 0 skips mm_k32, but fuses hc_up_mix.
     let g_mm256 = mm_graph(2560, 256);
-    let (g_hc256, g_hc512) = (
-        hc_up_graph(4, 2048, 256, false),
-        hc_up_graph(4, 64, 512, false),
-    );
+    let g_hc256 = hc_up_graph(4, 2048, 256, false);
+    let g_hc512 = hc_up_graph(4, 64, 512, false);
     for m in [1u64, 3, 64] {
         let p_mm = lower(&g_mm256, 0, &[(Rows, m)], &dev).expect("lower mm256");
         assert!(p_mm.steps.iter().all(|s| s.rule != "cuda_mm_mxfp8_k32"));

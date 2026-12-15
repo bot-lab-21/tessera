@@ -86,9 +86,15 @@ TESSERA_FN float soa_epi(float v, u32 mode, const mma::o_t* __restrict__ other, 
     return epi::apply(v, c, o);
 #endif
 }
-// Cold-path f64 replay on non-finite row sums.
+TESSERA_FN float soa_warp_max(float v) {
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, off));
+    return v;
+}
+TESSERA_FN bool soa_need_replay(float s, float m) { return !isfinite(s) || fabsf(s) < m * 0x1p-10f; }
+// Cold-path Neumaier f64 replay on non-finite or cancelled row sums.
 TESSERA_FN float soa_row_f64(const mma::x_t* __restrict__ x, const u8* __restrict__ q_row, const u8* __restrict__ s_row, u32 r, u32 k) {
-    const mma::x_t* xr = x + u64(r) * u64(k); double sum = 0.0;
+    const mma::x_t* xr = x + u64(r) * u64(k); double sum = 0.0, comp = 0.0;
 #pragma unroll 1
     for (u32 c = 0u; c < k; c += 32u) {
         double sc = double(lu_e8m0(u32(__ldg(s_row + (c >> 5u)))));
@@ -96,13 +102,16 @@ TESSERA_FN float soa_row_f64(const mma::x_t* __restrict__ x, const u8* __restric
         for (u32 j = 0u; j < 32u; j++) {
             double w = double(static_cast<signed char>(__ldg(q_row + c + j))) * sc;
 #if defined(X_BF16)
-            sum = fma(w, double(__uint_as_float(u32(__ldg(reinterpret_cast<const u16*>(xr + c + j))) << 16u)), sum);
+            double xv = double(__uint_as_float(u32(__ldg(reinterpret_cast<const u16*>(xr + c + j))) << 16u));
 #else
-            sum = fma(w, double(__ldg(xr + c + j)), sum);
+            double xv = double(__ldg(xr + c + j));
 #endif
+            double term = w * xv, t = sum + term;
+            if (isfinite(t)) comp += (fabs(sum) >= fabs(term)) ? ((sum - t) + term) : ((term - t) + sum);
+            sum = t;
         }
     }
-    return float(sum);
+    return float(sum + comp);
 }
 TESSERA_FN void soa_row_ptrs(const u8* __restrict__ w, u32 row, u32 k, const u8*& q_row, const u8*& s_row) {
 #if !SOA_EARLY
@@ -136,8 +145,8 @@ TESSERA_FN void soa_wide_run(const mma::x_t* __restrict__ x, const u8* __restric
     const u8 *q_row, *s_row; soa_row_ptrs(w, row, k, q_row, s_row); float acc[M]; soa_row_accum<M, 1u>(acc, x, q_row, s_row, k, 0u, lane, true);
 #pragma unroll
     for (u32 r = 0u; r < M; r++) {
-        float s = lu_warp_sum(acc[r]);
-        if (lane == 0u) { if (!isfinite(s)) bad |= 1u << r; else mma::store_y(out, u64(r) * u64(n) + u64(row), soa_epi(s, mode, other, r, row, n)); }
+        float s = lu_warp_sum(acc[r]), m = soa_warp_max(fabsf(acc[r]));
+        if (lane == 0u) { if (soa_need_replay(s, m)) bad |= 1u << r; else mma::store_y(out, u64(r) * u64(n) + u64(row), soa_epi(s, mode, other, r, row, n)); }
     }
     if (lane == 0u && bad != 0u) {
 #pragma unroll 1
@@ -150,11 +159,12 @@ TESSERA_FN void soa_nar4_run(const mma::x_t* __restrict__ x, const u8* __restric
     if (row >= n) return;
     const u8 *q_row, *s_row; soa_row_ptrs(w, row, k, q_row, s_row); float acc[M]; soa_row_accum<M, 4u>(acc, x, q_row, s_row, k, warp, lane, warp == 0u);
 #pragma unroll
-    for (u32 r = 0u; r < M; r++) { float ws = lu_warp_sum(acc[r]); if (lane == 0u) part[r][warp] = ws; }
+    for (u32 r = 0u; r < M; r++) { float ws = lu_warp_sum(acc[r]), wm = soa_warp_max(fabsf(acc[r])); if (lane == 0u) part[r][warp] = soa_need_replay(ws, wm) ? __int_as_float(0x7fc00000) : ws; }
     prim::block_sync();
     if (threadIdx.x >= M) return;
     u32 r = threadIdx.x; float s = (part[r][0] + part[r][1]) + (part[r][2] + part[r][3]);
-    if (!isfinite(s)) s = soa_row_f64(x, q_row, s_row, r, k);
+    float m = fmaxf(fmaxf(fabsf(part[r][0]), fabsf(part[r][1])), fmaxf(fabsf(part[r][2]), fabsf(part[r][3])));
+    if (soa_need_replay(s, m)) s = soa_row_f64(x, q_row, s_row, r, k);
     mma::store_y(out, u64(r) * u64(n) + u64(row), soa_epi(s, mode, other, r, row, n));
 }
 }  // namespace

@@ -146,14 +146,7 @@ fn decode_rejects_bf16_mid() {
 
 type Case = (usize, usize, usize, &'static str);
 
-fn cuda_run_case(
-    s: &Settings,
-    bf: bool,
-    c: Case,
-    w: &Tensor,
-    x: &[f32],
-    r: Option<&[f32]>,
-) -> Vec<f32> {
+fn run_c(s: &Settings, bf: bool, c: Case, w: &Tensor, x: &[f32], r: Option<&[f32]>) -> Vec<f32> {
     let ((rows, n, k, entry), mx8) = (c, named("mxfp8").unwrap());
     let act = if bf { BF16_FORM } else { F32_FORM };
     let rule =
@@ -216,7 +209,7 @@ fn mxfp8_decode_cuda_parity() {
             let epi = if add { Epi::Add } else { Epi::Plain };
             let g = linear_graph(n as u64, k as u64, false, epi);
             let exp = ref_out(&g, std::slice::from_ref(&w_t), &ins);
-            let got = cuda_run_case(&s, bf16, c, &w_t, &x_r, r_r.as_deref());
+            let got = run_c(&s, bf16, c, &w_t, &x_r, r_r.as_deref());
             let (tol, tag) = (if bf16 { 0.2 } else { 1e-3 }, format!("{e} {add} {bf16}"));
             assert_close(&exp, &got, 0.9999, tol, &tag);
         }
@@ -227,10 +220,12 @@ fn mxfp8_decode_cuda_parity() {
 fn decode_knobs() {
     let base = mxfp8_dev(&cuda_gb10("sm_121a"), true);
     let run = |m, n, k, fav, kvs: &[&str]| {
-        let mut d = with_knobs(base.clone(), "cuda_mxfp8_decode", kvs);
-        if fav {
-            d = d.favoring("cuda_mxfp8_decode");
-        }
+        let d = with_knobs(base.clone(), "cuda_mxfp8_decode", kvs);
+        let d = if fav {
+            d.favoring("cuda_mxfp8_decode")
+        } else {
+            d
+        };
         run_plan(&d, m, n, k, true, Epi::Plain)
     };
     let hdr = |p: &tessera_lower::Plan| step_text(&p.steps[0]).split("// High").next().unwrap();
@@ -317,7 +312,7 @@ fn mxfp8_decode_scale_finite() {
         (0..rows).for_each(|r| xr[r * k] = xv);
         let w_t = Tensor::f32(vec![n, k], mx8.roundtrip(&wr));
         for bf16 in [false, true] {
-            let got = cuda_run_case(&s, bf16, c, &w_t, &xr, None);
+            let got = run_c(&s, bf16, c, &w_t, &xr, None);
             (0..rows).for_each(|r| assert_eq!(got[r * n], 2f32.powi(29), "{e} bf16={bf16}"));
         }
     }
@@ -327,6 +322,6 @@ fn mxfp8_decode_scale_finite() {
     (wr[0], wr[32], xr[0], xr[32], rr[0]) = (1.0, eps, 1.0, 1.0, -1.0);
     let w_t = Tensor::f32(vec![n, k], mx8.roundtrip(&wr));
     let c = (2, n, k, "cuda_mxfp8_dec_wide_m2");
-    assert_eq!(cuda_run_case(&s, true, c, &w_t, &xr, Some(&rr))[0], 0.0);
-    assert_eq!(cuda_run_case(&s, false, c, &w_t, &xr, Some(&rr))[0], eps);
+    assert_eq!(run_c(&s, true, c, &w_t, &xr, Some(&rr))[0], 0.0);
+    assert_eq!(run_c(&s, false, c, &w_t, &xr, Some(&rr))[0], eps);
 }
