@@ -73,7 +73,8 @@ static __device__ __forceinline__ bool dl_ovf_s1(float a, float s, float& t) {
     if (s == 1.0f) { t = a; return true; }
     u32 su = __float_as_uint(s), au = __float_as_uint(a) & 0x7FFFFFFFu;
     bool ok = su >= 0x00800000u && su < 0x7F800000u && (su < 0x3F800000u ? au < su + 0x40000000u : (au == 0u || (au >= su - 0x3F000000u && au < 0x7F800000u)));
-    t = ok ? a * __uint_as_float(0x7F000000u - su) : 0.0f; return ok;
+    if (!ok) { t = 0.0f; return false; }
+    t = su == 0x7F000000u ? (a * 0.5f) * 0x1p-126f : a * __uint_as_float(0x7F000000u - su); return true;
 }
 static __device__ __forceinline__ u32 dl_ovf_init(float t4[4], const float a4[4], float s0, float s1) {
     return u32(dl_ovf_s1(a4[0], s0, t4[0])) | (u32(dl_ovf_s1(a4[1], s0, t4[1])) << 1u) | (u32(dl_ovf_s1(a4[2], s1, t4[2])) << 2u) | (u32(dl_ovf_s1(a4[3], s1, t4[3])) << 3u);
