@@ -113,6 +113,10 @@ fn lattice_bellman_dp() {
     let sc = [a, b, 0.0, 0.0, 0.0, 0.0, 0.95f32.ln(), 0.05f32.ln()];
     let (dp, lp) = walk_lattice(&[0, 1, 0, 1], &sc, 2, 2, None);
     assert!(dp == [1, 0] && (lp[0].exp() - 0.45).abs() < 1e-5 && (lp[1].exp() - 0.95).abs() < 1e-5);
+    assert_eq!(
+        walk_lattice(&[0, 1], &[0.0, f32::from_bits(1), 0.0, 0.0], 1, 2, None).0,
+        [1]
+    );
     let mut rng = 0x9e37_79b9_7f4a_7c15u64;
     let mut next = || {
         rng = rng.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);

@@ -2,8 +2,8 @@
 
 use crate::{Engine, Error, Row, launch_of, ranks};
 use std::time::Instant;
-use tessera_engine_hooks::{Pick, TapsBuf, VerifyOut, visual};
-use tessera_graph::DimName::{Context, Rows, Segments, Seqs};
+use tessera_engine_hooks::{Pick, TapsBuf, VerifyOut, context_bucket, visual};
+use tessera_graph::DimName::{Context, EditWords, Picks, Rows, Segments, Seqs};
 use tessera_graph::{EntryKind, Graph, Role};
 use tessera_interp::Tensor;
 use tessera_lower::{PEEK, Slot, Wants};
@@ -101,7 +101,7 @@ fn parents_from_meta(tree_meta: &[u32], rows: usize, filled: usize) -> Vec<u32> 
         };
         out.push(parent);
     }
-    out.resize(filled, u32::MAX);
+    out.resize(filled, *out.last().unwrap_or(&u32::MAX));
     out
 }
 
@@ -122,7 +122,9 @@ impl Engine {
     ) -> Result<(VerifyOut, Option<TapsBuf>), Error> {
         let entry = self.tree.ok_or(Error::Rows)?;
         self.check_rows(rows)?;
-        if rope_pos.len() != rows.len()
+        let max_nodes = if self.stateful { 32 } else { 64 };
+        if rows.len() > max_nodes
+            || rope_pos.len() != rows.len()
             || tree_meta.len() != rows.len() * 3
             || picks.len() != rows.len()
         {
@@ -205,11 +207,26 @@ impl Engine {
         self.pending_copies.clear();
         self.grow_solo_pool(rows)?;
         let all: Vec<u32> = (0..rows.len() as u32).collect();
-        let (mut sizes, [filled, wanted]) =
-            launch_of(rows, &all, self.slots, self.context, self.row_bucket_ctx());
-        if self.stateful {
-            sizes.push((PEEK, 1));
-        }
+        let (sizes, [filled, wanted]) = if self.stateful {
+            // Run stateful tree verify unpadded to prevent KV overwrites.
+            let n = rows.len();
+            let furthest = rows.iter().map(|r| r.position).max().unwrap_or(0);
+            let mut seen: Vec<u32> = rows.iter().map(|r| r.slot).collect();
+            seen.sort_unstable();
+            seen.dedup();
+            let sizes = vec![
+                (Seqs, self.slots as u64),
+                (Rows, n as u64),
+                (Context, context_bucket(furthest as usize + 1, self.context)),
+                (Segments, seen.len() as u64),
+                (Picks, n as u64),
+                (EditWords, 0),
+                (PEEK, 1),
+            ];
+            (sizes, [n, n])
+        } else {
+            launch_of(rows, &all, self.slots, self.context, self.row_bucket_ctx())
+        };
         let row_at = |i: usize| rows[i.min(rows.len() - 1)];
         let column = |of: fn(&Row) -> u32| {
             let data: Vec<u32> = (0..filled).map(|i| of(&row_at(i))).collect();

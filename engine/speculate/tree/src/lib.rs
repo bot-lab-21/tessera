@@ -178,7 +178,7 @@ pub fn build_lattice_tree(
     depth_n: usize,
     gkey: Option<tessera_engine_hooks::GumbelKey>,
     cfg: &TreeConfig,
-) -> SpecTree {
+) -> Result<SpecTree, TreeError> {
     build_lattice_tree_at(anchor, (k, depth_n), (cands, scores), gkey, cfg, None)
 }
 
@@ -190,7 +190,15 @@ pub fn build_lattice_tree_at(
     gkey: Option<tessera_engine_hooks::GumbelKey>,
     cfg: &TreeConfig,
     cost: Option<&dyn Fn(usize) -> f64>,
-) -> SpecTree {
+) -> Result<SpecTree, TreeError> {
+    if k == 0 {
+        return Err(TreeError::Geometry);
+    }
+    let nk = depth_n.checked_mul(k).ok_or(TreeError::Geometry)?;
+    let nkk = nk.checked_mul(k).ok_or(TreeError::Geometry)?;
+    if cands.len() < nk || scores.len() < nkk {
+        return Err(TreeError::Geometry);
+    }
     let steps: Vec<MarkovStep> = (0..depth_n)
         .map(|d| {
             let c_row = &cands[d * k..(d + 1) * k];
@@ -207,5 +215,5 @@ pub fn build_lattice_tree_at(
             }
         })
         .collect();
-    build_markov_at(anchor, &steps, gkey, cfg, cost)
+    Ok(build_markov_at(anchor, &steps, gkey, cfg, cost))
 }

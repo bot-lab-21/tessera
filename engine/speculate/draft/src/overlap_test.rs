@@ -51,15 +51,16 @@ fn ctx_pre_matches_entry0() {
             .unwrap();
         let o1 = o.run_cached_query(0, 7, 6, wants).unwrap();
         assert_eq!(r.read_draft(&r1).unwrap(), o.read_draft(&o1).unwrap());
-        let rl = r.core.runner.read(r1[1]).unwrap();
-        let ol = o.core.runner.read(o1[1]).unwrap();
-        let diff = rl
-            .floats()
-            .unwrap()
-            .iter()
-            .zip(ol.floats().unwrap())
-            .map(|(a, b)| (a - b).abs())
-            .fold(0.0f32, f32::max);
+        let (rl, ol) = (
+            r.core.runner.read(r1[1]).unwrap(),
+            o.core.runner.read(o1[1]).unwrap(),
+        );
+        let (rf, of) = (rl.floats().unwrap(), ol.floats().unwrap());
+        assert_eq!(rf.len(), of.len());
+        let diff = rf.iter().zip(of).fold(0.0f32, |acc, (&a, &b)| {
+            assert!(a.is_finite() && b.is_finite(), "non-finite: {a} vs {b}");
+            acc.max((a - b).abs())
+        });
         assert!(diff < 1e-4, "causal={causal} logit diff={diff}");
 
         // Intermediate prefill ingestion uses Entry-2 and matches Entry-0 KV.

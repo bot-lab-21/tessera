@@ -452,13 +452,13 @@ impl Pass<'_> {
         let (m, c) = (self.m, self.c);
         let (slot, eps) = (c.slot(l), c.base.eps);
         let slots = self.step.map(|(s, _, _)| s);
-        let mla_cache = self.step.map(|(_, _, mc)| &mc[slot]);
         let [attn] = m.composite(Composite::Attention, || match c.layers[l] {
             Mixing::Kda => {
                 let at = &w.kda[slot];
                 [self.kda(slot, at, &x.rms_norm(&at.norm, eps))]
             }
             Mixing::Mla => {
+                let mla_cache = self.step.map(|(_, _, mc)| &mc[slot]);
                 let at = (&w.mla[slot], &w.gate[slot]);
                 let h = x.rms_norm(&at.0.norm, eps);
                 [mla::gated_attention_with(

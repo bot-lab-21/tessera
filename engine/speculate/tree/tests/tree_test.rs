@@ -7,9 +7,9 @@ use tessera_speculate_tree::eval::{direct_chi2, eval_gain, gumbel_chi2, residual
 use tessera_speculate_tree::{
     DEFAULT_BUDGET, DEFAULT_DEPTH, DEFAULT_GUMBEL_MIX, DEFAULT_GUMBEL_TAU, DEFAULT_WIDTH,
     MAX_TREE_NODES, MarkovStep, ROOT_PARENT, ResidualTree, SampledVerify, SpecTree, TreeConfig,
-    TreeError, TreeVerify, align_tree_budget, build_gumbel, build_logits, build_markov,
-    build_markov_at, build_markov_gumbel, verify_direct, verify_greedy, verify_gumbel,
-    verify_residual, verify_sampled,
+    TreeError, TreeVerify, align_tree_budget, build_gumbel, build_lattice_tree, build_logits,
+    build_markov, build_markov_at, build_markov_gumbel, verify_direct, verify_greedy,
+    verify_gumbel, verify_residual, verify_sampled,
 };
 
 fn step(candidates: Vec<(u32, f32)>) -> MarkovStep {
@@ -36,7 +36,7 @@ fn samp(t: f32, p: f32, k: usize, m: f32, seed: u64) -> Sampling {
 #[test]
 fn topology_cow_bound() {
     let probs = [0.45, 0.35, 0.12, 0.08];
-    let steps: Vec<MarkovStep> = (0..DEFAULT_DEPTH)
+    let steps: Vec<_> = (0..DEFAULT_DEPTH)
         .map(|d| {
             step(
                 (0..DEFAULT_WIDTH)
@@ -52,7 +52,7 @@ fn topology_cow_bound() {
         assert!(tr.len() == b && tr.cow_slots() <= bound && tr.parent_u32()[0] == ROOT_PARENT);
         assert!(tr.edge_prob()[0] == 1.0 && tr.path_prob()[0] == 1.0 && tr.expected_acc() > 0.0);
     }
-    let kcfg = TreeConfig::from_knobs(|k, n| match (k, n) {
+    let kn = |k: &str, n: &str| match (k, n) {
         ("spec", "tree_budget") => Some(DEFAULT_BUDGET),
         ("spec", "tree_width") => Some(DEFAULT_WIDTH),
         ("spec", "tree_depth") => Some(12),
@@ -62,8 +62,8 @@ fn topology_cow_bound() {
         ("spec", "tree_min_prob") => Some(50),
         ("spec", "tree_cost_prune") => Some(1),
         _ => None,
-    })
-    .unwrap();
+    };
+    let kcfg = TreeConfig::from_knobs(kn).unwrap();
     let base = TreeConfig::budgeted(DEFAULT_BUDGET, DEFAULT_WIDTH);
     assert_eq!(
         (kcfg.max_depth, kcfg.temp, kcfg.gumbel_tau, kcfg.gumbel_mix),
@@ -71,18 +71,9 @@ fn topology_cow_bound() {
     );
     assert!(kcfg.min_prob == 0.05 && kcfg.cost_prune && base.gumbel_tau == DEFAULT_GUMBEL_TAU);
     assert!(base.gumbel_mix == DEFAULT_GUMBEL_MIX);
-    let mp = build_markov(
-        0,
-        &steps,
-        &TreeConfig {
-            min_prob: 0.2,
-            ..base
-        },
-    );
-    let cp = TreeConfig {
-        cost_prune: true,
-        ..base
-    };
+    let (mut mp_cfg, mut cp) = (base, base);
+    (mp_cfg.min_prob, cp.cost_prune) = (0.2, true);
+    let mp = build_markov(0, &steps, &mp_cfg);
     let pr = build_markov_at(0, &steps, None, &cp, Some(&|m| 1.0 + 0.5 * m as f64));
     let fu = build_markov_at(0, &steps, None, &cp, Some(&|_| 1.0));
     assert!(mp.validate().is_ok() && mp.len() >= 2 && mp.len() < DEFAULT_BUDGET);
@@ -93,7 +84,7 @@ fn topology_cow_bound() {
     ));
     let root0 = SpecTree::root_only(0);
     assert!(root0.mask_rows(isize::MAX as usize) == Err(TreeError::Geometry));
-    assert_eq!(root0.dsa_keys(0, &[], usize::MAX), Err(TreeError::Geometry));
+    assert!(root0.dsa_keys(0, &[], usize::MAX) == Err(TreeError::Geometry));
 }
 
 #[test]
@@ -234,42 +225,40 @@ fn gumbel_exact_parity() {
         }
         assert!(st.gumbel_key(0).map(|k| k.pos) == sa.gumbel_key(0).map(|k| k.pos));
     }
-    // Verify build_markov_gumbel matches decode_lattice and greedy fallback.
+    // Verify build_markov_gumbel and build_lattice_tree match decode_lattice and greedy fallback.
     let cands = [1u32, 2, 3, 4, 5, 6, 2, 3, 4];
     let sc = [
         1.2f32, 1.5, 0.4, 0.2, 0.9, 1.1, 0.8, 0.3, 1.0, 0.5, 1.4, 0.7, 1.3, 0.6, 0.9, 0.2, 0.4,
         1.6, 0.7, 0.3, 1.2, 1.1, 0.8, 0.5, 0.9, 1.0, 0.4,
     ];
     let ms: Vec<_> = (0..3)
-        .map(|d| MarkovStep {
-            candidates: cands[d * 3..d * 3 + 3]
-                .iter()
-                .map(|&id| (id, 0.0))
-                .collect(),
-            is_logits: true,
-            conf: None,
-            transitions: Some(
+        .map(|d| {
+            let mut m = step(cands[d * 3..d * 3 + 3].iter().map(|&i| (i, 0.0)).collect());
+            m.is_logits = true;
+            m.transitions = Some(
                 (0..3)
-                    .map(|p| sc[(d * 3 + p) * 3..(d * 3 + p) * 3 + 3].to_vec())
+                    .map(|p| sc[(d * 3 + p) * 3..][..3].to_vec())
                     .collect(),
-            ),
-            backbone: None,
+            );
+            m
         })
         .collect();
     for cap in [None, Some(0.5)] {
         let (k, bc) = (gk(sampling, 99, cap), TreeConfig::budgeted(10, 3));
-        let (lin, br) = (
-            build_markov_gumbel(0, &ms, k, &TreeConfig::linear(4)),
-            build_markov_gumbel(0, &ms, k, &bc),
-        );
+        let lin = build_markov_gumbel(0, &ms, k, &TreeConfig::linear(4));
+        let br = build_markov_gumbel(0, &ms, k, &bc);
+        let br2 = build_lattice_tree(0, 3, &cands, &sc, 3, Some(k), &bc).unwrap();
         let want = decode_lattice(&cands, &sc, 3, 3, &[Some(k)])[0].0.clone();
-        assert!(lin.tokens()[1..] == want && br.validate().is_ok() && br.len() == 10);
+        assert!(lin.tokens()[1..] == want && br == br2 && br.validate().is_ok() && br.len() == 10);
     }
     let (z, bc) = (
         gk(samp(0.0, 1.0, 0, 0.0, 1), 1, None),
         TreeConfig::budgeted(8, 3),
     );
-    assert!(build_markov_gumbel(0, &ms, z, &bc) == build_markov(0, &ms, &bc));
+    let m1 = build_markov_gumbel(0, &ms, z, &bc);
+    let l1 = build_lattice_tree(0, 3, &cands, &sc, 3, Some(z), &bc).unwrap();
+    let l2 = build_lattice_tree(0, 3, &cands, &sc, 3, None, &bc).unwrap();
+    assert!(m1 == build_markov(0, &ms, &bc) && l1 == m1 && l1 == l2);
     // Pando mix retains tail Gumbel argmax within max_width.
     let mr = [2.0f32, 1.9, 0.1, 0.0];
     let (msd, top1) = (0u64..1000)
@@ -357,9 +346,25 @@ fn kl_zero_chi2() {
 
 #[test]
 fn prose_acc_gain() {
-    assert_eq!(align_tree_budget(10, 32), 12);
-    assert_eq!(align_tree_budget(16, 14), 12);
-    assert_eq!(align_tree_budget(12, 10), 9);
+    for (b, c, w) in [(10, 32, 12), (16, 14, 12), (12, 10, 9)] {
+        assert_eq!(align_tree_budget(b, c), w);
+    }
+    // Reject short slices, zero width, and overflowing products.
+    let tc = TreeConfig::budgeted(8, 2);
+    for (k, c, d) in [
+        (2, &[0u32][..], 1),
+        (0, &[], 1),
+        (usize::MAX, &[], 2),
+        (1 << 32, &[], 1),
+    ] {
+        assert!(build_lattice_tree(0, k, c, &[0.0; 4], d, None, &tc) == Err(TreeError::Geometry));
+    }
+    assert!(
+        build_lattice_tree(0, 2, &[1, 2], &[2.0, 1.0, 0.0, 0.0], 1, None, &tc)
+            .unwrap()
+            .len()
+            == 3
+    );
     for c in 1..=64 {
         for b in 1..=64 {
             let a = align_tree_budget(b, c);
@@ -371,11 +376,10 @@ fn prose_acc_gain() {
         for b in [8usize, 12, DEFAULT_BUDGET] {
             let rep = eval_gain(1_500, b, temp, 0.55, 0x5EED_0001);
             assert!(rep.budget == b && rep.temp == temp && rep.tree_acc >= rep.linear_acc);
-            assert!(rep.tree_acc + 0.05 >= prev);
+            assert!(
+                rep.tree_acc + 0.05 >= prev && (b != DEFAULT_BUDGET || rep.rel_gain_pct >= 15.0)
+            );
             prev = rep.tree_acc;
-            if b == DEFAULT_BUDGET {
-                assert!(rep.rel_gain_pct >= 15.0);
-            }
         }
     }
 }

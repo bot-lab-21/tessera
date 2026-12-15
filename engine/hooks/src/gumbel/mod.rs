@@ -246,7 +246,7 @@ fn draw_logits(
     out
 }
 
-/// Maximizes expected accepted draft length via exact Bellman DP.
+/// Maximizes expected draft length up to f64 rounding.
 fn walk_lattice_dp(cands: &[u32], scores: &[f32], n: usize, k: usize) -> (Vec<u32>, Vec<f32>) {
     if n == 0 || k == 0 {
         return (Vec::new(), Vec::new());
@@ -296,7 +296,7 @@ fn walk_lattice_dp(cands: &[u32], scores: &[f32], n: usize, k: usize) -> (Vec<u3
                     continue;
                 }
                 let val = (f64::from(v) - max_f).exp() * inv_sum * (1.0 + next_v[c]);
-                if val > best_v {
+                if val > best_v || (val == best_v && next_v[c] == next_v[best] && v > row[best]) {
                     best_v = val;
                     best = c;
                 }

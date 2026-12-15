@@ -99,7 +99,8 @@ impl<'a> Round<'a, DFlash<'a>> {
                     ..tcfg
                 };
                 let tree =
-                    build_lattice_tree(job.anchor, k, &cands, &scores, depth_n, job.gumbel, &cfg);
+                    build_lattice_tree(job.anchor, k, &cands, &scores, depth_n, job.gumbel, &cfg)
+                        .map_err(|_| Error::Rows)?;
                 if tree.len() > 1 {
                     let it = &mut self.active[job.active_idx];
                     it.d.pending_tree = Some(tree);
@@ -133,18 +134,34 @@ impl<'a> Round<'a, DFlash<'a>> {
                 !s.request.fast_greedy(),
             )
         };
-        let cap = self.core.prefill_chunk.min(self.core.max_ctx);
-        if n_nodes <= 1 || room == 0 || start + n_nodes > self.core.max_ctx || n_nodes > cap {
-            return self.verify_round();
-        }
+        let max_nodes = if self.core.target.stateful() { 32 } else { 64 };
+        let cap = self
+            .core
+            .prefill_chunk
+            .min(self.core.max_ctx)
+            .min(max_nodes);
         let mut tree_rows = Vec::with_capacity(n_nodes);
-        span(&mut tree_rows, slot, start, tree.tokens().iter().copied());
-        match self.ensure_pages(&tree_rows) {
-            Ok(()) => {}
-            Err(Error::Kept(tessera_kv::Error::NoRoom(_) | tessera_kv::Error::TierFull)) => {
-                return self.verify_round();
-            }
-            Err(e) => return Err(e),
+        let mut local_err = None;
+        let vote =
+            if n_nodes <= 1 || room == 0 || start + n_nodes > self.core.max_ctx || n_nodes > cap {
+                1usize
+            } else {
+                span(&mut tree_rows, slot, start, tree.tokens().iter().copied());
+                match self.ensure_pages(&tree_rows) {
+                    Ok(()) => 2,
+                    Err(Error::Kept(
+                        tessera_kv::Error::NoRoom(_) | tessera_kv::Error::TierFull,
+                    )) => 1,
+                    Err(e) => {
+                        local_err = Some(e);
+                        0
+                    }
+                }
+            };
+        match self.core.target.sync_min(vote)? {
+            0 => return Err(local_err.unwrap_or(Error::RowPlace)),
+            1 => return self.verify_round(),
+            _ => {}
         }
         let rope_pos: Vec<u32> = tree
             .depths()

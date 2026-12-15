@@ -449,6 +449,7 @@ impl SoloDraft for DFlashCtx<'_> {
             let cost = |m| st.state.spec.verify_ms(m) + draft_ms;
             let cost_fn: Option<&dyn Fn(usize) -> f64> = cfg.cost_prune.then_some(&cost);
             build_lattice_tree_at(anchor, (k, depth_n), (&cands, &scores), gkey, &cfg, cost_fn)
+                .map_err(|_| Error::Rows)?
         } else {
             let Some((vocab, logits, conf, backbone)) = dr.read_draft_logits(&out)? else {
                 dr.ttt.clear_cached([0]);
