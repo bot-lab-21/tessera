@@ -68,26 +68,18 @@ fn mxint8_soa_ling_gb10() {
         (2, 17, 2560),
     ];
     for bf16 in [false, true] {
-        let (f, dt) = if bf16 {
-            (BF16_FORM, DType::Bf16)
-        } else {
-            (F32_FORM, DType::F32)
-        };
+        let (f, dt) = [(F32_FORM, DType::F32), (BF16_FORM, DType::Bf16)][usize::from(bf16)];
         let pins = Pins::default().pin("w", soa).activations(f).outputs(f);
         let dev = Device::default().on(gb10.clone()).pinned(pins);
         let check = |m: u64, n: u64, k: u64, epi: Epi, is_n: bool| {
             let p = lower(&lin_graph(16, n, k, dt, epi), 0, &[(Rows, m)], &dev).unwrap();
             let s = &p.steps[0];
-            let (kn, tag) = if is_n {
-                ("cuda_mxint8_soa_narrow", "nar4")
-            } else {
-                ("cuda_mxint8_soa", "wide")
-            };
-            let (sm, gx) = if is_n {
-                (m as usize * 16, n as usize)
-            } else {
-                (0, (n as usize).div_ceil(4))
-            };
+            let (kn, tag) = [
+                ("cuda_mxint8_soa", "wide"),
+                ("cuda_mxint8_soa_narrow", "nar4"),
+            ][usize::from(is_n)];
+            let (sm, gx) =
+                [(0, (n as usize).div_ceil(4)), (m as usize * 16, n as usize)][usize::from(is_n)];
             let want = format!("cuda_mxint8_soa_{tag}_m{m}");
             assert!(p.steps.len() == 1 && s.kernel.name() == kn && step_entry(s) == want);
             assert_eq!(s.kernel.needs().group_bytes, sm);

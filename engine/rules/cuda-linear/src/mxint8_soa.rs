@@ -57,15 +57,18 @@ impl SoaKind {
         if self == Self::Wide { 0 } else { m * 16 }
     }
     fn entry(self, m: usize) -> &'static str {
-        match (self, m) {
-            (Self::Wide, 1) => "cuda_mxint8_soa_wide_m1",
-            (Self::Wide, 2) => "cuda_mxint8_soa_wide_m2",
-            (Self::Wide, 3) => "cuda_mxint8_soa_wide_m3",
-            (Self::Wide, 4) => "cuda_mxint8_soa_wide_m4",
-            (Self::Nar4, 2) => "cuda_mxint8_soa_nar4_m2",
-            (Self::Nar4, 3) => "cuda_mxint8_soa_nar4_m3",
-            (Self::Nar4, 4) => "cuda_mxint8_soa_nar4_m4",
-            _ => unreachable!("mxint8_soa invalid (kind, m)"),
+        match self {
+            Self::Wide => [
+                "cuda_mxint8_soa_wide_m1",
+                "cuda_mxint8_soa_wide_m2",
+                "cuda_mxint8_soa_wide_m3",
+                "cuda_mxint8_soa_wide_m4",
+            ][m - 1],
+            Self::Nar4 => [
+                "cuda_mxint8_soa_nar4_m2",
+                "cuda_mxint8_soa_nar4_m3",
+                "cuda_mxint8_soa_nar4_m4",
+            ][m - 2],
         }
     }
     fn groups(self, n: usize, w: usize) -> usize {
@@ -74,14 +77,11 @@ impl SoaKind {
 }
 
 pub(crate) fn check_bounds(m: usize, n: usize, k: usize) -> Option<()> {
-    let ok = (1..=MAX_M).contains(&m) && (1..=MAX_N).contains(&n);
-    if !ok || !(64..=MAX_K).contains(&k) || !k.is_multiple_of(64) {
-        return None;
-    }
-    m.checked_mul(n)?.checked_mul(k)?;
+    let ok = (1..=MAX_M).contains(&m) && (1..=MAX_N).contains(&n) && (64..=MAX_K).contains(&k);
+    (ok && k.is_multiple_of(64)).then_some(())?;
+    m.checked_mul(n)?.checked_mul(k)?.checked_add(0)?;
     n.checked_mul(k)?.checked_add(128)?;
-    m.checked_mul(k)?.checked_mul(4)?;
-    m.checked_mul(n)?.checked_mul(4)?;
+    m.checked_mul(k.max(n))?.checked_mul(4)?;
     Some(())
 }
 
@@ -125,21 +125,16 @@ struct CudaMxint8Soa {
 
 fn soa_source(k: &CudaMxint8Soa) -> Source {
     let mut defs = vec![("W_I8", 1)];
-    for (on, name) in [
+    let fs = [
         (k.mode == 0, "SOA_PLAIN"),
         (k.mid_bf16, "SOA_MID_BF16"),
         (k.act_bf16, "SOA_ACT_BF16"),
         (k.early, "SOA_EARLY"),
-    ] {
-        if on {
-            defs.push((name, 1));
-        }
-    }
+    ];
+    defs.extend(fs.into_iter().filter(|f| f.0).map(|f| (f.1, 1)));
     defs.extend(k.evict.map(|v| ("SOA_EVICT", v as usize)));
     let wide = k.kind == SoaKind::Wide;
-    if wide && k.wide_warps != WIDE_WARPS {
-        defs.push(("SOA_WIDE_WARPS", k.wide_warps));
-    }
+    defs.extend((wide && k.wide_warps != WIDE_WARPS).then_some(("SOA_WIDE_WARPS", k.wide_warps)));
     let bk = ["SOA_NAR4_BLK", "SOA_WIDE_BLK"][usize::from(wide)];
     defs.extend(k.min_blocks.map(|v| (bk, v as usize)));
     let io = io_defs(defs, k.bf16[0], k.bf16[1], k.bf16[2]);
@@ -147,9 +142,10 @@ fn soa_source(k: &CudaMxint8Soa) -> Source {
 }
 
 fn soa_accepts(k: &CudaMxint8Soa, input: usize, form: &dyn Stored) -> bool {
-    match input >= 2 {
-        true => epi_accepts(k.mode, input, 2, k.bf16[2], form),
-        false => weight_x_accepts(input, k.bf16[0], k.form, form),
+    if input >= 2 {
+        epi_accepts(k.mode, input, 2, k.bf16[2], form)
+    } else {
+        weight_x_accepts(input, k.bf16[0], k.form, form)
     }
 }
 
@@ -162,19 +158,12 @@ fn soa_load(k: &CudaMxint8Soa, _: usize) -> Option<Load> {
         [40.0, 46.0, 46.0, 48.0, 48.0, 64.0, 48.0, 64.0],
         [48.0, 48.0, 48.0, 47.0, 48.0, 48.0, 48.0, 48.0],
     ];
-    let ([m, n, kk], [x_bf16, y_bf16, o_bf16]) = (k.dims, k.bf16);
-    let (groups, group) = (
-        k.kind.groups(n, k.wide_warps),
-        k.kind.warps(k.wide_warps) * 32,
-    );
+    let (w, [m, n, kk], [x_bf16, y_bf16, o_bf16]) = (k.wide_warps, k.dims, k.bf16);
+    let (groups, group) = (k.kind.groups(n, w), k.kind.warps(w) * 32);
     let (x_e, y_e) = (if x_bf16 { 2 } else { 4 }, if y_bf16 { 2 } else { 4 });
     let mut reads = vec![k.form.bytes(n * kk) as f64, (x_e * m * kk) as f64];
     push_epi_reads(&mut reads, k.mode, o_bf16, m, n);
-    let (ki, step_k) = if k.kind == SoaKind::Wide {
-        (0, 512.0)
-    } else {
-        (1, 2048.0)
-    };
+    let (ki, step_k) = [(1, 2048.0), (0, 512.0)][usize::from(k.kind == SoaKind::Wide)];
     let held = HELD[ki][(m - 1).min(3) * 2 + usize::from(!x_bf16)];
     let trip = Ops {
         float: (20 * m) as f64,
@@ -225,20 +214,14 @@ fn draft_soa(
         c,
         EPI_BIAS_ADD | EPI_BIAS_SILU | EPI_GELU | EPI_GELU_TANH | EPI_ROW_SCALE_ADD
     );
-    if epi.y_mx8 || epi.o_mx8 || has_bias2(epi.mode) || bad {
-        return None;
-    }
-    let (mid_bf16, act_bf16) = if epi.mode == 0 {
-        (false, false)
-    } else {
-        dec_mid_bf16(tree, at, [Some(base.x_t), Some(base.w_t), epi.other], c)?
+    (!(epi.y_mx8 || epi.o_mx8 || has_bias2(epi.mode) || bad)).then_some(())?;
+    let (mid_bf16, act_bf16) = match epi.mode {
+        0 => (false, false),
+        _ => dec_mid_bf16(tree, at, [Some(base.x_t), Some(base.w_t), epi.other], c)?,
     };
     let wide_warps = [WIDE_WARPS, tune.wide_warps()][usize::from(kind == SoaKind::Wide)];
     (kind.groups(base.n, wide_warps) <= i32::MAX as usize).then_some(())?;
-    let min_blocks = match kind {
-        SoaKind::Wide => tune.wide_min_blocks().map(|v| v as u32),
-        SoaKind::Nar4 => tune.nar4_min_blocks().map(|v| v as u32),
-    };
+    let mb = [tune.nar4_min_blocks(), tune.wide_min_blocks()][usize::from(kind == SoaKind::Wide)];
     let kernel = CudaMxint8Soa {
         kind,
         dims: [base.m, base.n, base.k],
@@ -249,7 +232,7 @@ fn draft_soa(
         form: base.form,
         wide_warps,
         evict: tune.evict().map(|v| v as u32),
-        min_blocks,
+        min_blocks: mb.map(|v| v as u32),
         early: tree.weighed(base.w_t),
     };
     let reads = [base.x_t, base.w_t].into_iter().chain(epi.other);
@@ -259,13 +242,11 @@ fn draft_soa(
 fn propose_soa<const NARROW: bool>(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let (site, epi) = match_cuda_site(tree, at, pick_soa_site)?;
     let (m, n, k) = (site.0.m, site.0.n, site.0.k);
-    let tune = SoaTune::at(
-        &tree.knobs,
-        Target {
-            rows: m as u64,
-            chip: &tree.chip,
-        },
-    );
+    let t = Target {
+        rows: m as u64,
+        chip: &tree.chip,
+    };
+    let tune = SoaTune::at(&tree.knobs, t);
     (m <= tune.max_rows()).then_some(())?;
     let is_narrow = m >= 2 && k >= tune.narrow_min_k() && n <= tune.narrow_max_n();
     let kind =
