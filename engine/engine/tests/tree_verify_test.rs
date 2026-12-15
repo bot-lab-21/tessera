@@ -389,8 +389,27 @@ fn tree_node_limits() {
         bcfg.base.stack.max_seqs,
         bcfg.base.stack.max_context,
         bcfg.base.tree_verify,
-    ) = (1, 48, true);
-    check(&bailing::stepper::<BMoe>(&bcfg), 48, 41, 32);
+    ) = (2, 48, true);
+    let bg = bailing::stepper::<BMoe>(&bcfg);
+    check(&bg, 48, 41, 32);
+    // Reject cross-slot parent, DAG non-path mask, and missing-self/forward bits.
+    let mut beng = open_engine(&bg, &weights(&bg, &mut Noise(41)), 48, &recipe, &settings);
+    let bad_cases: [(&[Row], &[u32], &[u32]); 3] = [
+        (&[row(0, 5, 0), row(1, 6, 0)], &[0, 0], &[0, 1, 0, 0, 3, 0]),
+        (
+            &[row(0, 5, 0), row(0, 6, 1), row(0, 7, 2), row(0, 8, 3)],
+            &[0, 1, 1, 2],
+            &[0, 1, 0, 0, 3, 0, 0, 5, 0, 0, 15, 0],
+        ),
+        (&[row(0, 5, 0)], &[0], &[0, 2, 0]),
+    ];
+    for (rs, rp, m) in bad_cases {
+        let pk = vec![Pick::Top; rs.len()];
+        assert!(matches!(
+            beng.step_tree_verify(rs, rp, m, &pk, false),
+            Err(Error::Rows)
+        ));
+    }
     let mut mcfg = Config::glm53_small();
     (
         mcfg.stack.max_seqs,

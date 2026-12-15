@@ -147,7 +147,12 @@ impl<'a> Round<'a, DFlash<'a>> {
                 1usize
             } else {
                 span(&mut tree_rows, slot, start, tree.tokens().iter().copied());
-                match self.ensure_pages(&tree_rows) {
+                // Reserve locally without nested pool-growth collectives before the vote.
+                let res = match &mut self.core.kept {
+                    Some(kept) => self.core.target.grow_kept(kept, &tree_rows),
+                    None => Ok(()),
+                };
+                match res {
                     Ok(()) => 2,
                     Err(Error::Kept(
                         tessera_kv::Error::NoRoom(_) | tessera_kv::Error::TierFull,
