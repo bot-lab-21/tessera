@@ -159,15 +159,15 @@ fn u64_max_tp4_exact() {
     };
     type Sh<'a> = (&'a [f32], SM);
     type Step<'a> = (&'a [Sh<'a>], Option<(f32, u64, u64)>);
-    let run_seq = |seq: &[Step<'_>]| -> Vec<Vec<_>> {
+    let run_cap = |cap: usize, rows: usize, seq: &[Step<'_>]| -> Vec<Vec<_>> {
         let rks = seq[0].0.len() as u32;
-        let regs = exchange_regions(rks, 64);
+        let regs = exchange_regions(rks, cap);
         std::thread::scope(|s| {
             let mut hs = Vec::new();
             for (r, l) in Memory::ranks(rks, &regs).into_iter().enumerate() {
                 hs.push(s.spawn(move || {
-                    let mut tr = Blocking::new(l, 64, std::time::Duration::from_secs(2));
-                    let f = |&(ps, g): &Step<'_>| pick(&mut tr, ps[r].0, 1, ps[r].1, g);
+                    let mut tr = Blocking::new(l, cap, std::time::Duration::from_secs(2));
+                    let f = |&(ps, g): &Step<'_>| pick(&mut tr, ps[r].0, rows, ps[r].1, g);
                     seq.iter().map(f).collect()
                 }));
             }
@@ -176,7 +176,7 @@ fn u64_max_tp4_exact() {
     };
     let run_ex = |ps: &[Sh<'_>], g| {
         let f = |mut v: Vec<Result<Vec<u32>, _>>| v.pop().unwrap().unwrap();
-        let got: Vec<_> = run_seq(&[(ps, g)]).into_iter().map(f).collect();
+        let got: Vec<_> = run_cap(64, 1, &[(ps, g)]).into_iter().map(f).collect();
         assert!(got.iter().all(|x| x == &got[0]));
         got[0].clone()
     };
@@ -207,12 +207,9 @@ fn u64_max_tp4_exact() {
         })
         .collect();
     let red = maxed(pr.iter().map(Vec::as_slice));
-    assert_eq!(red.len(), 2);
-    assert_eq!(unpack_max_f64(red[0], 0), draw(&ls, g_cfg));
-    assert_eq!(
-        unpack_max_f64(red[1], 0),
-        draw(&ls, (g_cfg.0, g_cfg.1, g_cfg.2 + 1))
-    );
+    let w1 = draw(&ls, (g_cfg.0, g_cfg.1, g_cfg.2 + 1));
+    assert!(red.len() == 2 && unpack_max_f64(red[0], 0) == draw(&ls, g_cfg));
+    assert_eq!(unpack_max_f64(red[1], 0), w1);
     // Even and uneven block-cyclic TP4 match production Sampler.
     let cyc = |rank, ranks, stripe| SM::Cyclic {
         rank,
@@ -242,22 +239,25 @@ fn u64_max_tp4_exact() {
         let want = draw(row, (1.0, 1, 0));
         assert!(exp.is_none_or(|e| want == e) && run_ex(&ps, Some((1.0, 1, 0))) == [want]);
     }
-    // Malformed local or peer maps fail collectively without stranding transports.
-    let z = &[0.][..];
-    let (b1, b2, ok) = (
-        [(z, r0), (z, cyc(1, 1, 1))],
-        [(z, r0), (z, SM::Range(2))],
-        [(z, r0), (z, r1)],
-    );
-    let seq = run_seq(&[
-        (&b1, Some(g0)),
-        (&b1, None),
-        (&b2, Some(g0)),
-        (&ok, Some(g0)),
-    ]);
+    // Exact-capacity 1-row (20B) and 2-row (32B) malformed-map recovery.
     let fit = |r: &Result<_, _>| matches!(r, Err(tessera_engine_comm::Error::Fit(_)));
-    let chk = |v: &Vec<_>| v[..3].iter().all(fit) && v[3].as_ref().ok() == Some(&vec![1]);
-    assert!(seq.iter().all(chk));
+    let w2 = vec![1, draw(&[0., 0.], (1., 0, 1))];
+    for (cap, rows, z, want) in [(20, 1, &[0.][..], vec![1]), (32, 2, &[0., 0.][..], w2)] {
+        let (b1, b2, ok) = (
+            [(z, r0), (z, cyc(1, 1, 1))],
+            [(z, r0), (z, SM::Range(2))],
+            [(z, r0), (z, r1)],
+        );
+        let steps = [
+            (&b1[..], Some(g0)),
+            (&b1[..], None),
+            (&b2[..], Some(g0)),
+            (&ok[..], Some(g0)),
+        ];
+        let seq = run_cap(cap, rows, &steps);
+        let chk = |v: &Vec<_>| v[..3].iter().all(fit) && v[3].as_ref().ok() == Some(&want);
+        assert!(seq.iter().all(chk));
+    }
     // Reject invalid shapes, centering args, and id overflow.
     assert!(sm(&[1., 2., 3.], 2, r0).is_err() && sm(&[1., 2.], 0, r0).is_err());
     assert!(sm(&[1., 2.], 1, SM::Range(u32::MAX)).is_err() && sm(&[1.], 1, cm(4, st)).is_err());

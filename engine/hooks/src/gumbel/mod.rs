@@ -510,29 +510,28 @@ pub fn exchange_shard_pick<T: comm::Transport + ?Sized>(
     };
     if let Some((temp, seed, pos)) = gcfg {
         let last = map.global_id(width - 1).expect("validated shard map");
-        let hdr = [width as u64, u64::from(last)];
-        let mut buf: Vec<u8> = hdr
-            .into_iter()
-            .chain(mine_max)
-            .flat_map(u64::to_le_bytes)
-            .collect();
-        buf.push(1);
+        let mut buf = Vec::with_capacity(12 + mine_max.len() * 8);
+        buf.extend_from_slice(&(width as u64).to_le_bytes());
+        buf.extend_from_slice(&last.to_le_bytes());
+        mine_max
+            .iter()
+            .for_each(|k| buf.extend_from_slice(&k.to_le_bytes()));
         let (parts, n) = (t.exchange(&buf)?, t.ranks() as usize);
-        let bad = |p: &Vec<u8>| p.len() != buf.len() || p.last() != Some(&1);
-        if parts.is_empty() || parts.len() != n || parts.iter().any(bad) {
+        if parts.is_empty() || parts.len() != n || parts.iter().any(|p| p.len() != buf.len()) {
             return Err(err("gumbel max exchange length mismatch"));
         }
         let (mut tv, mut hi, mut dec) = (0usize, 0usize, Vec::with_capacity(n));
-        let u = |b| usize::try_from(u64::from_le_bytes(b)).map_err(|_| err("bad peer hdr"));
+        let u64le = |b: &[u8]| u64::from_le_bytes(b.try_into().unwrap());
         for p in &parts {
-            let cs = p.as_chunks::<8>().0;
-            let (w, id) = (u(cs[0])?, u(cs[1])?);
+            let w = usize::try_from(u64le(&p[..8])).map_err(|_| err("bad peer hdr"))?;
+            let id = u32::from_le_bytes(p[8..12].try_into().unwrap()) as usize;
             tv = (w > 0)
                 .then(|| tv.checked_add(w))
                 .flatten()
                 .ok_or_else(|| err("invalid peer shard width"))?;
             hi = hi.max(id);
-            dec.push(cs[2..].iter().copied().map(u64::from_le_bytes).collect());
+            let ks = p[12..].as_chunks::<8>().0;
+            dec.push(ks.iter().copied().map(u64::from_le_bytes).collect());
         }
         if hi >= tv {
             return Err(err("shard id out of global vocab"));
