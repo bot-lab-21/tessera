@@ -157,20 +157,11 @@ fn shard_topk_dualhead_tp4() {
             .map(|s| s.kernel.name())
             .collect::<Vec<_>>()
     };
+    let (rs, fd, ag) = ("cuda_dh_rescore", "cuda_dh_fold", "all_gather");
     for r in 0..rks {
         assert!(!names(&lk, &dgf, r).contains(&SK));
         let (kl, kg) = (names(&sh.graph, &dev, r), names(&sh.graph, &dgf, r));
-        assert!(kl.contains(&SK) && kl.contains(&SD));
-        assert_eq!(kl.iter().filter(|&&n| n == "all_gather").count(), 1);
-        let ags: Vec<_> = kg
-            .iter()
-            .enumerate()
-            .filter(|&(_, &n)| n == "all_gather")
-            .map(|(i, _)| i)
-            .collect();
-        let at = |s| kg.iter().position(|&x| x == s).unwrap();
-        assert!(kg.contains(&SK) && ags.len() == 2 && at(SD) < ags[0]);
-        assert!(ags[0] < at("cuda_dh_rescore") && at("cuda_dh_rescore") < ags[1]);
+        assert!(kl == [SK, SD, rs, fd, ag, fd] && kg == [SK, SD, ag, rs, fd, ag, fd]);
     }
     let (sv, sk, sper) = (8192usize, 256usize, 2048usize);
     let (mut w_ce, mut x_ce) = (vec![0.0f32; sv * sk], vec![0.0f32; sk]);

@@ -226,20 +226,16 @@ fn tp4_head_screen() {
         let n: Vec<_> = p.steps.iter().map(|s| s.kernel.name()).collect();
         (p, n)
     };
-    let ags = |a: &[&str]| a.iter().filter(|&&n| n == "all_gather").count();
+    let (rs, fd, ag) = ("cuda_dh_rescore", "cuda_dh_fold", "all_gather");
     for r in 0..rks {
         let (p0, k0) = ks(&g0, &dgf, r);
-        let need = [SK, SD, "cuda_dh_rescore", "cuda_dh_fold"];
-        assert!(need.iter().all(|x| k0.contains(x)) && ags(&k0) == 0 && p0.weights.len() == 2);
+        assert!(k0 == [SK, SD, rs, fd] && p0.weights.len() == 2);
         let want = Some((0, r * per, per, v, k));
         let sh = |s: tessera_lower::Share| (s.axis, s.first, s.count, s.whole, s.inner);
         assert!(p0.weights.iter().all(|l| l.share.map(sh) == want));
         assert!(!ks(&g1, &dev, r).1.contains(&SK) && !ks(&g1, &dgf, r).1.contains(&SK));
         let ((_, k2), (_, kg)) = (ks(&g2, &dev, r), ks(&g2, &dgf, r));
-        assert!(k2.contains(&SK) && ags(&k2) == 1 && kg.contains(&SK) && ags(&kg) == 2);
-        let at = |s| kg.iter().position(|&x| x == s).unwrap();
-        assert!(at(SD) < at("all_gather") && at("all_gather") < at("cuda_dh_rescore"));
-        assert!(at("cuda_dh_rescore") < kg.iter().rposition(|&x| x == "all_gather").unwrap());
+        assert!(k2 == [SK, SD, rs, fd, ag, fd] && kg == [SK, SD, ag, rs, fd, ag, fd]);
         assert!(!ks(&g_hi, &dev, r).1.contains(&SK));
     }
 }

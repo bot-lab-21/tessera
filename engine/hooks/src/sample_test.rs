@@ -110,39 +110,35 @@ fn u64_max_tp4_exact() {
         .map(|i| (((i * 29) % 101) as f32 - 50.0) * 0.125)
         .collect();
     (ls[per + 7], ls[3 * per + 2]) = (9.5, 9.5);
-    let rng = |r| SM::Range((r * per) as u32);
-    let ks: Vec<u64> = (0..4)
-        .map(|r| sm(&ls[r * per..(r + 1) * per], 1, rng(r)).unwrap()[0])
-        .collect();
-    assert_eq!(rm(&ks, 0), crate::sample::argmax(&ls, None));
-    assert_eq!(rm(&ks, 0), (per + 7) as u32);
+    let (rng, sl) = (
+        |r| SM::Range((r * per) as u32),
+        |r| &ls[r * per..(r + 1) * per],
+    );
+    let ks: Vec<_> = (0..4).map(|r| sm(sl(r), 1, rng(r)).unwrap()[0]).collect();
+    assert!(rm(&ks, 0) == crate::sample::argmax(&ls, None) && rm(&ks, 0) == (per + 7) as u32);
     // +inf, -inf, and NaN match reference sample::argmax.
     let (inf, ninf, nan) = (f32::INFINITY, f32::NEG_INFINITY, f32::NAN);
-    for c in [
+    let edge = [
         [1., inf, -1., 0.5],
         [inf, 1., nan, ninf],
         [inf, inf, nan, ninf],
         [nan, ninf, inf, 2.],
         [nan, ninf, -0., 0.],
-    ] {
+    ];
+    for c in edge {
         let want = crate::sample::argmax(&c, None);
-        assert_eq!(rm(&sm(&c, 1, SM::Range(0)).unwrap(), 0), want);
         let tp4: Vec<_> = (0..4)
             .map(|r| sm(&c[r..r + 1], 1, SM::Range(r as u32)).unwrap()[0])
             .collect();
-        assert_eq!(rm(&tp4, 0), want);
+        assert!(rm(&sm(&c, 1, SM::Range(0)).unwrap(), 0) == want && rm(&tp4, 0) == want);
     }
     // Independent 10-round Philox4x32 reference verifies noise ordering directly.
-    let ref_noise = |seed: u64, pos: u64, id: u32| -> f64 {
-        let (mut c, mut k) = (
-            [id, pos as u32, (pos >> 32) as u32, 0],
-            [seed as u32, (seed >> 32) as u32],
-        );
+    let ref_noise = |s: u64, p: u64, id: u32| -> f64 {
+        let mut c = [id, p as u32, (p >> 32) as u32, 0];
+        let mut k = [s as u32, (s >> 32) as u32];
         for _ in 0..10 {
-            let (p0, p1) = (
-                0xD251_1F53u64 * u64::from(c[0]),
-                0xCD9E_8D57u64 * u64::from(c[2]),
-            );
+            let p0 = 0xD251_1F53u64 * u64::from(c[0]);
+            let p1 = 0xCD9E_8D57u64 * u64::from(c[2]);
             c = [
                 ((p1 >> 32) as u32) ^ c[1] ^ k[0],
                 p1 as u32,
@@ -162,30 +158,24 @@ fn u64_max_tp4_exact() {
     assert!(ref_noise(0, 0, 1) > ref_noise(0, 0, 0));
     // Production Sampler oracle for pure-temperature Gumbel-Max.
     let draw = |row: &[f32], t: f32, s: u64, p: u64| {
-        let smp = crate::sample::Sampler::new(Sampling {
+        let cfg = Sampling {
             temperature: t,
-            ..Sampling::default()
-        });
-        smp.weights_with_temp(t, &mut row.to_vec(), None, &[])
+            ..Default::default()
+        };
+        crate::sample::Sampler::new(cfg)
+            .weights_with_temp(t, &mut row.to_vec(), None, &[])
             .draw_gumbel(s, p)
     };
-    let run_ex = |row: &[f32], rks: u32, g: Option<(f32, u64, u64)>| -> Vec<u32> {
-        let (w, regs) = (row.len() / rks as usize, exchange_regions(rks, 64));
+    let run_ex = |ps: &[(&[f32], SM)], g: Option<(f32, u64, u64)>| -> Vec<u32> {
+        let regs = exchange_regions(ps.len() as u32, 64);
         let got: Vec<_> = std::thread::scope(|s| {
-            let hs: Vec<_> = Memory::ranks(rks, &regs)
+            let hs: Vec<_> = Memory::ranks(ps.len() as u32, &regs)
                 .into_iter()
-                .enumerate()
-                .map(|(r, l)| {
+                .zip(ps)
+                .map(|(l, &(sh, m))| {
                     s.spawn(move || {
                         let mut tr = Blocking::new(l, 64, std::time::Duration::from_secs(10));
-                        pick(
-                            &mut tr,
-                            &row[r * w..(r + 1) * w],
-                            1,
-                            SM::Range((r * w) as u32),
-                            g,
-                        )
-                        .unwrap()
+                        pick(&mut tr, sh, 1, m, g).unwrap()
                     })
                 })
                 .collect();
@@ -194,40 +184,37 @@ fn u64_max_tp4_exact() {
         assert!(got.iter().all(|x| x == &got[0]));
         got[0].clone()
     };
-    // Exact parity at extreme offsets and non-finite inputs.
-    for v in [
-        0.,
-        (1u32 << 28) as f32,
-        (1u64 << 60) as f32,
-        f32::MAX,
-        -f32::MAX,
-    ] {
+    // Exact parity at extreme offsets, non-finite inputs, and unequal shards.
+    let (r0, r1) = (SM::Range(0), SM::Range(1));
+    let pair = |a: &[f32], g| run_ex(&[(&a[..1], r0), (&a[1..], r1)], g);
+    let (m28, m60) = ((1u32 << 28) as f32, (1u64 << 60) as f32);
+    for v in [0., m28, m60, f32::MAX, -f32::MAX] {
         let (ce, want) = ([v, v], draw(&[v, v], 1.0, 0, 0));
-        assert!(want == 1 && run_ex(&ce, 2, Some((1.0, 0, 0))) == [want]);
+        assert!(want == 1 && pair(&ce, Some((1.0, 0, 0))) == [want]);
     }
-    for (ce, t) in [
+    let nf = [
         ([1., inf], 1.),
         ([nan, ninf], 1.),
         ([1., 2.], inf),
         ([1., 2.], 0.),
-    ] {
-        assert_eq!(run_ex(&ce, 2, Some((t, 0, 0))), [draw(&ce, t, 0, 0)]);
+    ];
+    for (ce, t) in nf {
+        assert_eq!(pair(&ce, Some((t, 0, 0))), [draw(&ce, t, 0, 0)]);
     }
+    let uq = [0.0f32; 3];
+    assert!(draw(&uq, 1.0, 2, 0) == 2 && pair(&uq, Some((1.0, 2, 0))) == [2]);
     // Multi-row TP4 Gumbel matches production Sampler.
-    let two = [ls.clone(), ls.clone()].concat();
-    let max_ls = ls
-        .iter()
-        .copied()
-        .filter(|v| v.is_finite())
-        .fold(ninf, f32::max);
+    let (two, max_ls) = (
+        [ls.clone(), ls.clone()].concat(),
+        ls[crate::sample::argmax(&ls, None) as usize],
+    );
     let pr: Vec<_> = (0..4)
         .map(|r| {
-            let s = &ls[r * per..(r + 1) * per];
             sg(
-                &[s, s].concat(),
+                &[sl(r), sl(r)].concat(),
                 2,
                 rng(r),
-                &[max_ls, max_ls],
+                &[max_ls; 2],
                 4 * per,
                 g_cfg,
             )
@@ -236,49 +223,52 @@ fn u64_max_tp4_exact() {
         .collect();
     let red = maxed(pr.iter().map(Vec::as_slice));
     for r in 0..2 {
-        let want = draw(
-            &two[r * 4 * per..(r + 1) * 4 * per],
-            g_cfg.0,
-            g_cfg.1,
-            g_cfg.2 + r as u64,
+        let row = &two[r * 4 * per..(r + 1) * 4 * per];
+        assert_eq!(
+            unpack_max_f64(red[r], 0),
+            draw(row, g_cfg.0, g_cfg.1, g_cfg.2 + r as u64)
         );
-        assert_eq!(unpack_max_f64(red[r], 0), want);
     }
-    // Block-cyclic TP4 mapping matches full-vocab argmax and production Sampler.
-    let cyc = |r: usize| SM::Cyclic {
+    // Even and uneven block-cyclic TP4 match production Sampler.
+    let cm = |r: usize, s: usize| SM::Cyclic {
         rank: r as u32,
         ranks: 4,
-        stripe: st as u32,
+        stripe: s as u32,
     };
-    let cyc_sh: Vec<Vec<f32>> = (0..4)
+    let csplit = |row: &[f32], s: usize| -> Vec<Vec<f32>> {
+        (0..4)
+            .map(|r| {
+                (r * s..row.len())
+                    .step_by(4 * s)
+                    .flat_map(|b| &row[b..(b + s).min(row.len())])
+                    .copied()
+                    .collect()
+            })
+            .collect()
+    };
+    let csh = csplit(&ls, st);
+    let (cg, cs): (Vec<_>, Vec<_>) = (0..4)
         .map(|r| {
-            (r * st..ls.len())
-                .step_by(4 * st)
-                .flat_map(|b| &ls[b..(b + st).min(ls.len())])
-                .copied()
-                .collect()
+            let a = sm(&csh[r], 1, cm(r, st)).unwrap()[0];
+            let b = sg(&csh[r], 1, cm(r, st), &[max_ls], 4 * per, g_cfg).unwrap()[0];
+            (a, b)
         })
-        .collect();
-    let cg: Vec<_> = (0..4)
-        .map(|r| sm(&cyc_sh[r], 1, cyc(r)).unwrap()[0])
-        .collect();
-    let cs: Vec<_> = (0..4)
-        .map(|r| sg(&cyc_sh[r], 1, cyc(r), &[max_ls], 4 * per, g_cfg).unwrap()[0])
-        .collect();
+        .unzip();
     let want_g = draw(&ls, g_cfg.0, g_cfg.1, g_cfg.2);
-    assert_eq!(
-        (rm(&cg, 0), rg(&cs, 0)),
-        (crate::sample::argmax(&ls, None), want_g)
-    );
+    assert!(rm(&cg, 0) == crate::sample::argmax(&ls, None) && rg(&cs, 0) == want_g);
+    for row in [&[0.0f32; 18][..], &ls[..18]] {
+        let shs = csplit(row, 4);
+        let ps: Vec<_> = (0..4).map(|r| (shs[r].as_slice(), cm(r, 4))).collect();
+        assert_eq!(run_ex(&ps, Some((1.0, 2, 0))), [draw(row, 1.0, 2, 0)]);
+    }
     // Reject invalid shapes, centering args, and id overflow.
-    assert!(sm(&[1., 2., 3.], 2, SM::Range(0)).is_err() && sm(&[1., 2.], 0, SM::Range(0)).is_err());
-    assert!(sm(&[1., 2.], 1, SM::Range(u32::MAX)).is_err() && sm(&[1.], 1, cyc(4)).is_err());
-    assert!(sg(&[1.], 1, SM::Range(0), &[], 1, (1., 0, 0)).is_err());
-    assert!(sg(&[1.], 1, SM::Range(0), &[1.], 0, (1., 0, 0)).is_err());
-    assert!(sg(&[1.], 1, SM::Range(0), &[1.], 1, (0., 0, 0)).is_err());
-    // Live multi-rank transport exchange for greedy and Gumbel.
-    assert_eq!(
-        (run_ex(&ls, 4, None), run_ex(&ls, 4, Some(g_cfg))),
-        (vec![per as u32 + 7], vec![want_g])
+    assert!(sm(&[1., 2., 3.], 2, r0).is_err() && sm(&[1., 2.], 0, r0).is_err());
+    assert!(sm(&[1., 2.], 1, SM::Range(u32::MAX)).is_err() && sm(&[1.], 1, cm(4, st)).is_err());
+    let bg = |m, mx: &[f32], tv, t| sg(&[1.], 1, m, mx, tv, (t, 0, 0)).is_err();
+    assert!(
+        bg(r0, &[], 1, 1.) && bg(r0, &[1.], 0, 1.) && bg(r1, &[1.], 1, 1.) && bg(r0, &[1.], 1, 0.)
     );
+    // Live multi-rank transport exchange for greedy and Gumbel.
+    let p4: Vec<_> = (0..4).map(|r| (sl(r), rng(r))).collect();
+    assert!(run_ex(&p4, None) == [per as u32 + 7] && run_ex(&p4, Some(g_cfg)) == [want_g]);
 }

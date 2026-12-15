@@ -392,19 +392,6 @@ impl ShardMap {
             }
         }
     }
-
-    /// Validates that `0..width` maps into valid `u32` global ids.
-    fn check(self, width: usize) -> Result<(), comm::Error> {
-        if width == 0 {
-            return Err(comm::Error::Fit("shard width must be positive".into()));
-        }
-        if self.global_id(width - 1).is_none() {
-            return Err(comm::Error::Fit(
-                "invalid shard id mapping or overflow".into(),
-            ));
-        }
-        Ok(())
-    }
 }
 
 /// Validates shard shape and id mapping, returning row width.
@@ -415,7 +402,11 @@ fn shard_width(logits: &[f32], rows: usize, map: ShardMap) -> Result<usize, comm
         ));
     }
     let width = logits.len() / rows;
-    map.check(width)?;
+    if width == 0 || map.global_id(width - 1).is_none() {
+        return Err(comm::Error::Fit(
+            "invalid shard id mapping or overflow".into(),
+        ));
+    }
     Ok(width)
 }
 
@@ -478,7 +469,12 @@ pub fn shard_gumbel_keys(
     (temp, seed, pos): (f32, u64, u64),
 ) -> Result<Vec<u128>, comm::Error> {
     let w = shard_width(logits, rows, map)?;
-    if maxes.len() != rows || total_vocab == 0 || temp <= 0.0 || temp.is_nan() {
+    let bad = maxes.len() != rows || total_vocab == 0 || temp <= 0.0 || temp.is_nan();
+    if bad
+        || map
+            .global_id(w - 1)
+            .is_none_or(|id| id as usize >= total_vocab)
+    {
         return Err(comm::Error::Fit(
             "invalid gumbel centering parameters".into(),
         ));
@@ -510,27 +506,43 @@ pub fn exchange_shard_pick<T: comm::Transport + ?Sized>(
     map: ShardMap,
     gumbel: Option<(f32, u64, u64)>,
 ) -> Result<Vec<u32>, comm::Error> {
+    let err = |m: &str| comm::Error::Fit(m.into());
     let width = shard_width(logits, rows, map)?;
-    let best_max = comm::exchange_max_u64(t, &shard_max_keys(logits, rows, map)?)?;
-    if let Some((temp, seed, pos)) = gumbel
-        && temp > 0.0
-    {
-        let total_vocab = width
-            .checked_mul(t.ranks() as usize)
-            .ok_or_else(|| comm::Error::Fit("total vocab size overflow".into()))?;
-        let maxes: Vec<f32> = best_max
-            .iter()
-            .map(|&k| comm::unpack_max_val(k).unwrap_or(f32::NEG_INFINITY))
-            .collect();
-        let mine = shard_gumbel_keys(logits, rows, map, &maxes, total_vocab, (temp, seed, pos))?;
-        let best = comm::exchange_max_u128(t, &mine)?;
-        return Ok(best
-            .into_iter()
-            .map(|k| comm::unpack_max_f64(k, 0))
-            .collect());
+    let mine_max = shard_max_keys(logits, rows, map)?;
+    if let Some((temp, seed, pos)) = gumbel {
+        if temp.is_nan() {
+            return Err(err("temperature must not be NaN"));
+        }
+        if temp > 0.0 {
+            let buf: Vec<u8> = std::iter::once(width as u64)
+                .chain(mine_max.iter().copied())
+                .flat_map(u64::to_le_bytes)
+                .collect();
+            let parts = t.exchange(&buf)?;
+            if parts.len() != t.ranks() as usize || parts.iter().any(|p| p.len() != buf.len()) {
+                return Err(err("gumbel max exchange length mismatch"));
+            }
+            let (mut tv, mut dec) = (0usize, Vec::with_capacity(parts.len()));
+            for p in &parts {
+                let cs = p.as_chunks::<8>().0;
+                let w = usize::try_from(u64::from_le_bytes(cs[0]))
+                    .ok()
+                    .filter(|&w| w > 0)
+                    .ok_or_else(|| err("invalid peer shard width"))?;
+                tv = tv.checked_add(w).ok_or_else(|| err("vocab overflow"))?;
+                let row: Vec<u64> = cs[1..].iter().copied().map(u64::from_le_bytes).collect();
+                dec.push(row);
+            }
+            let uv = |k| comm::unpack_max_val(k).unwrap_or(f32::NEG_INFINITY);
+            let maxes: Vec<f32> = comm::maxed(dec.iter().map(Vec::as_slice))
+                .into_iter()
+                .map(uv)
+                .collect();
+            let mine = shard_gumbel_keys(logits, rows, map, &maxes, tv, (temp, seed, pos))?;
+            let best = comm::exchange_max_u128(t, &mine)?;
+            return Ok(best.iter().map(|&k| comm::unpack_max_f64(k, 0)).collect());
+        }
     }
-    Ok(best_max
-        .into_iter()
-        .map(|k| comm::unpack_max_id(k, 0))
-        .collect())
+    let best = comm::exchange_max_u64(t, &mine_max)?;
+    Ok(best.iter().map(|&k| comm::unpack_max_id(k, 0)).collect())
 }

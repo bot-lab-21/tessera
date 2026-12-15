@@ -72,4 +72,8 @@ fn share_tp4_slice() {
     assert!(ib.split(&zh).is_none() && S.share(&zh, gr, [0, RECORD]).is_none());
     assert!(ib.split(&es[..es.len() - 1]).is_none() && S.share(&es, gr, [0, RECORD]).is_none());
     assert!(ib.split(&ew).is_none() && ib.share(&ew, [1, v, k], [0, per]).is_none());
+    // Zero-volume geometry returns an empty header without iterating outer.
+    let z = ib.pack(&[]);
+    assert!(ib.share(&z, [usize::MAX, 0, 1], [0, 0]) == Some(z.clone()));
+    assert!(S.share(&z, [usize::MAX, 0, 1], [0, 0]) == Some(z));
 }

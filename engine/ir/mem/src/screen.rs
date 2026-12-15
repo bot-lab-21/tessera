@@ -188,6 +188,10 @@ impl Form for Int4Bf16 {
         let split_at = Screen::checked_bytes(total_in)?;
         let (records, rows) = bytes.split_at(split_at);
         let mut out = Screen.share(records, [outer, whole, inner], [first, count])?;
+        if total_out == 0 {
+            out[8..12].copy_from_slice(&0.0f32.to_le_bytes());
+            return Some(out);
+        }
         out.reserve(total_out.checked_mul(2)?);
         let mut wmax = 0.0f32;
         for o in 0..outer {
@@ -298,6 +302,9 @@ impl Form for Screen {
         let mut out = Vec::with_capacity(Self::checked_bytes(total_out)?);
         out.extend_from_slice(&(total_out as u64).to_le_bytes());
         out.extend_from_slice(&bytes[8..HEAD]);
+        if total_out == 0 {
+            return Some(out);
+        }
         for o in 0..outer {
             let from = o * row + at;
             out.extend_from_slice(&bytes[self.bytes(from)..self.bytes(from + len)]);
