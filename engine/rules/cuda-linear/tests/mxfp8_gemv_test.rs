@@ -250,17 +250,57 @@ fn w8_scaled_bf16(q: u8, eb: u8) -> u16 {
 }
 
 fn dl_hilo1_bf16(v: f32) -> (f32, f32) {
-    let (u, au) = (v.to_bits(), v.to_bits() & 0x7FFF_FFFF);
+    let (u, au, fb) = (v.to_bits(), v.to_bits() & 0x7FFF_FFFF, f32::from_bits);
     if au >= 0x7F80_0000 {
-        let h = if au > 0x7F80_0000 {
-            0x7FC0_0000
-        } else {
-            u & 0xFFFF_0000
-        };
-        return (f32::from_bits(h), 0.0);
+        return (
+            fb(if au > 0x7F80_0000 {
+                0x7FC0_0000
+            } else {
+                u & 0xFFFF_0000
+            }),
+            0.0,
+        );
     }
-    let h = f32::from_bits(u & 0xFFFF_0000);
-    (h, f32::from_bits((v - h).to_bits() & 0xFFFF_0000))
+    if au >= 0x7F7F_8000 {
+        let h = fb(u & 0xFFFF_0000);
+        return (h, fb((v - h).to_bits() & 0xFFFF_0000));
+    }
+    let h = BF16_FORM.roundtrip(&[v])[0];
+    (h, BF16_FORM.roundtrip(&[v - h])[0])
+}
+
+fn dl_dot_model(xs: &[f32], ws: &[f32]) -> f32 {
+    let fb = f32::from_bits;
+    let ok = |v: f32| v == 0.0 || v.abs() >= f32::MIN_POSITIVE;
+    let (mut ah, mut al, mut st, mut any_t) = (0.0f32, 0.0f32, 0.0f32, false);
+    for (&x, &w) in xs.iter().zip(ws) {
+        let au = x.to_bits() & 0x7FFF_FFFF;
+        if au != 0 && au < 0x0C80_0000 {
+            any_t = true;
+            continue;
+        }
+        let (h, l) = dl_hilo1_bf16(x);
+        assert!(!x.is_finite() || (ok(h) && ok(l)));
+        (ah, al) = (ah + h * w, al + l * w);
+    }
+    let mut acc = ah + al;
+    if any_t {
+        for (&x, &w) in xs.iter().zip(ws) {
+            let (u, au) = (x.to_bits(), x.to_bits() & 0x7FFF_FFFF);
+            let up = if au == 0 || au >= 0x0C80_0000 {
+                0.0
+            } else if au < 0x0080_0000 {
+                fb((u & 0x8000_0000) | ((au as f32) * fb(0x1500_0000)).to_bits())
+            } else {
+                fb(u + (64 << 23))
+            };
+            let (h, l) = dl_hilo1_bf16(up);
+            assert!(ok(h) && ok(l));
+            st += h * w + l * w;
+        }
+        acc = st.mul_add(2.0f32.powi(-64), acc);
+    }
+    acc
 }
 
 fn has_fixed(p: &tessera_lower::Plan, w: &str) -> bool {
@@ -294,28 +334,33 @@ fn mxint8_m_cliff() {
         fb(u32::from(w8_scaled_bf16(0x80, 247)) << 16),
         -2.0f32.powi(127)
     );
-    // Truncating BF16 split stays finite on f32::MAX.
-    for v in [
-        f32::MAX,
-        -f32::MAX,
-        fb(0x7F7F_8000),
-        1.0 - 2.0f32.powi(-10),
-        0.0,
-        -0.0,
-        f32::MIN_POSITIVE,
-        fb(0x007F_FFFF),
-    ] {
+    // RN BF16 split + overflow clamp + tiny-F32 2^64 pass.
+    let p2 = |e: i32| 2.0f32.powi(e);
+    let vs = [f32::MAX, -f32::MAX, fb(0x7F7F_8000), 1.0 - p2(-23), 0.0];
+    for v in vs {
         let (h, l) = dl_hilo1_bf16(v);
-        let ok = h.is_finite() && l.is_finite() && (h + l).is_finite();
-        assert!(ok && h.abs() + l.abs() <= v.abs());
+        assert!(h.is_finite() && l.is_finite() && (h + l).is_finite());
+        assert!((v.to_bits() & 0x7FFF_FFFF) < 0x7F7F_8000 || h.abs() + l.abs() <= v.abs());
     }
-    let ((hm, lm), wh) = (dl_hilo1_bf16(f32::MAX), f32::MAX * 0.5);
-    let mh = hm * 0.5 + lm * 0.5;
+    let (mh, wh) = (dl_dot_model(&[f32::MAX], &[0.5]), f32::MAX * 0.5);
     assert!(mh.is_finite() && ((mh - wh) / wh).abs() < 2e-5);
     assert_eq!(dl_hilo1_bf16(f32::INFINITY), (f32::INFINITY, 0.0));
-    assert!(dl_hilo1_bf16(f32::from_bits(0x7F80_0001)).0.is_nan());
-    let ((h0, l0), (h1, l1)) = (dl_hilo1_bf16(1.0 + 2.0f32.powi(-10)), dl_hilo1_bf16(1.0));
-    assert_eq!((h0 - h1, (h0 - h1) + (l0 - l1)), (0.0, 2.0f32.powi(-10)));
+    assert!(dl_hilo1_bf16(fb(0x7F80_0001)).0.is_nan());
+    let cs: &[(&[f32], &[f32], f32)] = &[
+        (&[1.0 + p2(-10), 1.0], &[1.0, -1.0], p2(-10)),
+        (&[1.0 - p2(-23), 1.0], &[p2(20), -p2(20)], -0.125),
+        (&[fb(0x0000_0200)], &[p2(100)], p2(-40)),
+        (&[fb(0x0000_0200), f32::MAX], &[p2(100), 0.0], p2(-40)),
+        (&[fb(0x8000_0001)], &[p2(127)], -p2(-22)),
+        (
+            &[p2(-120) * (1.0 - p2(-23)), p2(-120)],
+            &[p2(120), -p2(120)],
+            -p2(-23),
+        ),
+    ];
+    for &(xs, ws, want) in cs {
+        assert_eq!(dl_dot_model(xs, ws), want);
+    }
     let (rows, form) = ([Dim::bounded(Rows, 256)], named("mxint8").unwrap());
     for bf16 in [false, true] {
         let af = if bf16 { BF16_FORM } else { F32_FORM };
@@ -390,9 +435,19 @@ fn mxint8_range_f32() {
     let (form, fp8, p2) = (named("mxint8").unwrap(), named("mxfp8").unwrap(), |e| {
         2.0f32.powi(e)
     });
-    let (mut b1, mut b2, mut b3, mut b4) = ([0.0f32; 32], [0.0f32; 32], [0.0f32; 32], [0.0f32; 32]);
-    (b1[0], b1[1], b2[0], b2[1], b2[2]) = (1.0, 127.0 / 16.0, 1.0, -1.0, 127.0);
-    (b3[0], b3[1], b4[0], b4[1]) = (0.5, 63.5, p2(-126) * p2(-9), 448.0 * p2(-126));
+    let blk = |pts: &[(usize, f32)]| {
+        let mut b = [0.0f32; 32];
+        for &(i, v) in pts {
+            b[i] = v;
+        }
+        b
+    };
+    let b1 = blk(&[(0, 1.0), (1, 127.0 / 16.0)]);
+    let b2 = blk(&[(0, 1.0), (1, -1.0), (2, 127.0)]);
+    let b3 = blk(&[(0, 0.5), (1, 63.5)]);
+    let b4 = blk(&[(0, p2(-126) * p2(-9)), (1, 448.0 * p2(-126))]);
+    let b5 = blk(&[(0, p2(20)), (1, -p2(20)), (2, 127.0 * p2(20))]);
+    let b6 = blk(&[(0, p2(100)), (2, 127.0 * p2(100))]);
     assert_eq!(
         (&form.pack(&b1)[..2], &form.pack(&b2)[..3]),
         (&[123u8, 16][..], &[127, 1, 0xFF][..])
@@ -400,6 +455,10 @@ fn mxint8_range_f32() {
     assert_eq!(
         (&form.pack(&b3)[..2], &fp8.pack(&b4)[..3]),
         (&[126u8, 1][..], &[1, 0x01, 0x7E][..])
+    );
+    assert_eq!(
+        (&form.pack(&b5)[..4], &form.pack(&b6)[..4]),
+        (&[147u8, 1, 0xFF, 127][..], &[227, 1, 0, 127][..])
     );
     assert_eq!(p2(-9) * p2(15) * p2(-126), p2(-120));
     let (rows, k0) = ([Dim::bounded(Rows, 64)], &["mxint8_bf16_x=0"]);
@@ -409,7 +468,12 @@ fn mxint8_range_f32() {
         let p = lower(&gf, 0, &[(Rows, m)], &df).unwrap();
         let t = step_text(&p.steps[0]);
         assert!(step_entry(&p.steps[0]).starts_with(&format!("tessera_mm_mxfp8_{w}")));
-        assert!(!t.contains("#define X_BF16 1") && t.contains("dl_hilo1_bf16"));
+        assert!(
+            !t.contains("#define X_BF16 1")
+                && t.contains("dl_hilo1_bf16")
+                && t.contains("dl_tiny_up")
+                && t.contains("dl_hilo2_norm")
+        );
     }
     // E4M3 W8A16 keeps post-MMA scaling for subnormal range.
     let fp8_p = Pins::all(fp8).activations(BF16_FORM);
@@ -453,25 +517,46 @@ fn mxint8_range_f32() {
         "fast_mm_mxfp8",
         k0,
     );
-    let (mut wc, mut wh) = (vec![0.0f32; 80 * 512], vec![0.0f32; 80 * 512]);
-    (wc[0], wc[1], wc[2], wh[0], wh[1]) = (1.0, -1.0, 127.0, 0.5, 63.5);
-    let wtc = Tensor::f32(vec![80, 512], form.roundtrip(&wc));
-    let wth = Tensor::f32(vec![80, 512], form.roundtrip(&wh));
+    let mk_w = |pts: &[(usize, f32)]| {
+        let mut r = vec![0.0f32; 80 * 512];
+        for &(i, v) in pts {
+            r[i] = v;
+        }
+        Tensor::f32(vec![80, 512], form.roundtrip(&r))
+    };
+    let wtc = mk_w(&[(0, 1.0), (1, -1.0), (2, 127.0)]);
+    let wth = mk_w(&[(0, 0.5), (1, 63.5)]);
+    let wtb = mk_w(&[(0, p2(20)), (1, -p2(20)), (2, 127.0 * p2(20))]);
+    let wtt = mk_w(&[(0, p2(100)), (2, 127.0 * p2(100))]);
     for m in [32usize, 33] {
-        let (mut xr, mut xm) = (vec![0.0f32; m * 512], vec![0.0f32; m * 512]);
+        let (mut xr, mut xm, mut xb, mut xt) = (
+            vec![0.0f32; m * 512],
+            vec![0.0f32; m * 512],
+            vec![0.0f32; m * 512],
+            vec![0.0f32; m * 512],
+        );
         for r in [0, m - 1] {
             (xr[r * 512], xr[r * 512 + 1]) = (1.0 + eps, 1.0);
+            (xb[r * 512], xb[r * 512 + 1]) = (1.0 - p2(-23), 1.0);
+            xt[r * 512] = f32::from_bits(0x0000_0200);
         }
-        xm[0] = f32::MAX;
+        (xm[0], xt[1]) = (f32::MAX, f32::MAX);
         let x = Tensor::f32(vec![m, 512], xr);
         let want = ref_out(&gf, std::slice::from_ref(&wtc), std::slice::from_ref(&x));
         let got = exec(&gf, m as u64, &lf, &wtc, x);
         assert!((got[0] - eps).abs() <= 1e-6 && (got[(m - 1) * 80] - eps).abs() <= 1e-6);
         assert_close(&want, &got, 0.9999, 1e-5, &format!("f32 cancel m={m}"));
+        let gb = exec(&gf, m as u64, &lf, &wtb, Tensor::f32(vec![m, 512], xb));
+        assert!(gb[0] == -0.125 && gb[(m - 1) * 80] == -0.125);
+        let gt = exec(&gf, m as u64, &lf, &wtt, Tensor::f32(vec![m, 512], xt));
+        assert!(gt[0] == p2(-40) && gt[(m - 1) * 80] == p2(-40));
         let gm = exec(&gf, m as u64, &lf, &wth, Tensor::f32(vec![m, 512], xm));
         let w2 = f32::MAX * 0.5;
-        assert!(gm[0].is_finite() && ((gm[0] - w2) / w2).abs() < 2e-5);
-        assert!(gm[1..].iter().all(|&v| v == 0.0));
+        assert!(
+            gm[0].is_finite()
+                && ((gm[0] - w2) / w2).abs() < 2e-5
+                && gm[1..].iter().all(|&v| v == 0.0)
+        );
     }
     let (mut we4, mut xe4) = (vec![0.0f32; 80 * 512], vec![0.0f32; 32 * 512]);
     (we4[0], we4[1], xe4[0]) = (p2(-126) * p2(-9), 448.0 * p2(-126), p2(15));

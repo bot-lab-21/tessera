@@ -45,21 +45,16 @@ struct SoaStream {
 #endif
     }
 };
-TESSERA_FN float2 soa_scale2(float2 v, float sc) {
-    return make_float2(v.x * sc, v.y * sc);
-}
+TESSERA_FN float2 soa_scale2(float2 v, float sc) { return make_float2(v.x * sc, v.y * sc); }
 template <u32 M>
 TESSERA_FN void soa_accum4(float acc[M], u32 q4, float sc, const mma::x_t* __restrict__ x, u64 col, u32 k) {
-    float2 w0 = soa_scale2(mma::w8x2_to_f32x2(q4), sc);
-    float2 w1 = soa_scale2(mma::w8x2_to_f32x2(q4 >> 16u), sc);
+    float2 w0 = soa_scale2(mma::w8x2_to_f32x2(q4), sc), w1 = soa_scale2(mma::w8x2_to_f32x2(q4 >> 16u), sc);
 #pragma unroll
     for (u32 r = 0u; r < M; r++) {
 #if defined(X_BF16)
         uint2 xh = __ldg(reinterpret_cast<const uint2*>(x + u64(r) * u64(k) + col));
-        acc[r] = fmaf(w0.x, __uint_as_float(xh.x << 16u),
-                 fmaf(w0.y, __uint_as_float(xh.x & 0xFFFF0000u),
-                 fmaf(w1.x, __uint_as_float(xh.y << 16u),
-                 fmaf(w1.y, __uint_as_float(xh.y & 0xFFFF0000u), acc[r]))));
+        acc[r] = fmaf(w0.x, __uint_as_float(xh.x << 16u), fmaf(w0.y, __uint_as_float(xh.x & 0xFFFF0000u),
+                 fmaf(w1.x, __uint_as_float(xh.y << 16u), fmaf(w1.y, __uint_as_float(xh.y & 0xFFFF0000u), acc[r]))));
 #else
         float4 xf = __ldg(reinterpret_cast<const float4*>(x + u64(r) * u64(k) + col));
         acc[r] = fmaf(w0.x, xf.x, fmaf(w0.y, xf.y, fmaf(w1.x, xf.z, fmaf(w1.y, xf.w, acc[r]))));
@@ -69,10 +64,8 @@ TESSERA_FN void soa_accum4(float acc[M], u32 q4, float sc, const mma::x_t* __res
 template <u32 M>
 TESSERA_FN void soa_accum16(float acc[M], uint4 qv, u32 eb, const mma::x_t* __restrict__ x, u64 col, u32 k) {
     float sc = lu_e8m0(eb);
-    soa_accum4<M>(acc, qv.x, sc, x, col, k);
-    soa_accum4<M>(acc, qv.y, sc, x, col + 4ull, k);
-    soa_accum4<M>(acc, qv.z, sc, x, col + 8ull, k);
-    soa_accum4<M>(acc, qv.w, sc, x, col + 12ull, k);
+    soa_accum4<M>(acc, qv.x, sc, x, col, k); soa_accum4<M>(acc, qv.y, sc, x, col + 4ull, k);
+    soa_accum4<M>(acc, qv.z, sc, x, col + 8ull, k); soa_accum4<M>(acc, qv.w, sc, x, col + 12ull, k);
 }
 TESSERA_FN float soa_epi(float v, u32 mode, const mma::o_t* __restrict__ other, u32 r, u32 row, u32 n) {
 #if defined(SOA_PLAIN)
@@ -86,10 +79,7 @@ TESSERA_FN float soa_epi(float v, u32 mode, const mma::o_t* __restrict__ other, 
     float o = epi::per_out(c) ? mma::load_o(other, u64(r) * u64(n) + u64(row))
                               : (epi::per_col(c) ? mma::load_o(other, u64(row)) : 0.0f);
 #if defined(SOA_ACT_BF16)
-    if (c == EPI_SILU_MUL) {
-        float a = __uint_as_float(u32(mma::f32_to_bf16(epi::silu(v))) << 16u);
-        return a * o;
-    }
+    if (c == EPI_SILU_MUL) return __uint_as_float(u32(mma::f32_to_bf16(epi::silu(v))) << 16u) * o;
 #endif
     return epi::apply(v, c, o);
 #endif
@@ -100,46 +90,33 @@ TESSERA_FN void soa_row_accum(float acc[M], const mma::x_t* __restrict__ x, cons
 #if !SOA_EARLY
     TESSERA_PDL();
 #endif
-    u64 q_off = *reinterpret_cast<const u64*>(w + 16u);
-    u64 s_off = *reinterpret_cast<const u64*>(w + 24u);
-    const u8* q_row = w + q_off + u64(row) * u64(k);
-    const u8* s_row = w + s_off + u64(row) * u64(k >> 5u);
-    u32 chunks = k >> 9u;
-    SoaStream stream;
+    u64 q_off = *reinterpret_cast<const u64*>(w + 16u), s_off = *reinterpret_cast<const u64*>(w + 24u);
+    const u8 *q_row = w + q_off + u64(row) * u64(k), *s_row = w + s_off + u64(row) * u64(k >> 5u);
+    u32 chunks = k >> 9u, cur_s = 0u; SoaStream stream; uint4 cur_q;
 #pragma unroll
     for (u32 r = 0u; r < M; r++) acc[r] = 0.0f;
-    uint4 cur_q;
-    u32 cur_s = 0u;
-    auto prefetch = [&](u32 ch) {
-        cur_q = stream.load4(q_row + (u64(ch) << 9u) + u64(lane << 4u));
-        cur_s = u32(__ldg(s_row + (u64(ch) << 4u) + u64(lane >> 1u)));
-    };
+    auto prefetch = [&](u32 ch) { cur_q = stream.load4(q_row + (u64(ch) << 9u) + u64(lane << 4u)); cur_s = u32(__ldg(s_row + (u64(ch) << 4u) + u64(lane >> 1u))); };
     if (start_ch < chunks) prefetch(start_ch);
 #if SOA_EARLY
     TESSERA_PDL();
 #endif
 #pragma unroll 1
     for (u32 ch = start_ch; ch < chunks; ch += STRIDE) {
-        uint4 qv = cur_q;
-        u32 sb = cur_s;
+        uint4 qv = cur_q; u32 sb = cur_s;
         if (ch + STRIDE < chunks) prefetch(ch + STRIDE);
         soa_accum16<M>(acc, qv, sb, x, (u64(ch) << 9u) + u64(lane << 4u), k);
     }
     u32 rem = k & 511u;
     if (do_tail && rem != 0u && lane < (rem >> 4u)) {
         u64 base = u64(chunks) << 9u;
-        uint4 qv = stream.load4(q_row + base + u64(lane << 4u));
-        u32 sb = u32(__ldg(s_row + (base >> 5u) + u64(lane >> 1u)));
-        soa_accum16<M>(acc, qv, sb, x, base + u64(lane << 4u), k);
+        soa_accum16<M>(acc, stream.load4(q_row + base + u64(lane << 4u)), u32(__ldg(s_row + (base >> 5u) + u64(lane >> 1u))), x, base + u64(lane << 4u), k);
     }
 }
 template <u32 M>
 TESSERA_FN void soa_wide_run(const mma::x_t* __restrict__ x, const u8* __restrict__ w, const mma::o_t* __restrict__ other, mma::y_t* __restrict__ out, u32 n, u32 k, u32 mode) {
-    u32 warp = threadIdx.x >> 5u, lane = threadIdx.x & 31u;
-    u32 row = blockIdx.x * SOA_WIDE_WARPS + warp;
+    u32 warp = threadIdx.x >> 5u, lane = threadIdx.x & 31u, row = blockIdx.x * SOA_WIDE_WARPS + warp;
     if (row >= n) return;
-    float acc[M];
-    soa_row_accum<M, 1u>(acc, x, w, row, k, 0u, lane, true);
+    float acc[M]; soa_row_accum<M, 1u>(acc, x, w, row, k, 0u, lane, true);
 #pragma unroll
     for (u32 r = 0u; r < M; r++) {
         float s = lu_warp_sum(acc[r]);
@@ -151,18 +128,13 @@ TESSERA_FN void soa_nar4_run(const mma::x_t* __restrict__ x, const u8* __restric
     __shared__ float part[M][4];
     u32 row = blockIdx.x, warp = threadIdx.x >> 5u, lane = threadIdx.x & 31u;
     if (row >= n) return;
-    float acc[M];
-    soa_row_accum<M, 4u>(acc, x, w, row, k, warp, lane, warp == 0u);
+    float acc[M]; soa_row_accum<M, 4u>(acc, x, w, row, k, warp, lane, warp == 0u);
 #pragma unroll
-    for (u32 r = 0u; r < M; r++) {
-        float ws = lu_warp_sum(acc[r]);
-        if (lane == 0u) part[r][warp] = ws;
-    }
+    for (u32 r = 0u; r < M; r++) { float ws = lu_warp_sum(acc[r]); if (lane == 0u) part[r][warp] = ws; }
     prim::block_sync();
     if (threadIdx.x >= M) return;
     u32 r = threadIdx.x;
-    float s = part[r][0] + part[r][1] + part[r][2] + part[r][3];
-    mma::store_y(out, u64(r) * u64(n) + u64(row), soa_epi(s, mode, other, r, row, n));
+    mma::store_y(out, u64(r) * u64(n) + u64(row), soa_epi(part[r][0] + part[r][1] + part[r][2] + part[r][3], mode, other, r, row, n));
 }
 }  // namespace
 #define SOA_WIDE_DEF(NAME, M, BLK) extern "C" __global__ __launch_bounds__(SOA_WIDE_THREADS, BLK) void NAME(const mma::x_t* __restrict__ x, const u8* __restrict__ w, const mma::o_t* __restrict__ other, mma::y_t* __restrict__ out, u32 n, u32 k, u32 mode) { soa_wide_run<M>(x, w, other, out, n, k, mode); }
