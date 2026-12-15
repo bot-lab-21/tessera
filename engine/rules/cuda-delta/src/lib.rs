@@ -6,5 +6,6 @@ mod delta;
 mod delta_tree_wy;
 mod fast_delta;
 mod kit;
+pub mod tree_wy_vd;
 
 use tessera_device::module_text as kernel_text;
