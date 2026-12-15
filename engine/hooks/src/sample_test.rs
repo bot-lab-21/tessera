@@ -97,3 +97,53 @@ fn device_top_falls_back() {
     check_top(&mut ids, |_| true, 3, |r| Ok::<_, ()>(logits[r].to_vec())).unwrap();
     assert_eq!(ids, [2, 1, 0]);
 }
+
+#[test]
+fn u64_max_tp4_exact() {
+    use crate::gumbel::{exchange_shard_pick, reduce_max_id, shard_max_keys};
+    use tessera_engine_comm::{Blocking, Memory, exchange_regions, maxed_u64};
+    let (per, g_cfg) = (64usize, (0.7f32, 42u64, 17u64));
+    let mut ls: Vec<f32> = (0..4 * per)
+        .map(|i| (((i * 29) % 101) as f32 - 50.0) * 0.125)
+        .collect();
+    (ls[per + 7], ls[3 * per + 2]) = (9.5, 9.5);
+    let ks: Vec<u64> = (0..4)
+        .map(|r| shard_max_keys(&ls[r * per..(r + 1) * per], 1, (r * per) as u32, None)[0])
+        .collect();
+    assert_eq!(reduce_max_id(&ks, 0), crate::sample::argmax(&ls, None));
+    assert_eq!(reduce_max_id(&ks, 0), (per + 7) as u32);
+    let z = [f32::NAN, f32::NEG_INFINITY, -0.0, 0.0, -0.0, 0.0, -1.0, 0.0];
+    let zks: Vec<u64> = (0..4)
+        .map(|r| shard_max_keys(&z[r * 2..r * 2 + 2], 1, (r * 2) as u32, None)[0])
+        .collect();
+    assert_eq!(reduce_max_id(&zks, 0), 2);
+    let two = [ls.clone(), ls.clone()].concat();
+    let pr: Vec<Vec<u64>> = (0..4)
+        .map(|r| {
+            let s = &ls[r * per..(r + 1) * per];
+            shard_max_keys(&[s, s].concat(), 2, (r * per) as u32, Some(g_cfg))
+        })
+        .collect();
+    assert_eq!(
+        maxed_u64(pr.iter().map(|v| v.as_slice())),
+        shard_max_keys(&two, 2, 0, Some(g_cfg))
+    );
+    let regs = exchange_regions(4, 32);
+    let got: Vec<Vec<u32>> = std::thread::scope(|s| {
+        Memory::ranks(4, &regs)
+            .into_iter()
+            .enumerate()
+            .map(|(r, l)| {
+                let sh = &ls[r * per..(r + 1) * per];
+                s.spawn(move || {
+                    let mut tr = Blocking::new(l, 32, std::time::Duration::from_secs(10));
+                    exchange_shard_pick(&mut tr, sh, 1, (r * per) as u32, None).unwrap()
+                })
+            })
+            .collect::<Vec<_>>()
+            .into_iter()
+            .map(|h| h.join().unwrap())
+            .collect()
+    });
+    assert!(got.iter().all(|v| v == &[per as u32 + 7]));
+}

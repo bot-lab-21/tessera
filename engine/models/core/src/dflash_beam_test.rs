@@ -127,3 +127,63 @@ fn beam_plan_and_tree() {
         Some((ntree.best_linear, ntree.best_lps))
     );
 }
+
+#[test]
+fn shard_topk_tail_region() {
+    use crate::dflash_shard::{adopt_split, insert_stage, shard_topk, split_weight};
+    use tessera_graph::{
+        Composite, DType::F32, Dim, DimName::Rows, NodeId, Op, Parts, PathSeg::Field, Region,
+        Row as GRow, Stage, TensorType as TT, verify,
+    };
+    use tessera_trace::{EntryKind::Forward, Linear, Model, Port, Role};
+    let (v, k) = (157_184u64, 64u64);
+    let m = Model::new(vec![Dim::bounded(Rows, 16)]);
+    let [x] = m.entry(
+        Forward,
+        [Port {
+            role: Role::Logits,
+            ty: TT::new(vec![Rows.into(), k.into()], F32),
+        }],
+    );
+    let w = m.weight(
+        &[Field("head".into())],
+        TT::new(vec![v.into(), k.into()], F32),
+    );
+    let mut g = m.finish([(Role::Tokens, &x.matmul(&Linear::of(w)).top_k(1u64))]);
+    let mm = g.nodes.iter().position(|n| n.op == Op::Matmul).unwrap();
+    let topk = g.nodes.len() - 1;
+    let r = Region {
+        kind: Composite::Model,
+        start: NodeId(mm as u32),
+        end: NodeId(g.nodes.len() as u32),
+        inputs: g.reads(NodeId(mm as u32), NodeId(g.nodes.len() as u32)),
+        outputs: vec![NodeId(topk as u32)],
+        named: None,
+    };
+    g.regions.push(r);
+    verify(&g).unwrap();
+    let (parts, shares) =
+        (Parts::even(4), &|_: u32,
+                           _: &[usize],
+                           _: usize,
+                           _: usize| true);
+    let mut tried = g.clone();
+    assert!(split_weight(
+        &mut tried,
+        g.node(NodeId(mm as u32)).args[1],
+        0
+    ));
+    insert_stage(&mut tried, NodeId(mm as u32), Stage::AllGather);
+    assert!(adopt_split(&mut g, tried, &parts, shares));
+    shard_topk(&mut g, &parts, shares);
+    verify(&g).unwrap();
+    let ag = g
+        .nodes
+        .iter()
+        .filter(|n| n.op == Op::Row(GRow(vec![Stage::AllGather])))
+        .collect::<Vec<_>>();
+    assert_eq!(ag.len(), 2);
+    // Sharded gather carries `[Rows, 2, 4]`.
+    assert_eq!(ag[1].ty.shape.0[1].value(&g.dims, &|_| None), Some(2));
+    assert_eq!(ag[1].ty.shape.0[2].value(&g.dims, &|_| None), Some(4));
+}

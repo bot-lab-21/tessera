@@ -360,3 +360,83 @@ fn pick_lattice_slot(
     }
     pairs.iter().find(|p| p.0 == best_id).map_or(0, |p| p.2)
 }
+
+/// Packs a shard's greedy argmax into one 8-byte key.
+fn shard_argmax_key(logits: &[f32], first: u32) -> u64 {
+    let mut best = 0u64;
+    for (i, &v) in logits.iter().enumerate() {
+        let key = tessera_engine_comm::pack_max_key(v, first + i as u32);
+        if key > best {
+            best = key;
+        }
+    }
+    best
+}
+
+/// Packs a local shard's Philox4x32 Gumbel-Max winner into 8 bytes.
+fn shard_gumbel_key(logits: &[f32], first: u32, temp: f32, seed: u64, pos: u64) -> u64 {
+    if temp <= 0.0 {
+        return shard_argmax_key(logits, first);
+    }
+    let inv = 1.0 / f64::from(temp);
+    let mut best = 0u64;
+    for (i, &v) in logits.iter().enumerate() {
+        let id = first + i as u32;
+        let score = if v.is_finite() {
+            (f64::from(v) * inv + noise(seed, pos, id)) as f32
+        } else {
+            v
+        };
+        let key = tessera_engine_comm::pack_max_key(score, id);
+        if key > best {
+            best = key;
+        }
+    }
+    best
+}
+
+/// Packs per-row shard winners for 8-byte `u64::max` reduction.
+pub fn shard_max_keys(
+    logits: &[f32],
+    rows: usize,
+    first: u32,
+    gumbel: Option<(f32, u64, u64)>,
+) -> Vec<u64> {
+    if rows == 0 || logits.is_empty() {
+        return Vec::new();
+    }
+    let width = logits.len() / rows;
+    (0..rows)
+        .map(|r| {
+            let row = &logits[r * width..(r + 1) * width];
+            match gumbel {
+                Some((temp, seed, pos)) => {
+                    shard_gumbel_key(row, first, temp, seed, pos.wrapping_add(r as u64))
+                }
+                None => shard_argmax_key(row, first),
+            }
+        })
+        .collect()
+}
+
+/// Reduces per-rank 8-byte max keys into one global token id.
+pub fn reduce_max_id(keys: &[u64], fallback: u32) -> u32 {
+    let best = keys.iter().copied().fold(0u64, u64::max);
+    tessera_engine_comm::unpack_max_id(best, fallback)
+}
+
+/// Exchanges 8-byte shard winners over `t` and returns global ids.
+pub fn exchange_shard_pick<T: tessera_engine_comm::Transport + ?Sized>(
+    t: &mut T,
+    logits: &[f32],
+    rows: usize,
+    first: u32,
+    gumbel: Option<(f32, u64, u64)>,
+) -> Result<Vec<u32>, tessera_engine_comm::Error> {
+    let mine = shard_max_keys(logits, rows, first, gumbel);
+    let best = tessera_engine_comm::exchange_max_u64(t, &mine)?;
+    Ok(best
+        .into_iter()
+        .map(|k| tessera_engine_comm::unpack_max_id(k, 0))
+        .collect())
+}

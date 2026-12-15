@@ -176,6 +176,63 @@ pub fn gathered_rows<P: AsRef<[u8]>>(parts: &[P]) -> Vec<u8> {
     out
 }
 
+/// Packs `(v, id)` so `u64::max` picks highest value, smallest id.
+pub fn pack_max_key(v: f32, id: u32) -> u64 {
+    let b = v.to_bits();
+    let mag = b & 0x7fff_ffffu32;
+    let valid = mag <= 0x7f80_0000u32 && b != 0xff80_0000u32;
+    if !valid {
+        return 0;
+    }
+    let ord = if mag == 0 {
+        0x8000_0000u32
+    } else if (b & 0x8000_0000u32) != 0 {
+        !b
+    } else {
+        b ^ 0x8000_0000u32
+    };
+    (u64::from(ord) << 32) | u64::from(!id)
+}
+
+/// Unpacks the winning token id from a packed max key.
+pub fn unpack_max_id(key: u64, fallback: u32) -> u32 {
+    if key == 0 { fallback } else { !(key as u32) }
+}
+
+/// Elementwise associative `u64::max` across all ranks.
+pub fn maxed_u64<'a>(parts: impl Iterator<Item = &'a [u64]>) -> Vec<u64> {
+    let mut iter = parts;
+    let first = iter.next().expect("a rank");
+    let mut out = first.to_vec();
+    for part in iter {
+        debug_assert_eq!(part.len(), out.len());
+        for (dst, &src) in out.iter_mut().zip(part) {
+            *dst = (*dst).max(src);
+        }
+    }
+    out
+}
+
+/// Exchanges 8-byte `u64` keys over `t` and takes `u64::max`.
+pub fn exchange_max_u64<T: Transport + ?Sized>(t: &mut T, mine: &[u64]) -> Result<Vec<u64>, Error> {
+    let mut wire = Vec::with_capacity(mine.len() * 8);
+    for &k in mine {
+        wire.extend_from_slice(&k.to_le_bytes());
+    }
+    let parts = t.exchange(&wire)?;
+    let want = wire.len();
+    if parts.is_empty() || parts.iter().any(|p| p.len() != want) {
+        return Err(Error::Fit("u64 max exchange length mismatch".into()));
+    }
+    let mut out = vec![0u64; mine.len()];
+    for part in &parts {
+        for (dst, &b) in out.iter_mut().zip(part.as_chunks::<8>().0) {
+            *dst = (*dst).max(u64::from_le_bytes(b));
+        }
+    }
+    Ok(out)
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
     #[error("io: {0}")]

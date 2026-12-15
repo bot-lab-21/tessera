@@ -242,4 +242,13 @@ fn check_bpe_drift_gain() {
             "T={temp}: g={rg:.3} c={rc:.3} m={rm:.3} p={rp:.3}"
         );
     }
+    let ks = gumbel::shard_max_keys(&[-0.0, 2.5, 2.5, 1.0], 1, 0, None);
+    assert_eq!(gumbel::reduce_max_id(&ks, 0), 1);
+    let regs = tessera_engine::comm::exchange_regions(1, 16);
+    let link = tessera_engine::comm::Memory::ranks(1, &regs).pop().unwrap();
+    let mut tr = tessera_engine::comm::Blocking::new(link, 16, std::time::Duration::from_secs(5));
+    assert_eq!(
+        gumbel::exchange_shard_pick(&mut tr, &[-0.0, 2.5], 1, 0, None).unwrap(),
+        vec![1]
+    );
 }

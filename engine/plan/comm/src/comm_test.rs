@@ -210,3 +210,30 @@ fn socket_large_put() {
         assert_eq!(rx.read(span).unwrap(), payload);
     }
 }
+
+#[test]
+fn max_u64_exchange() {
+    use crate::{exchange_max_u64 as ex, maxed_u64, pack_max_key as pk, unpack_max_id as id};
+    assert!(pk(f32::NAN, 0) == 0 && pk(f32::NEG_INFINITY, 0) == 0);
+    assert!(pk(-0.0, 5) > pk(0.0, 9) && pk(0.0, 5) > pk(-0.0, 9));
+    assert!(pk(f32::INFINITY, 2) > pk(f32::MAX, 0) && pk(-1.0, 1) > pk(-2.0, 0));
+    let keys = [
+        [pk(-0.0, 100), pk(f32::NAN, 1)],
+        [pk(0.0, 42), pk(-3.5, 200)],
+        [pk(0.0, 77), pk(-3.5, 150)],
+        [pk(-1e-6, 0), pk(f32::NEG_INFINITY, 0)],
+    ];
+    let want = maxed_u64(keys.iter().map(|k| &k[..]));
+    assert!((id(want[0], 9), id(want[1], 9), id(0, 77)) == (42, 150, 77));
+    assert_eq!(maxed_u64(keys.iter().rev().map(|k| &k[..])), want);
+    let regs = exchange_regions(4, 32);
+    std::thread::scope(|s| {
+        for (r, l) in Memory::ranks(4, &regs).into_iter().enumerate() {
+            let (mine, want) = (keys[r], &want);
+            s.spawn(move || {
+                let mut tr = Blocking::new(l, 32, Duration::from_secs(10));
+                assert_eq!(&ex(&mut tr, &mine).unwrap(), want);
+            });
+        }
+    });
+}
