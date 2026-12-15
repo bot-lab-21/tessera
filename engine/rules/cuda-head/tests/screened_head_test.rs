@@ -107,3 +107,71 @@ fn screened_head_cuda() {
     let _ = [(0, 1.), (8, -1.), (256, 2.9802322e-8)].map(|(i, v)| (wn[1024 + i], xn[i]) = (1., v));
     same(&dev, &plain, &wn, &xn, 1024, ex, Some(false));
 }
+
+#[test]
+fn tp4_head_screen() {
+    use tessera_cuda_head::{
+        SEED_KERNEL as SD, merge_global_floor as mgf, rescore_needed as rn, seed_floor_exact as sfe,
+    };
+    use tessera_graph::{Op, Placement, Select::TopK};
+    use tessera_lower::{Cluster, Knobs, Platform, ZoneKind};
+    let (form, v, k, rks) = (named("int4_g32_bf16").unwrap(), 157_184, 4096, 4);
+    let m = Model::new(vec![Dim::bounded(Rows, 64)]);
+    let [x] = m.entry(
+        Forward,
+        [Port {
+            role: L,
+            ty: TT::new(vec![Rows.into(), (k as u64).into()], F32),
+        }],
+    );
+    let w = m.weight(
+        &[Field("head".into())],
+        TT::new(vec![(v as u64).into(), (k as u64).into()], F32),
+    );
+    let mut g = m.finish([(Role::Tokens, &x.matmul(&Linear::of(w)).top_k(rks as u64))]);
+    g.weights[0].ty.placement = Placement::split(0);
+    for n in &mut g.nodes {
+        match n.op {
+            Op::Weight(0) => n.ty.placement = Placement::split(0),
+            Op::Matmul | Op::Select(TopK { .. }) => n.ty.placement = Placement::split(1),
+            _ => {}
+        }
+    }
+    let (per, pins) = (v / rks, Pins::all(form));
+    assert!(pins.shares(&g)(0, &[v, k], 0, per) && !pins.shares(&g)(0, &[v, k], 1, k / 4));
+    let m = Device::default()
+        .on(Platform::preset("cuda", "sm_121").unwrap())
+        .pinned(pins)
+        .favoring("cuda_screened_head")
+        .zoned(Cluster::mesh(rks, ZoneKind::Gpu))
+        .ranked(vec![0, 1, 2, 3]);
+    let (mut kn, mut mg) = (Knobs::default(), m.clone());
+    kn.parse("dualhead:global_floor=1").unwrap();
+    mg.set_knobs(&kn);
+    for r in 0..rks {
+        let p = lower(&g, 0, &[(Rows, 1)], &m.clone().as_rank(r as u32)).unwrap();
+        let ks: Vec<_> = p.steps.iter().map(|s| s.kernel.name()).collect();
+        assert!(
+            [SK, SD, "cuda_dh_rescore", "cuda_dh_fold"]
+                .iter()
+                .all(|x| ks.contains(x))
+        );
+        assert!(!ks.contains(&"all_gather") && p.weights.len() == 2);
+        let want = Some((0, r * per, per, v, k));
+        assert!(p.weights.iter().all(|l| {
+            l.share
+                .map(|s| (s.axis, s.first, s.count, s.whole, s.inner))
+                == want
+        }));
+        let pg = lower(&g, 0, &[(Rows, 4)], &mg.clone().as_rank(r as u32)).unwrap();
+        let at = |s| pg.steps.iter().position(|x| x.kernel.name() == s).unwrap();
+        assert!(at(SD) < at("all_gather") && at("all_gather") < at("cuda_dh_rescore"));
+    }
+    assert!(
+        sfe(f32::NEG_INFINITY, 5.0).is_infinite()
+            && sfe(1.0, f32::NAN) == 1.0
+            && sfe(1.0, 2.5) == 2.5
+    );
+    assert!(mgf(&[1.0, 4.5, 2.0]) == 4.5 && mgf(&[1.0, f32::NAN]).is_infinite());
+    assert!(rn(f32::NAN, 1.0) && rn(1.0, 1.0) && !rn(0.99, 1.0));
+}

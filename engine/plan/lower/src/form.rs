@@ -152,7 +152,11 @@ impl Pins {
     pub fn shares(&self, g: &Graph) -> impl Fn(u32, &[usize], usize, usize) -> bool {
         move |w, shape, axis, count| {
             let form = self.form(&g.weights[w as usize].path);
-            form.screen().is_none() && form.shares(shape, axis, count)
+            if form.screen().is_some() {
+                shape.len() == 2 && axis == 0 && form.shares(shape, axis, count)
+            } else {
+                form.shares(shape, axis, count)
+            }
         }
     }
 

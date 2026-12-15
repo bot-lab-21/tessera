@@ -148,9 +148,50 @@ impl Form for Int4Bf16 {
         let (records, rows) = bytes.split_at(Self::rows_at(bytes));
         Some(vec![Cow::Borrowed(rows), Cow::Borrowed(records)])
     }
-    /// Parts do not split along an axis.
-    fn share(&self, _: &[u8], _: [usize; 3], _: [usize; 2]) -> Option<Vec<u8>> {
-        None
+    /// Slices `[outer, whole, inner]` and updates header count and `wmax`.
+    fn share(
+        &self,
+        bytes: &[u8],
+        [outer, whole, inner]: [usize; 3],
+        [first, count]: [usize; 2],
+    ) -> Option<Vec<u8>> {
+        if bytes.len() < HEAD || first.checked_add(count)? > whole {
+            return None;
+        }
+        let row = whole.checked_mul(inner)?;
+        let at = first.checked_mul(inner)?;
+        let len = count.checked_mul(inner)?;
+        let total_in = outer.checked_mul(row)?;
+        let total_out = outer.checked_mul(len)?;
+        if [row, at, len].iter().any(|n| !n.is_multiple_of(RECORD)) {
+            return None;
+        }
+        let split_at = Self::rows_at(bytes);
+        if split_at != Screen.bytes(total_in)
+            || bytes.len() != split_at.checked_add(total_in.checked_mul(2)?)?
+        {
+            return None;
+        }
+        let (records, rows) = bytes.split_at(split_at);
+        let mut out = Screen.share(records, [outer, whole, inner], [first, count])?;
+        out.reserve(total_out.checked_mul(2)?);
+        let mut wmax = 0.0f32;
+        for o in 0..outer {
+            let from = (o * row + at) * 2;
+            let slice = &rows[from..from + len * 2];
+            for &c in slice.as_chunks::<2>().0 {
+                let v = f32::from(Bf16(u16::from_le_bytes(c))).abs();
+                wmax = wmax.max(v);
+            }
+            out.extend_from_slice(slice);
+        }
+        out[8..12].copy_from_slice(&wmax.to_le_bytes());
+        Some(out)
+    }
+    fn count(&self, bytes: &[u8]) -> Option<usize> {
+        let head: [u8; 8] = bytes.get(..8)?.try_into().ok()?;
+        let n = usize::try_from(u64::from_le_bytes(head)).ok()?;
+        (bytes.len() == self.bytes(n)).then_some(n)
     }
 }
 
@@ -213,6 +254,41 @@ impl Form for Screen {
     }
     fn elements(&self, offset: usize) -> usize {
         offset.saturating_sub(HEAD) / RECORD_BYTES * RECORD
+    }
+    fn count(&self, bytes: &[u8]) -> Option<usize> {
+        let head: [u8; 8] = bytes.get(..8)?.try_into().ok()?;
+        let n = usize::try_from(u64::from_le_bytes(head)).ok()?;
+        (bytes.len() == self.bytes(n)).then_some(n)
+    }
+    /// Slices `[outer, whole, inner]` and updates header element count.
+    fn share(
+        &self,
+        bytes: &[u8],
+        [outer, whole, inner]: [usize; 3],
+        [first, count]: [usize; 2],
+    ) -> Option<Vec<u8>> {
+        if bytes.len() < HEAD || first.checked_add(count)? > whole {
+            return None;
+        }
+        let row = whole.checked_mul(inner)?;
+        let at = first.checked_mul(inner)?;
+        let len = count.checked_mul(inner)?;
+        let total_in = outer.checked_mul(row)?;
+        let total_out = outer.checked_mul(len)?;
+        if [row, at, len].iter().any(|n| !n.is_multiple_of(RECORD)) {
+            return None;
+        }
+        if bytes.len() < self.bytes(total_in) {
+            return None;
+        }
+        let mut out = Vec::with_capacity(self.bytes(total_out));
+        out.extend_from_slice(&(total_out as u64).to_le_bytes());
+        out.extend_from_slice(&bytes[8..HEAD]);
+        for o in 0..outer {
+            let from = o * row + at;
+            out.extend_from_slice(&bytes[self.bytes(from)..self.bytes(from + len)]);
+        }
+        Some(out)
     }
 }
 

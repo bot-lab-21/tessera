@@ -176,3 +176,69 @@ fn stored_runs_alone() {
     assert_eq!(stored.zones(), 1);
     assert!(!step(&stored).zoned());
 }
+
+#[test]
+fn tp4_screen_weight_parity() {
+    use tessera_lower::form::{BF16_FORM, named};
+    use tessera_lower::{Home, Selected, Share, Value, Weight, assign, schedule};
+    use tessera_mem::{form::Form, screen::Int4Bf16};
+    use tessera_run::Loopback;
+    let (form, scr, v, k, rks, per) = (
+        named("int4_g32_bf16").unwrap(),
+        named("int4_g32_screen").unwrap(),
+        1024,
+        256,
+        4,
+        256,
+    );
+    let w: Vec<f32> = (0..v * k)
+        .map(|i| (((i * 37) % 127) as f32 - 63.0) / 256.0)
+        .collect();
+    let pk = Int4Bf16.pack(&w);
+    let mk = |r: usize| {
+        let sh = Some(Share {
+            axis: 0,
+            first: r * per,
+            count: per,
+            whole: v,
+            inner: k,
+            outer_axis: None,
+        });
+        let val = |home, f| Value {
+            len: per * k,
+            home,
+            zone: 0,
+            form: f,
+            share: sh,
+            dims: 2,
+            shape: [per as u32, k as u32, 0, 0],
+            bytes: None,
+        };
+        let sel = Selected {
+            values: vec![val(Home::Part(0, 0), BF16_FORM), val(Home::Part(0, 1), scr)],
+            ..Selected::default()
+        };
+        let mut p = assign(&sel, &schedule(&sel));
+        (p.rank, p.ranks) = (r as u32, rks as u32);
+        p
+    };
+    let (ps, cfg) = ((0..rks).map(mk).collect::<Vec<_>>(), Default::default());
+    let (mut la, mut lb) = (
+        Loopback::open(&ps, &cfg).unwrap(),
+        Loopback::open(&ps, &cfg).unwrap(),
+    );
+    la.load_weight(0, &Weight::Packed(form, pk.clone()))
+        .unwrap();
+    for (r, plan) in ps.iter().enumerate() {
+        let sl = Int4Bf16.share(&pk, [1, v, k], [r * per, per]).unwrap();
+        lb.rank_mut(r)
+            .load_weight(0, &Weight::Packed(form, sl))
+            .unwrap();
+        for p in &plan.weights {
+            assert_eq!(
+                la.rank(r).read(p.slot).unwrap(),
+                lb.rank(r).read(p.slot).unwrap()
+            );
+        }
+    }
+}

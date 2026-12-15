@@ -32,3 +32,43 @@ fn elements_invert_bytes() {
         assert_eq!(Int4Bf16.elements(Int4Bf16.bytes(n)), n);
     }
 }
+
+#[test]
+fn share_tp4_slice() {
+    use crate::screen::Screen;
+    let (vocab, k, ranks) = (1024usize, 256usize, 4usize);
+    let per = vocab / ranks;
+    let data: Vec<f32> = (0..vocab * k)
+        .map(|i| ((i as f32 * 0.137).sin()) * 0.05 * (1.0 + (i / k / per) as f32))
+        .collect();
+    let whole = Int4Bf16.pack(&data);
+    let parts = Int4Bf16.split(&whole).unwrap();
+    assert_eq!(Int4Bf16.count(&whole), Some(vocab * k));
+    assert_eq!(Screen.count(&parts[1]), Some(vocab * k));
+    for r in 0..ranks {
+        let first = r * per;
+        let sl = Int4Bf16.share(&whole, [1, vocab, k], [first, per]).unwrap();
+        let rp = Int4Bf16.pack(&data[first * k..(first + per) * k]);
+        assert_eq!(sl, rp);
+        assert_eq!(Int4Bf16.count(&sl), Some(per * k));
+        let sc = Screen
+            .share(&parts[1], [1, vocab, k], [first, per])
+            .unwrap();
+        assert_eq!(Screen.count(&sc), Some(per * k));
+        let wmax = |b: &[u8]| f32::from_le_bytes(b[8..12].try_into().unwrap());
+        assert_eq!(wmax(&sc), wmax(&parts[1]));
+        assert!(wmax(&sc) >= wmax(&rp));
+        assert_eq!(&sc[HEAD..], &Int4Bf16.split(&rp).unwrap()[1][HEAD..]);
+    }
+    assert!(
+        Int4Bf16
+            .share(&whole, [1, vocab * 2, 128], [0, 1])
+            .is_none()
+    );
+    assert!(
+        Screen
+            .share(&parts[1], [1, vocab * 2, 128], [0, 1])
+            .is_none()
+    );
+    assert!(Int4Bf16.share(&whole, [1, vocab, k], [vocab, 1]).is_none());
+}

@@ -2,6 +2,7 @@
 
 use tessera_graph::{Op, Order, Role};
 use tessera_lower::form::{BF16_FORM, Load as Stored};
+use tessera_lower::kernels::AllGather;
 use tessera_lower::module::Target;
 use tessera_lower::{
     Arg, Draft, Kernel, Launch, Load, Needs, Ops, Read, Shape, Step, T, Term, Tree, load_key, sites,
@@ -42,6 +43,8 @@ tessera_lower::knob_table! {
     kernel "dualhead" as Share;
     // Expected candidate share per input row, per mille.
     cand = 56, knob 0..=1000;
+    // Gather seeded floors across equal TP ranks before rescoring.
+    global_floor = 0, knob 0..=1;
 }
 
 tessera_lower::kernel_module! {
@@ -57,12 +60,48 @@ tessera_lower::kernel_module! {
 
 /// The screen's kernel: plans holding it pick through the screen.
 pub const SCREEN_KERNEL: &str = "cuda_dh_screen";
+/// The exact-top-1 floor seed kernel.
+pub const SEED_KERNEL: &str = "cuda_dh_seed";
+
+/// Tightens a certified floor with one exact BF16 logit.
+pub fn seed_floor_exact(lb_floor: f32, exact_top1: f32) -> f32 {
+    if lb_floor.is_finite() && exact_top1.is_finite() {
+        lb_floor.max(exact_top1)
+    } else {
+        lb_floor
+    }
+}
+
+/// Merges rank floors, falling back on non-finite values.
+pub fn merge_global_floor(rank_floors: &[f32]) -> f32 {
+    let Some((&first, rest)) = rank_floors.split_first() else {
+        return f32::NEG_INFINITY;
+    };
+    if !first.is_finite() {
+        return f32::NEG_INFINITY;
+    }
+    let mut best = first;
+    for &f in rest {
+        if !f.is_finite() {
+            return f32::NEG_INFINITY;
+        }
+        best = best.max(f);
+    }
+    best
+}
+
+/// Whether `upper` must be rescored against `floor`.
+pub fn rescore_needed(upper: f32, floor: f32) -> bool {
+    !upper.is_finite() || !floor.is_finite() || upper >= floor
+}
 
 /// One stage of the screened head.
 #[derive(Clone, Copy, Debug, Hash, PartialEq)]
 enum Stage {
     /// Floor pairs when set, else only INT4 logits.
     Screen(bool),
+    /// Folds tile floors and seeds with exact BF16 top-1.
+    Seed,
     /// Folds tile pairs: (from floors, to values).
     Fold(bool, bool),
     Rescore,
@@ -89,6 +128,9 @@ struct Head {
     rows: usize,
     n: usize,
     k: usize,
+    first: usize,
+    whole: usize,
+    floor_ranks: usize,
     x_bf16: bool,
     exact: bool,
     /// Expected candidate share per row, per mille.
@@ -107,7 +149,7 @@ impl Head {
 
     fn threads(&self) -> usize {
         match self.stage {
-            Stage::Fold(..) => self.tune.fin_warps() * LANES,
+            Stage::Seed | Stage::Fold(..) => self.tune.fin_warps() * LANES,
             _ => self.tune.warps() * LANES,
         }
     }
@@ -115,6 +157,7 @@ impl Head {
     fn name(&self) -> &'static str {
         match self.stage {
             Stage::Screen(_) => SCREEN_KERNEL,
+            Stage::Seed => SEED_KERNEL,
             Stage::Fold(..) => "cuda_dh_fold",
             Stage::Rescore => "cuda_dh_rescore",
         }
@@ -126,8 +169,12 @@ impl Head {
 
     fn accepts(&self, input: usize, form: &dyn Stored) -> bool {
         match (self.stage, input) {
-            (Stage::Fold(..), 0) | (Stage::Rescore, 2 | 3) => form.name() == "u32",
-            (Stage::Fold(..), _) => false,
+            (Stage::Seed, 0) | (Stage::Fold(..), 0) | (Stage::Rescore, 2 | 3) => {
+                form.name() == "u32"
+            }
+            (Stage::Seed, 1) => form_bf16(form) == Some(self.x_bf16),
+            (Stage::Seed, 2) => form.name() == BF16_FORM.name(),
+            (Stage::Seed | Stage::Fold(..), _) => false,
             (_, 0) => form_bf16(form) == Some(self.x_bf16),
             (Stage::Screen(_), 1) => form.name() == SCREEN,
             (Stage::Rescore, 1) => form.name() == BF16_FORM.name(),
@@ -185,6 +232,18 @@ impl Head {
                     ..Ops::default()
                 },
             ),
+            Stage::Seed => (
+                self.rows,
+                vec![pairs, x, 2.0 * rows * k],
+                4.0 * rows,
+                chunks.max(1.0),
+                Ops {
+                    float: 8.0,
+                    loads: x_loads / 2.0 + 1.0,
+                    held: 4.0 * unroll + 32.0,
+                    ..Ops::default()
+                },
+            ),
             Stage::Fold(..) => (self.rows, vec![pairs], 4.0 * rows, 1.0, Ops::default()),
             Stage::Rescore => (
                 tiles,
@@ -231,15 +290,31 @@ fn head_launches(h: &Head, s: &Step) -> Vec<Launch> {
             a.push(Arg::count(usize::from(pairs)));
             (a, (h.tiles(), 1))
         }
+        Stage::Seed => {
+            let skip = h.rows * h.n;
+            let mut a = vec![s.read(0), s.read(1), s.read(2), s.out()];
+            a.extend(sizes);
+            a.extend(counts(&[h.tiles(), skip]));
+            (a, (h.rows, 1))
+        }
         Stage::Fold(floors, values) => {
             let skip = usize::from(floors) * h.rows * h.n;
             let mut a = vec![s.read(0), s.out()];
-            a.extend(counts(&[h.rows, h.n, h.tiles(), skip, usize::from(values)]));
+            a.extend(counts(&[
+                h.rows,
+                h.n,
+                h.tiles(),
+                skip,
+                usize::from(values),
+                h.first,
+                h.whole,
+            ]));
             (a, (h.rows, 1))
         }
         Stage::Rescore => {
             let mut a = vec![s.read(0), s.read(1), s.read(2), s.read(3), s.out()];
             a.extend(sizes);
+            a.push(Arg::count(h.floor_ranks));
             (a, (h.tiles(), 1))
         }
     };
@@ -271,6 +346,9 @@ fn screened(tree: &Tree, mat: T, port: &'static base::Port) -> Option<([T; 3], H
         rows,
         n,
         k,
+        first: 0,
+        whole: n,
+        floor_ranks: 1,
         x_bf16,
         exact,
         share,
@@ -301,26 +379,63 @@ fn propose(tree: &Tree, at: T, port: &'static base::Port) -> Option<Result<Vec<D
     if top_k != 1 || tree.root(mat) || tree.node(mat).term != Term::Op(Op::Matmul) || !f32 {
         return None;
     }
-    let ([x, w, records], h) = screened(tree, mat, port)?;
-    if h.rows != rows || h.n != width || first != 0 || whole != width || rows > LANES {
+    let ([x, w, records], mut h) = screened(tree, mat, port)?;
+    if h.rows != rows
+        || h.n != width
+        || first.checked_add(width).is_none_or(|end| end > whole)
+        || u32::try_from(first).is_err()
+        || u32::try_from(whole).is_err()
+        || rows > LANES
+    {
         return Some(Err(format!(
-            "{rows} rows of {width} need a whole head, {LANES} rows at most"
+            "{rows} rows of {width} (offset {first} in {whole}) need {LANES} rows at most"
         )));
     }
     // The rescore sums in the wide GEMV order.
     if h.n <= NARROW {
         return Some(Err(format!("a head of {width} may decode narrow")));
     }
+    let ranks = tree.ranks();
+    let even_ranks = ranks > 1 && width < whole && tree.even_parts() && whole == width * ranks;
+    let global_floor = Share::of(&tree.knobs).global_floor() != 0 && even_ranks;
+    h.first = first;
+    h.whole = whole;
+    h.floor_ranks = if global_floor { ranks } else { 1 };
     let tiles = h.tiles();
     let screen = Draft::new(h, [x, records], rows * (h.n + 2 * tiles));
     let guess = Draft::new(h.at(Stage::Fold(true, false)), [Read::Draft(0)], rows);
     if !h.exact {
         return Some(Ok(vec![screen, guess]));
     }
+    let seed = Draft::new(
+        h.at(Stage::Seed),
+        [Read::Draft(0), Read::Node(x), Read::Node(w)],
+        rows,
+    );
+    if global_floor {
+        let gather = Draft::new(
+            AllGather {
+                len: rows * ranks,
+                rows,
+                bf16: false,
+                widths: Vec::new(),
+            },
+            [Read::Draft(1)],
+            rows * ranks,
+        );
+        let reads = [Read::Node(x), Read::Node(w), Read::Draft(0), Read::Draft(2)];
+        return Some(Ok(vec![
+            screen,
+            seed,
+            gather,
+            Draft::new(h.at(Stage::Rescore), reads, 2 * rows * tiles),
+            Draft::new(h.at(Stage::Fold(false, false)), [Read::Draft(3)], rows),
+        ]));
+    }
     let reads = [Read::Node(x), Read::Node(w), Read::Draft(0), Read::Draft(1)];
     Some(Ok(vec![
         screen,
-        Draft::new(h.at(Stage::Fold(true, true)), [Read::Draft(0)], rows),
+        seed,
         Draft::new(h.at(Stage::Rescore), reads, 2 * rows * tiles),
         Draft::new(h.at(Stage::Fold(false, false)), [Read::Draft(2)], rows),
     ]))
