@@ -61,25 +61,18 @@ fn philox_exact_kl() {
 
 #[test]
 fn lattice_couples() {
-    let mut cfg = Sampling::default();
-    (cfg.temperature, cfg.top_p, cfg.seed) = (0.9, 0.95, Some(314));
-    let key = GumbelKey {
-        sampling: cfg,
+    let mk = |sampling, seed, pos| GumbelKey {
+        sampling,
         think_phase: None,
-        seed: 314,
-        pos: 10,
+        seed,
+        pos,
         draft_temp_cap: None,
     };
+    let mut cfg = Sampling::default();
+    (cfg.temperature, cfg.top_p, cfg.seed) = (0.9, 0.95, Some(314));
+    let key = mk(cfg, 314, 10);
     let (r0, r1) = ([1.2f32, 2.0, 1.9, 0.5], [0.7f32, 1.5, 2.1, 1.8]);
-    let drafted = draw_logits(
-        &[r0, r1].concat(),
-        4,
-        2,
-        Some(key),
-        None,
-        None,
-        &mut Vec::new(),
-    );
+    let drafted = draw_logits(&[r0, r1].concat(), 4, 2, Some(key), None, None, &mut vec![]);
     let mut ver = Sampler::new(cfg).with_gumbel(true);
     ver.gumbel = Some((314, 10));
     assert_eq!(
@@ -97,15 +90,60 @@ fn lattice_couples() {
     assert!(super::decode_logits(&[], None, None, (2, false), &[Some(key)]).is_none());
     let mut tie = Sampling::default();
     (tie.temperature, tie.top_k, tie.seed) = (1.0, 1, Some(9));
-    let tkey = GumbelKey {
-        sampling: tie,
-        think_phase: None,
-        seed: 9,
-        pos: 0,
-        draft_temp_cap: None,
-    };
     assert_eq!(
-        walk_lattice(&[7, 3], &[1.0; 4], 1, 2, Some(tkey)).0,
+        walk_lattice(&[7, 3], &[1.0; 4], 1, 2, Some(mk(tie, 9, 0))).0,
         vec![3]
     );
+}
+
+#[test]
+fn lattice_bellman_dp() {
+    let eval = |s: &[f32], path: &[u32], k: usize| -> f64 {
+        let (mut e, mut prod, mut u) = (0.0f64, 1.0f64, 0usize);
+        for (t, &c) in path.iter().enumerate() {
+            let r = &s[(t * k + u) * k..][..k];
+            let m = f64::from(r.iter().copied().fold(f32::NEG_INFINITY, f32::max));
+            let z: f64 = r.iter().map(|&v| (f64::from(v) - m).exp()).sum();
+            (prod, u) = (prod * (f64::from(r[c as usize]) - m).exp() / z, c as usize);
+            e += prod;
+        }
+        e
+    };
+    let (a, b) = (0.55f32.ln(), 0.45f32.ln());
+    let sc = [a, b, 0.0, 0.0, 0.0, 0.0, 0.95f32.ln(), 0.05f32.ln()];
+    let (dp, lp) = walk_lattice(&[0, 1, 0, 1], &sc, 2, 2, None);
+    assert!(dp == [1, 0] && (lp[0].exp() - 0.45).abs() < 1e-5 && (lp[1].exp() - 0.95).abs() < 1e-5);
+    let mut rng = 0x9e37_79b9_7f4a_7c15u64;
+    let mut next = || {
+        rng = rng.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+        ((rng >> 40) as f32) * (6.0 / (1u32 << 24) as f32) - 3.0
+    };
+    let c4 = [0, 1, 2, 3].repeat(4);
+    for _ in 0..20 {
+        let s: Vec<f32> = (0..64).map(|_| next()).collect();
+        let best = (0u32..256)
+            .map(|m| eval(&s, &[m & 3, (m >> 2) & 3, (m >> 4) & 3, (m >> 6) & 3], 4))
+            .fold(0.0, f64::max);
+        assert!((eval(&s, &walk_lattice(&c4, &s, 4, 4, None).0, 4) - best).abs() < 1e-6);
+    }
+    let c16: Vec<u32> = (0..112).map(|i| i % 16).collect();
+    let mut strict = 0usize;
+    for trial in 0..200 {
+        let mut s: Vec<f32> = (0..7 * 256).map(|_| next()).collect();
+        if trial < 40 {
+            s[256..272].fill(0.0);
+            (s[0], s[1], s[272]) = (2.1, 2.0, 6.0);
+        }
+        let (mut gp, mut u) = ([0u32; 7], 0usize);
+        for (t, g) in gp.iter_mut().enumerate() {
+            let r = &s[(t * 16 + u) * 16..][..16];
+            u = (0..16).max_by(|&x, &y| r[x].total_cmp(&r[y])).unwrap();
+            *g = u as u32;
+        }
+        let ed = eval(&s, &walk_lattice(&c16, &s, 7, 16, None).0, 16);
+        let eg = eval(&s, &gp, 16);
+        assert!(ed + 1e-6 >= eg);
+        strict += usize::from(ed > eg + 1e-3);
+    }
+    assert!(strict >= 40);
 }
