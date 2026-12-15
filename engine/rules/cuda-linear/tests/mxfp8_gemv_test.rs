@@ -2,22 +2,20 @@
 
 mod common;
 
-use tessera_rule_cases::testing::cuda::{
-    cuda_settings, cuda_sized, opt_bf16_x, ref_out, step_entry, step_text,
-};
-
+use common::{act_in, assert_close, gpu_out, push_relu2, with_knobs};
 use std::io::Write;
 use std::process::{Command, Stdio};
 use std::slice::from_ref;
 use tessera_cuda_linear as _;
 use tessera_device_linear as _;
-
-use common::{act_in, assert_close, gpu_out, push_relu2, with_knobs};
 use tessera_graph::DimName::Rows;
 use tessera_graph::{Dim, E8M0, Graph, NodeId, Output};
 use tessera_interp::Tensor;
 use tessera_lower::form::{BF16_FORM, F32_FORM, named};
 use tessera_lower::{Device, Pins, Shape, lower};
+use tessera_rule_cases::testing::cuda::{
+    cuda_settings, cuda_sized, opt_bf16_x, ref_out, step_entry, step_text,
+};
 use tessera_testkit::graphs::linear;
 use tessera_testkit::{Noise, cosine_f32, max_abs_diff};
 
@@ -28,16 +26,15 @@ fn spark_dev(pins: Pins) -> Device {
 
 fn add_relu2(g: &mut Graph) -> (NodeId, NodeId) {
     let mat = g.entries[0].outputs[0].node;
-    let ty = g.nodes[mat.0 as usize].ty.clone();
-    let sq = push_relu2(g, mat, ty);
+    let sq = push_relu2(g, mat, g.nodes[mat.0 as usize].ty.clone());
     g.entries[0].outputs[0].node = sq;
     (NodeId(sq.0 - 1), sq)
 }
 
 fn relu2_graph(k: u64, n: u64, bf16: bool) -> (Graph, NodeId, NodeId) {
     let mut g = opt_bf16_x(linear(&[Dim::bounded(Rows, 64)], k, n), bf16);
-    let (relu, sq) = add_relu2(&mut g);
-    (g, relu, sq)
+    let (r, s) = add_relu2(&mut g);
+    (g, r, s)
 }
 
 fn mxfp8_pins(out_bf16: bool, act_bf16: bool) -> Pins {
@@ -54,10 +51,11 @@ fn mxfp8_pins(out_bf16: bool, act_bf16: bool) -> Pins {
 fn decode_mxfp8_relu2() {
     for (bf16, act) in [(false, false), (true, false), (true, true)] {
         let (g, _, _) = relu2_graph(8192, 8192, bf16);
-        let plan = lower(&g, 0, &[(Rows, 1)], &spark_dev(mxfp8_pins(bf16, act))).expect("lowers");
-        let s = &plan.steps[0];
+        let d = spark_dev(mxfp8_pins(bf16, act));
+        let p = lower(&g, 0, &[(Rows, 1)], &d).expect("lowers");
+        let s = &p.steps[0];
         assert_eq!(
-            (plan.steps.len(), s.kernel.name()),
+            (p.steps.len(), s.kernel.name()),
             (1, "fast_gemv_mxfp8_relu2")
         );
         assert_eq!(step_entry(s), "tessera_gemv_mxfp8_relu2");
@@ -71,8 +69,7 @@ fn decode_relu2_scoped_knobs() {
     let pins = Pins::default().pin("w", named("mxfp8").expect("mxfp8"));
     let mut g = linear(&[Dim::bounded(Rows, 64)], 8192, 8192);
     add_relu2(&mut g);
-    let run =
-        |gr: &Graph, ds: &[(_, u64)], d: &Device| lower(gr, 0, ds, d).unwrap().steps.remove(0);
+    let run = |g: &Graph, ds: &[(_, u64)], d: &Device| lower(g, 0, ds, d).unwrap().steps.remove(0);
     let base_key = run(&g, &[(Rows, 1)], &spark_dev(pins.clone()))
         .kernel
         .load_key();
@@ -92,10 +89,8 @@ fn decode_relu2_scoped_knobs() {
         assert!(step_text(&st_hit).contains(&format!("#define GEMV_MXFP8_{d}")));
     }
     for sfx in ["rows=2..8", "chip=sm_89"] {
-        assert_eq!(
-            run(&g, &[(Rows, 1)], &dev_with(sfx)).kernel.load_key(),
-            base_key
-        );
+        let k = run(&g, &[(Rows, 1)], &dev_with(sfx)).kernel.load_key();
+        assert_eq!(k, base_key);
     }
     let mut g_st = linear(&[], 8192, 8192);
     add_relu2(&mut g_st);
@@ -117,50 +112,44 @@ fn decode_relu2_shared() {
     let out0 = g.entries[0].outputs[0].clone();
     g.entries[0].outputs.push(Output { node: relu, ..out0 });
     assert_eq!(g.entries[0].outputs[0].node, sq);
-    let plan = lower(&g, 0, &[(Rows, 1)], &spark_dev(mxfp8_pins(false, false))).unwrap();
+    let p = lower(&g, 0, &[(Rows, 1)], &spark_dev(mxfp8_pins(false, false))).unwrap();
     assert!(
-        !plan
-            .steps
+        p.steps
             .iter()
-            .any(|s| s.kernel.name() == "fast_gemv_mxfp8_relu2")
+            .all(|s| s.kernel.name() != "fast_gemv_mxfp8_relu2")
     );
 }
 
 #[test]
 fn decode_cuda_parity() {
-    // 1 + 1/256 rounds to 1.0 in BF16.
-    let probe = 1.0f32 + 1.0 / 256.0;
-    assert_eq!(BF16_FORM.roundtrip(&[probe])[0], 1.0);
+    assert_eq!(BF16_FORM.roundtrip(&[1.0f32 + 1.0 / 256.0])[0], 1.0);
     let Some(set) = cuda_settings() else { return };
     let form = named("mxfp8").expect("mxfp8 form");
-    for &(k, n) in &[
+    let sh = [
         (2048usize, 1024usize),
         (2304, 1024),
         (2048, 256),
         (2304, 256),
-    ] {
+    ];
+    for (k, n) in sh {
         let (g, _, _) = relu2_graph(k as u64, n as u64, false);
-        let mut x_raw = vec![0.0f32; k];
-        (x_raw[0], x_raw[32]) = (1.0, 1.0 / 256.0);
-        let mut w_raw = vec![0.0f32; n * k];
-        (w_raw[0], w_raw[32], w_raw[k]) = (1.0, 1.0, -1.0);
+        let (mut xr, mut wr) = (vec![0.0f32; k], vec![0.0f32; n * k]);
+        (xr[0], xr[32], wr[0], wr[32], wr[k]) = (1.0, 1.0 / 256.0, 1.0, 1.0, -1.0);
         let mut rng = Noise(17 + n as u64);
-        w_raw[2 * k..].fill_with(|| rng.draw() * 0.25);
-        let w_t = Tensor::f32(vec![n, k], form.roundtrip(&w_raw));
-        let x_f32 = Tensor::f32(vec![1, k], F32_FORM.roundtrip(&x_raw));
+        wr[2 * k..].fill_with(|| rng.draw() * 0.25);
+        let wt = Tensor::f32(vec![n, k], form.roundtrip(&wr));
+        let xf = Tensor::f32(vec![1, k], F32_FORM.roundtrip(&xr));
         let (g_bf, _, _) = relu2_graph(k as u64, n as u64, true);
-        let dev_bf = Device::guess(&set).pinned(mxfp8_pins(true, true));
-        let plan_bf = lower(&g_bf, 0, &[(Rows, 1)], &dev_bf).expect("lower bf16");
-        assert_eq!(plan_bf.steps[0].kernel.name(), "fast_gemv_mxfp8_relu2");
-        let x_bf = act_in(vec![1, k], &x_raw, true);
-        let bf = gpu_out(plan_bf, &set, &[&w_t], &[x_bf]);
+        let d_bf = Device::guess(&set).pinned(mxfp8_pins(true, true));
+        let p_bf = lower(&g_bf, 0, &[(Rows, 1)], &d_bf).expect("lower bf16");
+        assert_eq!(p_bf.steps[0].kernel.name(), "fast_gemv_mxfp8_relu2");
+        let bf = gpu_out(p_bf, &set, &[&wt], &[act_in(vec![1, k], &xr, true)]);
         assert_eq!((bf[0], bf[1]), (1.0, 0.0), "bf16 mid/relu failed");
-        let want = ref_out(&g, from_ref(&w_t), from_ref(&x_f32));
-        let dev_f = Device::guess(&set).pinned(mxfp8_pins(false, false));
-        let plan_f = lower(&g, 0, &[(Rows, 1)], &dev_f).expect("lower f32");
-        assert_eq!(plan_f.steps[0].kernel.name(), "fast_gemv_mxfp8_relu2");
-        let got_f = gpu_out(plan_f, &set, &[&w_t], &[x_f32]);
-        let diff = max_abs_diff(&want, &got_f);
+        let want = ref_out(&g, from_ref(&wt), from_ref(&xf));
+        let d_f = Device::guess(&set).pinned(mxfp8_pins(false, false));
+        let p_f = lower(&g, 0, &[(Rows, 1)], &d_f).expect("lower f32");
+        assert_eq!(p_f.steps[0].kernel.name(), "fast_gemv_mxfp8_relu2");
+        let diff = max_abs_diff(&want, &gpu_out(p_f, &set, &[&wt], &[xf]));
         assert!(diff <= 1e-4, "f32 parity mismatch: {diff:e}");
     }
 }
@@ -168,22 +157,19 @@ fn decode_cuda_parity() {
 #[test]
 fn relu2_scale_finite() {
     let form = named("mxfp8").expect("mxfp8 form");
-    let (w_val, x_val, want) = (2.0f32.powi(-96), 2.0f32.powi(125), 2.0f32.powi(58));
-    // Tiny weight times huge activation stays finite when pre-scaled.
-    assert_eq!(form.roundtrip(&[w_val; 32])[0], w_val);
+    let (wv, xv, want) = (2.0f32.powi(-96), 2.0f32.powi(125), 2.0f32.powi(58));
+    assert_eq!(form.roundtrip(&[wv; 32])[0], wv);
     let Some(set) = cuda_settings() else { return };
     let (k, n) = (2048usize, 1024usize);
-    let (mut w_raw, mut x_raw) = (vec![0.0f32; n * k], vec![0.0f32; k]);
-    (w_raw[0], x_raw[0]) = (w_val, x_val);
-    let w_t = Tensor::f32(vec![n, k], form.roundtrip(&w_raw));
+    let (mut wr, mut xr) = (vec![0.0f32; n * k], vec![0.0f32; k]);
+    (wr[0], xr[0]) = (wv, xv);
+    let wt = Tensor::f32(vec![n, k], form.roundtrip(&wr));
     for bf16 in [false, true] {
         let (g, _, _) = relu2_graph(k as u64, n as u64, bf16);
-        let dev = Device::guess(&set).pinned(mxfp8_pins(bf16, bf16));
-        let dev = dev.favoring("fast_gemv_mxfp8_relu2");
-        let plan = lower(&g, 0, &[(Rows, 1)], &dev).expect("lower");
-        assert_eq!(plan.steps[0].kernel.name(), "fast_gemv_mxfp8_relu2");
-        let x_in = act_in(vec![1, k], &x_raw, bf16);
-        let got = gpu_out(plan, &set, &[&w_t], &[x_in]);
+        let d = Device::guess(&set).pinned(mxfp8_pins(bf16, bf16));
+        let p = lower(&g, 0, &[(Rows, 1)], &d.favoring("fast_gemv_mxfp8_relu2")).expect("lower");
+        assert_eq!(p.steps[0].kernel.name(), "fast_gemv_mxfp8_relu2");
+        let got = gpu_out(p, &set, &[&wt], &[act_in(vec![1, k], &xr, bf16)]);
         assert_eq!(got[0], want, "bf16={bf16}: got={}", got[0]);
     }
 }
@@ -192,11 +178,10 @@ fn relu2_scale_finite() {
 #[test]
 fn cuda_mxint8_parity() {
     let Some(set) = cuda_settings() else { return };
-    let form = named("mxint8").expect("mxint8 form");
-    let mut rng = Noise(0x1A78_0001);
+    let (form, mut rng) = (named("mxint8").expect("mxint8 form"), Noise(0x1A78_0001));
     let dev = Device::guess(&set).pinned(Pins::all(form));
-    let mut tile_x = dev.clone();
-    tile_x.knobs.parse("fast_mm_mxfp8:mxint8_bf16_x=0").unwrap();
+    let mut tx = dev.clone();
+    tx.knobs.parse("fast_mm_mxfp8:mxint8_bf16_x=0").unwrap();
     for (k, n) in [(2048u64, 4096u64), (8192, 256), (4096, 2048), (288, 144)] {
         let g = linear(&[Dim::bounded(Rows, 1024)], k, n);
         let raw: Vec<f32> = (0..n * k).map(|_| rng.draw() * 0.5).collect();
@@ -205,10 +190,11 @@ fn cuda_mxint8_parity() {
             let xs = (0..m * k).map(|_| rng.draw()).collect();
             let x = Tensor::f32(vec![m as usize, k as usize], xs);
             let want = ref_out(&g, from_ref(&w), from_ref(&x));
-            let got = [&dev, &tile_x].map(|d| {
-                let plan = lower(&g, 0, &[(Rows, m)], d).unwrap();
-                gpu_out(plan, &set, &[&w], from_ref(&x))
-            });
+            let run = |d| {
+                let pl = lower(&g, 0, &[(Rows, m)], d).unwrap();
+                gpu_out(pl, &set, &[&w], from_ref(&x))
+            };
+            let got = [&dev, &tx].map(run);
             let same = got[0]
                 .iter()
                 .zip(&got[1])
@@ -251,10 +237,8 @@ fn dl_ovf_s1(a: f32, s: f32) -> (bool, f32) {
     let ok = (0x0080_0000..0x7F80_0000).contains(&su) && [hi, lo][usize::from(su < 0x3F80_0000)];
     let iv = f32::from_bits(0x7F00_0000u32.wrapping_sub(su));
     let v = [a * iv, (a * 0.5) * f32::MIN_POSITIVE][usize::from(su == 0x7F00_0000)];
-    (
-        s == 1.0 || ok,
-        [0.0, if s == 1.0 { a } else { v }][usize::from(s == 1.0 || ok)],
-    )
+    let f = s == 1.0 || ok;
+    (f, [0.0, if s == 1.0 { a } else { v }][usize::from(f)])
 }
 
 fn dl_dot_blocks(blks: &[(&[f32], &[f32], u8)], is_fp8: bool) -> f32 {
@@ -271,6 +255,7 @@ fn dl_dot_blocks(blks: &[(&[f32], &[f32], u8)], is_fp8: bool) -> f32 {
                 for (&x, &w0) in xs[sl..k.min(sl + 16)].iter().zip(&ws[sl..]) {
                     let w = if scd && ov { w0 * p2(-16) } else { w0 / sc };
                     let (u, au) = (x.to_bits(), x.to_bits() & 0x7FFF_FFFF);
+                    let sub = || fb((u & 0x8000_0000) | ((au as f32) * fb(0x1500_0000)).to_bits());
                     let xv = match (tiny, au) {
                         (false, 1..0x0C80_0000) => {
                             *any_t = true;
@@ -278,9 +263,7 @@ fn dl_dot_blocks(blks: &[(&[f32], &[f32], u8)], is_fp8: bool) -> f32 {
                         }
                         (false, _) => x,
                         (true, 0) | (true, 0x0C80_0000..) => 0.0,
-                        (true, 1..0x0080_0000) => {
-                            fb((u & 0x8000_0000) | ((au as f32) * fb(0x1500_0000)).to_bits())
-                        }
+                        (true, 1..0x0080_0000) => sub(),
                         (true, _) => fb(u + (64 << 23)),
                     };
                     let (h, m, l) = dl_hilo3_1(xv);
@@ -294,13 +277,12 @@ fn dl_dot_blocks(blks: &[(&[f32], &[f32], u8)], is_fp8: bool) -> f32 {
         let (sd, t_in) = dl_ovf_s1(acc, sc);
         let t0 = run(t_in, false, false, &mut any_t);
         let v = [t0.mul_add(sc, acc), if sc == 1.0 { t0 } else { t0 * sc }][usize::from(sd)];
-        let ovf = acc.is_finite() && !v.is_finite();
-        let rv = if ovf {
+        let f = acc.is_finite() && !v.is_finite();
+        acc = if f {
             run(0.0, true, false, &mut any_t).mul_add(ps, acc)
         } else {
             v
         };
-        acc = rv;
         if any_t {
             let st = sc * p2(-64);
             let (sdt, tt_in) = dl_ovf_s1(acc, st);
@@ -392,9 +374,7 @@ fn mxint8_m_cliff() {
         let (mut bx, mut bw) = ([0.0f32; 32], [0.0f32; 32]);
         (bx[0], bx[16], bw[0], bw[16]) = (x1, x2, wv, wv);
         let blks = [(&[x0][..], &[wv][..], eb), (&bx, &bw, eb)];
-        if !fp_only {
-            assert_eq!(dl_dot_blocks(&blks, false), y);
-        }
+        assert!(fp_only || dl_dot_blocks(&blks, false) == y);
         assert_eq!(dl_dot_blocks(&blks, true), y);
     }
     let (mut btx, mut btw) = ([0.0f32; 32], [0.0f32; 32]);
@@ -410,14 +390,13 @@ fn mxint8_m_cliff() {
         (&[p2(-10)][..], &[1.0][..], 121),
     ];
     assert_eq!(dl_dot_blocks(&mb, false), p2(-10));
-    for e in -126i32..=127 {
-        assert_eq!(dl_ovf_s1(p2(e), p2(e)), (true, 1.0));
-    }
+    assert!((-126..=127).all(|e| dl_ovf_s1(p2(e), p2(e)) == (true, 1.0)));
     let (s127, mn) = (p2(127), f32::MIN_POSITIVE);
-    assert_eq!(dl_ovf_s1(-s127, s127), (true, -1.0));
-    assert_eq!(dl_ovf_s1(2.0, s127), (true, mn));
-    assert_eq!(dl_ovf_s1(1.0, s127), (false, 0.0));
-    assert_eq!(dl_ovf_s1(f32::MAX, s127).1 * s127, f32::MAX);
+    assert_eq!(
+        (dl_ovf_s1(-s127, s127), dl_ovf_s1(2.0, s127)),
+        ((true, -1.0), (true, mn))
+    );
+    assert!(!dl_ovf_s1(1.0, s127).0 && dl_ovf_s1(f32::MAX, s127).1 * s127 == f32::MAX);
     let bad = [p2(-128), 0.0, -1.0, f32::INFINITY, f32::NAN];
     assert!(bad.iter().all(|&s| !dl_ovf_s1(1.0, s).0));
     for (x0, w0, e0, x1, w1, e1, fp, y) in [
@@ -474,14 +453,19 @@ fn mxint8_m_cliff() {
         let (bg, g) = (linear(&rows, k, n), opt_bf16_x(linear(&rows, k, n), true));
         let raw: Vec<f32> = (0..n * k).map(|_| rng.draw() * 0.25).collect();
         let w = Tensor::f32(vec![n as usize, k as usize], form.roundtrip(&raw));
-        for &m in &[1u64, 3, 8, 16, 17, 32, 33, 64] {
+        for m in [1u64, 3, 8, 16, 17, 32, 33, 64] {
             let xs: Vec<f32> = (0..m * k).map(|_| rng.draw() * 0.5).collect();
             let xr = Tensor::f32(vec![m as usize, k as usize], BF16_FORM.roundtrip(&xs));
-            let want = ref_out(&bg, std::slice::from_ref(&w), std::slice::from_ref(&xr));
+            let want = ref_out(&bg, from_ref(&w), from_ref(&xr));
             let xg = act_in(vec![m as usize, k as usize], &xs, true);
-            let p = lower(&g, 0, &[(Rows, m)], &live).unwrap();
-            let got = gpu_out(p, &set, &[&w], &[xg]);
-            assert_close(&want, &got, 0.9995, 2e-1, "mxint8");
+            let pl = lower(&g, 0, &[(Rows, m)], &live).unwrap();
+            assert_close(
+                &want,
+                &gpu_out(pl, &set, &[&w], &[xg]),
+                0.9995,
+                2e-1,
+                "mxint8",
+            );
         }
     }
 }
