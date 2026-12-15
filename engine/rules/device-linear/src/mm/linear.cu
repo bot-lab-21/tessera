@@ -125,104 +125,6 @@ union alignas(16) fg_mx_smem {
     float red[4][32][17];
 };
 
-template <u32 NT>
-static __device__ __forceinline__ void fg_mx_mma_blk(
-    const u32* sw0, const u32* sw1, u32 b_off, const mma::x_t* x, u32 m, u32 k, u32 r0,
-    u32 k_col, u32 g, u32 t, u32 lane, float acc[NT][4]) {
-    const u8* sb0 = reinterpret_cast<const u8*>(sw0);
-    const u8* sb1 = reinterpret_cast<const u8*>(sw1);
-#if defined(TESSERA_MX_NATIVE) && !defined(MM_MX_W8A16)
-    u32 e0 = sb0[b_off], e1 = sb1[b_off];
-    u32 sa = (lane & 1u) ? e1 : e0;
-    u32 q_off = b_off + 1u + (t << 2);
-    u32 a[4] = {matmul::unaligned_u32(sw0, q_off), matmul::unaligned_u32(sw1, q_off),
-                matmul::unaligned_u32(sw0, q_off + 16u), matmul::unaligned_u32(sw1, q_off + 16u)};
-#pragma unroll
-    for (u32 ti = 0u; ti < NT; ti++) {
-        u32 tok = r0 + (ti << 3) + g;
-        float v0[4] = {0.f, 0.f, 0.f, 0.f}, v1[4] = {0.f, 0.f, 0.f, 0.f}, amax;
-#if defined(X_BF16)
-        uint2 h0 = {0u, 0u}, h1 = {0u, 0u};
-        if (tok < m) {
-            const uint2* xp = reinterpret_cast<const uint2*>(x + u64(tok) * k + k_col);
-            h0 = xp[0]; h1 = xp[4];
-        }
-        u32 mx0, mx1, mx;
-        asm("max.bf16x2 %0, %1, %2;" : "=r"(mx0) : "r"(h0.x & 0x7FFF7FFFu), "r"(h0.y & 0x7FFF7FFFu));
-        asm("max.bf16x2 %0, %1, %2;" : "=r"(mx1) : "r"(h1.x & 0x7FFF7FFFu), "r"(h1.y & 0x7FFF7FFFu));
-        asm("max.bf16x2 %0, %1, %2;" : "=r"(mx) : "r"(mx0), "r"(mx1));
-        amax = fmaxf(__uint_as_float(mx << 16u), __uint_as_float(mx & 0xFFFF0000u));
-        v0[0] = __uint_as_float(h0.x << 16u); v0[1] = __uint_as_float(h0.x & 0xFFFF0000u);
-        v0[2] = __uint_as_float(h0.y << 16u); v0[3] = __uint_as_float(h0.y & 0xFFFF0000u);
-        v1[0] = __uint_as_float(h1.x << 16u); v1[1] = __uint_as_float(h1.x & 0xFFFF0000u);
-        v1[2] = __uint_as_float(h1.y << 16u); v1[3] = __uint_as_float(h1.y & 0xFFFF0000u);
-#else
-        if (tok < m) {
-            const mma::x_t* xp = x + u64(tok) * k + k_col;
-            mma::load_x4(xp, v0); mma::load_x4(xp + 16u, v1);
-        }
-        amax = fmaxf(
-            fmaxf(fmaxf(fabsf(v0[0]), fabsf(v0[1])), fmaxf(fabsf(v0[2]), fabsf(v0[3]))),
-            fmaxf(fmaxf(fabsf(v1[0]), fabsf(v1[1])), fmaxf(fabsf(v1[2]), fabsf(v1[3]))));
-#endif
-        amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 1u, 4));
-        amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 2u, 4));
-        float inv; u32 sb = mma::mx_scale(amax, inv);
-        u32 b[2] = {u32(mma::f2_e4m3x2(v0[0] * inv, v0[1] * inv)) |
-                        (u32(mma::f2_e4m3x2(v0[2] * inv, v0[3] * inv)) << 16u),
-                    u32(mma::f2_e4m3x2(v1[0] * inv, v1[1] * inv)) |
-                        (u32(mma::f2_e4m3x2(v1[2] * inv, v1[3] * inv)) << 16u)};
-        mma::mma_mx8(acc[ti], a, b, sa, sb);
-    }
-#else
-    (void)lane;
-    u32 e0 = sb0[b_off], e1 = sb1[b_off];
-    float sc0 = __uint_as_float(e0 == 0u ? 0x00400000u : (e0 == 0xFFu ? 0x7FC00000u : (e0 << 23)));
-    float sc1 = __uint_as_float(e1 == 0u ? 0x00400000u : (e1 == 0xFFu ? 0x7FC00000u : (e1 << 23)));
-    u32 k_base = k_col - (t << 2) + (t << 1);
-    u32 bh0_0[2] = {0u, 0u}, bh1_0[2] = {0u, 0u}, bl0_0[2] = {0u, 0u}, bl1_0[2] = {0u, 0u};
-    // Avoid hoisted x registers so r32 has zero spills.
-    if constexpr (NT < 4u) {
-        if (r0 + g < m) {
-            const mma::x_t* xp = x + u64(r0 + g) * k + k_base;
-            fg_bf16_load_row(xp, bh0_0[0], bh0_0[1], bl0_0[0], bl0_0[1]);
-            fg_bf16_load_row(xp + 16u, bh1_0[0], bh1_0[1], bl1_0[0], bl1_0[1]);
-        }
-    }
-    u32 q0 = b_off + 1u + (t << 1), q1 = q0 + 16u;
-    u32 a0[4] = {fg_w8_bf16(fg_u16_s(sw0, q0)), fg_w8_bf16(fg_u16_s(sw1, q0)),
-                 fg_w8_bf16(fg_u16_s(sw0, q0 + 8u)), fg_w8_bf16(fg_u16_s(sw1, q0 + 8u))};
-    u32 a1[4] = {fg_w8_bf16(fg_u16_s(sw0, q1)), fg_w8_bf16(fg_u16_s(sw1, q1)),
-                 fg_w8_bf16(fg_u16_s(sw0, q1 + 8u)), fg_w8_bf16(fg_u16_s(sw1, q1 + 8u))};
-#pragma unroll
-    for (u32 ti = 0u; ti < NT; ti++) {
-        float tmp[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-        u32 bh0[2] = {0u, 0u}, bh1[2] = {0u, 0u}, bl0[2] = {0u, 0u}, bl1[2] = {0u, 0u};
-        if (NT < 4u && ti == 0u) {
-            bh0[0] = bh0_0[0]; bh0[1] = bh0_0[1]; bh1[0] = bh1_0[0]; bh1[1] = bh1_0[1];
-            bl0[0] = bl0_0[0]; bl0[1] = bl0_0[1]; bl1[0] = bl1_0[0]; bl1[1] = bl1_0[1];
-        } else {
-            u32 tok = r0 + (ti << 3u) + g;
-            if (tok < m) {
-                const mma::x_t* xp = x + u64(tok) * k + k_base;
-                fg_bf16_load_row(xp, bh0[0], bh0[1], bl0[0], bl0[1]);
-                fg_bf16_load_row(xp + 16u, bh1[0], bh1[1], bl1[0], bl1[1]);
-            }
-        }
-        dl_mma_bf16(tmp, a0, bh0);
-        dl_mma_bf16(tmp, a1, bh1);
-#if !defined(X_BF16)
-        dl_mma_bf16(tmp, a0, bl0);
-        dl_mma_bf16(tmp, a1, bl1);
-#endif
-        acc[ti][0] = fmaf(sc0, tmp[0], acc[ti][0]);
-        acc[ti][1] = fmaf(sc0, tmp[1], acc[ti][1]);
-        acc[ti][2] = fmaf(sc1, tmp[2], acc[ti][2]);
-        acc[ti][3] = fmaf(sc1, tmp[3], acc[ti][3]);
-    }
-#endif
-}
-
 template <u32 NT, bool SPLIT>
 static __device__ __forceinline__ void fg_mxfp8_mm(const mma::x_t* x, const u8* w,
                                                    const mma::o_t* other, mma::y_t* out,
@@ -475,19 +377,23 @@ static __device__ __forceinline__ void fg_mx64_accum(
 #else
     if (ch0 >= ch1) return;
     u32 xr0 = tid >> 4u, xc = (tid & 15u) << 2u, xw = (tid & 15u) << 1u;
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && defined(X_BF16)
     fg_mx64_load_sw256(sm.sw[0], w, n, n0, row_bytes, ch0, tid);
     matmul::cp_wait0();
     prim::block_sync();
-#else
+#elif !defined(__CUDA_ARCH__) || __CUDA_ARCH__ < 800
     u32 wr_row = tid >> 4u, wr_col = tid & 15u;
 #endif
     for (u32 ch = ch0; ch < ch1; ch++) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && defined(X_BF16)
         u32 cur = (ch - ch0) & 1u;
         bool more = ch + 1u < ch1;
         if (more) fg_mx64_load_sw256(sm.sw[cur ^ 1u], w, n, n0, row_bytes, ch + 1u, tid);
         const u32 *sw0 = sm.sw[cur][n_base + g], *sw1 = sm.sw[cur][n_base + g + 8u];
+#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+        fg_mx64_load_sw256(sm.sw, w, n, n0, row_bytes, ch, tid);
+        matmul::cp_wait0();
+        const u32 *sw0 = sm.sw[n_base + g], *sw1 = sm.sw[n_base + g + 8u];
 #else
         u64 ch_off = u64(ch) * 264ull;
 #pragma unroll
@@ -512,26 +418,35 @@ static __device__ __forceinline__ void fg_mx64_accum(
             for (u32 dr = 0u; dr < 64u; dr += 16u) {
                 u32 r = xr0 + dr;
                 uint2 hi = make_uint2(0u, 0u);
+#if !defined(X_BF16)
+                uint2 lo = make_uint2(0u, 0u);
+#endif
                 if (r0 + r < m) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && defined(X_BF16)
                     hi = *reinterpret_cast<const uint2*>(x + u64(r0 + r) * k + k_sub + xc);
-#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-                    float4 xv = mma::load_x4(x + u64(r0 + r) * k + k_sub + xc);
-                    hi = make_uint2(mma::f32x2_to_bf16x2(xv.x, xv.y), mma::f32x2_to_bf16x2(xv.z, xv.w));
-#else
+#elif defined(X_BF16)
                     float4 xv = mma::load_x4(x + u64(r0 + r) * k + k_sub + xc);
                     hi = make_uint2(mma::f32x2_to_f16x2(xv.x, xv.y), mma::f32x2_to_f16x2(xv.z, xv.w));
+#else
+                    float4 xv = mma::load_x4(x + u64(r0 + r) * k + k_sub + xc);
+                    dl_hilo2(make_float2(xv.x, xv.y), hi.x, lo.x);
+                    dl_hilo2(make_float2(xv.z, xv.w), hi.y, lo.y);
 #endif
                 }
                 *reinterpret_cast<uint2*>(&sm.sxh[r][xw]) = hi;
+#if !defined(X_BF16)
+                *reinterpret_cast<uint2*>(&sm.sxl[r][xw]) = lo;
+#endif
             }
             prim::block_sync();
 #pragma unroll
             for (u32 blk = 0u; blk < 2u; blk++) {
                 u32 b_off = row_shift + ((sub << 1u) + blk) * 33u, e0 = sb0[b_off], e1 = sb1[b_off];
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ < 800
                 float sc0 = __uint_as_float(e0 == 0u ? 0x00400000u : (e0 == 0xFFu ? 0x7FC00000u : (e0 << 23u)));
                 float sc1 = __uint_as_float(e1 == 0u ? 0x00400000u : (e1 == 0xFFu ? 0x7FC00000u : (e1 << 23u)));
                 float tmp[4][4] = {};
+#endif
 #pragma unroll
                 for (u32 ks_i = 0u; ks_i < 2u; ks_i++) {
                     u32 q_off = b_off + 1u + (ks_i << 4u) + (t << 1u), a[4];
@@ -539,27 +454,42 @@ static __device__ __forceinline__ void fg_mx64_accum(
                     u16 q1 = blk ? *reinterpret_cast<const u16*>(sb1 + q_off) : fg_u16_odd(sw1, q_off);
                     u16 q2 = blk ? *reinterpret_cast<const u16*>(sb0 + q_off + 8u) : fg_u16_odd(sw0, q_off + 8u);
                     u16 q3 = blk ? *reinterpret_cast<const u16*>(sb1 + q_off + 8u) : fg_u16_odd(sw1, q_off + 8u);
-                    a[0] = fg_w8_bf16(q0); a[1] = fg_w8_bf16(q1); a[2] = fg_w8_bf16(q2); a[3] = fg_w8_bf16(q3);
+                    a[0] = fg_w8_scaled(q0, e0); a[1] = fg_w8_scaled(q1, e1);
+                    a[2] = fg_w8_scaled(q2, e0); a[3] = fg_w8_scaled(q3, e1);
                     u32 xu = (blk << 4u) + (ks_i << 3u) + t;
 #pragma unroll
                     for (u32 ti = 0u; ti < 4u; ti++) {
                         u32 xr = m_base + (ti << 3u) + g, bh[2] = {sm.sxh[xr][xu], sm.sxh[xr][xu + 4u]};
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+                        dl_mma_bf16(acc[ti], a, bh);
+#if !defined(X_BF16)
+                        u32 bl[2] = {sm.sxl[xr][xu], sm.sxl[xr][xu + 4u]};
+                        dl_mma_bf16(acc[ti], a, bl);
+#endif
+#else
                         dl_mma_bf16(tmp[ti], a, bh);
+#if !defined(X_BF16)
+                        u32 bl[2] = {sm.sxl[xr][xu], sm.sxl[xr][xu + 4u]};
+                        dl_mma_bf16(tmp[ti], a, bl);
+#endif
+#endif
                     }
                 }
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ < 800
 #pragma unroll
                 for (u32 ti = 0u; ti < 4u; ti++) {
                     acc[ti][0] = fmaf(sc0, tmp[ti][0], acc[ti][0]); acc[ti][1] = fmaf(sc0, tmp[ti][1], acc[ti][1]);
                     acc[ti][2] = fmaf(sc1, tmp[ti][2], acc[ti][2]); acc[ti][3] = fmaf(sc1, tmp[ti][3], acc[ti][3]);
                 }
+#endif
             }
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && defined(X_BF16)
             if (sub < 3u) prim::block_sync();
 #else
             prim::block_sync();
 #endif
         }
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && defined(X_BF16)
         if (more) { matmul::cp_wait0(); prim::block_sync(); }
 #endif
     }

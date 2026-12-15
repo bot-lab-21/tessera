@@ -97,6 +97,9 @@ TESSERA_FN float soa_epi(float v, u32 mode, const mma::o_t* __restrict__ other, 
 // Zero-smem planar row accumulator with 128B coalesced bursts.
 template <u32 M, u32 STRIDE>
 TESSERA_FN void soa_row_accum(float acc[M], const mma::x_t* __restrict__ x, const u8* __restrict__ w, u32 row, u32 k, u32 start_ch, u32 lane, bool do_tail) {
+#if !SOA_EARLY
+    TESSERA_PDL();
+#endif
     u64 q_off = *reinterpret_cast<const u64*>(w + 16u);
     u64 s_off = *reinterpret_cast<const u64*>(w + 24u);
     const u8* q_row = w + q_off + u64(row) * u64(k);
@@ -111,9 +114,10 @@ TESSERA_FN void soa_row_accum(float acc[M], const mma::x_t* __restrict__ x, cons
         cur_q = stream.load4(q_row + (u64(ch) << 9u) + u64(lane << 4u));
         cur_s = u32(__ldg(s_row + (u64(ch) << 4u) + u64(lane >> 1u)));
     };
-    if (SOA_EARLY && start_ch < chunks) prefetch(start_ch);
+    if (start_ch < chunks) prefetch(start_ch);
+#if SOA_EARLY
     TESSERA_PDL();
-    if (!SOA_EARLY && start_ch < chunks) prefetch(start_ch);
+#endif
 #pragma unroll 1
     for (u32 ch = start_ch; ch < chunks; ch += STRIDE) {
         uint4 qv = cur_q;

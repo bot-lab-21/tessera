@@ -209,16 +209,17 @@ impl Form for Mxint8Soa {
     }
 
     fn bytes(&self, elements: usize) -> usize {
-        let padded = elements.next_multiple_of(BLOCK);
-        plane_layout(padded).map_or(usize::MAX, |(_, _, t)| t)
+        elements
+            .checked_next_multiple_of(BLOCK)
+            .and_then(plane_layout)
+            .map_or(usize::MAX, |(_, _, t)| t)
     }
 
     fn bytes_shape(&self, shape: &[usize]) -> usize {
-        let elements = shape
+        shape
             .iter()
             .try_fold(1usize, |acc, &d| acc.checked_mul(d))
-            .unwrap_or(usize::MAX);
-        self.bytes(elements)
+            .map_or(usize::MAX, |elements| self.bytes(elements))
     }
 
     fn count(&self, bytes: &[u8]) -> Option<usize> {
@@ -296,11 +297,20 @@ impl Form for Mxint8Soa {
             return None;
         }
         let hdr = parse_header(bytes)?;
-        if inner == 1 {
-            return share_cols(bytes, &hdr, outer, whole, first, count);
-        }
-        if outer != 1 || !inner.is_multiple_of(BLOCK) || !dims_match(&hdr, whole, inner) {
+        let (rows, cols) = if inner == 1 {
+            (outer, whole)
+        } else {
+            if outer != 1 {
+                return None;
+            }
+            (whole, inner)
+        };
+        let total_src = rows.checked_mul(cols)?;
+        if !valid_buffer(bytes, Some(&[rows, cols]), total_src) {
             return None;
+        }
+        if inner == 1 {
+            return share_cols(bytes, &hdr, rows, cols, first, count);
         }
         if count == 0 || inner == 0 {
             return Some(pack_mxint8(&[], count, inner));
@@ -308,13 +318,17 @@ impl Form for Mxint8Soa {
         let elems = count.checked_mul(inner)?;
         let (q_off, s_off, total) = plane_layout(elems)?;
         let q_src0 = hdr.q_off.checked_add(first.checked_mul(inner)?)?;
+        let q_src1 = q_src0.checked_add(elems)?;
         let row_g = inner / BLOCK;
         let s_src0 = hdr.s_off.checked_add(first.checked_mul(row_g)?)?;
         let s_len = count.checked_mul(row_g)?;
+        let s_src1 = s_src0.checked_add(s_len)?;
+        let q_src = bytes.get(q_src0..q_src1)?;
+        let s_src = bytes.get(s_src0..s_src1)?;
         let mut out = vec![0u8; total];
         init_header(&mut out, count, inner, q_off, s_off);
-        out[q_off..q_off + elems].copy_from_slice(bytes.get(q_src0..q_src0 + elems)?);
-        out[s_off..s_off + s_len].copy_from_slice(bytes.get(s_src0..s_src0 + s_len)?);
+        out[q_off..q_off + elems].copy_from_slice(q_src);
+        out[s_off..s_off + s_len].copy_from_slice(s_src);
         Some(out)
     }
 
@@ -337,13 +351,6 @@ fn share_cols(
     if !cols.is_multiple_of(BLOCK) || !first.is_multiple_of(BLOCK) || !count.is_multiple_of(BLOCK) {
         return None;
     }
-    if !dims_match(hdr, rows, cols) {
-        return None;
-    }
-    let total_src = rows.checked_mul(cols)?;
-    if !valid_buffer(bytes, Some(&[rows, cols]), total_src) {
-        return None;
-    }
     if rows == 0 || count == 0 {
         return Some(pack_mxint8(&[], rows, count));
     }
@@ -353,12 +360,20 @@ fn share_cols(
     let mut out = vec![0u8; total];
     init_header(&mut out, rows, count, q_off, s_off);
     for r in 0..rows {
-        let qs = hdr.q_off + r * cols + first;
+        let qs = hdr
+            .q_off
+            .checked_add(r.checked_mul(cols)?)?
+            .checked_add(first)?;
+        let q_end = qs.checked_add(count)?;
         let qd = q_off + r * count;
-        out[qd..qd + count].copy_from_slice(&bytes[qs..qs + count]);
-        let ss = hdr.s_off + r * src_g + first_g;
+        out[qd..qd + count].copy_from_slice(bytes.get(qs..q_end)?);
+        let ss = hdr
+            .s_off
+            .checked_add(r.checked_mul(src_g)?)?
+            .checked_add(first_g)?;
+        let s_end = ss.checked_add(dst_g)?;
         let sd = s_off + r * dst_g;
-        out[sd..sd + dst_g].copy_from_slice(&bytes[ss..ss + dst_g]);
+        out[sd..sd + dst_g].copy_from_slice(bytes.get(ss..s_end)?);
     }
     Some(out)
 }
