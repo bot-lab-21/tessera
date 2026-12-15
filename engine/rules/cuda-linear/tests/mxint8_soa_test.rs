@@ -20,13 +20,11 @@ fn chain_g(n: u64, k: u64, dt: DType) -> Graph {
     let wt = TensorType::new(vec![n.into(), k.into()], dt);
     let w = Linear::of(m.weight(&[PathSeg::Field("w".into())], wt));
     let ty = TensorType::new(vec![Rows.into(), k.into()], dt);
-    let [x] = m.entry(
-        EntryKind::Forward,
-        [Port {
-            role: Role::Logits,
-            ty,
-        }],
-    );
+    let p = [Port {
+        role: Role::Logits,
+        ty,
+    }];
+    let [x] = m.entry(EntryKind::Forward, p);
     m.finish([(Role::Logits, &x.rms(1e-5).matmul(&w))])
 }
 
@@ -80,21 +78,18 @@ fn mxint8_soa_ling_gb10() {
         let check = |m: u64, n: u64, k: u64, epi: Epi, is_n: bool| {
             let p = lower(&lin_graph(16, n, k, dt, epi), 0, &[(Rows, m)], &dev).unwrap();
             let s = &p.steps[0];
-            let (kn, tag, sm, gx) = if is_n {
-                (
-                    "cuda_mxint8_soa_narrow",
-                    "nar4",
-                    m as usize * 16,
-                    n as usize,
-                )
+            let (kn, tag) = if is_n {
+                ("cuda_mxint8_soa_narrow", "nar4")
             } else {
-                ("cuda_mxint8_soa", "wide", 0, (n as usize).div_ceil(4))
+                ("cuda_mxint8_soa", "wide")
+            };
+            let (sm, gx) = if is_n {
+                (m as usize * 16, n as usize)
+            } else {
+                (0, (n as usize).div_ceil(4))
             };
             let want = format!("cuda_mxint8_soa_{tag}_m{m}");
-            assert_eq!(
-                (p.steps.len(), s.kernel.name(), step_entry(s)),
-                (1, kn, want.as_str())
-            );
+            assert!(p.steps.len() == 1 && s.kernel.name() == kn && step_entry(s) == want);
             assert_eq!(s.kernel.needs().group_bytes, sm);
             assert_eq!(s.kernel.shape(), Some(Shape::grid((gx, 1), 128)));
             let t = step_text(s);
@@ -146,27 +141,15 @@ fn mxint8_soa_ptx() {
     for c in ents {
         let body = c.split("\n}").next().unwrap_or(c);
         let w = body.find("griddepcontrol.wait;").expect("missing pdl wait");
-        assert!(
-            !body[..w].contains("ld.global"),
-            "global load before pdl wait"
-        );
+        assert!(!body[..w].contains("ld.global"));
     }
-    let fl = [
-        "-arch=sm_121a",
-        "--std=c++17",
-        "-cubin",
-        "--ptxas-options=-v",
-        "-o",
-        "k.cubin",
-    ];
+    let fs = "-arch=sm_121a --std=c++17 -cubin --ptxas-options=-v -o k.cubin";
+    let fl: Vec<_> = fs.split(' ').collect();
     for (tag, src) in [("early0", src0.as_str()), ("early1", src1)] {
         let (ok, log) = nvcc_run(src, &fl);
         assert!(ok, "nvcc cubin {tag} failed:\n{log}");
         let sp = parse_spills(&log);
-        assert!(
-            sp.len() == 7 && sp.iter().all(|&v| v == (0, 0, 0)),
-            "{tag}: {sp:?}"
-        );
+        assert!(sp.len() == 7 && sp.iter().all(|&v| v == (0, 0, 0)));
     }
 }
 
@@ -178,22 +161,15 @@ fn mxint8_soa_cuda() {
     let exec = |g: &Graph, m: u64, d: &Device, w: &Tensor, xs: &[Tensor]| {
         gpu_out(lower(g, 0, &[(Rows, m)], d).unwrap(), &set, &[w], xs)
     };
-    let cs = [
-        (1, 64, 320, false),
-        (3, 17, 576, false),
-        (4, 5, 320, false),
-        (2, 64, 2560, false),
-        (3, 17, 2560, true),
-    ];
+    let c1 = [(1, 64, 320, false), (3, 17, 576, false), (4, 5, 320, false)];
+    let c2 = [(2, 64, 2560, false), (3, 17, 2560, true)];
     for bf16 in [false, true] {
-        let (f, dt, tol) = if bf16 {
-            (BF16_FORM, DType::Bf16, 5e-2)
-        } else {
-            (F32_FORM, DType::F32, 2e-3)
-        };
+        let f = if bf16 { BF16_FORM } else { F32_FORM };
+        let dt = if bf16 { DType::Bf16 } else { DType::F32 };
+        let tol = if bf16 { 5e-2 } else { 2e-3 };
         let pins = Pins::default().pin("w", soa).activations(f).outputs(f);
         let dev = Device::guess(&set).pinned(pins);
-        for (m, n, k, sw) in cs {
+        for (m, n, k, sw) in c1.into_iter().chain(c2) {
             let epi = if sw { Epi::SiluMul } else { Epi::Plain };
             let (mu, nu, ku) = (m as usize, n as usize, k as usize);
             let w = Tensor::f32(vec![nu, ku], soa.roundtrip(&draw(nu * ku, 0.25)));
@@ -207,24 +183,16 @@ fn mxint8_soa_cuda() {
             }
             let p = lower(&lin_graph(16, n, k, dt, epi), 0, &[(Rows, m)], &dev).unwrap();
             assert!(p.steps[0].kernel.name().starts_with("cuda_mxint8_soa"));
-            let want = ref_out(
-                &lin_graph(16, n, k, DType::F32, epi),
-                std::slice::from_ref(&w),
-                &xr,
-            );
+            let rg = lin_graph(16, n, k, DType::F32, epi);
+            let want = ref_out(&rg, std::slice::from_ref(&w), &xr);
             assert_close(&want, &gpu_out(p, &set, &[&w], &xg), 0.9995, tol, "soa");
         }
         let w = Tensor::f32(vec![17, 320], soa.roundtrip(&draw(17 * 320, 0.25)));
         let rx = draw(2 * 320, 0.5);
         let wr = [Tensor::f32(vec![2, 320], f.roundtrip(&rx))];
         let want = ref_out(&chain_g(17, 320, DType::F32), std::slice::from_ref(&w), &wr);
-        let got = exec(
-            &chain_g(17, 320, dt),
-            2,
-            &dev,
-            &w,
-            &[act_in(vec![2, 320], &rx, bf16)],
-        );
+        let xg = [act_in(vec![2, 320], &rx, bf16)];
+        let got = exec(&chain_g(17, 320, dt), 2, &dev, &w, &xg);
         assert_close(&want, &got, 0.999, tol, "soa chain");
     }
     let (eps, big) = (2.0f32.powi(-10), 2.0f32.powi(125));
@@ -239,11 +207,8 @@ fn mxint8_soa_cuda() {
     let (mut wh, mut xh) = (vec![0.0f32; 17 * 320], vec![0.0f32; 320]);
     (wh[0], wh[1], xh[0]) = (1.0, 127.0 / 16.0, big);
     let wth = Tensor::f32(vec![17, 320], soa.roundtrip(&wh));
-    let pbf = Pins::default()
-        .pin("w", soa)
-        .activations(BF16_FORM)
-        .outputs(F32_FORM);
-    let dbf = Device::guess(&set).pinned(pbf);
+    let pbf = Pins::default().pin("w", soa).activations(BF16_FORM);
+    let dbf = Device::guess(&set).pinned(pbf.outputs(F32_FORM));
     let gbf = lin_graph(16, 17, 320, DType::Bf16, Epi::Plain);
     let gh = exec(&gbf, 1, &dbf, &wth, &[act_in(vec![1, 320], &xh, true)]);
     assert!(gh[0] == big && gh[1..].iter().all(|&v| v == 0.0));

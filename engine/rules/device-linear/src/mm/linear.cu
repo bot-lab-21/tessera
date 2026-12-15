@@ -333,6 +333,9 @@ static __device__ __forceinline__ void fg_mx64_sub_mma(
             mma_k(acc[ti], a0, xr, xu); mma_k(acc[ti], a1, xr, xu + 8u);
 #else
             float tmp[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+            if constexpr (!TINY) dl_ovf_init(tmp, acc[ti], sc0, sc1);
+#endif
             mma_k(tmp, a0, xr, xu); mma_k(tmp, a1, xr, xu + 8u);
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
             if constexpr (!TINY) {
