@@ -182,13 +182,15 @@ pub(crate) fn dual_with_growth<P: KeptPeer>(
             }
             continue;
         }
-        let (status, target, err) = match grow(core, peer) {
+        let (status, need, err) = match grow(core, peer) {
             Ok(()) => (4usize, 0u32, None),
             Err(Error::Kept(tessera_kv::Error::NoRoom(extra))) => {
                 let cur = core.kept.as_ref().map_or(0, Kept::pool_pages);
-                let want = cur.checked_add(extra).map(|n| core.grown(cur).max(n));
-                match want.and_then(|n| u32::try_from(n).ok()) {
-                    Some(t) => (3, t, None),
+                match cur
+                    .checked_add(extra.max(1))
+                    .and_then(|n| u32::try_from(n).ok())
+                {
+                    Some(n) => (3, n, None),
                     None => (2, 0, None),
                 }
             }
@@ -201,7 +203,7 @@ pub(crate) fn dual_with_growth<P: KeptPeer>(
             1 => return Err(Error::Kept(tessera_kv::Error::TierFull)),
             2 => return Err(Error::Kept(tessera_kv::Error::NoRoom(1))),
             _ => {
-                let inv = core.target.sync_min((u32::MAX - target) as usize)? as u32;
+                let inv = core.target.sync_min((u32::MAX - need) as usize)? as u32;
                 let min_pages = (u32::MAX - inv) as usize;
                 if !dual_grow_kv_pool(core, peer, min_pages, true)? {
                     return Err(Error::Kept(tessera_kv::Error::NoRoom(1)));

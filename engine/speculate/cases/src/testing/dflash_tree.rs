@@ -94,7 +94,7 @@ impl Hooks for TreeHooks<'_> {
         let hit = match self.1 {
             0 => false,
             4 => cross,
-            5 => cross && kept.pool_pages() < 6,
+            5 | 6 => cross && kept.pool_pages() < 6,
             _ => rows.len() > 4 && rows[0].position > 0,
         };
         if hit {
@@ -102,7 +102,7 @@ impl Hooks for TreeHooks<'_> {
             if self.1 != 3 || n == 0 {
                 return Err(match self.1 {
                     1 => Error::Kept(tessera_engine::kv::Error::TierFull),
-                    3..=5 => Error::Kept(tessera_engine::kv::Error::NoRoom(1)),
+                    3..=6 => Error::Kept(tessera_engine::kv::Error::NoRoom(1)),
                     _ => Error::Wire,
                 });
             }
@@ -194,7 +194,7 @@ fn solo_run(g: &(Graph, Graph), seeds: (u64, u64), prompt: &[u32], max: usize) -
 
 fn run_tp_fault(fault: u8) {
     let graphs = tree_pair(2, 48);
-    // Faults 4-5 cross page 0 for tree and linear.
+    // Faults 4-6 cross page 0 for tree and linear.
     let p1 =
         &[3u32, 9, 4, 11, 2, 7, 5, 12, 14, 1, 8, 6, 3, 9, 4][..if fault >= 4 { 15 } else { 12 }];
     let p2 = [7u32, 2, 12, 5];
@@ -207,7 +207,7 @@ fn run_tp_fault(fault: u8) {
         let (g1, spy1_f) = (graphs.clone(), spy1.clone());
         let follower = std::thread::spawn(move || {
             let (mut te, mut dr) = open_tp(&g1, (Box::new(s1), Box::new(c1)));
-            let v = (fault == 5).then(|| Lanes::new(16, 8, 2, 3));
+            let v = (fault >= 5).then(|| Lanes::new(16, 8, 2, if fault == 5 { 3 } else { 5 }));
             let mut h = TreeHooks(&mut te, fault, spy1_f, v);
             BatchDFlash::new(&mut h, &mut dr)
                 .unwrap()
@@ -218,7 +218,7 @@ fn run_tp_fault(fault: u8) {
         let (mut te, mut dr) = open_tp(&graphs, (Box::new(s0), Box::new(c0)));
         let (mut ids1, mut ids2, mut b1) = (Vec::new(), Vec::new(), (0, 0));
         let res0 = {
-            let v = (fault == 5).then(|| Lanes::new(16, 8, 2, 8));
+            let v = (fault >= 5).then(|| Lanes::new(16, 8, 2, 8));
             let mut h = TreeHooks(&mut te, 0, spy0.clone(), v);
             let mut b = BatchDFlash::new(&mut h, &mut dr)
                 .unwrap()
@@ -273,6 +273,7 @@ fn run_tp_fault(fault: u8) {
         match fault {
             1 => assert_eq!(big, (0, 0)),
             5 => assert_eq!((hits, rs), (2, (Vec::new(), vec![6]))),
+            6 => assert_eq!((hits, rs), (2, (Vec::new(), vec![8]))),
             _ => assert!(
                 Some(ids2) == want2 && big2.0 >= 1 && big2.0 == big2.1,
                 "req2={big2:?}"
@@ -283,7 +284,7 @@ fn run_tp_fault(fault: u8) {
 
 /// Checks ranked tree fallback, asymmetric growth recovery, and error sync.
 pub fn tp_tree_fallback_sync() {
-    (1..=5).for_each(run_tp_fault);
+    (1..=6).for_each(run_tp_fault);
 }
 
 /// Checks overlap silence and nonzero-slot tree drafting.
