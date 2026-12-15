@@ -55,8 +55,9 @@ fn soa_f64(pk: &[u8], x: &[f32], k: usize) -> f32 {
     let u = |o| u64::from_le_bytes(pk[o..o + 8].try_into().unwrap()) as usize;
     let (q, s) = (&pk[u(16)..u(16) + k], &pk[u(24)..u(24) + k / 32]);
     let f = |a: f64, c: usize| {
-        let g = |v: f64, j| f64::from(q[c + j] as i8).mul_add(f64::from(x[c + j]), v);
-        f64::from(f32::from(E8M0(s[c / 32]))).mul_add((0..32).fold(0.0, g), a)
+        let sc = f64::from(f32::from(E8M0(s[c / 32])));
+        let g = |v: f64, j| (f64::from(q[c + j] as i8) * sc).mul_add(f64::from(x[c + j]), v);
+        (0..32).fold(a, g)
     };
     (0..k).step_by(32).fold(0.0, f) as f32
 }
@@ -66,13 +67,9 @@ fn mxint8_soa_ling_gb10() {
     let (gb, soa) = (cuda_gb10("sm_121"), named("mxint8_soa").unwrap());
     let w1 = [(1, 4096, 320), (3, 4096, 320), (1, 4096, 2048)];
     let w2 = [(3, 4096, 2048), (4, 4096, 2048), (1, 2048, 4096)];
-    let w3 = [(1, 5, 320), (4, 17, 576), (1, 80, 512)];
-    let n1 = [
-        (2, 2048, 4096),
-        (3, 2048, 4096),
-        (4, 2048, 4096),
-        (2, 17, 2560),
-    ];
+    let w3 = [(1, 5, 320), (4, 17, 576), (1, 80, 512), (1, 80, 1024)];
+    let n1 = [(2, 2048, 4096), (3, 2048, 4096)];
+    let n2 = [(4, 2048, 4096), (2, 17, 2560)];
     let bp = "xh.x << 16u,xh.x & 0xFFFF0000u,xh.y << 16u,xh.y & 0xFFFF0000u";
     for bf16 in [false, true] {
         let (f, dt) = [(F32_FORM, DType::F32), (BF16_FORM, DType::Bf16)][usize::from(bf16)];
@@ -81,10 +78,8 @@ fn mxint8_soa_ling_gb10() {
         let chk = |m: u64, n: u64, k: u64, epi: Epi, is_n: bool| {
             let p = lower(&lin_graph(16, n, k, dt, epi), 0, &[(Rows, m)], &dev).unwrap();
             let (s, i) = (&p.steps[0], usize::from(is_n));
-            let (kn, tg) = [
-                ("cuda_mxint8_soa", "wide"),
-                ("cuda_mxint8_soa_narrow", "nar4"),
-            ][i];
+            let kn = ["cuda_mxint8_soa", "cuda_mxint8_soa_narrow"][i];
+            let tg = ["wide", "nar4"][i];
             let (sm, gx) = [(0, (n as usize).div_ceil(4)), (m as usize * 16, n as usize)][i];
             let ok = p.steps.len() == 1 && s.kernel.name() == kn;
             assert!(ok && step_entry(s) == format!("cuda_mxint8_soa_{tg}_m{m}"));
@@ -92,7 +87,8 @@ fn mxint8_soa_ling_gb10() {
             assert_eq!(s.kernel.shape(), Some(Shape::grid((gx, 1), 128)));
             let t = step_text(s);
             assert!(t.contains("W_I8 1") && t.contains("SOA_EARLY 1") && t.contains("soa_row_f64"));
-            assert!(is_n || t.contains("SOA_EVICT 1"));
+            let ev = is_n || t.contains("SOA_EVICT 1");
+            assert!(t.contains(") * sc;") && !t.contains("bsum") && ev);
             assert!(!(bf16 && matches!(epi, Epi::SiluMul)) || t.contains("SOA_ACT_BF16 1"));
             let ps = if bf16 { bp } else { "xf.x,xf.y,xf.z,xf.w" };
             let ix: Vec<_> = ps.split(',').map(|q| t.find(q).unwrap()).collect();
@@ -101,7 +97,7 @@ fn mxint8_soa_ling_gb10() {
         for &(m, n, k) in w1.iter().chain(&w2).chain(&w3) {
             chk(m, n, k, Epi::Plain, false);
         }
-        for &(m, n, k) in &n1 {
+        for &(m, n, k) in n1.iter().chain(&n2) {
             chk(m, n, k, Epi::Plain, true);
         }
         chk(3, 2560, 4096, Epi::SiluMul, true);
@@ -126,6 +122,13 @@ fn mxint8_soa_ling_gb10() {
     assert_eq!(soa_f64(&soa.pack(&wr), &x, 512), 1.0);
     pk[so] = 255;
     assert!(soa_f64(&pk, &vec![0.0; 512], 512).is_nan());
+    let (mut w1k, mut x1k) = (vec![0.0; 1024], vec![0.0; 1024]);
+    for (c, v) in [(0, big), (16, -big), (512, big), (544, -big), (545, 1.0)] {
+        (w1k[c], x1k[c]) = (1.0, v);
+    }
+    let pk1k = soa.pack(&w1k);
+    assert_eq!(soa_f64(&pk1k, &x1k, 1024), 1.0);
+    assert_eq!(soa_f64(&pk1k, &BF16_FORM.roundtrip(&x1k), 1024), 1.0);
 }
 
 #[test]
@@ -151,10 +154,8 @@ fn mxint8_soa_ptx() {
     let s0 = sbf.replace("#define SOA_EARLY 1\n", "");
     let (ok, ptx) = nvcc_run(&s0, &["-arch=sm_121a", "--std=c++17", "-ptx", "-o", "-"]);
     assert!(ok, "nvcc ptx failed:\n{ptx}");
-    let es: Vec<_> = ptx
-        .split(".visible .entry cuda_mxint8_soa_")
-        .skip(1)
-        .collect();
+    let tag = ".visible .entry cuda_mxint8_soa_";
+    let es: Vec<_> = ptx.split(tag).skip(1).collect();
     assert_eq!(es.len(), 7);
     for c in es {
         let b = c.split("\n}").next().unwrap_or(c);
@@ -210,21 +211,23 @@ fn mxint8_soa_cuda() {
         let cg = chain_g(17, 320, dt);
         let got = ex(&cg, 2, &dev, &w, &[act_in(vec![2, 320], &rx, bf16)]);
         assert_close(&want, &got, 0.999, tol, "soa chain");
+        let p5 = &[(0, big), (16, -big), (512, big), (544, -big), (545, 1.0)][..];
         let ov = [
-            (1u64, 512usize, [0, 1, 2], [-big, big, big]),
-            (1, 512, [0, 1, 2], [big, big, -big]),
-            (1, 512, [0, 16, 32], [big, big, -big]),
-            (2, 2560, [0, 512, 1024], [big, big, -big]),
+            (1u64, 512usize, &[(0, -big), (1, big), (2, big)][..], big),
+            (1, 512, &[(0, big), (1, big), (2, -big)], big),
+            (1, 512, &[(0, big), (16, big), (32, -big)], big),
+            (1, 1024, p5, 1.0),
+            (2, 2560, &[(0, big), (512, big), (1024, -big)], big),
         ];
-        for (m, k, cols, xs) in ov {
+        for (m, k, pts, want) in ov {
             let (mu, mut wr, mut xr) = (m as usize, vec![0.0; 80 * k], vec![0.0; m as usize * k]);
-            for (&c, v) in cols.iter().zip(xs) {
+            for &(c, v) in pts {
                 wr[c] = 1.0;
                 (0..mu).for_each(|r| xr[r * k + c] = v);
             }
             let (gr, wt) = (lg(80, k as u64, dt, Epi::Plain), rt(vec![80, k], &wr));
             let g = ex(&gr, m, &dev, &wt, &[act_in(vec![mu, k], &xr, bf16)]);
-            let ok = |(j, &v): (usize, &f32)| v == [0.0, big][usize::from(j % 80 == 0)];
+            let ok = |(j, &v): (usize, &f32)| v == [0.0, want][usize::from(j % 80 == 0)];
             assert!(g.iter().enumerate().all(ok));
         }
     }

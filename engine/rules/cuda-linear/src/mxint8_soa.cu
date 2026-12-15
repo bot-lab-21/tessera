@@ -91,17 +91,16 @@ TESSERA_FN float soa_row_f64(const mma::x_t* __restrict__ x, const u8* __restric
     const mma::x_t* xr = x + u64(r) * u64(k); double sum = 0.0;
 #pragma unroll 1
     for (u32 c = 0u; c < k; c += 32u) {
-        double sc = double(lu_e8m0(u32(__ldg(s_row + (c >> 5u))))), bsum = 0.0;
+        double sc = double(lu_e8m0(u32(__ldg(s_row + (c >> 5u)))));
 #pragma unroll 1
         for (u32 j = 0u; j < 32u; j++) {
-            double q = double(static_cast<signed char>(__ldg(q_row + c + j)));
+            double w = double(static_cast<signed char>(__ldg(q_row + c + j))) * sc;
 #if defined(X_BF16)
-            bsum = fma(q, double(__uint_as_float(u32(__ldg(reinterpret_cast<const u16*>(xr + c + j))) << 16u)), bsum);
+            sum = fma(w, double(__uint_as_float(u32(__ldg(reinterpret_cast<const u16*>(xr + c + j))) << 16u)), sum);
 #else
-            bsum = fma(q, double(__ldg(xr + c + j)), bsum);
+            sum = fma(w, double(__ldg(xr + c + j)), sum);
 #endif
         }
-        sum = fma(sc, bsum, sum);
     }
     return float(sum);
 }
