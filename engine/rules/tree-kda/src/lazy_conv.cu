@@ -24,20 +24,22 @@ TESSERA_FN void lc_st_f4(float* p, float4 v) { *reinterpret_cast<float4*>(p) = v
 template <bool IO_BF16>
 TESSERA_FN float4 lc_ld_io4(const void* p, u64 off) {
     if constexpr (!IO_BF16) return lc_ld_f4(static_cast<const float*>(p) + off);
-    uint2 r = *reinterpret_cast<const uint2*>(static_cast<const u16*>(p) + off);
-    return make_float4(
-        __uint_as_float(r.x << 16u), __uint_as_float(r.x & 0xffff0000u),
-        __uint_as_float(r.y << 16u), __uint_as_float(r.y & 0xffff0000u));
+    const u16* q = static_cast<const u16*>(p) + off;
+    return make_float4(prim::from_bf16(q[0]), prim::from_bf16(q[1]),
+                       prim::from_bf16(q[2]), prim::from_bf16(q[3]));
 }
 
 template <bool IO_BF16>
 TESSERA_FN void lc_st_io4(void* p, u64 off, float4 v) {
     if constexpr (!IO_BF16) {
         lc_st_f4(static_cast<float*>(p) + off, v);
-        return;
+    } else {
+        u16* q = static_cast<u16*>(p) + off;
+        q[0] = prim::to_bf16(v.x);
+        q[1] = prim::to_bf16(v.y);
+        q[2] = prim::to_bf16(v.z);
+        q[3] = prim::to_bf16(v.w);
     }
-    *reinterpret_cast<uint2*>(static_cast<u16*>(p) + off) =
-        make_uint2(prim::to_bf16x2(v.x, v.y), prim::to_bf16x2(v.z, v.w));
 }
 
 TESSERA_FN float lc_dot4_bf16(u32 lo_p, u32 hi_p, float h0, float h1, float h2, float cur) {
@@ -49,39 +51,44 @@ TESSERA_FN float lc_dot4_bf16(u32 lo_p, u32 hi_p, float h0, float h1, float h2, 
 template <bool W_BF16>
 struct LcTap4;
 
+TESSERA_FN float lc_dot4_f32(float4 t, float h0, float h1, float h2, float cur) {
+    return fmaf(cur, t.w, fmaf(h2, t.z, fmaf(h1, t.y, h0 * t.x)));
+}
+
 template <>
 struct LcTap4<true> {
-    uint4 q0, q1;
+    uint4 q[2];
     TESSERA_FN void load(const u8* w, u64 c) {
         const uint4* wp = reinterpret_cast<const uint4*>(w + (c << 3u));
-        q0 = wp[0];
-        q1 = wp[1];
+        q[0] = wp[0];
+        q[1] = wp[1];
     }
     TESSERA_FN float4 sum(float4 h0, float4 h1, float4 h2, float4 cur) const {
-        return make_float4(
-            lc_dot4_bf16(q0.x, q0.y, h0.x, h1.x, h2.x, cur.x),
-            lc_dot4_bf16(q0.z, q0.w, h0.y, h1.y, h2.y, cur.y),
-            lc_dot4_bf16(q1.x, q1.y, h0.z, h1.z, h2.z, cur.z),
-            lc_dot4_bf16(q1.z, q1.w, h0.w, h1.w, h2.w, cur.w));
+        float4 out;
+        out.x = lc_dot4_bf16(q[0].x, q[0].y, h0.x, h1.x, h2.x, cur.x);
+        out.y = lc_dot4_bf16(q[0].z, q[0].w, h0.y, h1.y, h2.y, cur.y);
+        out.z = lc_dot4_bf16(q[1].x, q[1].y, h0.z, h1.z, h2.z, cur.z);
+        out.w = lc_dot4_bf16(q[1].z, q[1].w, h0.w, h1.w, h2.w, cur.w);
+        return out;
     }
 };
 
 template <>
 struct LcTap4<false> {
-    float4 t0, t1, t2, t3;
+    float4 t[4];
     TESSERA_FN void load(const u8* w, u64 c) {
         const float4* wp = reinterpret_cast<const float4*>(w) + c;
-        t0 = wp[0];
-        t1 = wp[1];
-        t2 = wp[2];
-        t3 = wp[3];
+        t[0] = wp[0];
+        t[1] = wp[1];
+        t[2] = wp[2];
+        t[3] = wp[3];
     }
     TESSERA_FN float4 sum(float4 h0, float4 h1, float4 h2, float4 cur) const {
         return make_float4(
-            fmaf(cur.x, t0.w, fmaf(h2.x, t0.z, fmaf(h1.x, t0.y, h0.x * t0.x))),
-            fmaf(cur.y, t1.w, fmaf(h2.y, t1.z, fmaf(h1.y, t1.y, h0.y * t1.x))),
-            fmaf(cur.z, t2.w, fmaf(h2.z, t2.z, fmaf(h1.z, t2.y, h0.z * t2.x))),
-            fmaf(cur.w, t3.w, fmaf(h2.w, t3.z, fmaf(h1.w, t3.y, h0.w * t3.x))));
+            lc_dot4_f32(t[0], h0.x, h1.x, h2.x, cur.x),
+            lc_dot4_f32(t[1], h0.y, h1.y, h2.y, cur.y),
+            lc_dot4_f32(t[2], h0.z, h1.z, h2.z, cur.z),
+            lc_dot4_f32(t[3], h0.w, h1.w, h2.w, cur.w));
     }
 };
 

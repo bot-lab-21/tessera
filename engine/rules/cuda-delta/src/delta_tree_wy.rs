@@ -143,18 +143,10 @@ fn twy_entry(k: &CudaDeltaTreeWy) -> &'static str {
 
 fn twy_load_key(k: &CudaDeltaTreeWy) -> u64 {
     let d = &k.site;
-    load_key((
-        (
-            k.erase,
-            d.vector_decay,
-            d.seqs,
-            d.rows,
-            d.heads,
-            d.kv_heads,
-            d.width,
-        ),
-        (k.keeping as u8, k.io_mask, k.tune),
-    ))
+    let shape = (k.erase, d.vector_decay, d.seqs, d.rows);
+    let tail = (d.heads, d.kv_heads, d.width);
+    let io = (k.keeping as u8, k.io_mask, k.tune);
+    load_key((shape, tail, io))
 }
 
 fn twy_load(k: &CudaDeltaTreeWy, _: usize) -> Option<Load> {

@@ -1,5 +1,4 @@
 //! Multi-step, multi-slot, and regression tests for lazy KDA and conv.
-
 use tessera_graph::Bf16;
 use tessera_lower::{Backend, module::bare_bounds};
 use tessera_tree_kda::lazy_commit::{
@@ -7,10 +6,8 @@ use tessera_tree_kda::lazy_commit::{
     LazyConvLaunch, LazyKdaBuf, LazyKdaLaunch, check_conv_launch, check_kda_launch, lazy_conv_step,
     lazy_kda_step, serial_conv_peek_commit, serial_kda_peek_commit,
 };
-
 const ROOT: u32 = u32::MAX;
 type Case = (usize, Vec<u32>, Vec<u32>, Vec<usize>);
-
 fn det(n: usize, mut s: u64, lo: f32, hi: f32) -> Vec<f32> {
     (0..n)
         .map(|_| {
@@ -82,7 +79,6 @@ fn run_kda(d4: [usize; 4], lo: f32, sd0: u64, bf: bool, cases: &[Case]) {
     let (of, _) = lazy_kda_step(&mut sl, prev.as_ref(), &pacc, None, d5);
     assert!(of.is_empty() && err_b(&sl, &sr).0 < 1e-5 && err_b(&sl, &sr).1 < 1e-5);
 }
-
 #[test]
 fn lazy_commit_parity() {
     assert_eq!(bare_bounds(LAZY_KDA_CU, Backend::Cuda), 0);
@@ -111,7 +107,6 @@ fn lazy_commit_parity() {
         assert!(of.is_empty() && sl == sr);
     }
 }
-
 fn peek_flush(
     s0: &[f32],
     st: &KdaStep<'_>,
@@ -124,13 +119,11 @@ fn peek_flush(
     let _ = lazy_kda_step(&mut sl, Some(&pb), acc, None, d);
     (ol, or, sl, sr)
 }
-
 #[test]
 fn lazy_commit_regressions() {
     // 1. Multi-slot: slot 0 commits, idle slot 1 unchanged.
     let (dm, sz) = ([2, 2, 1, 128, 16], 2 * 128 * 16);
-    let q = det(128, 502, -0.2, 0.2);
-    let k = det(128, 503, 0.1, 0.3);
+    let (q, k) = (det(128, 502, -0.2, 0.2), det(128, 503, 0.1, 0.3));
     let (v, d, r) = (det(32, 504, 0.2, 0.6), vec![-0.25f32; 256], vec![0.5; 2]);
     for init in [vec![0.0f32; 2 * sz], det(2 * sz, 501, -0.2, 0.2)] {
         let s1_bits: Vec<u32> = init[sz..].iter().map(|x| x.to_bits()).collect();
@@ -150,7 +143,6 @@ fn lazy_commit_regressions() {
     let _ = serial_conv_peek_commit(&mut scr, &cst0, &[0]);
     let _ = lazy_conv_step(&mut scl, Some(&pbc), &[0], None, 2, wl);
     assert!(scl == scr && scl[24..].iter().all(|&x| x.to_bits() == 0));
-
     // 2. Duplicate pos==0 and child with poisoned row 1.
     let (d1, mut dkl, mut dkr) = ([1, 1, 1, 16, 8], vec![1.0f32; 128], vec![1.0f32; 128]);
     let (q3, k3) = (det(48, 701, 0.1, 0.3), det(48, 702, 0.1, 0.3));
@@ -173,7 +165,6 @@ fn lazy_commit_regressions() {
     pbc2.x[wl..2 * wl].fill(f32::NAN);
     let _ = lazy_conv_step(&mut dcl, Some(&pbc2), &[0, 1], None, 1, wl);
     assert!(odc == rdc && dcl == dcr && dcl[16..] == vec![1.5f32; wl][..]);
-
     // 3. Exceptional decays: -inf, NaN, -120, +0.5, and +50,+50.
     let (q2, k2, v2, kz) = (&q3[..32], &k3[..32], &v3[..16], vec![0.0f32; 32]);
     let (z128, t2, r2) = (
@@ -197,7 +188,6 @@ fn lazy_commit_regressions() {
     let (opl, opr, sp_l, sp_r) = peek_flush(&sp0, &stp, &[0, 1], d1);
     assert!(opl == opr && sp_l == sp_r && opl[8].is_finite() && opl[8] > 1e13);
     assert!(opl[1..8].iter().all(|&x| x == 0.0) && opl[9..16].iter().all(|&x| x == 0.0));
-
     // Cumulative underflow (-52,-52) vs fast boundary (-40,-40).
     let (d_u, ku, vu) = ([1, 1, 1, 128, 1], vec![0.0; 256], vec![0.0; 2]);
     let (mut su0, mut qu, du) = (z128.clone(), vec![0.0f32; 256], vec![-52.0f32; 256]);
@@ -323,7 +313,6 @@ fn lazy_commit_regressions() {
             .iter()
             .all(|v| v.iter().all(|x| x.is_nan()))
     );
-
     // 4. Checked footprint, paths, ABI widths, and grid limits.
     assert_eq!(LazyKdaBuf::bytes(usize::MAX / 4 + 1, 1, 0, 0, 1), None);
     assert!(LazyKdaBuf::bytes(4, 16, 16, 128, 128).unwrap() < 16 * 128 * 128 * 4 / 8);
@@ -342,7 +331,6 @@ fn lazy_commit_regressions() {
     assert!(bk.iter().all(|b| check_kda_launch(b).is_err()));
     let max_dv = LazyKdaLaunch::new([1, 1, 1, 128, u32::MAX as usize], 1, pm, &[], &[ROOT]);
     assert_eq!(check_kda_launch(&max_dv).unwrap().grid_x, 268_435_456);
-
     let mut bc = [ok_c; 11];
     (bc[0].width, bc[1].rms_dim, bc[2].rows_peek, bc[3].prev_acc) = (129, 6, 33, &[2]);
     (bc[4].align_ok, bc[5].prev_acc, bc[6].prev_acc) = (false, &[1], &[1, 0]);
