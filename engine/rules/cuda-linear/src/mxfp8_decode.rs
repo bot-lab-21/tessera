@@ -94,7 +94,9 @@ impl DecKind {
 
 pub(crate) fn check_bounds(m: usize, n: usize, k: usize) -> Option<()> {
     let ok = (1..=MAX_M).contains(&m) && (1..=MAX_N).contains(&n);
-    if !ok || !(256..=MAX_K).contains(&k) || !k.is_multiple_of(256) {
+    let k_ok =
+        (256..=MAX_K).contains(&k) && (k.is_multiple_of(256) || (k >= 512 && k.is_multiple_of(32)));
+    if !ok || !k_ok {
         return None;
     }
     m.checked_mul(n)?.checked_mul(k)?;
@@ -220,8 +222,15 @@ fn dec_load(k: &CudaMxfp8Decode, _: usize) -> Option<Load> {
     let held = HELD[ki][(m - 1).min(3) * 2 + usize::from(!x_bf16)];
     let sm12x_m1 = k.sm12x && m == 1 && kk >= 1024 && kk.is_multiple_of(512);
     let x_vl = [0.03125 * m as f64, [4.0, 2.0][usize::from(x_bf16)]][usize::from(sm12x_m1)];
-    let (tail, wpg) = (!kk.is_multiple_of(512), step_k / 512.0);
-    let (vt, tt) = ((kk / 512) as f64 / wpg, if tail { 1.0 / wpg } else { 0.0 });
+    let (rem, wpg) = (kk % 512, step_k / 512.0);
+    let (vt, tt) = (
+        (kk / 512) as f64 / wpg,
+        if rem != 0 {
+            (rem as f64 / 256.0) / wpg
+        } else {
+            0.0
+        },
+    );
     let (trips, tail_r) = ((vt + tt).max(0.125), tt / (vt + tt).max(0.125));
     let (vl, tl) = (1.03125 + x_vl, 9.0 + 8.0 * m as f64);
     let (tot, tb) = (vt * vl + tt * tl, 9.0 + 8.0 * (m * x_e) as f64);
@@ -280,7 +289,7 @@ impl MmDims for DecSite {
 }
 
 fn pick_mm_site(tree: &Tree, mat: T) -> Option<DecSite> {
-    let s = match_matmul_with(tree, mat, mx8_weight, 256)?;
+    let s = match_matmul_with(tree, mat, mx8_weight, 32)?;
     (!has_blocking_knobs(tree, s.m)).then_some(())?;
     check_bounds(s.m, s.n, s.k)?;
     Some(DecSite(s))

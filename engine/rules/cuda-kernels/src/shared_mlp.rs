@@ -59,8 +59,14 @@ fn smlp_evict(knobs: &Knobs, target: Target<'_>) -> bool {
     DownTune::at(knobs, target).evict().unwrap_or(default) != 0
 }
 
-fn smlp_source(tune: base::Tune, entry: &'static str, evict: bool, early: bool) -> Source {
-    let mut src = PORT.source(tune, entry);
+fn smlp_source(
+    tune: base::Tune,
+    form: &dyn Stored,
+    entry: &'static str,
+    evict: bool,
+    early: bool,
+) -> Source {
+    let mut src = PORT.source((tune, tessera_device::mx8_code(form)), entry);
     if early {
         src = with_cuda_define(src, "SMLP_EARLY", 1);
     }
@@ -74,14 +80,20 @@ fn smlp_source(tune: base::Tune, entry: &'static str, evict: bool, early: bool) 
 pub(crate) enum WeightKind {
     Bf16,
     Mxfp8,
+    Mxint8,
     Int4,
 }
 
 impl WeightKind {
+    pub(crate) fn is_mx8(self) -> bool {
+        matches!(self, Self::Mxfp8 | Self::Mxint8)
+    }
+
     fn from_form(form: &dyn Stored) -> Option<Self> {
         match form.name() {
             "bf16" => Some(Self::Bf16),
-            "mxfp8" | "mxint8" => Some(Self::Mxfp8),
+            "mxfp8" => Some(Self::Mxfp8),
+            "mxint8" => Some(Self::Mxint8),
             "int4_g32" => Some(Self::Int4),
             _ => None,
         }
@@ -90,7 +102,7 @@ impl WeightKind {
     fn row_bytes(self, k: usize) -> Option<usize> {
         match self {
             Self::Bf16 => k.checked_mul(2),
-            Self::Mxfp8 => (k / 32).checked_mul(33),
+            Self::Mxfp8 | Self::Mxint8 => (k / 32).checked_mul(33),
             Self::Int4 => (k / 32).checked_mul(18),
         }
     }
@@ -106,7 +118,7 @@ impl WeightKind {
                 fresh: 1.0,
                 ..Ops::default()
             },
-            Self::Mxfp8 => Ops {
+            Self::Mxfp8 | Self::Mxint8 => Ops {
                 float: 12.0 * m,
                 int: 8.0 * m,
                 e4m3: 8.0 * m,
@@ -131,7 +143,7 @@ macro_rules! smlp_entry {
     ($kind:expr, $op:literal) => {
         match $kind {
             WeightKind::Bf16 => concat!("smlp_", $op, "_bf16"),
-            WeightKind::Mxfp8 => concat!("smlp_", $op, "_mxfp8"),
+            WeightKind::Mxfp8 | WeightKind::Mxint8 => concat!("smlp_", $op, "_mxfp8"),
             WeightKind::Int4 => concat!("smlp_", $op, "_int4"),
         }
     };
@@ -139,17 +151,17 @@ macro_rules! smlp_entry {
 
 fn situ_entry(kind: WeightKind, m: usize, k: usize, x_bf16: bool) -> &'static str {
     match (kind, k.is_multiple_of(512), x_bf16, m) {
-        (WeightKind::Mxfp8, true, false, 1) => "smlp_situ_mxfp8_m1",
-        (WeightKind::Mxfp8, true, false, 2) => "smlp_situ_mxfp8_m2",
-        (WeightKind::Mxfp8, true, false, 3..=4) => "smlp_situ_mxfp8_m4",
-        (WeightKind::Mxfp8, true, false, _) => "smlp_situ_mxfp8_m8",
-        (WeightKind::Mxfp8, true, true, 1) => "smlp_situ_mxfp8_b_m1",
-        (WeightKind::Mxfp8, true, true, 2) => "smlp_situ_mxfp8_b_m2",
-        (WeightKind::Mxfp8, true, true, 3..=4) => "smlp_situ_mxfp8_b_m4",
-        (WeightKind::Mxfp8, true, true, _) => "smlp_situ_mxfp8_b_m8",
-        (WeightKind::Mxfp8, false, _, 1) => "smlp_situ_mxfp8_g_m1",
-        (WeightKind::Mxfp8, false, _, 2..=4) => "smlp_situ_mxfp8_g_m4",
-        (WeightKind::Mxfp8, false, _, _) => "smlp_situ_mxfp8_g_m8",
+        (WeightKind::Mxfp8 | WeightKind::Mxint8, true, false, 1) => "smlp_situ_mxfp8_m1",
+        (WeightKind::Mxfp8 | WeightKind::Mxint8, true, false, 2) => "smlp_situ_mxfp8_m2",
+        (WeightKind::Mxfp8 | WeightKind::Mxint8, true, false, 3..=4) => "smlp_situ_mxfp8_m4",
+        (WeightKind::Mxfp8 | WeightKind::Mxint8, true, false, _) => "smlp_situ_mxfp8_m8",
+        (WeightKind::Mxfp8 | WeightKind::Mxint8, true, true, 1) => "smlp_situ_mxfp8_b_m1",
+        (WeightKind::Mxfp8 | WeightKind::Mxint8, true, true, 2) => "smlp_situ_mxfp8_b_m2",
+        (WeightKind::Mxfp8 | WeightKind::Mxint8, true, true, 3..=4) => "smlp_situ_mxfp8_b_m4",
+        (WeightKind::Mxfp8 | WeightKind::Mxint8, true, true, _) => "smlp_situ_mxfp8_b_m8",
+        (WeightKind::Mxfp8 | WeightKind::Mxint8, false, _, 1) => "smlp_situ_mxfp8_g_m1",
+        (WeightKind::Mxfp8 | WeightKind::Mxint8, false, _, 2..=4) => "smlp_situ_mxfp8_g_m4",
+        (WeightKind::Mxfp8 | WeightKind::Mxint8, false, _, _) => "smlp_situ_mxfp8_g_m8",
         (WeightKind::Bf16, _, _, 1) => "smlp_situ_bf16_m1",
         (WeightKind::Bf16, _, _, 2..=4) => "smlp_situ_bf16_m4",
         (WeightKind::Bf16, _, _, _) => "smlp_situ_bf16_m8",
@@ -159,16 +171,24 @@ fn situ_entry(kind: WeightKind, m: usize, k: usize, x_bf16: bool) -> &'static st
     }
 }
 
-fn down_add_entry(k: usize, io_flags: u32) -> &'static str {
-    match (k.is_multiple_of(512), (io_flags & 1) != 0) {
-        (true, false) => "smlp_down_add_mxfp8",
-        (true, true) => "smlp_down_add_mxfp8_b",
-        (false, _) => "smlp_down_add_mxfp8_g",
+fn down_add_entry(m: usize, k: usize, io_flags: u32) -> &'static str {
+    match (k.is_multiple_of(512), (io_flags & 1) != 0, m) {
+        (true, false, 1) => "smlp_down_add_mxfp8",
+        (true, false, 2) => "smlp_down_add_mxfp8_m2",
+        (true, false, 3..=4) => "smlp_down_add_mxfp8_m4",
+        (true, false, _) => "smlp_down_add_mxfp8_m8",
+        (true, true, 1) => "smlp_down_add_mxfp8_b",
+        (true, true, 2) => "smlp_down_add_mxfp8_m2_b",
+        (true, true, 3..=4) => "smlp_down_add_mxfp8_m4_b",
+        (true, true, _) => "smlp_down_add_mxfp8_m8_b",
+        (false, _, 1) => "smlp_down_add_mxfp8_g",
+        (false, _, 2..=4) => "smlp_down_add_mxfp8_g_m4",
+        (false, _, _) => "smlp_down_add_mxfp8_g_m8",
     }
 }
 
 fn situ_smem(kind: WeightKind, k: usize) -> usize {
-    if kind == WeightKind::Mxfp8 && k.is_multiple_of(512) {
+    if kind.is_mx8() && k.is_multiple_of(512) {
         WIDE_WARPS * 2 * MXFP8_WARP_SMEM
     } else {
         0
@@ -277,7 +297,15 @@ pub(crate) fn situ_work(m: usize, n: usize, k: usize) -> f64 {
     source = situ_source(self),
     load = situ_load,
     load_key = load_key((
-        (self.m, self.n, self.k, self.kind, self.evict, self.early),
+        (
+            self.m,
+            self.n,
+            self.k,
+            self.kind,
+            self.evict,
+            self.early,
+            self.form.name(),
+        ),
         (
             self.io_flags,
             self.g_inv.to_bits(),
@@ -307,9 +335,10 @@ struct SharedSituCuda {
 }
 
 fn situ_source(k: &SharedSituCuda) -> Source {
-    let early = k.early && k.kind == WeightKind::Mxfp8 && k.k.is_multiple_of(512);
+    let early = k.early && k.kind.is_mx8() && k.k.is_multiple_of(512);
     smlp_source(
         k.tune,
+        k.form,
         situ_entry(k.kind, k.m, k.k, (k.io_flags & 1) != 0),
         k.evict,
         early,
@@ -327,7 +356,7 @@ fn situ_accepts(k: &SharedSituCuda, input: usize, form: &dyn Stored) -> bool {
 fn situ_mcap(kind: WeightKind, m: usize, k: usize) -> f64 {
     match (kind, k.is_multiple_of(512), m) {
         (_, _, 1) => 1.0,
-        (WeightKind::Mxfp8, true, 2) => 2.0,
+        (WeightKind::Mxfp8 | WeightKind::Mxint8, true, 2) => 2.0,
         (_, _, 2..=4) => 4.0,
         _ => 8.0,
     }
@@ -344,7 +373,7 @@ fn situ_load(k: &SharedSituCuda, _: usize) -> Option<Load> {
     let m = k.m as f64;
     let mcap = situ_mcap(k.kind, k.m, k.k);
     let (trips, trip) = match (k.kind, k.k.is_multiple_of(512)) {
-        (WeightKind::Mxfp8, true) => {
+        (WeightKind::Mxfp8 | WeightKind::Mxint8, true) => {
             let held = match (x_bf16, k.m) {
                 (false, 1) => 63.0,
                 (false, 2) => 80.0,
@@ -370,7 +399,7 @@ fn situ_load(k: &SharedSituCuda, _: usize) -> Option<Load> {
                 },
             )
         }
-        (WeightKind::Mxfp8, false) => (
+        (WeightKind::Mxfp8 | WeightKind::Mxint8, false) => (
             (k.k as f64 / STEP_K).max(1.0),
             Ops {
                 float: 16.0 + 8.0 * m,
@@ -507,12 +536,12 @@ fn down_launches(k: &SharedDownScaledCuda, step: &Step) -> Vec<Launch> {
 
 #[derive(Clone, Copy, Debug, Kernel)]
 #[launch(
-    name = "shared_down_add_cuda_mxfp8",
+    name = self.form.suffixed("shared_down_add_cuda"),
     source = down_add_source(self),
     shape = Shape::grid((self.n.div_ceil(WIDE_WARPS), 1), WIDE_THREADS),
     launches = down_add_launches,
-    sizes = [1, self.n, self.k],
-    work = self.n * self.k,
+    sizes = [self.m, self.n, self.k],
+    work = self.m * self.n * self.k,
     guess = GUESS * 0.1,
     order = Order::PerConfig,
     needs = PORT.module.needs(down_add_smem(self.k), WIDE_THREADS),
@@ -520,16 +549,13 @@ fn down_launches(k: &SharedDownScaledCuda, step: &Step) -> Vec<Launch> {
     emits = form_bf16(form) == Some((self.io_flags & 2) != 0),
     load = down_add_load,
     load_key = load_key((
-        self.n,
-        self.k,
-        self.io_flags,
-        self.tune,
-        self.evict,
-        self.early,
+        (self.m, self.n, self.k, self.io_flags),
+        (self.tune, self.evict, self.early, self.form.name()),
     )),
     pdl,
 )]
 struct SharedDownAddCuda {
+    m: usize,
     n: usize,
     k: usize,
     /// Bits: 0=x, 1=y, 2=res, 3=mid bf16.
@@ -543,7 +569,8 @@ struct SharedDownAddCuda {
 fn down_add_source(k: &SharedDownAddCuda) -> Source {
     smlp_source(
         k.tune,
-        down_add_entry(k.k, k.io_flags),
+        k.form,
+        down_add_entry(k.m, k.k, k.io_flags),
         k.evict,
         k.early && k.k.is_multiple_of(512),
     )
@@ -565,22 +592,34 @@ fn down_add_load(k: &SharedDownAddCuda, _: usize) -> Option<Load> {
     let o_e = elem_bytes((k.io_flags & 4) != 0);
     let reads = vec![
         k.form.bytes(k.n * k.k) as f64,
-        (x_e * k.k) as f64,
-        (o_e * k.n) as f64,
+        (x_e * k.m * k.k) as f64,
+        (o_e * k.m * k.n) as f64,
     ];
     let groups = k.n.div_ceil(WIDE_WARPS);
+    let m = k.m as f64;
+    let mcap = situ_mcap(WeightKind::Mxfp8, k.m, k.k);
     let (trips, trip) = if k.k.is_multiple_of(512) {
+        let held = match (x_bf16, k.m) {
+            (true, 1) => 38.0,
+            (true, 2) => 44.0,
+            (true, 3..=4) => 56.0,
+            (true, _) => 72.0,
+            (false, 1) => 43.0,
+            (false, 2) => 50.0,
+            (false, 3..=4) => 64.0,
+            (false, _) => 80.0,
+        };
         (
             (k.k as f64 / 512.0).max(1.0),
             Ops {
-                float: 20.0,
+                float: 4.0 + 16.0 * mcap,
                 int: 16.0,
                 e4m3: 16.0,
-                loads: 1.0625,
+                loads: 1.03125 + 0.03125 * mcap,
                 width: 16.0,
                 fresh: 1.0,
                 shared: 1.0,
-                held: if x_bf16 { 38.0 } else { 43.0 },
+                held,
                 ..Ops::default()
             },
         )
@@ -588,10 +627,10 @@ fn down_add_load(k: &SharedDownAddCuda, _: usize) -> Option<Load> {
         (
             (k.k as f64 / STEP_K).max(1.0),
             Ops {
-                float: 12.0,
+                float: 4.0 + 8.0 * m,
                 int: 12.0,
                 e4m3: 8.0,
-                loads: 4.03125,
+                loads: 4.0 + 0.03125 * m,
                 width: 8.0,
                 fresh: 1.0,
                 held: 46.0,
@@ -605,7 +644,7 @@ fn down_add_load(k: &SharedDownAddCuda, _: usize) -> Option<Load> {
         trips,
         trip,
         reads,
-        written: (y_e * k.n) as f64,
+        written: (y_e * k.m * k.n) as f64,
         flight: 512.0,
         group_bytes: down_add_smem(k.k) as f64,
     })
@@ -617,6 +656,7 @@ fn down_add_launches(k: &SharedDownAddCuda, step: &Step) -> Vec<Launch> {
         step.read(1),
         step.read(2),
         step.out(),
+        Arg::count(k.m),
         Arg::count(k.n),
         Arg::count(k.k),
         Arg::value(&k.io_flags),
@@ -689,9 +729,7 @@ fn propose_situ(tree: &Tree, at: T, port: &'static base::Port) -> Option<Vec<Dra
         early: tree.weighed(probe.w_gate) && tree.weighed(probe.w_up),
         form: probe.form,
         tune: port.tune(&tree.knobs, &tgt),
-        evict: probe.kind == WeightKind::Mxfp8
-            && probe.k.is_multiple_of(512)
-            && smlp_evict(&tree.knobs, tgt),
+        evict: probe.kind.is_mx8() && probe.k.is_multiple_of(512) && smlp_evict(&tree.knobs, tgt),
     };
     Some(vec![Draft::new(
         kernel,
@@ -872,11 +910,12 @@ fn propose_down_scaled(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     }
     let unscaled = site::match_down_adds(tree, at);
     if !unscaled.is_empty() {
-        let tgt = plan_target(tree, 1);
-        let tune = PORT.tune(&tree.knobs, &tgt);
-        let evict = smlp_evict(&tree.knobs, tgt);
         for s in unscaled {
+            let tgt = plan_target(tree, s.m);
+            let tune = PORT.tune(&tree.knobs, &tgt);
+            let evict = smlp_evict(&tree.knobs, tgt);
             let kernel = SharedDownAddCuda {
+                m: s.m,
                 n: s.n,
                 k: s.k,
                 io_flags: s.io_flags,
@@ -885,7 +924,7 @@ fn propose_down_scaled(tree: &Tree, at: T) -> Option<Vec<Draft>> {
                 tune,
                 evict: s.k.is_multiple_of(512) && evict,
             };
-            drafts.push(Draft::new(kernel, [s.x, s.w, s.res], s.n));
+            drafts.push(Draft::new(kernel, [s.x, s.w, s.res], s.m * s.n));
         }
     }
     if drafts.is_empty() {

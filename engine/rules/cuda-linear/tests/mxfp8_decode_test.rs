@@ -227,6 +227,9 @@ fn mxfp8_decode_cuda_parity() {
         ((3, 256, 4096, "cuda_mxfp8_dec_nar8_m3"), false),
         ((4, 256, 4352, "cuda_mxfp8_dec_nar8_m4"), false),
         ((2, 1024, 1536, "cuda_mxfp8_dec_wide_m2"), true),
+        ((1, 1025, 576, "cuda_mxfp8_dec_wide_m1"), false),
+        ((2, 1025, 608, "cuda_mxfp8_dec_wide_m2"), false),
+        ((4, 1025, 896, "cuda_mxfp8_dec_wide_m4"), true),
     ];
     for bf16 in [false, true] {
         let act = if bf16 { BF16_FORM } else { F32_FORM };
@@ -364,4 +367,35 @@ fn mxfp8_decode_scale_finite() {
     let c = (2, n, k, "cuda_mxfp8_dec_wide_m2");
     assert_eq!(cuda_run_case(&s, true, c, &w_t, &xr, Some(&rr))[0], 0.0);
     assert_eq!(cuda_run_case(&s, false, c, &w_t, &xr, Some(&rr))[0], eps);
+}
+
+#[test]
+fn decode_k32_tail_lowering() {
+    let gb10 = cuda_gb10("sm_121a");
+    for name in ["mxfp8", "mxint8"] {
+        let form = named(name).unwrap();
+        let pins = Pins::default()
+            .pin("w", form)
+            .activations(BF16_FORM)
+            .outputs(BF16_FORM);
+        let dev = Device::default().on(gb10.clone()).pinned(pins);
+        for (m, n, k) in [(1u64, 7168u64, 576u64), (2, 7168, 608), (4, 7168, 896)] {
+            let p = run_plan(
+                &dev.clone().favoring("cuda_mxfp8_decode"),
+                m,
+                n,
+                k,
+                true,
+                Epi::Plain,
+            );
+            assert_eq!(p.steps.len(), 1);
+            assert_eq!(p.steps[0].kernel.name(), "cuda_mxfp8_decode");
+            assert_eq!(step_entry(&p.steps[0]), format!("cuda_mxfp8_dec_wide_m{m}"));
+            assert!(!step_text(&p.steps[0]).contains("#define MXD_NO_T256"));
+            assert_eq!(
+                step_text(&p.steps[0]).contains("#define W_I8 1"),
+                name == "mxint8"
+            );
+        }
+    }
 }
