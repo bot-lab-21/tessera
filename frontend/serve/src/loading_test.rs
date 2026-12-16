@@ -258,15 +258,16 @@ fn spec_schema() {
             words(),
             engine,
             Some(at),
-            None,
+            Some((engine.probe(), at.1)),
             true,
             Some(ReloadMode::Retune),
         );
-        assert!(live_retune.is_some());
+        live_retune.unwrap().set_draft_k(2);
         let rs = retuned.tune.unwrap().schema();
         assert_eq!(rs["can_reload"], true);
         assert_eq!(rs["draft_reload"], false);
         assert_eq!(rs["reload_mode"], "retune");
+        assert_eq!(rs["draft"]["draft_k"], json!(2));
         let mut schema = |batched| {
             let served = Served::new(load, words(), engine, Some(at), None, batched, None).0;
             served.tune.unwrap().schema()
@@ -291,6 +292,66 @@ fn ask(slot: &Slot, stop: &AtomicBool) -> (Result<Value, String>, Result<Value, 
         .unwrap()
         .generate(vec![1], Params::default(), Box::new(|_| true));
     (got, refused)
+}
+
+#[test]
+fn ranked_retune_rollback() {
+    use crate::task::tune::{follow_retune, sync_retune};
+    use tessera_engine::comm::Transport;
+    use tessera_engine::testing::{float_weights, loopback_links, row, two_place};
+    let open = |links: [tessera_engine::comm::Sockets; 2], r: &Recipe| {
+        let g = stepper::<Norm, Swiglu>(&Config::qwen3_small());
+        let w = float_weights(&g, 3);
+        let [sums, ctl] = links;
+        let ctl: Box<dyn Transport> = Box::new(ctl);
+        let s = host_settings();
+        let mut e = Engine::open_ranked(g, 16, (r, &s), two_place(false), sums, ctl).unwrap();
+        e.load(&w).unwrap();
+        e
+    };
+    let [[s0, s1], [c0, c1]] = loopback_links();
+    let r0 = Recipe::default();
+    let r1 = r0.clone();
+    let follower = std::thread::spawn(move || {
+        let mut e = open([s1, c1], &r1);
+        let mut cur = r1;
+        follow_retune(
+            &mut e,
+            &mut cur,
+            None,
+            |e| e.follow().map_err(|e| e.to_string()),
+            |_, _| Ok(()),
+        )
+        .unwrap();
+        cur
+    });
+    let mut lead = open([s0, c0], &r0);
+    let mut cur = r0.clone();
+    let ask = br#"{"recipe":{"shape":[["batch:rows",4]]}}"#;
+    let mut next = r0.clone();
+    next.shape.parse("batch:rows=4").unwrap();
+    let probe = [row(0, 1, 0)];
+    let before = lead.step(&probe).unwrap();
+    // Rank-0-only check failure rolls back both ranks without desync.
+    lead.dismiss().unwrap();
+    lead.tune_ranks(ask).unwrap();
+    lead.agree(Ok(())).unwrap().unwrap();
+    let (err, fatal) = sync_retune(&mut lead, &mut cur, next.clone(), |_, _| {
+        Err("fast path required".into())
+    })
+    .unwrap();
+    assert!(err.unwrap().contains("fast path") && fatal.is_none() && cur == r0);
+    assert_eq!(lead.step(&[row(0, 2, 1)]).unwrap().len(), before.len());
+    // Subsequent valid retune commits cleanly on both ranks.
+    lead.dismiss().unwrap();
+    lead.tune_ranks(ask).unwrap();
+    lead.agree(Ok(())).unwrap().unwrap();
+    let (err, fatal) = sync_retune(&mut lead, &mut cur, next.clone(), |_, _| Ok(())).unwrap();
+    assert!(err.is_none() && fatal.is_none() && cur == next);
+    assert_eq!(lead.step(&[row(0, 3, 2)]).unwrap().len(), before.len());
+    lead.dismiss().unwrap();
+    lead.dismiss().unwrap();
+    assert_eq!(follower.join().unwrap(), next);
 }
 const FULL: Option<ReloadMode> = Some(ReloadMode::SpecFull);
 const INFO: Info = Info {

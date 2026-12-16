@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::VecDeque;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::channel;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Instant;
@@ -356,6 +356,7 @@ struct DraftTune {
     layers: Value,
     recipe: Mutex<Recipe>,
     block: usize,
+    draft_k: AtomicUsize,
     /// False while the drafter inherits the target's spec.
     custom: AtomicBool,
     /// Set by MTP: the drafter can inherit the target.
@@ -447,6 +448,7 @@ impl Tuner {
             layers,
             recipe: Mutex::new(recipe.clone()),
             block,
+            draft_k: AtomicUsize::new(block),
             custom: AtomicBool::new(true),
             inherits: AtomicBool::new(false),
         });
@@ -458,6 +460,13 @@ impl Tuner {
         if let Some(d) = &self.draft {
             d.custom.store(custom, Ordering::Relaxed);
             d.inherits.store(true, Ordering::Relaxed);
+        }
+    }
+
+    /// Sets effective draft token cap for `/tune/schema`.
+    pub(crate) fn set_draft_k(&self, k: usize) {
+        if let Some(d) = &self.draft {
+            d.draft_k.store(k, Ordering::Relaxed);
         }
     }
 
@@ -721,6 +730,7 @@ impl Tune for Tuner {
                 "weights": schema_weights(dp.graph(), &dpins),
                 "layers": d.layers,
                 "block": d.block,
+                "draft_k": d.draft_k.load(Ordering::Relaxed),
             });
         }
         out

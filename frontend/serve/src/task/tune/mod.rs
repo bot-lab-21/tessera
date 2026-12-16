@@ -197,42 +197,49 @@ impl Served {
     }
 }
 
-/// Runs rank-coordinated `retune` with rollback on peer failure.
-pub(in crate::task) fn sync_retune(
+/// Runs rank-coordinated `retune`, check, and shared rollback.
+pub(crate) fn sync_retune(
     engine: &mut Engine,
     current: &mut Recipe,
     recipe: Recipe,
-    step: impl FnOnce(&mut Engine, &mut Recipe, Recipe) -> (Option<String>, Option<String>),
+    check: impl FnOnce(&mut Engine, &Recipe) -> Result<(), String>,
 ) -> Result<(Option<String>, Option<String>), String> {
-    let prev = current.clone();
-    let (mut err, mut fatal) = step(engine, current, recipe);
-    let mine = err.as_ref().map_or(Ok(()), |e| Err(e.clone()));
-    if let Err(e) = engine.agree(mine).map_err(|e| e.to_string())?
-        && err.is_none()
-    {
-        err = Some(e.clone());
-        match engine.retune(&prev) {
-            Ok(true) => *current = prev,
-            Ok(false) => fatal = Some(format!("{e}: rollback needs a full reload")),
-            Err(r) => fatal = Some(format!("{e}: rollback failed: {r}")),
+    match engine.retune(&recipe) {
+        Ok(true) => {}
+        Ok(false) => {
+            let msg = "recipe requires a full reload: restart with the recipe".into();
+            return Ok((Some(msg), None));
         }
+        Err(e) => return Ok((Some(e.to_string()), Some(e.to_string()))),
     }
+    let mine = check(engine, &recipe);
+    let agreed = engine.agree(mine).map_err(|e| e.to_string())?;
+    if agreed.is_ok() {
+        *current = recipe;
+        return Ok((None, None));
+    }
+    let err = agreed.unwrap_err();
+    // Roll back together so collectives stay synced.
+    let fatal = match engine.retune(current) {
+        Ok(true) => None,
+        Ok(false) => Some(format!("{err}: rollback needs a full reload")),
+        Err(r) => Some(format!("{err}: rollback failed: {r}")),
+    };
     let my_fatal = fatal.as_ref().map_or(Ok(()), |e| Err(e.clone()));
-    if let Err(e) = engine.agree(my_fatal).map_err(|e| e.to_string())?
-        && fatal.is_none()
-    {
-        fatal = Some(e);
-    }
-    Ok((err, fatal))
+    let fatal = match engine.agree(my_fatal).map_err(|e| e.to_string())? {
+        Ok(()) => fatal,
+        Err(e) => fatal.or(Some(e)),
+    };
+    Ok((Some(err), fatal))
 }
 
 /// Follows a ranked retune loop until `heed()` ends.
-pub(in crate::task) fn follow_retune(
+pub(crate) fn follow_retune(
     engine: &mut Engine,
     current: &mut Recipe,
     max_rows: Option<usize>,
     mut follow_once: impl FnMut(&mut Engine) -> Result<(), String>,
-    mut step: impl FnMut(&mut Engine, &mut Recipe, Recipe) -> (Option<String>, Option<String>),
+    mut check: impl FnMut(&mut Engine, &Recipe) -> Result<(), String>,
 ) -> Result<(), String> {
     loop {
         follow_once(engine)?;
@@ -246,7 +253,7 @@ pub(in crate::task) fn follow_retune(
         let (Ok(recipe), Ok(())) = (tried, agreed) else {
             continue;
         };
-        let (_, fatal) = sync_retune(engine, current, recipe, &mut step)?;
+        let (_, fatal) = sync_retune(engine, current, recipe, &mut check)?;
         if let Some(f) = fatal {
             return Err(f);
         }

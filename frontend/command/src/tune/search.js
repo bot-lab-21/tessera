@@ -127,17 +127,19 @@ function sortedRegimes(config, schema) {
 // Splits rows 1..top so each regime owns one span.
 function regimesOf(config, schema) {
   const { list, decode, prefill, top } = sortedRegimes(config, schema);
+  const cap = Math.max(1, top);
   let lo = 1;
   for (let i = 0; i < decode.length; i++) {
     const last = i === decode.length - 1 && prefill.length === 0;
-    const hi = Math.min(top, verifyRowsOf(decode[i].streams, schema));
-    decode[i].rows = [lo, last ? top : hi];
-    lo = hi + 1;
+    const hi = last ? cap : Math.min(cap, Math.max(lo, verifyRowsOf(decode[i].streams, schema)));
+    decode[i].rows = [lo, hi];
+    lo = Math.min(cap, hi + 1);
   }
   for (let i = 0; i < prefill.length; i++) {
     const last = i === prefill.length - 1;
-    prefill[i].rows = [lo, last ? top : prefill[i].prompt_tokens];
-    lo = prefill[i].prompt_tokens + 1;
+    const hi = last ? cap : Math.min(cap, Math.max(lo, prefill[i].prompt_tokens));
+    prefill[i].rows = [lo, hi];
+    lo = Math.min(cap, hi + 1);
   }
   const all = decode.concat(prefill);
   for (const r of all) r.label = guardLabel(r);
@@ -1756,16 +1758,16 @@ function newContext(config, schema, current, baseExplain, startedS) {
 
 function lowerRows(config, regimes, schema) {
   const rows = new Set(explainRows(config));
-  const block = draftBlock(schema);
-  if (block > 0) {
-    for (const r of Array.from(rows)) rows.add(r * (block + 1));
+  const width = verifyWidth(schema);
+  if (width > 1) {
+    for (const r of Array.from(rows)) rows.add(r * width);
   }
   let prefill = explainPrefillRows(config);
   for (const r of regimes) {
     if (r.target === "prefill") prefill = Math.max(prefill, r.prompt_tokens);
     else {
       rows.add(r.streams);
-      if (block > 0) rows.add(r.streams * (block + 1));
+      if (width > 1) rows.add(r.streams * width);
     }
   }
   return { rows: Array.from(rows).sort((a, b) => a - b), prefill_rows: prefill };

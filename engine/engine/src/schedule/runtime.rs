@@ -414,7 +414,12 @@ impl Batch<'_> {
         }
         let e = &mut *self.engine;
         match self.kept.as_mut() {
-            Some(k) => k.release(e, slot, |e, n| e.snap_room(n), Engine::clear_state_snaps),
+            Some(k) => k.release(
+                e,
+                slot,
+                |e, n| e.host_snap_fits(n),
+                Engine::clear_state_snaps,
+            ),
             None => e.clear_state_snaps(slot, &[]),
         }
     }
@@ -441,7 +446,29 @@ impl Engine {
         }
         self.ensure_kept_plan()?;
         let need = snap_need(id, self.slots);
-        if need > 0 && !self.snap_room(need) {
+        let ranked = self.control.as_ref().is_some_and(|c| c.ranks() > 1);
+        if !q && ranked {
+            // Local saves agree across ranks on host snaps.
+            if need > 0 {
+                let fit = self.host_snap_fits(need);
+                if !self
+                    .exchange(&[u8::from(fit)])?
+                    .iter()
+                    .all(|m| m.first() == Some(&1))
+                {
+                    return Ok(false);
+                }
+            }
+            let ok = self.runner.copy_state(s, id, true)?;
+            if need > 0 {
+                return Ok(self
+                    .exchange(&[u8::from(ok)])?
+                    .iter()
+                    .all(|m| m.first() == Some(&1)));
+            }
+            return Ok(ok);
+        }
+        if need > 0 && !self.host_snap_fits(need) {
             return Ok(false);
         }
         let ok = self.runner.copy_state(s, id, true)?;
@@ -454,16 +481,11 @@ impl Engine {
         self.state_copy(slot, snap, save, true)
     }
 
-    /// Whether `n` more host state snapshots fit above the floor.
-    pub fn snap_room(&self, n: usize) -> bool {
+    fn host_snap_fits(&self, n: usize) -> bool {
         let plan = self.runner.plan();
         let kept = self.kept_plan.as_ref().filter(|_| plan.kept.is_empty());
         let snap = stage_bytes(kept.unwrap_or(plan)) as u64;
         if snap == 0 {
-            return true;
-        }
-        // Followers replay rank 0's ops verbatim.
-        if self.control.as_ref().is_some_and(|c| c.rank() > 0) {
             return true;
         }
         let per_snap = snap.saturating_mul(self.device.ranks().max(1) as u64);
@@ -473,6 +495,15 @@ impl Engine {
         let floor = KvKnobs::at(&self.device.knobs, self.target(0)).snap_floor_mib(quarter);
         let need = (floor as u64).saturating_mul(1 << 20);
         total == 0 || free >= need.saturating_add((n as u64).saturating_mul(per_snap))
+    }
+
+    /// Whether `n` more host state snapshots fit above the floor.
+    pub fn snap_room(&self, n: usize) -> bool {
+        // Keep local release uniform across speculative ranks.
+        if self.control.as_ref().is_some_and(|c| c.ranks() > 1) {
+            return true;
+        }
+        self.host_snap_fits(n)
     }
 
     pub(crate) fn state_load(&mut self, d: u32, s: u32, id: u32, q: bool) -> Result<bool, Error> {

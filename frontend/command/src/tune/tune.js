@@ -351,15 +351,16 @@ function knobKey(kernel, name) {
   return `${kernel}:${name}`;
 }
 
-function draftBlock(schema) {
-  return schema && schema.draft && typeof schema.draft.block === "number" && schema.draft.block > 0
-    ? schema.draft.block
-    : 0;
+function verifyWidth(schema) {
+  const d = schema && schema.draft;
+  if (!d) return 1;
+  if (typeof d.draft_k === "number" && d.draft_k >= 0) return d.draft_k + 1;
+  if (typeof d.block === "number" && d.block > 0) return d.block + 1;
+  return 1;
 }
 
 function verifyRowsOf(streams, schema) {
-  const block = draftBlock(schema);
-  return block > 0 ? streams * (block + 1) : streams;
+  return streams * verifyWidth(schema);
 }
 
 const THRESHOLD_KNOB =

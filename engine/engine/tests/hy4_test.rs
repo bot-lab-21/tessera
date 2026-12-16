@@ -236,3 +236,41 @@ fn ranks_coalesce() {
         assert_eq!((got[0].len(), got[1].len()), (3, 3));
     });
 }
+
+#[test]
+fn ranks_reuse_snap() {
+    use tessera_engine_hooks::{Hooks, Kept, SlotSnaps, release_snaps};
+    use tessera_models::qwen4_exp;
+    let mk_recipe = |floor: u32| {
+        let mut shape = tessera_lower::Knobs::default();
+        shape.parse(&format!("kv:snap_floor_mib={floor}")).unwrap();
+        tessera_lower::Recipe {
+            shape,
+            ..tessera_lower::Recipe::default()
+        }
+    };
+    let graph = || qwen4_exp::stepper::<qwen4_exp::Moe>(&qwen4_exp::Config::tiny());
+    let prompt: Vec<u32> = (1..=6).collect();
+    for (f0, f1, want_saved) in [(u32::MAX, 0, false), (0, u32::MAX, false), (0, 0, true)] {
+        let [[s0, s1], [c0, c1]] = tessera_engine::testing::loopback_links();
+        let (r0, r1) = (mk_recipe(f0), mk_recipe(f1));
+        let run_rank = move |links, r: &tessera_lower::Recipe, p: &[u32]| {
+            let mut eng = open_rank(graph, Some(links), r, 16);
+            let mut snaps = SlotSnaps::new(1);
+            let mut kept = Kept::new(1, 16);
+            let saved = Hooks::copy_state(&mut eng, 0, 4, true).unwrap();
+            snaps.save(true, &mut eng, 0, (p.len(), p.len())).unwrap();
+            let got = snaps.take(0);
+            kept.finish_exact_snaps(0, p.to_vec(), got, p.len());
+            release_snaps(&mut eng, Some(&mut kept), 0);
+            let adopt = kept.admit_any(p, p.len() - 1, (true, 0)).unwrap();
+            (saved, adopt.slot, adopt.skip)
+        };
+        let p1 = prompt.clone();
+        let fol = std::thread::spawn(move || run_rank([s1, c1], &r1, &p1));
+        let lead_res = run_rank([s0, c0], &r0, &prompt);
+        let fol_res = fol.join().unwrap();
+        assert_eq!(lead_res, fol_res);
+        assert_eq!(lead_res.0, want_saved);
+    }
+}

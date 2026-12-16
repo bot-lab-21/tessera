@@ -649,6 +649,9 @@ fn open(load: &Load, settings: Settings) -> Result<(), String> {
         s,
         (batched, Some(ReloadMode::Retune)),
     )?;
+    if let Some(t) = &tuner {
+        t.set_draft_k(load.count("--spec-len", draft_k).min(draft_k));
+    }
     let (exp, cost) = (load.given("--spec-len").is_some(), CostModel::dual_dflash());
     let auto = auto_sparse_adaptive(exp, engine.moe_shape()) || (!exp && drafter.has_conf());
     let sl = fine_conf(spec_len(load, draft_k, cost, false, auto));
@@ -704,8 +707,8 @@ fn serve_dflash(
             }
             .map_err(|e| e.to_string())
         };
-        return follow_retune(engine, &mut current, o.max_batch_rows, run, |e, c, r| {
-            retune_step((o, settings), (e, c), r, caps)
+        return follow_retune(engine, &mut current, o.max_batch_rows, run, |e, r| {
+            check_retune((o, settings), e, r, caps)
         });
     }
     let _abort = tuner.map(Tuner::guard);
@@ -771,8 +774,8 @@ fn apply_slow_dflash(
                 match engine.agree(Ok(())).map_err(|e| e.to_string())? {
                     Err(e) => Some(e),
                     Ok(()) => {
-                        let (te, tf) = sync_retune(engine, current, asked.recipe, |e, c, r| {
-                            retune_step((o, settings), (e, c), r, caps)
+                        let (te, tf) = sync_retune(engine, current, asked.recipe, |e, r| {
+                            check_retune((o, settings), e, r, caps)
                         })?;
                         (fatal, target_done) = (tf, true);
                         te
@@ -870,17 +873,26 @@ fn dflash_solo<'a>(
     Ok(s)
 }
 
+fn check_retune(
+    (o, settings): (&Options, &Settings),
+    engine: &mut Engine,
+    recipe: &Recipe,
+    (draft_k, tree_budget): (usize, usize),
+) -> Result<(), String> {
+    let own = own_rows(recipe, settings);
+    let max_rows = warm_spec_cap(o, engine, draft_k, own).max(tree_budget.min(own));
+    check_lowering(o, engine, Some(max_rows))
+}
+
 pub(in crate::task) fn retune_step(
     (o, settings): (&Options, &Settings),
     (engine, current): (&mut Engine, &mut Recipe),
     recipe: Recipe,
-    (draft_k, tree_budget): (usize, usize),
+    caps: (usize, usize),
 ) -> (Option<String>, Option<String>) {
     match engine.retune(&recipe) {
         Ok(true) => {
-            let own = own_rows(&recipe, settings);
-            let max_rows = warm_spec_cap(o, engine, draft_k, own).max(tree_budget.min(own));
-            let Err(e) = check_lowering(o, engine, Some(max_rows)) else {
+            let Err(e) = check_retune((o, settings), engine, &recipe, caps) else {
                 *current = recipe;
                 return (None, None);
             };
