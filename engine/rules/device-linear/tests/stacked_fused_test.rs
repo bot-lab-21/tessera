@@ -386,23 +386,23 @@ fn stacked_fused_parity() {
         check(mk(sw, 256), 33, &[&mh, &s3], &[bar], m6, &mut rng);
     }
     // Gated BF16 value parity against unfused staged plan.
-    let gg = gated_graph(2, 64, DType::Bf16);
-    let gdev = bf16_dev(plat);
+    let (gg, gdev) = (gated_graph(2, 64, DType::Bf16), bf16_dev(plat));
     let udev = gdev.clone().without("stacked_fused");
     let mut wr = vec![0.0f32; 16_384];
     [0, 8192].into_iter().for_each(|o| wr[o..o + 128].fill(5.0));
     let w = tessera_lower::Weight::Packed(BF16_FORM, BF16_FORM.pack(&wr));
+    let bf = |s, v: &[f32]| Tensor::from_bytes(s, DType::Bf16, &BF16_FORM.pack(v));
     for rows in [1u64, 8, 64] {
         let (pf, pu) = (plan_at(&gg, rows, &gdev), plan_at(&gg, rows, &udev));
         assert!(pf.steps.len() == 1 && pf.steps[0].rule == "stacked_fused");
-        let r = rows as usize;
-        let mut xv = vec![0.0f32; 128 * r];
+        let (r, mut xv) = (rows as usize, vec![0.0f32; 128 * rows as usize]);
         (0..2 * r).for_each(|i| xv[i * 64] = 1.0);
-        let xt = Tensor::f32(vec![2, r, 64], xv);
-        let gt = Tensor::f32(vec![r, 256], vec![-2.0; r * 256]);
+        let xt = bf(vec![2, r, 64], &xv);
+        let gt = bf(vec![r, 256], &vec![-2.0; r * 256]);
         let run = |p| device_run(&set, p, &[&w], &[&xt, &gt]);
         let (got, want) = (run(pf), run(pu));
-        assert!(got[0].floats() == want[0].floats() && got[0].floats().unwrap()[0] == 0.59375);
+        let (gf, wf) = (got[0].view().to_f32(), want[0].view().to_f32());
+        assert!(gf.as_ref().unwrap() == wf.as_ref().unwrap() && gf.unwrap()[0] == 0.59375);
     }
 }
 #[test]
