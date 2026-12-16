@@ -173,10 +173,18 @@ static __device__ __forceinline__ void mla_unpack_row(const mla_pref_state& s, u
     } else {
         float sc = attn_f16_to_f32(s.scale);
         u32 q0 = l16 * 4u;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+        u32 sc2 = attn_pack2<true>(sc, sc);
+        attn_unpack_int4_word_bf16(s.p[0].x, sc2, dst32 + ((q0 ^ r7) << 2u));
+        attn_unpack_int4_word_bf16(s.p[0].y, sc2, dst32 + (((q0 + 1u) ^ r7) << 2u));
+        attn_unpack_int4_word_bf16(s.p[0].z, sc2, dst32 + (((q0 + 2u) ^ r7) << 2u));
+        attn_unpack_int4_word_bf16(s.p[0].w, sc2, dst32 + (((q0 + 3u) ^ r7) << 2u));
+#else
         attn_unpack_int4_word(s.p[0].x, sc, dst32 + ((q0 ^ r7) << 2u));
         attn_unpack_int4_word(s.p[0].y, sc, dst32 + (((q0 + 1u) ^ r7) << 2u));
         attn_unpack_int4_word(s.p[0].z, sc, dst32 + (((q0 + 2u) ^ r7) << 2u));
         attn_unpack_int4_word(s.p[0].w, sc, dst32 + (((q0 + 3u) ^ r7) << 2u));
+#endif
         if constexpr (K_DIM > 512u) if (l16 < 8u) *reinterpret_cast<uint4*>(dst32 + (((64u + l16) ^ r7) << 2u)) = s.p[1];
     }
 }

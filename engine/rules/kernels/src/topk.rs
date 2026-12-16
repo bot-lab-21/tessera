@@ -3,7 +3,7 @@
 use tessera_graph::Order;
 use tessera_lower::form::Load as Stored;
 use tessera_lower::{
-    Draft, Kernel, Launch, Load, Needs, Read, Shape, Source, Step, T, Tree, load_key,
+    Arg, Draft, Extent, Kernel, Launch, Load, Needs, Read, Shape, Source, Step, T, Tree, load_key,
     module::LANES, sites,
 };
 
@@ -207,9 +207,14 @@ impl Text {
         across: usize,
         down: usize,
         counts: &[usize],
+        live: Extent,
     ) -> Vec<Launch> {
         let shape = Shape::grid((across, down), self.threads(which));
-        vec![Launch::plain(step, counts, shape)]
+        let mut args: Vec<Arg> = (0..step.reads.len()).map(|i| step.read(i)).collect();
+        args.push(step.out());
+        args.extend(counts.iter().copied().map(Arg::count));
+        args.push(Arg::size(live));
+        vec![Launch { args, shape }]
     }
 
     /// Passes over `width` entries, four for each thread.
@@ -240,7 +245,7 @@ fn rows_then_u32(_: &Topk, input: usize, form: &dyn Stored) -> bool {
     source = self.text.source(self.stage),
     launches = topk_launches,
     load = topk_load,
-    load_key = load_key((self.stage, self.counts(), self.text.tune)),
+    load_key = load_key((self.stage, self.counts(), self.live, self.text.tune)),
     unproven,
 )]
 struct Topk {
@@ -248,6 +253,7 @@ struct Topk {
     stage: usize,
     rows: usize,
     width: usize,
+    live: Extent,
     k: usize,
     splits: usize,
     first: usize,
@@ -305,7 +311,8 @@ fn topk_launches(k: &Topk, step: &Step) -> Vec<Launch> {
         HIST | FILTER => (k.splits, k.rows),
         _ => (k.rows, 1),
     };
-    k.text.launch(k.stage, step, across, down, &k.counts())
+    k.text
+        .launch(k.stage, step, across, down, &k.counts(), k.live)
 }
 
 /// Drafts the split or row kernels with `port`'s file.
@@ -355,11 +362,21 @@ pub fn check(tree: &Tree, at: T, port: &'static Port) -> Option<Result<Vec<Draft
             }
         })
         .clamp(1, max_splits);
+    let live = if first == 0 {
+        tree.node(x)
+            .extents
+            .last()
+            .copied()
+            .unwrap_or(Extent::Fixed(width))
+    } else {
+        Extent::Fixed(width)
+    };
     let stage = |stage, splits| Topk {
         text,
         stage,
         rows,
         width,
+        live,
         k,
         splits,
         first,

@@ -251,7 +251,7 @@ static __device__ __forceinline__ u32 topk_block_scan_packed(u32 val, u32 tid, u
 
 // Stage 1: per-split 11-bit top histogram via vectorized loads.
 extern "C" __global__ __launch_bounds__(TOPK_THREADS, TOPK_HIST_GROUPS) void tessera_topk_hist(
-    const float* x, u32* hist_out, u32 rows, u32 width, u32 splits) {
+    const float* x, u32* hist_out, u32 rows, u32 width, u32 splits, u32 live_width) {
     u32 s = blockIdx.x, row = blockIdx.y, tid = threadIdx.x;
     if (row >= rows || s >= splits) return;
     __shared__ u32 sm_hist[TOPK_BINS];
@@ -259,8 +259,9 @@ extern "C" __global__ __launch_bounds__(TOPK_THREADS, TOPK_HIST_GROUPS) void tes
     for (u32 j = 0u; j < 8u; j++) sm_hist[j * TOPK_THREADS + tid] = 0u;
     prim::block_sync();
 
+    u32 scan_w = min(live_width, width);
     u32 lo, hi;
-    topk_split_bounds(width, splits, s, lo, hi);
+    topk_split_bounds(scan_w, splits, s, lo, hi);
     const float* xr = x + u64(row) * width;
     topk_hist_span(xr, lo, hi, sm_hist, tid);
     prim::block_sync();
@@ -280,7 +281,8 @@ struct TopkFilterSmem {
 
 // Stage 2: reduce histograms and filter candidates per split.
 extern "C" __global__ __launch_bounds__(TOPK_THREADS, TOPK_FILTER_GROUPS) void tessera_topk_filter(
-    const float* x, const u32* hist_in, u32* cand_out, u32 rows, u32 width, u32 k, u32 splits) {
+    const float* x, const u32* hist_in, u32* cand_out, u32 rows, u32 width, u32 k, u32 splits,
+    u32 live_width) {
     u32 s = blockIdx.x, row = blockIdx.y, tid = threadIdx.x;
     if (row >= rows || s >= splits) return;
     __shared__ TopkFilterSmem sm;
@@ -353,8 +355,9 @@ extern "C" __global__ __launch_bounds__(TOPK_THREADS, TOPK_FILTER_GROUPS) void t
     u32* eq_idx = gt_key + k;
     u32* eq_key = eq_idx + TOPK_CAND_CAP;
 
+    u32 scan_w = min(live_width, width);
     u32 lo, hi;
-    topk_split_bounds(width, splits, s, lo, hi);
+    topk_split_bounds(scan_w, splits, s, lo, hi);
     const float* xr = x + u64(row) * width;
     bool aligned = (reinterpret_cast<u64>(xr) & 15ull) == 0ull;
     u32 run_gt = sm.my_gt_off, run_eq = sm.my_b0_off;
@@ -697,9 +700,11 @@ static __device__ __forceinline__ void topk_emit_ordered4(
 
 // Stage 3: select tie-bucket winners and bitonic-sort top k.
 extern "C" __global__ __launch_bounds__(TOPK_THREADS, TOPK_FINISH_GROUPS) void tessera_topk_finish(
-    const float* x, const u32* cand_in, u32* out, u32 rows, u32 width, u32 k, u32 splits, u32 first, u32 whole) {
+    const float* x, const u32* cand_in, u32* out, u32 rows, u32 width, u32 k, u32 splits, u32 first,
+    u32 whole, u32 live_width) {
     u32 row = blockIdx.x, tid = threadIdx.x;
     if (row >= rows) return;
+    u32 scan_w = min(live_width, width);
     __shared__ TopkFinishSmem sm;
 
     const u32* crow = cand_in + u64(row) * topk_cand_stride(k);
@@ -761,7 +766,7 @@ extern "C" __global__ __launch_bounds__(TOPK_THREADS, TOPK_FINISH_GROUPS) void t
                     }
                 } else {
                     u32 dmin = 0xffffffffu, dmax = 0u;
-                    topk_hist_masked(xr, width, aligned, sm.hist, pfx, msk, shift, bmask, tid, dmin, dmax);
+                    topk_hist_masked(xr, scan_w, aligned, sm.hist, pfx, msk, shift, bmask, tid, dmin, dmax);
                 }
                 prim::block_sync();
                 topk_hist_reduce(sm, tid, shift, bmask);
@@ -776,7 +781,7 @@ extern "C" __global__ __launch_bounds__(TOPK_THREADS, TOPK_FINISH_GROUPS) void t
             need_eq = sm.need_eq;
             u32 eq_base = k - need_eq;
             u32 run_gt = gt_count, run_eq = 0u;
-            u32 span = from_cand ? total_b0 : width;
+            u32 span = from_cand ? total_b0 : scan_w;
             constexpr u32 TILE = TOPK_THREADS * 4u;
             for (u32 base = 0u; base < span; base += TILE) {
                 if (run_gt >= eq_base && run_eq >= need_eq) break;
@@ -871,9 +876,10 @@ static __device__ __forceinline__ void topk_emit4(
 // Single-launch 1-CTA-per-row vectorized radix top-k without global scratch.
 template <u32 TH>
 static __device__ __forceinline__ void topk_row_body(
-    const float* x, u32* out, u32 rows, u32 width, u32 k, u32 first, u32 whole) {
+    const float* x, u32* out, u32 rows, u32 width, u32 k, u32 first, u32 whole, u32 live_width) {
     u32 row = blockIdx.x, tid = threadIdx.x;
     if (row >= rows) return;
+    u32 scan_w = min(live_width, width);
     constexpr u32 WARPS = TH / 32u;
     __shared__ TopkRowSmem<WARPS> sm;
     const float* xr = x + u64(row) * width;
@@ -899,11 +905,11 @@ static __device__ __forceinline__ void topk_row_body(
 
         u32 g_min = 0xffffffffu, g_max = 0u;
         if (pass == 0u) {
-            topk_hist_span<20u, 4096u, TH>(xr, 0u, width, sm.hist0, tid);
+            topk_hist_span<20u, 4096u, TH>(xr, 0u, scan_w, sm.hist0, tid);
             prim::block_sync();
         } else {
             u32 bmin = 0xffffffffu, bmax = 0u;
-            topk_hist_masked<TH>(xr, width, aligned, sm.hist0, sm.prefix, sm.mask, shift, bmask, tid, bmin, bmax);
+            topk_hist_masked<TH>(xr, scan_w, aligned, sm.hist0, sm.prefix, sm.mask, shift, bmask, tid, bmin, bmax);
             prim::block_sync();
             if (pass == 1u) { topk_minmax_block<WARPS>(bmin, bmax, tid, sm.find.w_sum, sm.w_aux, g_min, g_max); prim::block_sync(); }
         }
@@ -937,11 +943,11 @@ static __device__ __forceinline__ void topk_row_body(
 
     if (mode != 4u) {
         u32 lane = tid & 31u;
-        for (u32 base = 0u; base < width; base += TILE * 2u) {
+        for (u32 base = 0u; base < scan_w; base += TILE * 2u) {
             u32 t0 = base + (tid << 2u), t1 = t0 + TILE;
             u32 keys0[4], keys1[4] = {0u, 0u, 0u, 0u};
-            topk_load_tile4(xr, t0, width, aligned, keys0);
-            if (t1 < width) topk_load_tile4(xr, t1, width, aligned, keys1);
+            topk_load_tile4(xr, t0, scan_w, aligned, keys0);
+            if (t1 < scan_w) topk_load_tile4(xr, t1, scan_w, aligned, keys1);
             u32 c_gt = 0u, c_eq = 0u;
             topk_count4(keys0, mode, eq_shift, pfx_hi, smin, c_gt, c_eq);
             topk_count4(keys1, mode, eq_shift, pfx_hi, smin, c_gt, c_eq);
@@ -956,10 +962,10 @@ static __device__ __forceinline__ void topk_row_body(
         above = sm.run_packed & 0xffffu;
     } else {
         u32 run_gt = 0u, run_eq = 0u;
-        for (u32 base = 0u; base < width; base += TILE) {
+        for (u32 base = 0u; base < scan_w; base += TILE) {
             if (run_gt >= eq_base && run_eq >= need_eq) break;
             u32 t_base = base + (tid << 2u), keys[4];
-            topk_load_tile4(xr, t_base, width, aligned, keys);
+            topk_load_tile4(xr, t_base, scan_w, aligned, keys);
             u32 idxs[4] = {t_base, t_base + 1u, t_base + 2u, t_base + 3u};
             topk_emit_ordered4<WARPS>(keys, idxs, tid, smin, th, k, eq_base, need_eq, first, sm.find.w_sum,
                                       sm.kv, out_row, run_gt, run_eq);
@@ -980,19 +986,14 @@ static __device__ __forceinline__ void topk_row_body(
     }
 }
 
-extern "C" __global__ __launch_bounds__(TOPK_THREADS, TOPK_ROW_GROUPS) void tessera_topk_row(
-    const float* x, u32* out, u32 rows, u32 width, u32 k, u32 first, u32 whole) {
-    topk_row_body<TOPK_THREADS>(x, out, rows, width, k, first, whole);
-}
+#define TOPK_ROW_DEF(NAME, TH, GRP) \
+    extern "C" __global__ __launch_bounds__(TH, GRP) void NAME( \
+        const float* x, u32* out, u32 rows, u32 width, u32 k, u32 first, u32 whole, u32 live_width) { \
+        topk_row_body<TH>(x, out, rows, width, k, first, whole, live_width); \
+    }
 
-extern "C" __global__ __launch_bounds__(TOPK_WIDE_THREADS, TOPK_WIDE_GROUPS) void tessera_topk_row_wide(
-    const float* x, u32* out, u32 rows, u32 width, u32 k, u32 first, u32 whole) {
-    topk_row_body<TOPK_WIDE_THREADS>(x, out, rows, width, k, first, whole);
-}
-
-extern "C" __global__ __launch_bounds__(TOPK_FULL_THREADS, TOPK_FULL_GROUPS) void tessera_topk_row_full(
-    const float* x, u32* out, u32 rows, u32 width, u32 k, u32 first, u32 whole) {
-    topk_row_body<TOPK_FULL_THREADS>(x, out, rows, width, k, first, whole);
-}
+TOPK_ROW_DEF(tessera_topk_row, TOPK_THREADS, TOPK_ROW_GROUPS)
+TOPK_ROW_DEF(tessera_topk_row_wide, TOPK_WIDE_THREADS, TOPK_WIDE_GROUPS)
+TOPK_ROW_DEF(tessera_topk_row_full, TOPK_FULL_THREADS, TOPK_FULL_GROUPS)
 
 #endif

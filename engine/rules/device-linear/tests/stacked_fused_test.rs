@@ -4,8 +4,8 @@ use common::{cuda_platform, fixed_meta, packed_weight, parity, same, tuned};
 use tessera_device_linear as _;
 use tessera_graph::DimName::{Context, Rows};
 use tessera_graph::{
-    DType, Dim, DimExpr, Entry, EntryKind, Graph, NodeId, Op, Output, Port, Role, TensorType, View,
-    Weight,
+    Act, DType, Dim, DimExpr, Entry, EntryKind, Graph, NodeId, Op, Output, Port, Role, Row, Stage,
+    TensorType, View, Weight,
 };
 use tessera_kernels as _;
 use tessera_linear as _;
@@ -144,6 +144,26 @@ fn stacked_fused_variants() {
         let ls = st.kernel.launches(st);
         assert!(matches!(ls[0].shape, GridShape::Grid { threads, .. } if threads == thr));
         assert_eq!((ls.len(), ls[0].args.len()), (1, args));
+    }
+    let bf = DType::Bf16;
+    let mut gg = stacked_graph((24, 128, 512, 512, 0, true, false, true, bf));
+    let ot = ty(bf, d3(Rows, 24u64, 128u64));
+    let ft = ty(bf, vec![Rows.into(), 3072u64.into()]);
+    let rg = push_node(&mut gg, Op::Input { entry: 0, port: 1 }, vec![], ft.clone());
+    let (role, r) = (Role::Tokens, rsh(&mut gg, rg, ot.clone()));
+    gg.entries[0].inputs.push(Port { role, ty: ft });
+    let row = |s| Op::Row(Row(vec![s]));
+    let sg = push_node(&mut gg, row(Stage::Act(Act::Sigmoid)), vec![r], ot.clone());
+    let mm = gg.entries[0].outputs[0].node;
+    gg.entries[0].outputs[0].node = push_node(&mut gg, row(Stage::Mul), vec![mm, sg], ot);
+    let p = Pins::all(BF16_FORM)
+        .activations(BF16_FORM)
+        .outputs(BF16_FORM);
+    let gdev = Device::default().on(cuda_plat("sm_121")).pinned(p);
+    for rows in [1u64, 4, 64] {
+        let st = &plan_at(&gg, rows, &gdev).steps[0];
+        assert!(st.rule == "stacked_fused" && st.reads.len() == 3);
+        assert!(fixed_meta(st).1.contains("#define SF_GATE 1"));
     }
 }
 #[test]

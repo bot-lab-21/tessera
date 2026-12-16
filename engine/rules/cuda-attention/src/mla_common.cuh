@@ -37,18 +37,53 @@ template <bool BF16> static __device__ __forceinline__ u32 attn_pack2(float lo, 
     if constexpr (BF16) return prim::to_bf16x2(lo, hi);
     return mma::f32x2_to_f16x2(lo, hi);
 }
+static __device__ __forceinline__ u32 attn_prmt(u32 a, u32 b, u32 sel) {
+    u32 out;
+    asm("prmt.b32 %0, %1, %2, %3;" : "=r"(out) : "r"(a), "r"(b), "r"(sel));
+    return out;
+}
 static __device__ __forceinline__ float attn_f16_to_f32(u16 h) {
     float r;
     asm("{.reg .b16 t; mov.b16 t, %1; cvt.f32.f16 %0, t;}" : "=f"(r) : "h"(h));
     return r;
 }
-static __device__ __forceinline__ void attn_unpack_int4_word(u32 w, float sc, u32* d) {
+static __device__ __forceinline__ void attn_unpack_int4_word_bf16(u32 w, u32 sc_bf16x2, u32* d) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    u32 lo = w & 0x0F0F0F0Fu, hi = (w >> 4u) & 0x0F0F0F0Fu;
+    u32 b01 = attn_prmt(lo, hi, 0xC480u) | 0x43004300u;
+    u32 b23 = attn_prmt(lo, hi, 0xD591u) | 0x43004300u;
+    u32 b45 = attn_prmt(lo, hi, 0xE6A2u) | 0x43004300u;
+    u32 b67 = attn_prmt(lo, hi, 0xF7B3u) | 0x43004300u;
+    asm("sub.rn.bf16x2 %0, %0, %1;" : "+r"(b01) : "r"(0x43084308u));
+    asm("sub.rn.bf16x2 %0, %0, %1;" : "+r"(b23) : "r"(0x43084308u));
+    asm("sub.rn.bf16x2 %0, %0, %1;" : "+r"(b45) : "r"(0x43084308u));
+    asm("sub.rn.bf16x2 %0, %0, %1;" : "+r"(b67) : "r"(0x43084308u));
+    asm("mul.rn.bf16x2 %0, %0, %1;" : "+r"(b01) : "r"(sc_bf16x2));
+    asm("mul.rn.bf16x2 %0, %0, %1;" : "+r"(b23) : "r"(sc_bf16x2));
+    asm("mul.rn.bf16x2 %0, %0, %1;" : "+r"(b45) : "r"(sc_bf16x2));
+    asm("mul.rn.bf16x2 %0, %0, %1;" : "+r"(b67) : "r"(sc_bf16x2));
+    *reinterpret_cast<uint4*>(d) = make_uint4(b01, b23, b45, b67);
+#else
+    float sc = __uint_as_float(sc_bf16x2 << 16u);
     float x0 = float(int(w & 0xFu) - 8) * sc, x1 = float(int((w >> 4u) & 0xFu) - 8) * sc;
     float x2 = float(int((w >> 8u) & 0xFu) - 8) * sc, x3 = float(int((w >> 12u) & 0xFu) - 8) * sc;
     float x4 = float(int((w >> 16u) & 0xFu) - 8) * sc, x5 = float(int((w >> 20u) & 0xFu) - 8) * sc;
     float x6 = float(int((w >> 24u) & 0xFu) - 8) * sc, x7 = float(int((w >> 28u) & 0xFu) - 8) * sc;
     *reinterpret_cast<uint4*>(d) = make_uint4(attn_pack2<true>(x0, x1), attn_pack2<true>(x2, x3),
                                               attn_pack2<true>(x4, x5), attn_pack2<true>(x6, x7));
+#endif
+}
+static __device__ __forceinline__ void attn_unpack_int4_word(u32 w, float sc, u32* d) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    attn_unpack_int4_word_bf16(w, attn_pack2<true>(sc, sc), d);
+#else
+    float x0 = float(int(w & 0xFu) - 8) * sc, x1 = float(int((w >> 4u) & 0xFu) - 8) * sc;
+    float x2 = float(int((w >> 8u) & 0xFu) - 8) * sc, x3 = float(int((w >> 12u) & 0xFu) - 8) * sc;
+    float x4 = float(int((w >> 16u) & 0xFu) - 8) * sc, x5 = float(int((w >> 20u) & 0xFu) - 8) * sc;
+    float x6 = float(int((w >> 24u) & 0xFu) - 8) * sc, x7 = float(int((w >> 28u) & 0xFu) - 8) * sc;
+    *reinterpret_cast<uint4*>(d) = make_uint4(attn_pack2<true>(x0, x1), attn_pack2<true>(x2, x3),
+                                              attn_pack2<true>(x4, x5), attn_pack2<true>(x6, x7));
+#endif
 }
 template <bool BF16> static __device__ __forceinline__ u32 attn_load_pack2(const mma::x_t* p) {
 #if defined(X_BF16)

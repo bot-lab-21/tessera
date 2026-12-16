@@ -50,14 +50,29 @@ pub(super) fn mla_kind(tree: &Tree, at: T, wide: bool) -> AttendKind {
     }
 }
 
-/// Unwraps `Concat(nope, rope)`, `[1, 0, 2]` permutes, and WHT-128.
+pub(super) const MLA_I4_32_ENTRY: &str = "tessera_mla_attend_int4_32_v512";
+pub(super) const MLA_NOPE_I4_32_ENTRY: &str = "tessera_mla_attend_nope_int4_32_v512";
+pub(super) const MLA_32_I4_ENTRY: &str = "tessera_mla_attend_32_512_int4";
+
+pub(super) fn is_i4_32(entry: &str) -> bool {
+    matches!(entry, MLA_I4_32_ENTRY | MLA_NOPE_I4_32_ENTRY)
+}
+
+pub(super) fn is_32h(entry: &str) -> bool {
+    is_i4_32(entry) || entry == MLA_32_I4_ENTRY
+}
+
+/// Split-Q rope descriptor: `(rope_tensor, nope_swapped, rope_swapped, rope_width, rope_offset)`.
+pub(super) type SplitRope = (T, bool, bool, usize, usize);
+
+/// Unwraps `Concat(nope, rope)`, permutes, `q_pe` slices, and WHT-128.
 pub(super) fn peel(
     tree: &Tree,
     q: T,
     rows: usize,
     heads: usize,
     allow_rot: bool,
-) -> (T, Option<(T, bool, bool)>, bool) {
+) -> (T, Option<SplitRope>, bool) {
     let swap = Term::Op(Op::View(View::Permute(vec![1, 0, 2])));
     if let Some(&[nope, rope]) = tree.inner(q, &Term::Op(Op::View(View::Concat))) {
         let form = tree.node(q).form;
@@ -83,8 +98,25 @@ pub(super) fn peel(
             {
                 return (a, None, true);
             }
-            let (rq, r_swap) = peel_term(tree, rope, &swap);
-            return (n2, Some((rq, n_swap, r_swap)), rot);
+            let (mut rq, r_swap) = peel_term(tree, rope, &swap);
+            let (mut r_width, mut r_off) = (ROPE, 0usize);
+            if !r_swap
+                && !tree.root(rq)
+                && let Term::Op(Op::View(View::Slice { axis: 2, start, .. })) = &tree.node(rq).term
+                && let Some(val) = start.value(&tree.g.dims, &|d| tree.size(d))
+            {
+                let parent = tree.node(rq).args[0];
+                if let &[pr, ph, pw] = tree.node(parent).shape.as_slice()
+                    && pr == rows
+                    && ph == heads
+                    && tree.node(parent).form == form
+                {
+                    rq = parent;
+                    r_width = pw;
+                    r_off = val as usize;
+                }
+            }
+            return (n2, Some((rq, n_swap, r_swap, r_width, r_off)), rot);
         }
     }
     if allow_rot && tree.node(q).shape.last() == Some(&NOPE) {
@@ -107,7 +139,7 @@ pub(super) fn push_args(
     rows: usize,
     heads: usize,
     q_width: usize,
-    split: Option<(bool, bool)>,
+    split: Option<(bool, bool, usize, usize)>,
     has_stage: bool,
     step: &Step,
 ) {
@@ -116,14 +148,14 @@ pub(super) fn push_args(
             step.read(0),
             [heads * q_width, q_width, heads * q_width, q_width, NOPE],
         ),
-        Some((ns, rs)) => (
+        Some((ns, rs, rw, roff)) => (
             step.read(if has_stage { 7 } else { 6 }),
             [
                 if ns { NOPE } else { heads * NOPE },
                 if ns { rows * NOPE } else { NOPE },
-                if rs { ROPE } else { heads * ROPE },
-                if rs { rows * ROPE } else { ROPE },
-                0,
+                if rs { rw } else { heads * rw },
+                if rs { rows * rw } else { rw },
+                roff,
             ],
         ),
     };
