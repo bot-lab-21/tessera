@@ -178,8 +178,9 @@ pub fn pack_form(
 ) -> Vec<u8> {
     let [experts, inp, out] = dims;
     let Some(ws) = widths else {
-        let (k2, _) = trellis::parse_form_half(fname).unwrap();
-        let len = experts * out * inp * k2 as usize / 16;
+        let (w, book) = trellis::parse_form_cuda(fname).unwrap();
+        let k4 = if book == trellis::Q7X_BOOK { w } else { w * 2 };
+        let len = experts * out * inp * k4 as usize / 32;
         let bytes: Vec<u8> = (0..len).map(|_| rng.word() as u8).collect();
         return trellis::packed(inp, out, side, &bytes);
     };
@@ -193,7 +194,7 @@ pub fn pack_form(
 /// `pack_form`, with cycled widths for a mixed form.
 fn pack_cycled(dims: [usize; 3], fname: &str, side: u32, rng: &mut Noise) -> Vec<u8> {
     let cycle: Vec<u32> = (0..dims[0]).map(|i| [2u32, 3, 4][i % 3]).collect();
-    let mixed = trellis::parse_form_half(fname).is_none();
+    let mixed = trellis::parse_form_cuda(fname).is_none();
     pack_form(dims, fname, mixed.then_some(&cycle[..]), side, rng)
 }
 
