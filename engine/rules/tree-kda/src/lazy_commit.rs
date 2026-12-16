@@ -1,7 +1,5 @@
 //! Single-pass causal-WY lazy KDA and conv commit helpers.
 
-use crate::MAX_NODES;
-
 /// CUDA source for single-pass causal-WY lazy KDA commit+peek.
 pub const LAZY_KDA_CU: &str = include_str!("lazy_kda.cu");
 /// CUDA source for single-pass lazy conv commit+peek.
@@ -24,6 +22,8 @@ pub const LAZY_CONV_ENTRIES: &[&str] = &[
     "cuda_conv_lazy_128_flush_bf16",
 ];
 
+/// Max nodes for lazy commit kernels (`u32` ancestor masks).
+const LAZY_MAX_NODES: usize = 32;
 const ROOT: u32 = u32::MAX;
 const LKDA_DK: usize = 128;
 const LKDA_VTILE: usize = 16;
@@ -57,7 +57,7 @@ fn validate_prev_path(
     [prev_slots, prev_pos, prev_parents]: [&[u32]; 3],
     prev_acc: &[u32],
 ) -> Result<(), &'static str> {
-    if prev_rows == 0 || prev_rows > MAX_NODES {
+    if prev_rows == 0 || prev_rows > LAZY_MAX_NODES {
         return Err("prev_rows must be in 1..=32");
     }
     if prev_slots.len() != prev_rows
@@ -159,7 +159,7 @@ fn check_tree(
     prev_meta: [&[u32]; 3],
     prev_acc: &[u32],
 ) -> Result<(), &'static str> {
-    if lim > MAX_NODES || prev_acc.len() > MAX_NODES {
+    if lim > LAZY_MAX_NODES || prev_acc.len() > LAZY_MAX_NODES {
         return Err("rows_peek and prev_acc must be <= 32");
     }
     if !prev_acc.is_empty() {
@@ -397,7 +397,7 @@ pub fn lazy_kda_step(
     [seqs, heads, kv_heads, dk, dv]: [usize; 5],
 ) -> (Vec<f32>, LazyKdaBuf) {
     assert!(seqs > 0 && heads > 0 && kv_heads > 0 && heads.is_multiple_of(kv_heads));
-    assert!(prev_acc.len() <= MAX_NODES);
+    assert!(prev_acc.len() <= LAZY_MAX_NODES);
     let (g_ratio, slot_stride) = (heads / kv_heads, heads * dk * dv);
     assert_eq!(state.len(), seqs * slot_stride);
 
@@ -454,7 +454,7 @@ pub fn lazy_kda_step(
         return (Vec::new(), LazyKdaBuf::default());
     };
     let m = st.pos.len();
-    assert!(m <= MAX_NODES && st.seqs == seqs);
+    assert!(m <= LAZY_MAX_NODES && st.seqs == seqs);
     let (mut out, mut next_c, mut next_k, mut next_d) = (
         vec![0.0f32; m * heads * dv],
         vec![0.0f32; m * heads * dv],
@@ -888,7 +888,7 @@ pub fn lazy_conv_step(
     seqs: usize,
     width: usize,
 ) -> (Vec<f32>, LazyConvBuf) {
-    assert!(seqs > 0 && width > 0 && width.is_multiple_of(4) && prev_acc.len() <= MAX_NODES);
+    assert!(seqs > 0 && width > 0 && width.is_multiple_of(4) && prev_acc.len() <= LAZY_MAX_NODES);
     let slot_stride = 3 * width;
     assert_eq!(state.len(), seqs * slot_stride);
 
@@ -922,7 +922,7 @@ pub fn lazy_conv_step(
         return (Vec::new(), LazyConvBuf::default());
     };
     let m = st.pos.len();
-    assert!(m <= MAX_NODES && st.seqs == seqs);
+    assert!(m <= LAZY_MAX_NODES && st.seqs == seqs);
     let mut out = vec![0.0f32; m * width];
     for s in 0..seqs {
         let mut active = 0u32;
