@@ -672,9 +672,12 @@ extern "C" __global__ __launch_bounds__(64) void cuda_noaux_group_route(
     const u32 mean_bf16 = mask_flags & 1u;
     const u32 score_bf16 = (mask_flags >> 1u) & 1u;
     const u32 kept_bf16 = (mask_flags >> 2u) & 1u;
+    const u32 best_bf16 = (mask_flags >> 3u) & 1u;
+    const u32 kept_take_bf16 = (mask_flags >> 4u) & 1u;
     const u32 drop_bf16 = (mask_flags >> 5u) & 1u;
     const u32 mask_add_bf16 = (mask_flags >> 6u) & 1u;
     const u32 take_bf16 = (mask_flags >> 7u) & 1u;
+    const u32 floor_bf16 = (mask_flags >> 8u) & 1u;
 
     const u32 sg_shift = (groups <= 8u) ? 3u : ((groups <= 16u) ? 2u : 1u);
     const u32 sub_lanes = 1u << sg_shift;
@@ -760,9 +763,13 @@ extern "C" __global__ __launch_bounds__(64) void cuda_noaux_group_route(
 
     if (active_grp && sg == 0u) {
         float b0 = (t1_i < group_size) ? t1_v : 0.0f;
+        float b1 = (t2_i < group_size) ? t2_v : 0.0f;
+        if (best_bf16 != 0u) {
+            b0 = prim::round_bf16(b0);
+            b1 = prim::round_bf16(b1);
+        }
         float g_score;
         if (group_best == 2u) {
-            float b1 = (t2_i < group_size) ? t2_v : 0.0f;
             float g_mean = (b0 + b1) * 0.5f;
             if (mean_bf16 != 0u) g_mean = prim::round_bf16(g_mean);
             g_score = g_mean * 2.0f;
@@ -788,6 +795,7 @@ extern "C" __global__ __launch_bounds__(64) void cuda_noaux_group_route(
             bool valid = (bi < groups);
             if (valid && lane == bi) cur = neg_inf;
             float picked = valid ? bv : 0.0f;
+            if (kept_take_bf16 != 0u) picked = prim::round_bf16(picked);
             float neg_p = -picked;
             if (kept_bf16 != 0u) neg_p = prim::round_bf16(neg_p);
             if (neg_p > neg_inf) {
@@ -798,6 +806,7 @@ extern "C" __global__ __launch_bounds__(64) void cuda_noaux_group_route(
             }
         }
         float floor_val = any_kept ? best_kept : 0.0f;
+        if (floor_bf16 != 0u) floor_val = prim::round_bf16(floor_val);
         if (lane < groups) {
             float gap = sm.gscore[lane] + floor_val;
             float t = gap * steep;
@@ -843,9 +852,9 @@ extern "C" __global__ __launch_bounds__(64) void cuda_noaux_group_route(
         u32 w_ord = route_warp_ext_u32<false>(cur_ord);
         u32 win_packed = (w_ord != 0u)
             ? route_warp_ext_u32<true>(
-                  (cur_ord == w_ord) ? (((0xffffu - cur_idx) << 5u) | lane) : 0xffffffffu)
+                  (cur_ord == w_ord) ? ((cur_idx << 5u) | lane) : 0xffffffffu)
             : 0xffffffffu;
-        u32 w_idx = (w_ord != 0u) ? (0xffffu - (win_packed >> 5u)) : 0xffffffffu;
+        u32 w_idx = (w_ord != 0u) ? (win_packed >> 5u) : 0xffffffffu;
         float w_sc = (w_ord != 0u) ? route_lane(cur_sc, win_packed & 31u) : 0.0f;
 
         u32 buf = p & 1u;

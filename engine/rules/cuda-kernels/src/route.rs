@@ -238,7 +238,9 @@ fn match_group_mask(
     if !drop_val.is_finite() || drop_val < 0.0 {
         return None;
     }
-    let drop_bf16 = form_is_bf16(n_drop.form.name())?;
+    let drop_map_bf16 = form_is_bf16(n_drop.form.name())?;
+    let drop_expand_bf16 = form_is_bf16(n_exp.form.name())?;
+    let drop_bf16 = drop_map_bf16 || drop_expand_bf16;
     let &[drop_min] = n_drop.args.as_slice() else {
         return None;
     };
@@ -249,7 +251,7 @@ fn match_group_mask(
     if hi != 0.0 {
         return None;
     }
-    let drop_min_bf16 = form_is_bf16(n_min.form.name())?;
+    let _ = form_is_bf16(n_min.form.name())?;
     let &[drop_max] = n_min.args.as_slice() else {
         return None;
     };
@@ -260,7 +262,7 @@ fn match_group_mask(
     if lo != -1.0 {
         return None;
     }
-    let drop_max_bf16 = form_is_bf16(n_max.form.name())?;
+    let _ = form_is_bf16(n_max.form.name())?;
     let &[drop_steep] = n_max.args.as_slice() else {
         return None;
     };
@@ -268,12 +270,8 @@ fn match_group_mask(
     let Term::Stage(Stage::Scale(steep)) = n_steep.term else {
         return None;
     };
-    let drop_steep_bf16 = form_is_bf16(n_steep.form.name())?;
-    if !steep.is_finite()
-        || steep <= 0.0
-        || drop_max_bf16 != drop_steep_bf16
-        || drop_min_bf16 != drop_steep_bf16
-    {
+    let _ = form_is_bf16(n_steep.form.name())?;
+    if !steep.is_finite() || steep <= 0.0 {
         return None;
     }
     let &[gap_id] = n_steep.args.as_slice() else {
@@ -283,7 +281,11 @@ fn match_group_mask(
     if n_gap.term != Term::Stage(Stage::Add) {
         return None;
     }
-    let _gap_bf16 = form_is_bf16(n_gap.form.name())?;
+    let _ = form_is_bf16(n_gap.form.name())?;
+    // The drop stages must fuse into one Map.
+    if tree.root(gap_id) || tree.root(drop_steep) || tree.root(drop_max) || tree.root(drop_min) {
+        return None;
+    }
     let &[ga, gb] = n_gap.args.as_slice() else {
         return None;
     };
@@ -334,6 +336,7 @@ fn match_group_mask(
             if n_kraw.term != Term::Op(Op::Select(Select::Take)) {
                 return None;
             }
+            let kept_take_bf16 = form_is_bf16(n_kraw.form.name())?;
             let &[g_score2, k_top_ids] = n_kraw.args.as_slice() else {
                 return None;
             };
@@ -372,6 +375,7 @@ fn match_group_mask(
             {
                 return None;
             }
+            let best_bf16 = form_is_bf16(n_best.form.name())?;
             let &[grouped, g_top_ids] = n_best.args.as_slice() else {
                 return None;
             };
@@ -399,10 +403,15 @@ fn match_group_mask(
             let &[biased2] = n_grouped.args.as_slice() else {
                 return None;
             };
+            let floor_bf16 =
+                form_is_bf16(n_floor.form.name())? || form_is_bf16(n_fexp.form.name())?;
             let mask_flags = u32::from(mean_bf16)
                 | (u32::from(score_bf16) << 1)
                 | (u32::from(kept_bf16) << 2)
-                | (u32::from(drop_bf16) << 5);
+                | (u32::from(best_bf16) << 3)
+                | (u32::from(kept_take_bf16) << 4)
+                | (u32::from(drop_bf16) << 5)
+                | (u32::from(floor_bf16) << 8);
             (biased2 == biased).then_some(GroupMask {
                 groups,
                 group_size,
