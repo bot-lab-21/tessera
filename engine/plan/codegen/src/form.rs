@@ -4,7 +4,7 @@ use crate::ir::Helper;
 use std::sync::Mutex;
 
 pub use tessera_mem::form::{Bf16, F16, F32, Form, Fp8, Read, U8, U32};
-use tessera_mem::form::{MlaInt4, MlaInt4NoPe};
+use tessera_mem::form::{Block128F16, MlaInt4, MlaInt4NoPe};
 pub(crate) use tessera_mem::form::{gather, scatter};
 
 /// Decodes its elements in kernel text.
@@ -358,9 +358,27 @@ fn wgsl_plain(ty: &str, name: &str, index: &str) -> String {
     }
 }
 
+impl Load for Block128F16 {
+    fn ty(&self) -> &'static str {
+        "u16"
+    }
+    fn load(&self, name: &str, index: &str) -> String {
+        f16_text(&format!("(u32){name}[({index}) >> 7]"), 0)
+    }
+    fn wgsl_ty(&self) -> Option<&'static str> {
+        Some("u32")
+    }
+    fn wgsl_load(&self, name: &str, index: &str) -> String {
+        let b = format!("(({index}) >> 7u)");
+        let word = format!("{name}[{b} >> 1u]");
+        f16_wgsl(&format!("({word} >> (({b} & 1u) << 4u))"), 0)
+    }
+}
+
 form!(F32);
 form!(Bf16);
 form!(F16);
+form!(Block128F16);
 form!(Fp8);
 form!(U32);
 
@@ -368,6 +386,7 @@ form!(U32);
 pub const F32_FORM: &dyn Load = &F32;
 pub const BF16_FORM: &dyn Load = &Bf16;
 pub const F16_FORM: &dyn Load = &F16;
+pub const B128_F16_FORM: &dyn Load = &Block128F16;
 pub const FP8_FORM: &dyn Load = &Fp8;
 pub const INT4_FORM: &dyn Load = &MlaInt4;
 pub const INT4_512_FORM: &dyn Load = &MlaInt4NoPe;

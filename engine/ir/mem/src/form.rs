@@ -242,6 +242,8 @@ pub struct Fp8;
 pub struct U32;
 /// Raw bytes, for a decode helper to walk.
 pub struct U8;
+/// One IEEE f16 scale shared across 128 consecutive channels.
+pub struct Block128F16;
 /// 416-byte INT4 MLA latent plus BF16 rope row.
 pub struct MlaInt4;
 
@@ -479,9 +481,53 @@ impl Form for MlaInt4 {
     }
 }
 
+impl Form for Block128F16 {
+    element!("b128_f16", F32, Decode);
+    fn narrow(&self) -> bool {
+        true
+    }
+    fn packs(&self) -> bool {
+        false
+    }
+    fn block(&self) -> usize {
+        128
+    }
+    fn bytes(&self, elements: usize) -> usize {
+        block_bytes(elements, 128, 2)
+    }
+    fn offset(&self, index: usize) -> usize {
+        block_offset(index, 128, 2)
+    }
+    fn elements(&self, offset: usize) -> usize {
+        block_elements(offset, 128, 2)
+    }
+    fn element_bytes(&self) -> f64 {
+        2.0 / 128.0
+    }
+    fn unpack(&self, bytes: &[u8], index: usize) -> f32 {
+        let at = (index / 128) * 2;
+        tessera_graph::F16(u16::from_le_bytes([bytes[at], bytes[at + 1]])).into()
+    }
+    fn unpack_all(&self, bytes: &[u8]) -> Vec<f32> {
+        let (halves, _) = bytes.as_chunks::<2>();
+        let mut out = Vec::with_capacity(halves.len() * 128);
+        for h in halves {
+            let v: f32 = tessera_graph::F16(u16::from_le_bytes(*h)).into();
+            out.extend([v; 128]);
+        }
+        out
+    }
+    fn pack(&self, data: &[f32]) -> Vec<u8> {
+        data.chunks(128)
+            .flat_map(|c| tessera_graph::F16::from(c[0]).0.to_le_bytes())
+            .collect()
+    }
+}
+
 form!(F32);
 form!(Bf16);
 form!(F16);
+form!(Block128F16);
 form!(Fp8);
 form!(U32);
 form!(MlaInt4);

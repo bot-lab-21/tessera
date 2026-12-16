@@ -881,3 +881,43 @@ fn pf_cuda_wg2_parity() {
         assert_parity(&format!("wg2_{idx}_{fname}"), &got, &want, 0.995);
     }
 }
+
+#[test]
+fn pf_compact_scales() {
+    use tessera_lower::form::{B128_F16_FORM, F16_FORM};
+    use tessera_rule_cases::testing::trellis::moe_pins;
+    let g = moe_graph(MoeSpec::default(), None);
+    let p = moe_pins("trellis_k1_q7x", true)
+        .pin("su", B128_F16_FORM)
+        .pin("su.gate", B128_F16_FORM)
+        .pin("sv.down", B128_F16_FORM)
+        .pin("sv", F16_FORM)
+        .pin("sv.gate", F16_FORM)
+        .pin("su.down", F16_FORM);
+    let dec = low(
+        &g,
+        1,
+        &Device::default()
+            .on(gb10())
+            .with_compute(Compute::Bf16)
+            .pinned(p.clone()),
+    );
+    assert!(dec.steps.iter().any(|s| s.rule == "picked_trellis_decode"));
+    assert!(dec.steps.iter().all(|s| s.kernel.name() != "widen"));
+    for (k, w) in [
+        (
+            "fuse_prep=0",
+            &["pf_prep2", "pf_fc1_k1_q7x", "pf_dn1_k1_q7x"][..],
+        ),
+        ("fuse_prep=1", &["pf_fc1f1_k1_q7x", "pf_dn1_k1_q7x"][..]),
+    ] {
+        let mut d = Device::default()
+            .on(gb10())
+            .with_compute(Compute::Bf16)
+            .pinned(p.clone());
+        set_knobs(&mut d, [k]);
+        let pl = low(&g, 128, &d);
+        assert_entries(k, &pl, w);
+        assert!(pl.steps.iter().all(|s| s.kernel.name() != "widen"));
+    }
+}

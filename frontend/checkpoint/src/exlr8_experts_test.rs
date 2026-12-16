@@ -683,3 +683,63 @@ fn q7x_widths() {
     }
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn routed_compact_scales() {
+    use tessera_engine::storage::{Block128F16, F16, named};
+    assert_eq!(named("b128_f16").map(Form::name), Some("b128_f16"));
+    assert_eq!(
+        (
+            Block128F16.narrow(),
+            Block128F16.packs(),
+            Block128F16.offset(3 * 3584)
+        ),
+        (true, false, 168)
+    );
+    assert!(
+        Block128F16
+            .share(&[0u8; 8], [2, 256, 1], [64, 64])
+            .is_none()
+    );
+    let dir = tessera_testkit::scratch(&format!("{}-exlr8-compact-scales", std::process::id()));
+    write_dense_stubs(&dir, 2);
+    write_layer(&dir, 1, &[2, 3], "");
+    let mix = r#"{"layers":{"1":{"gate":[3,2],"up":[3,3],"down":[2,3]}}}"#;
+    write_manifest(&dir, "mix", mix);
+    let rel = Release::open(&dir).manifest("mix").unwrap();
+    for (leaf, wf, wb) in [
+        ("gate.su", "b128_f16", 4usize),
+        ("up.su", "b128_f16", 4),
+        ("down.sv", "b128_f16", 4),
+        ("gate.sv", "f16", 512),
+        ("up.sv", "f16", 512),
+        ("down.su", "f16", 512),
+    ] {
+        let name = format!("model.layers.1.mlp.experts.{leaf}");
+        let raw = rel.packed(&name, None).unwrap();
+        assert_eq!((form_name(&rel, &name), raw.len()), (wf, wb), "{leaf}");
+        let form: &dyn Form = if wf == "b128_f16" { &Block128F16 } else { &F16 };
+        let (wide, f32s) = (form.unpack_all(&raw), rel.floats(&name).unwrap());
+        assert!(
+            wide.len() == f32s.len()
+                && wide
+                    .iter()
+                    .zip(&f32s)
+                    .all(|(a, b)| a.to_bits() == b.to_bits())
+        );
+        let e1 = form.share(&raw, [1, 2, 128], [1, 1]).unwrap();
+        assert_eq!(rel.packed_share(&name, (1, 1)).unwrap(), e1);
+        assert_eq!(rel.packed_axis(&name, 1, (0, 128)).unwrap(), raw);
+        assert_eq!(rel.packed_axes(&name, (1, 1), (1, 0, 128)).unwrap(), e1);
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+    // Kimi-K3.1-Pro per-rank RAM savings (92L, 896E, 3584h, 3072ffn).
+    let saved = |ep: usize, tp: usize| {
+        (92 * 3 * (896 / ep) * (3584 * 4 - 56 + (3072 / tp) * 2)) as f64 / 1024.0_f64.powi(3)
+    };
+    assert!(
+        (saved(2, 2) - 1.998).abs() < 0.002
+            && (saved(1, 4) - 3.643).abs() < 0.002
+            && (saved(1, 6) - 3.525).abs() < 0.002
+    );
+}

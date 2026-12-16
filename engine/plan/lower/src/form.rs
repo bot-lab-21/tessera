@@ -9,8 +9,8 @@ use tessera_mem::Tensor;
 
 pub(crate) use tessera_codegen::form::INT4_512_FORM;
 pub use tessera_codegen::form::{
-    BF16_FORM, F16_FORM, F32_FORM, FP8_FORM, INT4_FORM, INT4_G32_FORM, LOADS, Load, NVFP4_FORM,
-    NVFP4_G16_FORM, U32_FORM, named,
+    B128_F16_FORM, BF16_FORM, F16_FORM, F32_FORM, FP8_FORM, INT4_FORM, INT4_G32_FORM, LOADS, Load,
+    NVFP4_FORM, NVFP4_G16_FORM, U32_FORM, named,
 };
 pub use tessera_registry::module::{E4M3_TABLE, METAL_HEAD};
 
