@@ -25,9 +25,6 @@ using namespace tessera;
 #ifndef DS_GUMBEL_K
 #define DS_GUMBEL_K 0u
 #endif
-#ifndef DS_WALK_MULTI
-#define DS_WALK_MULTI 0u
-#endif
 
 #ifndef DS_WALK_BLK
 #define DS_WALK_BLK 1u
@@ -368,6 +365,7 @@ TESSERA_FN u32 ds_gumbel_pick(
     __syncthreads();
     const float max_v = smem_v[0];
     const u32 fallback_id = smem_i[0];
+    __syncthreads();
     if (!isfinite(max_v) || fallback_id == 0xffffffffu) {
         return (k > 0u) ? row_cands[0] : 0u;
     }
@@ -410,10 +408,8 @@ TESSERA_FN u32 ds_gumbel_pick(
     }
     __syncthreads();
     const u32 kept = smem_i[0];
-    if (kept == 0u) {
-        return fallback_id;
-    }
-    if (kept == 1u) {
+    __syncthreads();
+    if (kept <= 1u) {
         return fallback_id;
     }
 
@@ -475,6 +471,7 @@ TESSERA_FN u32 ds_gumbel_pick(
             }
             __syncthreads();
             lim = smem_i[0];
+            __syncthreads();
         }
         n_scan = lim;
     }
@@ -531,13 +528,15 @@ TESSERA_FN u32 ds_gumbel_pick(
         }
     }
     __syncthreads();
-    return smem_i[0];
+    const u32 picked = smem_i[0];
+    __syncthreads();
+    return picked;
 }
 #endif
 
 } // namespace
 
-// Multi-CTA Top-K shortlist Markov walk with fused w2 and Gumbel-Max.
+// Top-K shortlist Markov walk with fused w2 and Gumbel-Max.
 extern "C" __global__ DS_WALK_BOUNDS void cuda_dspark_shortlist_walk(
     const u32* __restrict__ block_tokens,
     const void* __restrict__ w1,
@@ -546,16 +545,12 @@ extern "C" __global__ DS_WALK_BOUNDS void cuda_dspark_shortlist_walk(
     const u32* __restrict__ cands,
     const u32* __restrict__ gumbel_params,
     u32* __restrict__ out_ids,
-    u32* __restrict__ scratch,
-    u32* __restrict__ counters,
     u32 picks,
     u32 block_size,
     u32 steps,
     u32 k,
     u32 rank,
     u32 vocab,
-    u32 ctas,
-    u32 scratch_stride,
     u32 flags,
     u32 mult_bits,
     u32 cap_bits) {
@@ -563,18 +558,6 @@ extern "C" __global__ DS_WALK_BOUNDS void cuda_dspark_shortlist_walk(
     if (p >= picks) {
         return;
     }
-#if DS_WALK_MULTI
-    const u32 c = blockIdx.y;
-    if (c >= ctas) {
-        return;
-    }
-    u32* scratch_p = scratch + u64(p) * scratch_stride;
-#else
-    (void)scratch;
-    (void)counters;
-    (void)ctas;
-    (void)scratch_stride;
-#endif
     const u32 tid = threadIdx.x;
     const u32 lane = tid & 31u;
     const u32 warp = tid >> 5u;
@@ -586,9 +569,6 @@ extern "C" __global__ DS_WALK_BOUNDS void cuda_dspark_shortlist_walk(
     __shared__ float smem_v[DS_WALK_WARPS];
     __shared__ u32 smem_i[DS_WALK_WARPS];
     __shared__ u32 smem_prev;
-#if DS_WALK_MULTI
-    __shared__ u32 smem_last;
-#endif
 #if DS_GUMBEL_K > 0u
     __shared__ float smem_g_val[DS_GUMBEL_K];
     __shared__ u32 smem_g_id[DS_GUMBEL_K];
@@ -624,21 +604,12 @@ extern "C" __global__ DS_WALK_BOUNDS void cuda_dspark_shortlist_walk(
         float best_v = DS_NEG_INF;
         u32 best_j = 0xffffffffu;
         const u64 row_base = (u64(p) * steps + s) * k;
-#if DS_WALK_MULTI
-        float* scratch_f = reinterpret_cast<float*>(scratch_p);
-        for (u32 j = c * DS_WALK_WARPS + warp; j < k; j += ctas * DS_WALK_WARPS) {
-#else
         for (u32 j = warp; j < k; j += DS_WALK_WARPS) {
-#endif
             const u32 cid = cands[row_base + j];
             if (check_pad && cid >= vocab) {
 #if DS_GUMBEL_K > 0u
                 if (do_gumbel && lane == 0u) {
-#if DS_WALK_MULTI
-                    scratch_f[j] = DS_NEG_INF;
-#else
                     smem_g_val[j] = DS_NEG_INF;
-#endif
                 }
 #endif
                 continue;
@@ -657,11 +628,7 @@ extern "C" __global__ DS_WALK_BOUNDS void cuda_dspark_shortlist_walk(
                 const float v = ds_post(b, dot, flags, mult, cap);
 #if DS_GUMBEL_K > 0u
                 if (do_gumbel) {
-#if DS_WALK_MULTI
-                    scratch_f[j] = v;
-#else
                     smem_g_val[j] = v;
-#endif
                 } else
 #endif
                 {
@@ -688,75 +655,14 @@ extern "C" __global__ DS_WALK_BOUNDS void cuda_dspark_shortlist_walk(
                     }
                 }
                 if (lane == 0u) {
-#if DS_WALK_MULTI
-                    scratch_p[c * 2u] = __float_as_uint(bv);
-                    scratch_p[c * 2u + 1u] = bj;
-#else
                     const u32 picked = (bj < k) ? cands[row_base + bj] : 0u;
                     out_ids[u64(p) * steps + s] = picked;
                     smem_prev = picked;
-#endif
                 }
             }
         }
-
-#if DS_WALK_MULTI
-        __syncthreads();
-        if (tid == 0u) {
-            __threadfence();
-            const u32 arrived = atomicAdd(&counters[p], 1u);
-            smem_last = (arrived == (s + 1u) * ctas - 1u) ? 1u : 0u;
-        }
-        __syncthreads();
-        if (smem_last != 0u) {
-            if (!do_gumbel) {
-                if (tid == 0u) {
-                    float bv = DS_NEG_INF;
-                    u32 bj = 0xffffffffu;
-                    for (u32 ci = 0u; ci < ctas; ++ci) {
-                        const float ov = __uint_as_float(scratch_p[ci * 2u]);
-                        const u32 oj = scratch_p[ci * 2u + 1u];
-                        if (oj != 0xffffffffu) {
-                            ds_better(bv, bj, ov, oj);
-                        }
-                    }
-                    const u32 picked = (bj < k) ? cands[row_base + bj] : 0u;
-                    out_ids[u64(p) * steps + s] = picked;
-                    scratch_p[scratch_stride - 1u] = picked;
-                }
-            }
 #if DS_GUMBEL_K > 0u
-            else {
-                const u32 picked = ds_gumbel_pick(
-                    smem_g_val, smem_g_id, smem_x, smem_v, smem_i,
-                    scratch_f, cands + row_base, k, vocab, tid, warp, lane,
-                    g_seed_lo, g_seed_hi, g_pos0 + u64(s),
-                    g_temp, g_top_k, g_top_p, g_min_p_ln);
-                if (tid == 0u) {
-                    out_ids[u64(p) * steps + s] = picked;
-                    scratch_p[scratch_stride - 1u] = picked;
-                }
-            }
-#endif
-            __syncthreads();
-            if (tid == 0u) {
-                __threadfence();
-                atomicExch(&counters[picks + p], s + 1u);
-            }
-        } else {
-            if (tid == 0u) {
-                while (atomicAdd(&counters[picks + p], 0u) < s + 1u) {
-                }
-            }
-        }
-        __syncthreads();
-        if (tid == 0u) {
-            smem_prev = scratch_p[scratch_stride - 1u];
-        }
-        __syncthreads();
-#else
-#if DS_GUMBEL_K > 0u
-        if (do_gumbel) {
+        else {
             __syncthreads();
             const u32 picked = ds_gumbel_pick(
                 smem_g_val, smem_g_id, smem_x, smem_v, smem_i,
@@ -770,20 +676,7 @@ extern "C" __global__ DS_WALK_BOUNDS void cuda_dspark_shortlist_walk(
         }
 #endif
         __syncthreads();
-#endif
     }
-
-#if DS_WALK_MULTI
-    __syncthreads();
-    if (tid == 0u) {
-        if (atomicAdd(&counters[2u * picks + p], 1u) == ctas - 1u) {
-            counters[p] = 0u;
-            counters[picks + p] = 0u;
-            counters[2u * picks + p] = 0u;
-            __threadfence();
-        }
-    }
-#endif
 }
 
 // Fused confidence head reading `w1` from anchor and `ids`.

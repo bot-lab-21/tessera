@@ -34,9 +34,6 @@ tessera_lower::knob_table! {
     conf_min_blocks, knob 1..=3, unset;
     branch_min_blocks, knob 1..=3, unset;
     walk_warps = 16, knob 4..=32;
-    walk_warps = 8, chip "sm_121";
-    walk_ctas = 1, knob 1..=16;
-    walk_ctas = 8, chip "sm_121";
     branch_warps = 16, knob 4..=32;
     branch_k_tile = 0, knob 0..=4096;
     branch_k_tile = 32, rows 1..=48, chip "sm_121";
@@ -47,7 +44,6 @@ tessera_lower::knob_table! {
 pub(crate) struct ShortlistCfg {
     pub min_blocks: Option<u32>,
     pub warps: u32,
-    pub walk_ctas: u32,
     pub k_tile: u32,
     pub fast_math: bool,
 }
@@ -127,14 +123,12 @@ impl DSparkShortlist {
     fn threads(&self) -> usize {
         match self.kind {
             Kind::Conf => DS_THREADS,
-            Kind::Walk | Kind::Branch => (self.cfg.warps as usize) * 32,
-        }
-    }
-
-    fn walk_ctas(&self) -> usize {
-        match self.kind {
-            Kind::Walk => self.strides[0].max(1),
-            _ => 1,
+            Kind::Walk => {
+                let w = self.cfg.warps as usize;
+                let w = if self.gumbel_k() > 0 { w.min(8) } else { w };
+                w * 32
+            }
+            Kind::Branch => (self.cfg.warps as usize) * 32,
         }
     }
 
@@ -148,7 +142,7 @@ impl DSparkShortlist {
 
     fn grid(&self) -> (usize, usize) {
         match self.kind {
-            Kind::Walk => (self.dims[0], self.walk_ctas()),
+            Kind::Walk => (self.dims[0], 1),
             Kind::Conf => (self.dims[0] * self.dims[2], 1),
             Kind::Branch => {
                 let kt = self.cfg.k_tile as usize;
@@ -182,9 +176,6 @@ fn ds_source(k: &DSparkShortlist) -> Source {
         let gk = k.gumbel_k();
         if gk > 0 {
             defs.push(("DS_GUMBEL_K", gk));
-        }
-        if k.walk_ctas() > 1 {
-            defs.push(("DS_WALK_MULTI", 1));
         }
     }
     if !k.cfg.fast_math {
@@ -240,16 +231,10 @@ fn ds_launches(k: &DSparkShortlist, step: &Step) -> Vec<Launch> {
     let [d0, d1, d2, d3, d4, d5] = k.dims;
     let args = match k.kind {
         Kind::Walk => {
-            let ctas = k.walk_ctas();
             let gumbel = if ds_bf16(k.flags, 10) {
                 step.read(5)
             } else {
                 step.read(0)
-            };
-            let (scratch, counters) = if ctas > 1 {
-                (step.out_at(1), step.out_at(2))
-            } else {
-                (step.out(), step.out())
             };
             vec![
                 step.read(0),
@@ -259,16 +244,12 @@ fn ds_launches(k: &DSparkShortlist, step: &Step) -> Vec<Launch> {
                 step.read(4),
                 gumbel,
                 step.out(),
-                scratch,
-                counters,
                 Arg::count(d0),
                 Arg::count(d1),
                 Arg::count(d2),
                 Arg::count(d3),
                 Arg::count(d4),
                 Arg::count(d5),
-                Arg::count(ctas),
-                Arg::count(k.strides[1]),
                 Arg::count(usize::from(k.flags)),
                 Arg::count(k.mult_bits as usize),
                 Arg::count(k.cap_bits as usize),
@@ -319,8 +300,7 @@ fn ds_load(k: &DSparkShortlist, _: usize) -> Option<Load> {
     let b = |bit, n| ds_bytes(k.flags, bit, n);
     let (reads, written, trips) = match k.kind {
         Kind::Walk => {
-            let warps = (k.cfg.warps as usize).max(1);
-            let ctas = k.walk_ctas();
+            let warps = (k.threads() / 32).max(1);
             let mut r = vec![
                 (d0 * 4) as f64,
                 b(0, d0 * d2 * d4),
@@ -334,7 +314,7 @@ fn ds_load(k: &DSparkShortlist, _: usize) -> Option<Load> {
             (
                 r,
                 (d0 * d2 * 4) as f64,
-                (d2 * d3.div_ceil(warps * ctas) * d4.div_ceil(256)) as f64,
+                (d2 * d3.div_ceil(warps) * d4.div_ceil(256)) as f64,
             )
         }
         Kind::Conf => (
@@ -399,21 +379,18 @@ fn check_shortlist(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let walk_cfg = ShortlistCfg {
         min_blocks: opt_u32(st.walk_min_blocks()),
         warps: st.walk_warps() as u32,
-        walk_ctas: st.walk_ctas() as u32,
         k_tile: 0,
         fast_math,
     };
     let conf_cfg = ShortlistCfg {
         min_blocks: opt_u32(st.conf_min_blocks()),
         warps: DS_WARPS as u32,
-        walk_ctas: 1,
         k_tile: 0,
         fast_math,
     };
     let branch_cfg = ShortlistCfg {
         min_blocks: opt_u32(st.branch_min_blocks()),
         warps: st.branch_warps() as u32,
-        walk_ctas: 1,
         k_tile: st.branch_k_tile() as u32,
         fast_math,
     };

@@ -558,40 +558,23 @@ pub(crate) fn match_walk(tree: &Tree, at: T, cfg: ShortlistCfg) -> Option<Vec<Dr
         fused_w2,
         gumbel_in.is_some(),
     ]);
-    let max_grid_ctas = (32 / picks).max(1);
-    let max_k_ctas = (s0.k / (cfg.warps as usize)).max(1);
-    let ctas = (cfg.walk_ctas as usize)
-        .min(max_grid_ctas)
-        .min(max_k_ctas)
-        .max(1);
-    let scratch_stride = if ctas > 1 {
-        (ctas * 2).max(s0.k) + 1
-    } else {
-        0
-    };
     let kernel = DSparkShortlist {
         kind: Kind::Walk,
         dims: [picks, block_size, steps, s0.k, rank, vocab],
-        strides: [ctas, scratch_stride],
+        strides: [0, 0],
         flags,
         mult_bits: s0.mult.to_bits(),
         cap_bits: s0.cap.unwrap_or(0.0).to_bits(),
         cfg,
     };
     if !bounds_ok(
-        picks.checked_mul(ctas)?,
+        picks,
         (cfg.warps as usize) * 32,
         &[picks, block_size, steps, s0.k, rank, vocab, out_len],
     ) {
         return None;
     }
-    let mut draft = Draft::new(kernel, inputs, out_len);
-    if ctas > 1 {
-        draft = draft
-            .scratch(picks.checked_mul(scratch_stride)?)
-            .counters(picks.checked_mul(3)?);
-    }
-    Some(vec![draft])
+    Some(vec![Draft::new(kernel, inputs, out_len)])
 }
 
 /// Matches shortlist confidence head reading `w1` via `[anchor, ids]`.

@@ -19,18 +19,19 @@ use tessera_trace::{EntryKind, Linear, Model, Role, Tensor, Vector};
 fn case_graph(idx: usize) -> Graph {
     let (ef, u, f) = (EntryKind::Forward, DType::U32, DType::F32);
     if !(2..5).contains(&idx) {
-        let (p, b, st, k, r, v) =
-            [(2, 4, 4, 32, 32, 128), (1, 7, 7, 64, 64, 512)][usize::from(idx == 1)];
+        let (p, b, st, k, r, v) = match idx {
+            1 => (1, 7, 7, 64, 64, 512),
+            5 | 6 => (2, 4, 4, 64, 32, 512),
+            _ => (2, 4, 4, 32, 32, 128),
+        };
         let m = Model::new(vec![Dim::fixed(Vocab, v)]);
-        let (w1, pb, pf, pu) = (
-            wt(&m, "w1", &[v, r]),
-            pt(&[p * b], u),
-            pt(&[p * st, k], f),
-            pt(&[p * st, k], u),
-        );
+        let w1 = wt(&m, "w1", &[v, r]);
+        let (pb, pf, pu) = (pt(&[p * b], u), pt(&[p * st, k], f), pt(&[p * st, k], u));
         let gath = |cs: &Tensor| {
-            let w2 = wt(&m, "w2", &[v, r]);
-            rs(&w2.gather(&rs(cs, &[p * st * k])), &[p, st, k, r])
+            rs(
+                &wt(&m, "w2", &[v, r]).gather(&rs(cs, &[p * st * k])),
+                &[p, st, k, r],
+            )
         };
         let (bt, w2s, bi, cands, g_in) = match idx {
             5 => {
@@ -115,11 +116,10 @@ fn fv(s: &[usize], n: &mut Noise) -> IT {
     IT::f32(s.to_vec(), (0..len).map(|_| n.draw() * 0.4).collect())
 }
 fn iv(s: &[usize], m: usize) -> IT {
-    let len = s.iter().product::<usize>();
-    IT::u32(
-        s.to_vec(),
-        (0..len).map(|i| ((i * 7 + 3) % m) as u32).collect(),
-    )
+    let v: Vec<u32> = (0..s.iter().product())
+        .map(|i| ((i * 7 + 3) % m) as u32)
+        .collect();
+    IT::u32(s.to_vec(), v)
 }
 fn exec(p: Plan, ws: &[IT], xs: &[IT], s: &Settings) -> IT {
     let mut r = open(p, s).unwrap();
@@ -132,17 +132,14 @@ fn exec(p: Plan, ws: &[IT], xs: &[IT], s: &Settings) -> IT {
 
 #[test]
 fn dflash_shortlist_suite() {
-    assert!(knob_faults().is_empty());
-    assert_eq!(
-        bare_bounds(include_str!("../src/dflash_shortlist.cu"), Backend::Cuda),
-        0
-    );
+    let cu = include_str!("../src/dflash_shortlist.cu");
+    assert!(knob_faults().is_empty() && bare_bounds(cu, Backend::Cuda) == 0);
     let dev = |f| {
         let p = Platform::preset("cuda", "sm_121").unwrap();
-        Device::default()
+        let d = Device::default()
             .on(p)
-            .pinned(Pins::default().activations(f))
-            .with_compute(Compute::Bf16)
+            .pinned(Pins::default().activations(f));
+        d.with_compute(Compute::Bf16)
     };
     let lo = |g: &Graph, d: &Device| lower(g, 0, &[], d).unwrap();
     let has = |p: &Plan, e: &str| {
@@ -156,27 +153,14 @@ fn dflash_shortlist_suite() {
     let mut b0 = f(&[8, 32]).floats().unwrap().to_vec();
     b0[32..64].fill(f32::NEG_INFINITY);
     b0[0] = f32::NAN;
-    let mut b1: Vec<f32> = f(&[7, 64])
-        .floats()
-        .unwrap()
-        .iter()
-        .map(|&v| v - 5.0)
-        .collect();
+    let b1v = f(&[7, 64]).floats().unwrap().to_vec();
+    let mut b1: Vec<f32> = b1v.into_iter().map(|v| v - 5.0).collect();
     let mut c1: Vec<u32> = (0..448).map(|i| ((i * 7 + 3) % 512) as u32).collect();
     (b1[0], c1[1], b1[1]) = (f32::NAN, 512, 9.0);
     b1[64..128].fill(f32::NEG_INFINITY);
-    let x0 = vec![
-        iv(&[8], 128),
-        f(&[256, 32]),
-        IT::f32(vec![8, 32], b0),
-        iv(&[8, 32], 128),
-    ];
-    let x1 = vec![
-        iv(&[7], 512),
-        f(&[448, 64]),
-        IT::f32(vec![7, 64], b1),
-        IT::u32(vec![7, 64], c1),
-    ];
+    let (tb0, tb1) = (IT::f32(vec![8, 32], b0), IT::f32(vec![7, 64], b1));
+    let x0 = vec![iv(&[8], 128), f(&[256, 32]), tb0, iv(&[8, 32], 128)];
+    let x1 = vec![iv(&[7], 512), f(&[448, 64]), tb1, IT::u32(vec![7, 64], c1)];
     let x2 = vec![f(&[8, 64]), iv(&[8], 128), iv(&[8], 128)];
     let x3 = vec![iv(&[4], 256), f(&[1, 64]), f(&[1, 64, 64])];
     let x4 = vec![iv(&[3], 128), f(&[3, 32]), f(&[3, 32, 32])];
@@ -217,24 +201,12 @@ fn dflash_shortlist_suite() {
     }
     let (mut off, mut blk) = (dev(BF16_FORM), dev(BF16_FORM));
     off.knobs.parse("dspark_shortlist:enabled=0").unwrap();
-    for s in [
-        "walk_min_blocks=1",
-        "conf_min_blocks=2",
-        "branch_min_blocks=2",
-        "walk_warps=32",
-        "branch_warps=8",
-        "branch_k_tile=32",
-    ] {
+    let ks = "walk_min_blocks=1 conf_min_blocks=2 branch_min_blocks=2 walk_warps=32 branch_warps=8 branch_k_tile=32";
+    for s in ks.split(' ') {
         blk.knobs.parse(&format!("dspark_shortlist:{s}")).unwrap();
     }
     let ex = dev(BF16_FORM).with_compute(Compute::Exact);
-    let (g0, g2, g3, gf, gg) = (
-        case_graph(0),
-        case_graph(2),
-        case_graph(3),
-        case_graph(5),
-        case_graph(6),
-    );
+    let [g0, g2, g3, gf, gg] = [0, 2, 3, 5, 6].map(case_graph);
     assert!(no_r(&lo(&g0, &off)) && no_r(&lo(&g0, &ex)) && no_r(&lo(&g3, &ex)));
     assert!(
         has(&lo(&g0, &blk), ALL[0]) && has(&lo(&g2, &blk), ALL[1]) && has(&lo(&g3, &blk), ALL[2])
@@ -244,50 +216,58 @@ fn dflash_shortlist_suite() {
         assert!(no_r(&lo(&g0, &Device::default().on(p))));
     }
     for act in [BF16_FORM, F32_FORM] {
-        for ctas in [1, 4] {
+        for w in [4, 8] {
             let mut d = dev(act);
             d.knobs
-                .parse(&format!("dspark_shortlist:walk_ctas={ctas}"))
+                .parse(&format!("dspark_shortlist:walk_warps={w}"))
                 .unwrap();
             let (pf, pg) = (lo(&gf, &d), lo(&gg, &d));
             assert!(pf.steps.len() == 1 && pf.steps[0].kernel.name() == ALL[0]);
             assert!(pg.steps.len() == 1 && pg.steps[0].kernel.name() == ALL[0]);
         }
     }
-    if cudas.is_empty() {
-        return;
-    }
-    let (w1, w2, bt, bi) = (f(&[128, 32]), f(&[128, 32]), iv(&[8], 128), f(&[8, 32]));
-    let cv: Vec<u32> = (0..256)
-        .map(|i| (((i / 32) * 13 + (i % 32) * 3) % 128) as u32)
+    let (w1, w2, bt, bi) = (f(&[512, 32]), f(&[512, 32]), iv(&[8], 512), f(&[8, 64]));
+    let cv: Vec<u32> = (0..512)
+        .map(|i| 100 + (((i / 64) * 17 + (i % 64) * 5) % 400) as u32)
         .collect();
-    let (sd, mut gp) = (0x1234_5678_9abc_def0u64, vec![0u32; 16]);
-    let (tb, ob, nb) = (
-        0.6f32.to_bits(),
-        1.0f32.to_bits(),
-        f32::NEG_INFINITY.to_bits(),
-    );
-    gp[..8].copy_from_slice(&[sd as u32, (sd >> 32) as u32, 42, 0, tb, 0, ob, nb]);
+    let mk = |pos, t: f32, tk, tp: f32, mp: f32| {
+        [
+            0x9abc_def0,
+            0x1234_5678,
+            pos,
+            0,
+            t.to_bits(),
+            tk,
+            tp.to_bits(),
+            mp.to_bits(),
+        ]
+    };
+    let mut gp = mk(42, 0.6, 0, 1.0, f32::NEG_INFINITY).to_vec();
+    gp.extend(mk(99, 0.8, 12, 0.75, 0.05f32.ln()));
     let (ws, xf) = (
         vec![w1.clone(), w2.clone()],
-        vec![bt.clone(), bi.clone(), IT::u32(vec![8, 32], cv.clone())],
+        vec![bt.clone(), bi.clone(), IT::u32(vec![8, 64], cv.clone())],
     );
-    let w0 = run(&gf, &ws, 0, &xf).unwrap()[0].indices().unwrap();
-    let (bti, w1f, w2f, bif) = (
-        &bt.indices().unwrap(),
+    let bti = bt.indices().unwrap();
+    let w = [
         w1.floats().unwrap(),
         w2.floats().unwrap(),
         bi.floats().unwrap(),
-    );
-    let mut wm = ref_gumbel_p0(bti, (w1f, w2f, bif), &cv, sd);
-    wm.extend_from_slice(&w0[4..]);
+    ];
+    let mut wm = ref_gumbel(0, &bti, w, &cv, &gp[..8]);
+    wm.extend(ref_gumbel(1, &bti, w, &cv, &gp[8..]));
+    assert!(wm.iter().all(|&id| id > 64));
+    if cudas.is_empty() {
+        return;
+    }
+    let w0 = run(&gf, &ws, 0, &xf).unwrap()[0].indices().unwrap();
     for cfg in &cudas {
-        for ctas in [1, 4] {
+        for w in [4, 8] {
             let mut d = Device::guess(cfg)
                 .pinned(Pins::default().activations(F32_FORM))
                 .with_compute(Compute::Bf16);
             d.knobs
-                .parse(&format!("dspark_shortlist:walk_ctas={ctas}"))
+                .parse(&format!("dspark_shortlist:walk_warps={w}"))
                 .unwrap();
             let pg = lo(&gg, &d);
             assert_eq!(exec(lo(&gf, &d), &ws, &xf, cfg).indices().unwrap(), w0);
@@ -301,43 +281,73 @@ fn dflash_shortlist_suite() {
 }
 
 #[allow(clippy::approx_constant)]
-fn ref_gumbel_p0(bt: &[usize], w: (&[f32], &[f32], &[f32]), cs: &[u32], sd: u64) -> Vec<usize> {
-    let ((w1, w2, b), mut prev, mut out, t) = (w, bt[0] as u32, Vec::with_capacity(4), 0.6f32);
-    for s in 0..4 {
-        let mut sc = [0.0f32; 32];
-        for (j, slot) in sc.iter_mut().enumerate() {
-            let (c, pr) = (cs[s * 32 + j] as usize * 32, prev as usize * 32);
-            *slot = b[s * 32 + j] + (0..32).map(|x| w2[c + x] * w1[pr + x]).sum::<f32>();
+fn ref_gumbel(p: usize, bt: &[usize], w: [&[f32]; 3], cs: &[u32], gp: &[u32]) -> Vec<usize> {
+    let ([w1, w2, b], mut prev, mut out) = (w, bt[p * 4] as u32, Vec::with_capacity(4));
+    let (t, tk, tp) = (f32::from_bits(gp[4]), gp[5] as usize, f32::from_bits(gp[6]));
+    let mp = f32::from_bits(gp[7]);
+    let fsc = |n: usize| f32::from_bits((127 + 31 + (n.max(1) as u32).leading_zeros()) << 23);
+    let wt = |v: f32, mv: f32| {
+        if v == mv {
+            return 1.0f32;
         }
-        let mv = sc.into_iter().fold(f32::NEG_INFINITY, f32::max);
-        let kept: Vec<_> = (0..32).filter(|&j| sc[j] >= mv - 20.0 * t).collect();
-        let lz = 32 - (kept.len().max(1) as u32).leading_zeros();
-        let fsc = f32::from_bits((127 + (63 - lz)) << 23);
-        let (mut bg, mut bi) = (f64::NEG_INFINITY, cs[s * 32 + kept[0]]);
-        for j in kept {
-            let (cid, v) = (cs[s * 32 + j], sc[j]);
-            let x = ((v - mv) / t).max(-87.0);
-            let n = (x * 1.442695 + 0.5).floor();
-            let r = (x - n * 0.6933594) - n * -2.1219444e-4;
-            let mut p = 1.9875691e-4 * r + 1.3981999e-3;
-            for c in [8.333452e-3, 4.1665796e-2, 0.16666666, 0.5] {
-                p = p * r + c;
+        let x = ((v - mv) / t).max(-87.0);
+        let n = (x * 1.442695 + 0.5).floor();
+        let r = (x - n * 0.6933594) - n * -2.1219444e-4;
+        let y0 = 1.9875691e-4 * r + 1.3981999e-3;
+        let y = [8.333452e-3, 4.1665796e-2, 0.16666666, 0.5]
+            .iter()
+            .fold(y0, |a, &c| a * r + c);
+        (y * (r * r) + r + 1.0) * f32::from_bits(((n as i32 + 127) as u32) << 23)
+    };
+    for s in 0..4 {
+        let base = (p * 4 + s) * 64;
+        let (mut kept, mut mv) = (Vec::with_capacity(64), f32::NEG_INFINITY);
+        for j in 0..64 {
+            let (cid, pr) = (cs[base + j], prev as usize * 32);
+            let cr = cid as usize * 32;
+            let dot: f32 = (0..32).map(|x| w2[cr + x] * w1[pr + x]).sum();
+            let v = b[base + j] + dot;
+            mv = mv.max(v);
+            kept.push((cid, v));
+        }
+        kept.retain(|&(_, v)| v >= (mv - 20.0 * t).max(mv + t * mp));
+        let n0 = kept.len();
+        if (tk > 0 && n0 > tk) || tp < 1.0 {
+            kept.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+            if tk > 0 && n0 > tk {
+                kept.truncate(tk);
             }
-            let e = (p * (r * r) + r + 1.0) * f32::from_bits(((n as i32 + 127) as u32) << 23);
-            let q = ((if v == mv { 1.0 } else { e }) * fsc) as u64;
-            let (mut c, mut k) = ([cid, (42 + s) as u32, 0, 0], [sd as u32, (sd >> 32) as u32]);
+            if tp < 1.0 && kept.len() > 1 {
+                let (sc0, mut acc) = (fsc(n0), 0u64);
+                let qs: Vec<u64> = kept
+                    .iter()
+                    .map(|&(_, v)| (wt(v, mv) * sc0) as u64)
+                    .collect();
+                let lim = (f64::from(tp) * qs.iter().sum::<u64>() as f64).ceil() as u64;
+                let mut k = kept.len();
+                for (i, q) in qs.into_iter().enumerate() {
+                    acc += q;
+                    if acc >= lim {
+                        k = i + 1;
+                        break;
+                    }
+                }
+                kept.truncate(k.max(1));
+            }
+        }
+        assert!(tk == 0 || (n0 > tk && kept.len() < tk));
+        let (sc1, mut bg, mut bi) = (fsc(kept.len()), f64::NEG_INFINITY, kept[0].0);
+        for &(cid, v) in &kept {
+            let q = (wt(v, mv) * sc1) as u64;
+            let (mut c, mut k) = ([cid, gp[2] + s as u32, gp[3], 0], [gp[0], gp[1]]);
             for _ in 0..10 {
                 let p0 = u64::from(0xD251_1F53u32) * u64::from(c[0]);
                 let p1 = u64::from(0xCD9E_8D57u32) * u64::from(c[2]);
-                let (h0, h1) = (
-                    (p1 >> 32) as u32 ^ c[1] ^ k[0],
-                    (p0 >> 32) as u32 ^ c[3] ^ k[1],
-                );
+                let h0 = (p1 >> 32) as u32 ^ c[1] ^ k[0];
+                let h1 = (p0 >> 32) as u32 ^ c[3] ^ k[1];
                 c = [h0, p1 as u32, h1, p0 as u32];
-                (k[0], k[1]) = (
-                    k[0].wrapping_add(0x9E37_79B9),
-                    k[1].wrapping_add(0xBB67_AE85),
-                );
+                k[0] = k[0].wrapping_add(0x9E37_79B9);
+                k[1] = k[1].wrapping_add(0xBB67_AE85);
             }
             let bits = ((u64::from(c[0]) << 20) ^ (u64::from(c[1]) >> 12)) & ((1u64 << 52) - 1);
             let g = (q as f64).ln() - (-((bits as f64 + 0.5) / ((1u64 << 52) as f64)).ln()).ln();
