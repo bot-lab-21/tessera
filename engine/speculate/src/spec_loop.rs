@@ -167,6 +167,7 @@ impl<'a> DFlashCtx<'a> {
         st: &mut DFlashState,
         tap_w: usize,
         (anchor, d_start): (u32, usize),
+        gumbel: Option<GumbelKey>,
         w: tessera_lower::Wants,
     ) -> Result<(Vec<Slot>, usize), Error> {
         let ctx_pos = st.taps.ctx_pos();
@@ -175,13 +176,33 @@ impl<'a> DFlashCtx<'a> {
             .prepare_flush(dr.runner_mut(), t.runner(), tap_w, d_start)?;
         dr.note_stage(st.taps.take_stats());
         let taps_in = st.taps.flush_in(tap_w)?;
-        let out = match dr.run_taps(0, anchor, d_start, ctx_pos, taps_in, w) {
+        let out = match dr.run_taps_batch(
+            &[tessera_speculate_draft::TapJob {
+                slot: 0,
+                anchor,
+                start: d_start,
+                ctx_pos,
+                taps: taps_in,
+                gumbel,
+            }],
+            w,
+        ) {
             Ok(out) => out,
             Err(Error::Run(RunError::OverBudget { .. })) if st.taps.is_device_staged() => {
                 st.taps.spill_host(dr.runner_mut(), tap_w)?;
                 dr.note_stage(st.taps.take_stats());
                 let host_in = st.taps.flush_in(tap_w)?;
-                dr.run_taps(0, anchor, d_start, ctx_pos, host_in, w)?
+                dr.run_taps_batch(
+                    &[tessera_speculate_draft::TapJob {
+                        slot: 0,
+                        anchor,
+                        start: d_start,
+                        ctx_pos,
+                        taps: host_in,
+                        gumbel,
+                    }],
+                    w,
+                )?
             }
             Err(e) => return Err(e),
         };
@@ -270,6 +291,11 @@ impl SoloDraft for DFlashCtx<'_> {
         st.suffix.split_counts(spec_n, spec_acc)
     }
 
+    fn needs_chunk_taps(&self, pos: usize, len: usize, prompt_len: usize) -> bool {
+        let [block, _, _, d_ctx, drop, _] = self.dims;
+        !self.draft_off && pos + len > drop && prompt_len.saturating_sub(drop) + block <= d_ctx
+    }
+
     fn on_chunk(
         &mut self,
         _: &mut dyn Hooks,
@@ -320,12 +346,12 @@ impl SoloDraft for DFlashCtx<'_> {
     ) -> Result<Option<Vec<u32>>, Error> {
         let dr = &mut *self.dr;
         let [block, tap_w, max_ctx, d_ctx, drop, max_rows] = self.dims;
-        let (d_start, w) = (start - drop, dr.draft_wants_beam(gkey.is_none()));
+        let (d_start, w) = (start - drop, dr.draft_wants_beam_for(gkey));
         let fits = !self.draft_off && start + block <= max_ctx && d_start + block <= d_ctx;
         if rem == 0 {
             if d_start > st.state.taps.ctx_pos() && fits {
                 let w0 = dr.draft_wants();
-                let _ = Self::flush_once(t, dr, &mut st.state, tap_w, (anchor, d_start), w0)?;
+                let _ = Self::flush_once(t, dr, &mut st.state, tap_w, (anchor, d_start), None, w0)?;
             } else {
                 dr.drain_overlap()?;
                 if !fits {
@@ -357,9 +383,9 @@ impl SoloDraft for DFlashCtx<'_> {
         let dr = &mut *self.dr;
         let t0 = Instant::now();
         let (out, flushed) = if d_start == st.state.taps.ctx_pos() {
-            (dr.run_cached_query(0, anchor, d_start, w)?, 0)
+            (dr.run_cached_query_coupled(0, anchor, d_start, gkey, w)?, 0)
         } else {
-            Self::flush_once(t, dr, &mut st.state, tap_w, (anchor, d_start), w)?
+            Self::flush_once(t, dr, &mut st.state, tap_w, (anchor, d_start), gkey, w)?
         };
         let (mut drafts, mut lp) = dr
             .read_draft_coupled(&out, &[gkey])?
@@ -425,7 +451,7 @@ impl SoloDraft for DFlashCtx<'_> {
         let (out, flushed) = if d_start == st.state.taps.ctx_pos() {
             (dr.run_cached_query(0, anchor, d_start, w)?, 0)
         } else {
-            Self::flush_once(t, dr, &mut st.state, tap_w, (anchor, d_start), w)?
+            Self::flush_once(t, dr, &mut st.state, tap_w, (anchor, d_start), None, w)?
         };
         let depth_n = avail.min(dr.draft_k()).min(tcfg.max_depth);
         let cfg = TreeConfig {

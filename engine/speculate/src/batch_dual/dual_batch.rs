@@ -794,7 +794,7 @@ impl BatchMtp<'_> {
         for job in jobs {
             in_jobs[job.active_idx] = true;
         }
-        let (mut fixed_rows, mut fixed_slots, mut fixed_inv) = (0usize, 0usize, 0.0f64);
+        let (mut fixed_rows, mut fixed_slots, mut fixed_exp) = (0usize, 0usize, 0.0f64);
         {
             let peer = self.draft.peer();
             for (idx, s) in self.active.iter().enumerate() {
@@ -813,7 +813,7 @@ impl BatchMtp<'_> {
                 } else {
                     1.0
                 };
-                fixed_inv += 1.0 / e.max(1.0);
+                fixed_exp += e.max(1.0);
             }
         }
         let items: Vec<_> = jobs
@@ -831,7 +831,7 @@ impl BatchMtp<'_> {
             .collect();
         let ks = alloc_batch_drafts(
             &mut self.draft.peer_mut().adaptive,
-            (fixed_rows, fixed_slots, fixed_inv),
+            (fixed_rows, fixed_slots, fixed_exp),
             &items,
         );
         for ((job, (mut drafts, lp)), k) in jobs.iter().zip(raw).zip(ks) {

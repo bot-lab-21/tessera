@@ -402,14 +402,14 @@ impl<'a> Round<'a, DFlash<'a>> {
         }
         let mut in_jobs = vec![false; self.active.len()];
         jobs.iter().for_each(|j| in_jobs[j.active_idx] = true);
-        let (mut fixed_rows, mut fixed_slots, mut fixed_inv) = (0usize, 0usize, 0.0f64);
+        let (mut fixed_rows, mut fixed_slots, mut fixed_exp) = (0usize, 0usize, 0.0f64);
         for (idx, item) in self.active.iter().enumerate() {
             if in_jobs[idx] || finished.is_some_and(|f| f[idx]) {
                 continue;
             }
             let k = item.seq.drafts.len().min(item.seq.room(self.core.max_ctx));
             (fixed_rows, fixed_slots) = (fixed_rows + 1 + k, fixed_slots + 1);
-            fixed_inv += 1.0 / self.cfg.adaptive.expected_slot(&item.rates, k).max(1.0);
+            fixed_exp += self.cfg.adaptive.expected_slot(&item.rates, k).max(1.0);
         }
         if jobs.len() == 1 && fixed_slots == 0 {
             let (job, (mut drafts, lp)) = jobs.iter().zip(raw).next().unwrap();
@@ -434,7 +434,7 @@ impl<'a> Round<'a, DFlash<'a>> {
             .collect();
         let ks = alloc_batch_drafts(
             &mut self.cfg.adaptive,
-            (fixed_rows, fixed_slots, fixed_inv),
+            (fixed_rows, fixed_slots, fixed_exp),
             &items,
         );
         for ((job, (mut drafts, lp)), mut k) in jobs.iter().zip(raw).zip(ks) {
@@ -519,8 +519,13 @@ impl<'a> SlotDraft<'a> for DFlash<'a> {
                 item.spec.sync_timing(&r.draft.timing);
             }
         }
+        if let Some(dm) = r.draft.timing.draft_ms() {
+            r.cfg.adaptive.observe_draft_jump(dm);
+        }
         if let Some((rows, step_ms)) = step {
-            r.cfg.adaptive.observe_step(rows, step_ms);
+            r.cfg.adaptive.observe_step_for(rows, step_ms, true);
+        } else if let Some(rows) = StepTiming::unpack_verify_only(tag) {
+            r.cfg.adaptive.observe_step_for(rows, ms, false);
         }
     }
 }
@@ -774,12 +779,12 @@ impl<'a> RoundDraft<'a> for DFlash<'a> {
         let steady_all = jobs.len() == s_count && !any_fin && max_f <= block;
         let draft_ms = r.run_draft_jobs(jobs, taps, host, Some(finished))?;
         if adaptive && !any_fin && crate::is_lead(&*r.core.target) {
-            r.cfg.pending_timing = if s_count == 1 {
+            r.cfg.pending_timing = if s_count == 1 || !any_draft || steady_all {
                 Some(StepTiming::pack_single(
                     any_draft, rows, max_f, block, verify_ms, draft_ms,
                 ))
             } else {
-                steady_all.then_some((rows as u32, verify_ms + draft_ms))
+                None
             };
         }
         Ok(())

@@ -452,6 +452,14 @@ impl StepTiming {
         (rows as u32, verify_ms + draft_ms)
     }
 
+    /// Returns `Some(rows)` when `tag` encodes a verify-only step.
+    pub fn unpack_verify_only(tag: u32) -> Option<usize> {
+        match split_tag(tag) {
+            SplitTag::Verify(rows) => Some(rows as usize),
+            _ => None,
+        }
+    }
+
     /// Applies one broadcast timing sample, returning `(changed, batch_step)`.
     pub fn apply_tagged(&mut self, tag: u32, ms: f64) -> (bool, Option<(usize, f64)>) {
         match split_tag(tag) {

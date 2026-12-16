@@ -1,9 +1,11 @@
 //! Side-stream context KV overlap for solo DFlash speculative decoding.
 
-use crate::launch::pack_tap_jobs_at;
+use crate::launch::{pack_gumbel_params, pack_tap_jobs_at};
 use crate::speculate::{D2dCopy, Drafter, TapJob, VARY};
+use tessera_engine_hooks::gumbel::GumbelKey;
 use tessera_engine_hooks::{Error, TapsIn, context_bucket};
 use tessera_graph::DimName::{Context, Picks, Rows, Segments, Seqs};
+use tessera_graph::Role;
 use tessera_interp::Tensor;
 use tessera_lower::{Slot, Wants};
 use tessera_run::Error as RunError;
@@ -287,6 +289,18 @@ impl Drafter {
         d_start: usize,
         wants: Wants,
     ) -> Result<Vec<Slot>, Error> {
+        self.run_cached_query_coupled(slot, anchor, d_start, None, wants)
+    }
+
+    /// Runs Entry 1 with cached KV and optional device Gumbel.
+    pub fn run_cached_query_coupled(
+        &mut self,
+        slot: u32,
+        anchor: u32,
+        d_start: usize,
+        gumbel: Option<GumbelKey>,
+        wants: Wants,
+    ) -> Result<Vec<Slot>, Error> {
         if slot as usize >= self.core.slots || d_start + self.block > self.core.context {
             return Err(Error::RowPlace);
         }
@@ -306,7 +320,7 @@ impl Drafter {
             .ple
             .fill(self.comm.as_mut(), &block_tokens, self.block)?;
         let anchors = self.d2t.anchors(std::iter::once(anchor))?;
-        let mut feeds = Vec::with_capacity(8);
+        let mut feeds = Vec::with_capacity(9);
         feeds.extend([
             Some(Tensor::u32(vec![self.block], block_tokens)),
             Some(Tensor::u32(vec![self.block], block_pos.clone())),
@@ -320,6 +334,12 @@ impl Drafter {
         }
         if let Some(a) = anchors {
             feeds.push(Some(a));
+        }
+        if self.gumbel_port {
+            let keys = [gumbel];
+            let use_device =
+                !self.entry_wants_role(1, wants, Role::Logits) && self.device_gumbel_ok(&keys);
+            feeds.push(Some(pack_gumbel_params(&keys, use_device)));
         }
         let sizes = [
             (Seqs, self.core.slots as u64),

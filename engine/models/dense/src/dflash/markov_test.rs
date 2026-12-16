@@ -119,6 +119,16 @@ fn shortlist_exact_and_branch() {
         .unwrap()
         .graph
         .wired(DType::F32);
+    let w2 = ps
+        .weights
+        .iter()
+        .find(|w| PathSeg::dotted(&w.path) == "markov_head.markov_w2")
+        .unwrap();
+    assert_eq!(
+        w2.ty.placement,
+        tessera_graph::Placement::Replicated,
+        "shortlist markov_w2 must stay replicated to eliminate w2_sub AllReduce"
+    );
     let mut pws = weights(&pg, &mut ns);
     let phi = pg.weights.iter().position(is_h).unwrap();
     let pcols = pws[phi].shape[1];
@@ -126,13 +136,26 @@ fn shortlist_exact_and_branch() {
     phd[4 * pcols..5 * pcols].fill(-0.1);
     pws[phi] = Tensor::f32(pws[phi].shape.clone(), phd);
     let pf = mk_feeds(3, 2, emb_w(&pg), 1, 7, vec![0.25; 2 * emb_w(&pg)]);
-    let p1 = run(&pg, &pws, 0, &pf).unwrap()[0]
-        .indices()
-        .unwrap()
-        .to_vec();
-    let p2 = run_ranks(&ps, &pws, 0, &pf, 2).unwrap()[0]
-        .indices()
-        .unwrap()
-        .to_vec();
+    let o1 = run(&pg, &pws, 0, &pf).unwrap();
+    let o2 = run_ranks(&ps, &pws, 0, &pf, 2).unwrap();
+    let p1 = o1[0].indices().unwrap().to_vec();
+    let p2 = o2[0].indices().unwrap().to_vec();
     assert!(p1 == [4, 4, 4] && p1 == p2);
+    let (l1, l2) = (o1[1].floats().unwrap(), o2[1].floats().unwrap());
+    assert!(l1.iter().zip(l2).all(|(a, b)| (a.is_nan() && b.is_nan())
+        || (a.is_infinite() && b.is_infinite() && a.signum() == b.signum())
+        || (a - b).abs() < 1e-4));
+    // Finite-weight TP=2 shortlist parity for both Role::Tokens and Role::Logits.
+    let fws = weights(&pg, &mut ns);
+    let fo1 = run(&pg, &fws, 0, &pf).unwrap();
+    let fo2 = run_ranks(&ps, &fws, 0, &pf, 2).unwrap();
+    assert_eq!(fo1[0].indices().unwrap(), fo2[0].indices().unwrap());
+    assert!(
+        fo1[1]
+            .floats()
+            .unwrap()
+            .iter()
+            .zip(fo2[1].floats().unwrap())
+            .all(|(a, b)| (a - b).abs() < 1e-4)
+    );
 }

@@ -1,7 +1,9 @@
 //! DFlash drafter: cached runner, plans and draft reads.
 
 use crate::DraftProbe;
-use crate::launch::{D2tMap, ttt_note_launch, ttt_read_batch};
+use crate::launch::{
+    D2tMap, attach_shortlist_gumbel, pack_gumbel_params, ttt_note_launch, ttt_read_batch,
+};
 use std::cell::RefCell;
 use std::rc::Rc;
 use tessera_engine_comm::Transport;
@@ -316,10 +318,12 @@ pub struct Drafter {
     tap_width: usize,
     pub(crate) mask_token: u32,
     pub(crate) causal: bool,
-    selector_k: Option<usize>,
+    pub(crate) selector_k: Option<usize>,
     pub(crate) has_conf: bool,
     pub(crate) has_markov: bool,
     pub(crate) has_logits: bool,
+    pub(crate) gumbel_port: bool,
+    pub(crate) has_shortlist_gumbel: bool,
     pub(crate) last_entry: usize,
     pub(crate) last_wants: Wants,
     pub(crate) ple: PleState,
@@ -463,6 +467,8 @@ impl Drafter {
         let beam_cfg = BeamCfg::from_knob(|k, n| recipe.shape.get(k, n));
         let beam_out =
             attach_beam_outputs(&mut graph, beam_cfg, has_cached, place.map(|p| &p.parts));
+        let gumbel_port = recipe.shape.get("dspark_shortlist", "enabled") != Some(0)
+            && attach_shortlist_gumbel(&mut graph, draft_k);
         let graph = match place {
             Some(place) => {
                 let sharded = tessera_models::dflash_shard::shard(
@@ -527,6 +533,13 @@ impl Drafter {
             run,
         )?;
         let ple = PleState::new(&core.graph, &core.device)?;
+        let has_shortlist_gumbel = gumbel_port
+            && core
+                .runner
+                .plan()
+                .steps
+                .iter()
+                .any(|s| s.kernel.name() == "cuda_dspark_shortlist_walk");
         let ttt = TttState::new(ttt_cfg, ttt_out, has_markov, core.slots);
         let beam = BeamState::new(beam_cfg, beam_out, has_cached);
         let d2t = D2tMap::new(&core.graph);
@@ -541,6 +554,8 @@ impl Drafter {
             has_conf,
             has_markov,
             has_logits,
+            gumbel_port,
+            has_shortlist_gumbel,
             last_entry: 0,
             last_wants: wants,
             ple,
@@ -724,45 +739,6 @@ impl Drafter {
     /// Resident fast-weight bytes and micro-update count for `slot`.
     pub fn ttt_stats(&self, slot: u32) -> (usize, u64) {
         self.ttt.stats(slot)
-    }
-
-    pub fn draft_wants(&self) -> Wants {
-        self.draft_wants_for(false, false)
-    }
-
-    pub fn draft_wants_for(&self, any_gumbel: bool, any_greedy: bool) -> Wants {
-        let g = &self.core.graph;
-        let base = if self.selector_k.is_some() {
-            Wants::roles(g, 0, &[Role::Candidates, Role::Taps])
-        } else if any_gumbel && self.has_logits {
-            let mut roles = Vec::with_capacity(3);
-            if any_greedy || self.has_markov {
-                roles.push(Role::Tokens);
-            }
-            if self.has_conf {
-                roles.push(Role::Taps);
-            }
-            roles.push(Role::Logits);
-            Wants::roles(g, 0, &roles)
-        } else if let Some(bits) = self.ttt.wants_bits() {
-            Wants(bits)
-        } else if self.has_conf {
-            Wants::roles(g, 0, &[Role::Tokens, Role::Taps])
-        } else {
-            Wants::role(g, 0, Role::Tokens)
-        };
-        match self.beam.out {
-            Some(bo) => Wants(base.0 & !bo.extra_bits()),
-            None => base,
-        }
-    }
-
-    pub fn draft_wants_beam(&self, want_beam: bool) -> Wants {
-        let base = self.draft_wants_for(!want_beam, want_beam);
-        match (want_beam, self.beam.out) {
-            (true, Some(bo)) => Wants(base.0 | bo.extra_bits()),
-            _ => base,
-        }
     }
 
     pub(crate) fn slot_by_role(&self, outputs: &[Slot], role: Role) -> Option<Slot> {
@@ -962,7 +938,7 @@ impl Drafter {
             .ple
             .fill(self.comm.as_mut(), &block_tokens, total_blk)?;
         let anchors = self.d2t.anchors(jobs.iter().map(|j| j.anchor))?;
-        let mut feeds = Vec::with_capacity(9);
+        let mut feeds = Vec::with_capacity(10);
         feeds.extend([
             Some(Tensor::u32(vec![total_blk], block_tokens)),
             Some(Tensor::u32(vec![total_blk], block_pos)),
@@ -977,6 +953,12 @@ impl Drafter {
         }
         if let Some(a) = anchors {
             feeds.push(Some(a));
+        }
+        if self.gumbel_port {
+            let keys: Vec<Option<GumbelKey>> = jobs.iter().map(|j| j.gumbel).collect();
+            let use_device =
+                !self.entry_wants_role(0, wants, Role::Logits) && self.device_gumbel_ok(&keys);
+            feeds.push(Some(pack_gumbel_params(&keys, use_device)));
         }
         let sizes = [
             (Seqs, self.core.slots as u64),

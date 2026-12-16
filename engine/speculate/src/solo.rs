@@ -326,6 +326,11 @@ pub(crate) trait SoloDraft {
     /// Draft state for one request.
     type State;
 
+    /// Whether prefill chunk `[pos, pos + len)` needs target taps extracted.
+    fn needs_chunk_taps(&self, _pos: usize, _len: usize, _prompt_len: usize) -> bool {
+        true
+    }
+
     /// Takes one prefill chunk and its taps.
     fn on_chunk(
         &mut self,
@@ -478,7 +483,7 @@ pub(crate) fn run_solo<D: SoloDraft>(
             let len = step.min(end - pos);
             let mut rows = Vec::with_capacity(len);
             span(&mut rows, 0, pos, prompt[pos..pos + len].iter().copied());
-            if need_taps {
+            if need_taps && drafter.needs_chunk_taps(pos, len, n) {
                 let taps = target.step_taps_only(&rows)?;
                 drafter.on_chunk(target, pos, &prompt, len, taps)?;
             } else {
