@@ -124,25 +124,27 @@ function sortedRegimes(config, schema) {
   return { list, decode, prefill, top: schema.prefill_rows || config.prompt_tokens };
 }
 
-// Splits rows 1..top so each regime owns one span.
+function regimeRows(r, schema) {
+  return Math.max(1, r.target === "prefill" ? r.prompt_tokens : verifyRowsOf(r.streams, schema));
+}
+
+// Splits 1..top across distinct target rows, sharing ties.
 function regimesOf(config, schema) {
   const { list, decode, prefill, top } = sortedRegimes(config, schema);
-  const cap = Math.max(1, top);
-  let lo = 1;
-  for (let i = 0; i < decode.length; i++) {
-    const last = i === decode.length - 1 && prefill.length === 0;
-    const hi = last ? cap : Math.min(cap, Math.max(lo, verifyRowsOf(decode[i].streams, schema)));
-    decode[i].rows = [lo, hi];
-    lo = Math.min(cap, hi + 1);
-  }
-  for (let i = 0; i < prefill.length; i++) {
-    const last = i === prefill.length - 1;
-    const hi = last ? cap : Math.min(cap, Math.max(lo, prefill[i].prompt_tokens));
-    prefill[i].rows = [lo, hi];
-    lo = Math.min(cap, hi + 1);
-  }
   const all = decode.concat(prefill);
-  for (const r of all) r.label = guardLabel(r);
+  const targets = Array.from(new Set(all.map((r) => regimeRows(r, schema)))).sort((a, b) => a - b);
+  const cap = Math.max(1, top, targets[targets.length - 1] || 1);
+  const spans = new Map();
+  let lo = 1;
+  for (let i = 0; i < targets.length; i++) {
+    const hi = i === targets.length - 1 ? cap : targets[i];
+    spans.set(targets[i], [lo, hi]);
+    lo = hi + 1;
+  }
+  for (const r of all) {
+    r.rows = spans.get(regimeRows(r, schema)).slice();
+    r.label = guardLabel(r);
+  }
   return { all, primary: all.indexOf(list[0]) };
 }
 
