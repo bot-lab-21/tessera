@@ -376,10 +376,6 @@ fn cuda_picked_trellis_parity() {
         ("trellis_k4", 1, 0, 2, 64),
         ("trellis_k4_pmul1x", 1, 0, 2, 64),
         ("trellis_mix_pmul1x", 5, 0, 1, 64),
-        ("trellis_k0p75_q7x", 1, 0, 1, 1),
-        ("trellis_k1_q7x", 0, 1, 2, 4),
-        ("trellis_k1_q7x", 1, 0, 1, 64),
-        ("trellis_k1p25_q7x", 1, 0, 2, 64),
     ];
     // flags: bit0=repeat, bit1=not-turned, bit2=mix_w
     for (fname, f, post, side, m) in cases {
@@ -393,6 +389,36 @@ fn cuda_picked_trellis_parity() {
             post,
         };
         check(case, &case.graph(), m, None, &mut rng);
+    }
+    // q7x requires Compute::Bf16. Assert direct q7x kernel dispatch.
+    for (fname, f, post, side, m) in [
+        ("trellis_k0p75_q7x", 1u8, 0u32, 1u32, 1u64),
+        ("trellis_k1_q7x", 0, 1, 2, 4),
+        ("trellis_k1_q7x", 1, 0, 1, 64),
+        ("trellis_k1p25_q7x", 1, 0, 2, 64),
+    ] {
+        let case = PickedCase {
+            dims: DIMS,
+            fname,
+            widths: None,
+            side,
+            turned: (f & 2) == 0,
+            repeat: (f & 1) != 0 || (f & 2) != 0,
+            post,
+        };
+        let g = case.graph();
+        let fix = case.fixture(&mut rng);
+        let inputs = case.inputs(m as usize, None, &mut rng);
+        let want = fix.want(&g, &inputs);
+        let plan = picked_plan(&platform, Compute::Bf16, &g, &fix, (m, false, None));
+        let entry = last_picked(&plan);
+        assert!(entry.contains("q7x"), "{fname} m={m} dispatched {entry}");
+        let got = fix.run(plan, &settings, &inputs);
+        let (cos, diff) = (cosine_f32(&got, &want), max_abs_diff(&got, &want));
+        assert!(
+            cos >= 0.995,
+            "{fname} m={m} ({entry}): cos={cos} diff={diff}"
+        );
     }
     let base = PickedCase {
         widths: Some(&mix_w[..]),
@@ -451,6 +477,23 @@ fn cuda_picked_trellis_parity() {
         };
         check(case, &g, 8, Some(want_entry), &mut rng);
     }
+    let q7x_pf1 = PickedCase {
+        repeat: true,
+        ..PickedCase::plain(pf1_dims, "trellis_k1_q7x")
+    };
+    let g_pf1 = q7x_pf1.graph();
+    let fix_pf1 = q7x_pf1.fixture(&mut rng);
+    let in_pf1 = q7x_pf1.inputs(8, None, &mut rng);
+    let want_pf1 = fix_pf1.want(&g_pf1, &in_pf1);
+    let plan_pf1 = picked_plan(
+        &platform,
+        Compute::Bf16,
+        &g_pf1,
+        &fix_pf1,
+        (8, false, Some("ptr_pf1_k1_q7x")),
+    );
+    let got_pf1 = fix_pf1.run(plan_pf1, &settings, &in_pf1);
+    assert!(cosine_f32(&got_pf1, &want_pf1) >= 0.995, "ptr_pf1_k1_q7x");
 }
 #[test]
 fn cuda_picked_group_shared() {

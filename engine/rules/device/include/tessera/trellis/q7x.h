@@ -302,8 +302,7 @@ TESSERA_FN void blk_mma_q7x_direct(const u8* wg_nxt, bool has_nxt, u64 pol, cons
                                    u32 lane, const word_map& wm, u32 raw[], Acc* acc,
                                    u32 active_ti = NT) {
     bool act = !COMPACT || (lane < 4u);
-TESSERA_SM70_U1
-    for (u32 u = 0u; u < 8u; u++) {
+    auto step = [&](u32 u) {
         u32 fa[4];
         decode_tile_q7x_reg<K4>(raw, u, wm, fa);
         if (has_nxt) {
@@ -342,6 +341,13 @@ TESSERA_SM70_U1
             }
         }
 #endif
+    };
+    if constexpr (NT >= 16u) {
+#pragma unroll 1
+        for (u32 u = 0u; u < 8u; u++) step(u);
+    } else {
+TESSERA_SM70_U1
+        for (u32 u = 0u; u < 8u; u++) step(u);
     }
 }
 
