@@ -1,7 +1,9 @@
 //! Sampling, guides and logit edits.
 
-use tessera_engine::testing::{gen_ids, host_settings, open_target, req, zero_last};
+use tessera_engine::testing::{gen_ids, host_settings, open_target, req, row, zero_last};
 use tessera_engine::{Allowed, Edit, Engine, Fault, Guide, Penalties, Request, Sampling, Steps};
+use tessera_engine_hooks::Hooks;
+use tessera_engine_hooks::sample::Sampler;
 use tessera_engine_settings::Backend;
 use tessera_gpukit::device::Device;
 use tessera_gpukit::launch::Launch;
@@ -546,4 +548,33 @@ fn device_draws_match_host() {
     for backend in [Backend::Cuda, Backend::Rocm] {
         let _ = tessera_gpukit::backend::dispatch(Some(backend), Parity);
     }
+}
+
+#[test]
+fn prefill_pick_last_row() {
+    let mut c = Config::toy(1, 16);
+    (c.stack.steps, c.stack.taps) = (Steps::Scored, vec![1]);
+    let g = stepper::<Norm, Swiglu>(&c);
+    let w = weights(&g, &mut Noise(41));
+    let rows = [row(0, 1, 0), row(0, 2, 1), row(0, 5, 2), row(0, 9, 3)];
+    let cfg = Sampling {
+        temperature: 0.6,
+        top_p: 0.95,
+        top_k: 20,
+        min_p: 0.05,
+        seed: Some(12345),
+        ..Default::default()
+    };
+    let mut eng_pick = open_target(&g, &w, 16, &host_settings());
+    let mut s_pick = Sampler::new(cfg);
+    let (got_id, taps) = eng_pick.prefill_pick(&rows, &mut s_pick).unwrap();
+    assert_eq!(taps.rows(eng_pick.tap_width().unwrap()), rows.len());
+    let mut eng_ref = open_target(&g, &w, 16, &host_settings());
+    let mut s_ref = Sampler::new(cfg);
+    let (mut last_logits, _, _) = eng_ref.logits_local(&rows, &[3], true, false).unwrap();
+    let param = s_ref.device_row();
+    assert_eq!(
+        got_id,
+        s_ref.weights(&mut last_logits, None, &[]).draw(param.unit)
+    );
 }

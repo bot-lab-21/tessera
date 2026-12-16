@@ -16,7 +16,7 @@ use std::time::Instant;
 use tessera_engine_hooks::sample::Sampler;
 use tessera_engine_hooks::{
     EXACT_TAIL_SPLIT, Error, GumbelKey, Hooks, Request, Row, SlotSnaps, TapsBuf, TapsIn, VerifyOut,
-    VerifyRows,
+    VerifyRows, prompt_tail_split, split_len,
 };
 use tessera_models::dflash_ttt::TttState;
 use tessera_speculate_core::follow::drop_follower_row;
@@ -60,6 +60,7 @@ pub struct DFlashJob {
     commit: usize,
     avail: usize,
     use_pending: bool,
+    cached_ctx: bool,
     gumbel: Option<GumbelKey>,
 }
 
@@ -131,6 +132,8 @@ pub struct DFlash<'a> {
     draft_ctx: usize,
     block: usize,
     snaps: SlotSnaps,
+    overlap: bool,
+    overlapped: bool,
 }
 
 /// Multi-slot continuous-batching DFlash decoder.
@@ -141,6 +144,7 @@ impl<'a> Round<'a, DFlash<'a>> {
     pub fn with_knobs(mut self, knob: impl Fn(&str, &str) -> Option<usize>) -> Self {
         self.core.tune(&knob);
         self.cfg.tune_spec_len(&knob);
+        self.draft.overlap = knob("spec", "dflash_overlap").unwrap_or(1) != 0;
         self.draft.timing = *self.cfg.spec_len.timing();
         self
     }
@@ -148,6 +152,7 @@ impl<'a> Round<'a, DFlash<'a>> {
     /// Swaps live knobs in place without dropping batch state.
     pub fn apply_knobs(&mut self, knobs: &tessera_lower::Knobs, chunk: Option<usize>) {
         self.core.apply_knobs(knobs, chunk);
+        self.draft.overlap = self.core.target.knob("spec", "dflash_overlap").unwrap_or(1) != 0;
         let mut next = self
             .cfg
             .boot_spec
@@ -311,8 +316,49 @@ impl<'a> Round<'a, DFlash<'a>> {
             commit,
             avail,
             use_pending: false,
+            cached_ctx: false,
             gumbel,
         }))
+    }
+
+    /// Finishes a solo unguided sampled final chunk in one pass.
+    fn try_prefill_solo_sampled(&mut self) -> Result<Option<usize>, Error> {
+        if self.prefilling.len() != 1 {
+            return Ok(None);
+        }
+        let s = &self.prefilling[0];
+        if s.d.guided.is_some() || s.request.fast_greedy() {
+            return Ok(None);
+        }
+        let tail = DFlash::tail_split(self);
+        let chunk = self.core.prefill_cap(!self.active.is_empty());
+        let (n, pos0) = (s.request.tokens.len(), s.pos);
+        let split = prompt_tail_split(n, s.start_pos, tail);
+        let len = split_len(n, pos0, (n - pos0).min(chunk), split);
+        if pos0 + len != n {
+            return Ok(None);
+        }
+        let seq = self.prefilling.pop_front().expect("solo prefill");
+        let mut rows = Vec::with_capacity(len);
+        crate::spec_loop::span(
+            &mut rows,
+            seq.slot,
+            pos0,
+            seq.request.tokens[pos0..n].iter().copied(),
+        );
+        self.ensure_pages(&rows)?;
+        let mut sampler = DFlash::sampler(self, &seq.request);
+        let (anchor, lp, taps) =
+            self.core
+                .target
+                .pick_anchor(&rows, &mut sampler, seq.request.logprobs)?;
+        let mut host = None;
+        if let Some((act, pre)) = self.accept(seq, sampler, (anchor, lp))
+            && let Some(job) = DFlash::activate(self, act, pre, (pos0, 0, len), &taps, &mut host)?
+        {
+            DFlash::draft(self, vec![job], &taps, host)?;
+        }
+        Ok(Some(len))
     }
 
     fn run_draft_jobs(
@@ -322,39 +368,53 @@ impl<'a> Round<'a, DFlash<'a>> {
         cached_host: Option<Vec<f32>>,
         finished: Option<&[bool]>,
     ) -> Result<f64, Error> {
+        let was_overlapped = std::mem::take(&mut self.draft.overlapped);
         if jobs.is_empty() {
+            if was_overlapped {
+                self.draft.drafter.drain_overlap()?;
+            }
             return Ok(0.0);
         }
         let t0 = Instant::now();
         let (tap_w, drafter) = (self.cfg.tap_width, &mut *self.draft.drafter);
-        let raw_dev = matches!(raw_taps, TapsBuf::Device { .. });
-        let all_dev = jobs.iter().all(|j| {
-            if j.use_pending {
-                self.active[j.active_idx].d.skip.staged.is_device()
-            } else {
-                raw_dev
-            }
-        });
-        if !all_dev {
-            for job in &jobs {
-                let it = &mut self.active[job.active_idx];
-                if job.use_pending && it.d.skip.staged.is_device() {
-                    it.d.skip.staged.drain_host(drafter.runner_mut(), tap_w)?;
-                    drafter.note_stage(it.d.skip.take_stats());
+        let raw = if jobs.iter().all(|j| j.cached_ctx) {
+            let gumbels: Vec<_> = jobs.iter().map(|j| j.gumbel).collect();
+            let any_gumbel = gumbels.iter().any(Option::is_some);
+            let any_greedy = gumbels.iter().any(Option::is_none);
+            let wants = drafter.draft_wants_for(any_gumbel, any_greedy);
+            let q_jobs: Vec<_> = jobs.iter().map(|j| (j.slot, j.anchor, j.d_new)).collect();
+            let out = drafter.run_cached_query_batch(&q_jobs, wants)?;
+            drafter.read_draft_coupled(&out, &gumbels)?
+        } else {
+            let raw_dev = matches!(raw_taps, TapsBuf::Device { .. });
+            let all_dev = jobs.iter().all(|j| {
+                if j.use_pending {
+                    self.active[j.active_idx].d.skip.staged.is_device()
+                } else {
+                    raw_dev
+                }
+            });
+            if !all_dev {
+                for job in &jobs {
+                    let it = &mut self.active[job.active_idx];
+                    if job.use_pending && it.d.skip.staged.is_device() {
+                        it.d.skip.staged.drain_host(drafter.runner_mut(), tap_w)?;
+                        drafter.note_stage(it.d.skip.take_stats());
+                    }
                 }
             }
-        }
-        let need_host = !all_dev && jobs.iter().any(|j| !j.use_pending);
-        let target = self.core.target.runner();
-        let mut taps = DFlashTaps {
-            host: BatchSkip::host_taps(need_host, raw_taps, cached_host, target)?,
-            active: &mut self.active,
-            raw: raw_taps,
-            tap_w,
-            target,
+            let need_host = !all_dev && jobs.iter().any(|j| !j.use_pending);
+            let target = self.core.target.runner();
+            let mut taps = DFlashTaps {
+                host: BatchSkip::host_taps(need_host, raw_taps, cached_host, target)?,
+                active: &mut self.active,
+                raw: raw_taps,
+                tap_w,
+                target,
+            };
+            let dims = (self.draft.draft_ctx, self.draft.block);
+            run_dflash_chunks(drafter, dims, &jobs, &mut taps)?
         };
-        let dims = (self.draft.draft_ctx, self.draft.block);
-        let raw = run_dflash_chunks(drafter, dims, &jobs, &mut taps)?;
         for job in &jobs {
             self.active[job.active_idx]
                 .d
@@ -480,6 +540,9 @@ impl<'a> SlotDraft<'a> for DFlash<'a> {
     }
 
     fn prefill(r: &mut Round<'a, Self>) -> Res<usize> {
+        if let Some(len) = r.try_prefill_solo_sampled()? {
+            return Ok(len);
+        }
         if r.prefilling.iter().any(is_sampled_final) {
             return r.prefill_sampled_finals();
         }
@@ -498,6 +561,8 @@ impl<'a> SlotDraft<'a> for DFlash<'a> {
     }
 
     fn abort(r: &mut Round<'a, Self>) {
+        r.draft.overlapped = false;
+        let _ = r.draft.drafter.drain_overlap();
         for item in &r.active {
             r.draft.drafter.drop_stage(item.seq.slot);
         }
@@ -552,6 +617,8 @@ impl<'a> RoundDraft<'a> for DFlash<'a> {
             draft_ctx,
             block,
             snaps: SlotSnaps::new(slots),
+            overlap: true,
+            overlapped: false,
         };
         Ok((core, cfg, draft))
     }
@@ -753,6 +820,35 @@ impl<'a> RoundDraft<'a> for DFlash<'a> {
         }
         let at = (v.old_start, v.off, 1 + v.accepted);
         r.queue_draft_job(i, at, (df_k, v.accepted.min(df_k)), taps, host)
+    }
+
+    fn prep_overlap(&mut self, active: &[DFlashSeq], spans: &[(usize, usize)]) -> Res<bool> {
+        if !self.overlap || !self.drafter.supports_overlap() || active.is_empty() {
+            return Ok(false);
+        }
+        let mut prep_spans = Vec::with_capacity(active.len());
+        for (item, &(_, k)) in active.iter().zip(spans) {
+            let n_rows = 1 + k;
+            let Some(d_start) = item.seq.start.checked_sub(item.d.d_base) else {
+                return Ok(false);
+            };
+            if item.d.skip.d_ctx_pos != d_start
+                || !item.d.skip.staged.is_empty()
+                || d_start + n_rows + self.block > self.draft_ctx
+            {
+                return Ok(false);
+            }
+            prep_spans.push((item.seq.slot, d_start, n_rows));
+        }
+        self.drafter.prepare_ctx_pre_batch(&prep_spans)
+    }
+
+    fn on_taps(&mut self, addr: u64, elem_bytes: usize) -> Res<()> {
+        self.drafter.queue_ctx_pre(addr, elem_bytes)
+    }
+
+    fn after_verify_step(&mut self) {
+        self.overlapped = self.drafter.take_overlap_launched();
     }
 
     fn finish(r: &mut Round<'a, Self>, end: RoundEnd<'_, DFlashJob>) -> Res<()> {

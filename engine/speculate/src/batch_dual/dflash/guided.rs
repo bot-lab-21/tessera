@@ -263,10 +263,28 @@ impl<'a> Round<'a, DFlash<'a>> {
         item.d.skip.state.step(verified);
         let (d_new, fits) = self.sync_d_base(idx, old_start);
         let fits = fits && !self.core.draft_off;
+        let overlapped = self.draft.overlapped && fits;
+        if overlapped {
+            self.draft.drafter.tap_rows += commit as u64;
+            self.draft.drafter.max_tap_end = self.draft.drafter.max_tap_end.max(d_new);
+        }
+        let stage_commit = if overlapped { 0 } else { commit };
         let slim = self
             .core
             .suffix_room(&self.active[idx].seq, self.active.len());
-        if self.try_bypass(idx, (slim, fits), raw_taps, cached_host, (off, commit))? {
+        if self.try_bypass(
+            idx,
+            (slim, fits),
+            raw_taps,
+            cached_host,
+            (off, stage_commit),
+        )? {
+            if overlapped {
+                self.active[idx]
+                    .d
+                    .skip
+                    .finish_flush(self.draft.drafter.runner_mut(), d_new);
+            }
             return Ok(None);
         }
         let item = &mut self.active[idx];
@@ -278,10 +296,15 @@ impl<'a> Round<'a, DFlash<'a>> {
             cached_host,
             self.draft.drafter.runner_mut(),
             self.core.target.runner(),
-            (off, commit, self.cfg.tap_width),
+            (off, stage_commit, self.cfg.tap_width),
         )?;
         self.draft.drafter.note_stage(item.d.skip.take_stats());
         let Some((d_old, use_pending)) = staged else {
+            if overlapped {
+                item.d
+                    .skip
+                    .finish_flush(self.draft.drafter.runner_mut(), d_new);
+            }
             if fits && avail > 0 && crate::is_lead(&*self.core.target) {
                 SpecStats::record_skip();
             }
@@ -299,6 +322,7 @@ impl<'a> Round<'a, DFlash<'a>> {
             commit,
             avail,
             use_pending,
+            cached_ctx: overlapped,
             gumbel: item.seq.sampler.gumbel_key(0),
         }))
     }

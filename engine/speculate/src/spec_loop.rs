@@ -257,8 +257,8 @@ impl SoloDraft for DFlashCtx<'_> {
         self.dr.prepare_ctx_pre(0, d_start, n_rows)
     }
 
-    fn on_taps(&mut self, addr: u64) -> Result<(), Error> {
-        self.dr.queue_ctx_pre(addr)
+    fn on_taps(&mut self, addr: u64, elem_bytes: usize) -> Result<(), Error> {
+        self.dr.queue_ctx_pre(addr, elem_bytes)
     }
 
     fn split_spec(

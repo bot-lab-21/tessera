@@ -383,8 +383,8 @@ pub(crate) trait SoloDraft {
         Ok(false)
     }
 
-    /// Takes the tap address when verify taps are ready.
-    fn on_taps(&mut self, _addr: u64) -> Result<(), Error> {
+    /// Takes `(tap_addr, elem_bytes)` when verify taps are ready.
+    fn on_taps(&mut self, _addr: u64, _elem_bytes: usize) -> Result<(), Error> {
         Ok(())
     }
 
@@ -469,7 +469,7 @@ pub(crate) fn run_solo<D: SoloDraft>(
             .min(n)
             .max(1);
         let need_taps = request.max_tokens - st.sim_emitted > 1;
-        let end = match guided.is_some() || sampling {
+        let end = match guided.is_some() {
             true => n - 1,
             false => (n - 1) / step * step,
         };
@@ -525,17 +525,29 @@ pub(crate) fn run_solo<D: SoloDraft>(
             }
         } else {
             let (id, lp, taps) = if sampling {
-                let (mut logits, _, taps) =
-                    target.logits_local(&last_rows, &[0], need_taps, false)?;
                 let min_left = request.min_tokens.saturating_sub(st.sim_emitted);
-                let (id, lp) = st.sampler.draw_lp_held(
-                    &mut logits,
-                    None,
-                    &[],
-                    (&request.stop, min_left),
-                    request.logprobs,
-                );
-                (id, lp, taps)
+                let plain = need_taps
+                    && request.logprobs.is_none()
+                    && min_left == 0
+                    && !st.sampler.bound()
+                    && !st.sampler.is_gumbel()
+                    && st.sampler.active_temp().is_finite();
+                if plain {
+                    let (id, taps) = target.prefill_pick(&last_rows, &mut st.sampler)?;
+                    (id, None, Some(taps))
+                } else {
+                    let last = [last_rows.len() as u32 - 1];
+                    let (mut logits, _, taps) =
+                        target.logits_local(&last_rows, &last, need_taps, false)?;
+                    let (id, lp) = st.sampler.draw_lp_held(
+                        &mut logits,
+                        None,
+                        &[],
+                        (&request.stop, min_left),
+                        request.logprobs,
+                    );
+                    (id, lp, taps)
+                }
             } else {
                 let last = [last_rows.len() as u32 - 1];
                 let (ids, taps) =
@@ -707,7 +719,7 @@ pub(crate) fn run_solo<D: SoloDraft>(
                 && target.runner().supports_overlap()
                 && (sampling || has_spec || guided.is_none())
                 && drafter.prep_overlap(&state, start, verify.len())?;
-            let mut cb = |addr| drafter.on_taps(addr);
+            let mut cb = |addr, elem| drafter.on_taps(addr, elem);
             let tcb = armed.then_some(&mut cb as tessera_engine_hooks::TapCb<'_>);
             let verify_t0 = Instant::now();
             let (v, pr, nt) = (&verify, &pick_rows, need_taps);

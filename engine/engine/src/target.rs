@@ -874,7 +874,16 @@ impl Hooks for Engine {
         rows: &[Row],
         picks: &[Pick],
     ) -> Result<(VerifyOut, TapsBuf), Error> {
-        self.verify_picks(rows, picks)
+        self.verify_picks(rows, picks, None)
+    }
+
+    fn step_verify_taps(
+        &mut self,
+        rows: &[Row],
+        picks: &[Pick],
+        cb: Option<tessera_engine_hooks::TapCb<'_>>,
+    ) -> Result<(VerifyOut, TapsBuf), Error> {
+        self.verify_picks(rows, picks, cb)
     }
 
     fn has_tree_verify(&self) -> bool {
@@ -904,10 +913,12 @@ impl Hooks for Engine {
         if sampler.greedy() {
             return self.step_taps_last(rows);
         }
+        self.check_rows(rows)?;
         let (param, vocab) = (sampler.device_row(), self.vocab.ok_or(Error::Scores)?);
+        let last = [rows.len() as u32 - 1];
         let (out, taps) = self.tapped(
             rows,
-            &[0],
+            &last,
             (Head::Full(None), false),
             &[Role::Logits],
             true,

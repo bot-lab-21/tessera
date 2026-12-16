@@ -508,8 +508,8 @@ pub fn mtp_buckets(cap: usize) -> Vec<usize> {
     out
 }
 
-/// Callback fired with the device tap address once taps finish.
-pub type TapCb<'a> = &'a mut dyn FnMut(u64) -> Result<(), Error>;
+/// Callback fired with `(tap_addr, elem_bytes)` once taps finish.
+pub type TapCb<'a> = &'a mut dyn FnMut(u64, usize) -> Result<(), Error>;
 
 /// The engine calls that speculative decoders make.
 pub trait Hooks {
@@ -726,6 +726,15 @@ pub trait Hooks {
         rows: &[Row],
         picks: &[Pick],
     ) -> Result<(VerifyOut, TapsBuf), Error>;
+    /// As `step_verify_rows`, firing `cb(addr, elem_bytes)` once taps finish.
+    fn step_verify_taps(
+        &mut self,
+        rows: &[Row],
+        picks: &[Pick],
+        _cb: Option<TapCb<'_>>,
+    ) -> Result<(VerifyOut, TapsBuf), Error> {
+        self.step_verify_rows(rows, picks)
+    }
     /// As `step_verify_rows`, reading logits when sampling.
     fn step_verify_local(
         &mut self,
@@ -765,7 +774,11 @@ pub trait Hooks {
         sampler: &mut Sampler,
         top_n: Option<usize>,
     ) -> Result<(u32, Option<TokenLogprob>, TapsBuf), Error> {
-        if top_n.is_none() && !sampler.bound() {
+        if top_n.is_none()
+            && !sampler.bound()
+            && !sampler.is_gumbel()
+            && sampler.active_temp().is_finite()
+        {
             let (id, taps) = self.prefill_pick(rows, sampler)?;
             return Ok((id, None, taps));
         }
@@ -906,7 +919,10 @@ pub fn copy_pad_rows(
     src: u64,
     (dst_row, rows, pad_to, width): (usize, usize, usize, usize),
 ) -> Result<(), Error> {
-    let row_bytes = width * 4;
+    if dst.form.block() != 1 || !matches!(dst.form.name(), "f32" | "bf16") {
+        return Err(tessera_run::Error::InputShape(0).into());
+    }
+    let row_bytes = width * dst.form.bytes(1);
     runner.copy_from(dst, dst_row * row_bytes, src, rows * row_bytes)?;
     let end = dst_row + rows;
     if pad_to > end {

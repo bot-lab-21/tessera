@@ -190,6 +190,20 @@ pub trait RoundDraft<'a>: SlotDraft<'a> {
     fn ended(_r: &Round<'a, Self>, _v: (usize, &Verified)) -> Res<Option<Self::Job>> {
         Ok(None)
     }
+    /// Arms side-lane overlap before target verify.
+    fn prep_overlap(
+        &mut self,
+        _active: &[Slot<Self::Slot>],
+        _spans: &[(usize, usize)],
+    ) -> Res<bool> {
+        Ok(false)
+    }
+    /// Fires when target verify taps are ready on device.
+    fn on_taps(&mut self, _addr: u64, _elem_bytes: usize) -> Res<()> {
+        Ok(())
+    }
+    /// Notes whether side-lane overlap launched during target verify.
+    fn after_verify_step(&mut self) {}
     /// Drafts the round jobs and records the round time.
     fn finish(r: &mut Round<'a, Self>, end: RoundEnd<'_, Self::Job>) -> Res<()>;
     fn free(r: &mut Round<'a, Self>, slot: u32, history: Vec<u32>, peak: usize);
@@ -386,8 +400,14 @@ impl<'a, D: RoundDraft<'a>> Round<'a, D> {
                 Err(e) => return Err(e),
             }
         };
+        let armed = !self.core.draft_off
+            && self.core.target.runner().supports_overlap()
+            && self.draft.prep_overlap(&self.active, &spans)?;
+        let mut cb = |addr, elem| self.draft.on_taps(addr, elem);
+        let tcb = armed.then_some(&mut cb as tessera_engine_hooks::TapCb<'_>);
         let started = Instant::now();
-        let (mut out, raw_taps) = self.core.target.step_verify_rows(&rows, &picks)?;
+        let (mut out, raw_taps) = self.core.target.step_verify_taps(&rows, &picks, tcb)?;
+        self.draft.after_verify_step();
         let (ranked, s_count) = (self.core.target.rank().is_some(), self.active.len());
         let (mut finished, mut keep) = (vec![false; s_count], vec![false; rows.len()]);
         let mut checked = Vec::with_capacity(s_count);
