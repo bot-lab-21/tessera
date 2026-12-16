@@ -173,18 +173,10 @@ static __device__ __forceinline__ void mla_unpack_row(const mla_pref_state& s, u
     } else {
         float sc = attn_f16_to_f32(s.scale);
         u32 q0 = l16 * 4u;
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
-        u32 sc2 = attn_pack2<true>(sc, sc);
-        attn_unpack_int4_word_bf16(s.p[0].x, sc2, dst32 + ((q0 ^ r7) << 2u));
-        attn_unpack_int4_word_bf16(s.p[0].y, sc2, dst32 + (((q0 + 1u) ^ r7) << 2u));
-        attn_unpack_int4_word_bf16(s.p[0].z, sc2, dst32 + (((q0 + 2u) ^ r7) << 2u));
-        attn_unpack_int4_word_bf16(s.p[0].w, sc2, dst32 + (((q0 + 3u) ^ r7) << 2u));
-#else
         attn_unpack_int4_word(s.p[0].x, sc, dst32 + ((q0 ^ r7) << 2u));
         attn_unpack_int4_word(s.p[0].y, sc, dst32 + (((q0 + 1u) ^ r7) << 2u));
         attn_unpack_int4_word(s.p[0].z, sc, dst32 + (((q0 + 2u) ^ r7) << 2u));
         attn_unpack_int4_word(s.p[0].w, sc, dst32 + (((q0 + 3u) ^ r7) << 2u));
-#endif
         if constexpr (K_DIM > 512u) if (l16 < 8u) *reinterpret_cast<uint4*>(dst32 + (((64u + l16) ^ r7) << 2u)) = s.p[1];
     }
 }
@@ -292,12 +284,7 @@ static __device__ __forceinline__ void mla_attend_body(const mla_args& a, mla_sm
         if (has_next && a.from_list != 0u)
             mla_load_ids(a.ids, st.ids, row, a.picks, from, to, p0 + 32u, p_end, tid, sm.tile_ids, &sm.valid_mask);
         u32 rsw_g = mla_red_swz(g), rc0 = (cb + t * 2u) ^ rsw_g, rc1 = (16u + cb + t * 2u) ^ rsw_g;
-        *reinterpret_cast<float2*>(&sm.red[wl][g][rc0]) = make_float2(s0[0], s0[1]);
-        *reinterpret_cast<float2*>(&sm.red[wl][g + 8u][rc0]) = make_float2(s0[2], s0[3]);
-        if (do_hi) {
-            *reinterpret_cast<float2*>(&sm.red[wl][g][rc1]) = make_float2(s1[0], s1[1]);
-            *reinterpret_cast<float2*>(&sm.red[wl][g + 8u][rc1]) = make_float2(s1[2], s1[3]);
-        }
+        mla_store_red(sm.red, wl, g, rc0, rc1, s0, s1, do_hi);
         prim::block_sync();
         if constexpr (USE_PREF) {
             if (has_next) {
@@ -307,21 +294,7 @@ static __device__ __forceinline__ void mla_attend_body(const mla_args& a, mla_sm
         }
         bool ok0 = ((vmask >> c) & 1u) != 0u, ok1 = ((vmask >> (c + 16u)) & 1u) != 0u;
         u32 rsw_h = mla_red_swz(h), sc0 = c ^ rsw_h, sc1 = (c + 16u) ^ rsw_h;
-        float v0 = ok0 ? (sm.red[0][h][sc0] + sm.red[1][h][sc0] + sm.red[2][h][sc0] + sm.red[3][h][sc0]) * scale2 : attn_neg_inf();
-        float v1 = ok1 ? (sm.red[0][h][sc1] + sm.red[1][h][sc1] + sm.red[2][h][sc1] + sm.red[3][h][sc1]) * scale2 : attn_neg_inf();
-        float tmax = fmaxf(v0, v1);
-        for (u32 m = 1u; m < 16u; m <<= 1u) tmax = fmaxf(tmax, __shfl_xor_sync(0xFFFFFFFFu, tmax, m));
-        float om = sm.m[h], ol = sm.l[h], nm = (om > tmax) ? om : tmax;
-        float cv = (ol > 0.0f) ? ((nm > om) ? attn_exp2(om - nm) : 1.0f) : 0.0f;
-        float pv0 = ok0 ? attn_exp2(v0 - nm) : 0.0f, pv1 = ok1 ? attn_exp2(v1 - nm) : 0.0f;
-        float pv0n = __shfl_xor_sync(0xFFFFFFFFu, pv0, 1u), pv1n = __shfl_xor_sync(0xFFFFFFFFu, pv1, 1u);
-        if ((c & 1u) == 0u) {
-            sm.p16[h][c >> 1u] = attn_pack2<USE_BF16>(pv0, pv0n);
-            sm.p16[h][8u + (c >> 1u)] = attn_pack2<USE_BF16>(pv1, pv1n);
-        }
-        float ps = pv0 + pv1;
-        for (u32 m = 1u; m < 16u; m <<= 1u) ps += __shfl_xor_sync(0xFFFFFFFFu, ps, m);
-        if (c == 0u) { sm.m[h] = nm; sm.l[h] = ol * cv + ps; sm.corr[h] = cv; }
+        mla_softmax_step<USE_BF16>(sm.red, sm.p16, sm.m, sm.l, sm.corr, h, c, sc0, sc1, ok0, ok1, scale2);
         prim::block_sync();
         mla_rescale<NT>(o, sm.corr, g);
         if ((vmask & 0xFFFFu) != 0u) mla_pv_half<USE_BF16, NT, 576u, 20u, true>(sm.kv[0], sm.p16, 0u, d_base, vrow, vcol8, g, t, o);

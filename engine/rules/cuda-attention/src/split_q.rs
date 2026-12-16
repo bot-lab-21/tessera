@@ -104,16 +104,20 @@ pub(super) fn peel(
                 && !tree.root(rq)
                 && let Term::Op(Op::View(View::Slice { axis: 2, start, .. })) = &tree.node(rq).term
                 && let Some(val) = start.value(&tree.g.dims, &|d| tree.size(d))
+                && let Ok(off) = usize::try_from(val)
+                && off.is_multiple_of(4)
             {
                 let parent = tree.node(rq).args[0];
                 if let &[pr, ph, pw] = tree.node(parent).shape.as_slice()
                     && pr == rows
                     && ph == heads
+                    && pw.is_multiple_of(4)
+                    && ph.checked_mul(pw).is_some_and(|s| u32::try_from(s).is_ok())
                     && tree.node(parent).form == form
                 {
                     rq = parent;
                     r_width = pw;
-                    r_off = val as usize;
+                    r_off = off;
                 }
             }
             return (n2, Some((rq, n_swap, r_swap, r_width, r_off)), rot);

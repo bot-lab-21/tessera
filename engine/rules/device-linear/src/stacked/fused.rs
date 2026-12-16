@@ -95,6 +95,8 @@ enum SfKind {
         self.x_form.name(),
         self.out_form.name(),
         self.gate_form.map(<dyn Stored>::name),
+        self.gate_round_m,
+        self.gate_round_s,
     )),
     unproven,
 )]
@@ -119,6 +121,8 @@ struct StackedFused {
     x_form: &'static dyn Stored,
     out_form: &'static dyn Stored,
     gate_form: Option<&'static dyn Stored>,
+    gate_round_m: bool,
+    gate_round_s: bool,
 }
 
 /// Kernel name, entry and block define.
@@ -179,7 +183,9 @@ fn sf_source(k: &StackedFused) -> Source {
         .min_blocks
         .map(|v| (def, v as usize))
         .into_iter()
-        .chain(k.gate_form.is_some().then_some(("SF_GATE", 1)));
+        .chain(k.gate_form.is_some().then_some(("SF_GATE", 1)))
+        .chain(k.gate_round_m.then_some(("SF_GATE_ROUND_M", 1)))
+        .chain(k.gate_round_s.then_some(("SF_GATE_ROUND_S", 1)));
     fused_source_with(entry, defs)
 }
 
@@ -434,7 +440,7 @@ fn sf_min_blocks(kind: SfKind, swapped: bool, knobs: &Knobs, target: Target) -> 
 }
 
 /// Unwraps `Sigmoid(Reshape?(raw_g))` matching `out_shape`.
-fn peel_sigmoid_gate(tree: &Tree, g: T, out_shape: &[usize]) -> Option<T> {
+fn peel_sigmoid_gate(tree: &Tree, g: T, out_shape: &[usize]) -> Option<(T, bool)> {
     let gn = tree.node(g);
     if tree.root(g)
         || gn.term != Term::Stage(Stage::Act(Act::Sigmoid))
@@ -450,10 +456,8 @@ fn peel_sigmoid_gate(tree: &Tree, g: T, out_shape: &[usize]) -> Option<T> {
     {
         src = tree.node(src).args[0];
     }
-    (plain_float(tree, src)
-        && preserves_rounding(tree, g, src)
-        && tree.elements(src) == out_shape.iter().product::<usize>())
-    .then_some(src)
+    (plain_float(tree, src) && tree.elements(src) == out_shape.iter().product::<usize>())
+        .then_some((src, gn.form.name() == "bf16"))
 }
 
 fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
@@ -462,17 +466,17 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     if !float_form(out_form) {
         return None;
     }
-    let (inner_out, gate_src) = if root.term == Term::Stage(Stage::Mul) {
+    let (inner_out, gate_src, gate_round_m, gate_round_s) = if root.term == Term::Stage(Stage::Mul)
+    {
         let (a, b) = (root.args[0], *root.args.get(1)?);
         [(a, b), (b, a)].into_iter().find_map(|(c, g)| {
-            (c != g
-                && !tree.root(c)
-                && float_form(tree.node(c).form)
-                && preserves_rounding(tree, c, at))
-            .then(|| peel_sigmoid_gate(tree, g, &root.shape).map(|s| (c, Some(s))))?
+            (c != g && !tree.root(c) && float_form(tree.node(c).form)).then(|| {
+                let (s, rs) = peel_sigmoid_gate(tree, g, &root.shape)?;
+                Some((c, Some(s), tree.node(c).form.name() == "bf16", rs))
+            })?
         })?
     } else {
-        (at, None)
+        (at, None, false, false)
     };
     let inner_node = tree.node(inner_out);
     let (mat, out_swap) = match &inner_node.term {
@@ -606,6 +610,8 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         x_form,
         out_form,
         gate_form,
+        gate_round_m,
+        gate_round_s,
     };
     let mut reads = vec![x_src, leaf];
     if let Some(g) = gate_src {

@@ -21,47 +21,22 @@ static __device__ __forceinline__ u64 idxtk_pack(u32 ord, u32 idx) {
     return (u64(ord) << 32u) | u64(~idx);
 }
 
-static __device__ __forceinline__ void idxtk_cswap64(u64& a, u64& b, bool desc) {
-    u64 lo = (a < b) ? a : b;
-    u64 hi = (a < b) ? b : a;
-    a = desc ? hi : lo;
-    b = desc ? lo : hi;
-}
-
-static __device__ __forceinline__ void idxtk_merge8(u64 v[8], bool desc) {
+// Bitonic sort 256 u64 keys in shared memory descending.
+static __device__ __forceinline__ void idxtk_sort256_smem(u64* stg, u32 lane) {
+    for (u32 span = 2u; span <= 256u; span <<= 1u) {
+        for (u32 stride = span >> 1u; stride > 0u; stride >>= 1u) {
 #pragma unroll
-    for (u32 i = 0u; i < 4u; i++) idxtk_cswap64(v[i], v[i + 4u], desc);
-#pragma unroll
-    for (u32 i = 0u; i < 2u; i++) {
-        idxtk_cswap64(v[i], v[i + 2u], desc);
-        idxtk_cswap64(v[i + 4u], v[i + 6u], desc);
-    }
-#pragma unroll
-    for (u32 i = 0u; i < 8u; i += 2u) idxtk_cswap64(v[i], v[i + 1u], desc);
-}
-
-static __device__ __forceinline__ void idxtk_sort8(u64 v[8], bool desc) {
-    idxtk_cswap64(v[0], v[1], true); idxtk_cswap64(v[2], v[3], false);
-    idxtk_cswap64(v[4], v[5], true); idxtk_cswap64(v[6], v[7], false);
-    idxtk_cswap64(v[0], v[2], true); idxtk_cswap64(v[1], v[3], true);
-    idxtk_cswap64(v[0], v[1], true); idxtk_cswap64(v[2], v[3], true);
-    idxtk_cswap64(v[4], v[6], false); idxtk_cswap64(v[5], v[7], false);
-    idxtk_cswap64(v[4], v[5], false); idxtk_cswap64(v[6], v[7], false);
-    idxtk_merge8(v, desc);
-}
-
-template <u32 MAX_ST>
-static __device__ __forceinline__ void idxtk_merge256(u64 v[8], u32 lane, bool desc) {
-#pragma unroll
-    for (u32 st = MAX_ST; st > 0u; st >>= 1u) {
-        bool want_hi = desc ^ ((lane & st) != 0u);
-#pragma unroll
-        for (u32 q = 0u; q < 8u; q++) {
-            u64 o = __shfl_xor_sync(0xFFFFFFFFu, v[q], st);
-            v[q] = want_hi ? ((o > v[q]) ? o : v[q]) : ((o < v[q]) ? o : v[q]);
+            for (u32 q = 0u; q < 4u; q++) {
+                u32 p = (q << 5u) + lane;
+                u32 lo = ((p & ~(stride - 1u)) << 1u) | (p & (stride - 1u));
+                u32 hi = lo | stride;
+                bool desc = (lo & span) == 0u;
+                u64 a = stg[lo], b = stg[hi];
+                if (desc ? (a < b) : (a > b)) { stg[lo] = b; stg[hi] = a; }
+            }
+            __syncwarp();
         }
     }
-    idxtk_merge8(v, desc);
 }
 
 // Warp-parallel merge of sorted top-k and staged survivors.
@@ -71,19 +46,7 @@ static __device__ __forceinline__ void idxtk_flush_stage(
     if (stg_cnt == 0u) return;
     for (u32 i = stg_cnt + lane; i < 256u; i += 32u) stg[i] = 0ull;
     __syncwarp();
-
-    u64 v[8];
-#pragma unroll
-    for (u32 q = 0u; q < 8u; q++) v[q] = stg[q * 32u + lane];
-    idxtk_sort8(v, (lane & 1u) == 0u);
-    idxtk_merge256<1u>(v, lane, (lane & 2u) == 0u);
-    idxtk_merge256<2u>(v, lane, (lane & 4u) == 0u);
-    idxtk_merge256<4u>(v, lane, (lane & 8u) == 0u);
-    idxtk_merge256<8u>(v, lane, (lane & 16u) == 0u);
-    idxtk_merge256<16u>(v, lane, true);
-#pragma unroll
-    for (u32 q = 0u; q < 8u; q++) stg[lane * 8u + q] = v[q];
-    __syncwarp();
+    idxtk_sort256_smem(stg, lane);
 
     u64* buf0 = scratch + u64(row) * (2ull * u64(k));
     u32 na = filled, nb = stg_cnt;
@@ -208,49 +171,9 @@ static __device__ __forceinline__ void idxtk_score32_mx8(
     u32 krow0 = ((lane >> 4u) << 3u) + (lane & 7u), krow1 = 16u + krow0;
     u32 l_ch = (lane >> 3u) & 1u, l_row7 = lane & 7u;
     u32 kb[4];
-    float w00 = w_reg[0][0], w01 = w_reg[0][1], w10 = w_reg[1][0], w11 = w_reg[1][1];
-    {
-        float s0[2][4] = {}, s1[2][4] = {};
-        attn_ldm_x4(kb, &tile[krow0][(l_ch ^ l_row7) << 4u]);
-#pragma unroll
-        for (u32 ds = 0u; ds < 4u; ds++) {
-            u32 sa0 = q_sa[0] >> (ds << 3u), sa1 = q_sa[1] >> (ds << 3u);
-            mma::mma_mx8(s0[0], qa[0][ds], kb, sa0, 0x7F7F7F7Fu);
-            mma::mma_mx8(s1[0], qa[1][ds], kb, sa1, 0x7F7F7F7Fu);
-            mma::mma_mx8(s0[1], qa[0][ds], kb + 2u, sa0, 0x7F7F7F7Fu);
-            mma::mma_mx8(s1[1], qa[1][ds], kb + 2u, sa1, 0x7F7F7F7Fu);
-            if (ds < 3u) attn_ldm_x4(kb, &tile[krow0][((((ds + 1u) << 1u) | l_ch) ^ l_row7) << 4u]);
-            else attn_ldm_x4(kb, &tile[krow1][(l_ch ^ l_row7) << 4u]);
-        }
-        acc[0] = fmaxf(s0[0][0], 0.f) * w00 + fmaxf(s0[0][2], 0.f) * w01
-               + fmaxf(s1[0][0], 0.f) * w10 + fmaxf(s1[0][2], 0.f) * w11;
-        acc[1] = fmaxf(s0[0][1], 0.f) * w00 + fmaxf(s0[0][3], 0.f) * w01
-               + fmaxf(s1[0][1], 0.f) * w10 + fmaxf(s1[0][3], 0.f) * w11;
-        acc[2] = fmaxf(s0[1][0], 0.f) * w00 + fmaxf(s0[1][2], 0.f) * w01
-               + fmaxf(s1[1][0], 0.f) * w10 + fmaxf(s1[1][2], 0.f) * w11;
-        acc[3] = fmaxf(s0[1][1], 0.f) * w00 + fmaxf(s0[1][3], 0.f) * w01
-               + fmaxf(s1[1][1], 0.f) * w10 + fmaxf(s1[1][3], 0.f) * w11;
-    }
-    {
-        float s0[2][4] = {}, s1[2][4] = {};
-#pragma unroll
-        for (u32 ds = 0u; ds < 4u; ds++) {
-            u32 sa0 = q_sa[0] >> (ds << 3u), sa1 = q_sa[1] >> (ds << 3u);
-            mma::mma_mx8(s0[0], qa[0][ds], kb, sa0, 0x7F7F7F7Fu);
-            mma::mma_mx8(s1[0], qa[1][ds], kb, sa1, 0x7F7F7F7Fu);
-            mma::mma_mx8(s0[1], qa[0][ds], kb + 2u, sa0, 0x7F7F7F7Fu);
-            mma::mma_mx8(s1[1], qa[1][ds], kb + 2u, sa1, 0x7F7F7F7Fu);
-            if (ds < 3u) attn_ldm_x4(kb, &tile[krow1][((((ds + 1u) << 1u) | l_ch) ^ l_row7) << 4u]);
-        }
-        acc[4] = fmaxf(s0[0][0], 0.f) * w00 + fmaxf(s0[0][2], 0.f) * w01
-               + fmaxf(s1[0][0], 0.f) * w10 + fmaxf(s1[0][2], 0.f) * w11;
-        acc[5] = fmaxf(s0[0][1], 0.f) * w00 + fmaxf(s0[0][3], 0.f) * w01
-               + fmaxf(s1[0][1], 0.f) * w10 + fmaxf(s1[0][3], 0.f) * w11;
-        acc[6] = fmaxf(s0[1][0], 0.f) * w00 + fmaxf(s0[1][2], 0.f) * w01
-               + fmaxf(s1[1][0], 0.f) * w10 + fmaxf(s1[1][2], 0.f) * w11;
-        acc[7] = fmaxf(s0[1][1], 0.f) * w00 + fmaxf(s0[1][3], 0.f) * w01
-               + fmaxf(s1[1][1], 0.f) * w10 + fmaxf(s1[1][3], 0.f) * w11;
-    }
+    attn_ldm_x4(kb, &tile[krow0][(l_ch ^ l_row7) << 4u]);
+    idx_mx8_half16<true>(tile, qa, q_sa, w_reg, krow0, krow1, l_ch, l_row7, kb, acc + 0u);
+    idx_mx8_half16<false>(tile, qa, q_sa, w_reg, krow1, 0u, l_ch, l_row7, kb, acc + 4u);
 }
 
 extern "C" __global__ __launch_bounds__(IDX_QT_THREADS, IDXTK_MIN_BLOCKS) void tessera_indexer_topk_mx8(

@@ -119,10 +119,6 @@ static __device__ __forceinline__ void idx_body(
     }
 }
 
-static __device__ __forceinline__ void idx_relu_accum(float acc[2], const float s[4], float w0, float w1) {
-    acc[0] += fmaxf(s[0], 0.f) * w0 + fmaxf(s[2], 0.f) * w1;
-    acc[1] += fmaxf(s[1], 0.f) * w0 + fmaxf(s[3], 0.f) * w1;
-}
 static __device__ __forceinline__ void idx_store_y2(mma::y_t* p, float a, float b) {
 #if defined(IDX_STORE_CS) && IDX_STORE_CS != 0 && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
 #if defined(Y_BF16)
@@ -583,25 +579,7 @@ static __device__ __forceinline__ void idx_qt_fp8_score_pipe(
         }
     }
     // Keys 16..31: reuse accumulator registers.
-    {
-        float s0[2][4] = {}, s1[2][4] = {};
-#pragma unroll
-        for (u32 ds = 0u; ds < 4u; ds++) {
-            u32 sa0 = q_sa[0] >> (ds << 3u), sa1 = q_sa[1] >> (ds << 3u);
-            mma::mma_mx8(s0[0], qa[0][ds], kb, sa0, 0x7F7F7F7Fu);
-            mma::mma_mx8(s1[0], qa[1][ds], kb, sa1, 0x7F7F7F7Fu);
-            mma::mma_mx8(s0[1], qa[0][ds], kb + 2u, sa0, 0x7F7F7F7Fu);
-            mma::mma_mx8(s1[1], qa[1][ds], kb + 2u, sa1, 0x7F7F7F7Fu);
-            if (ds < 3u) attn_ldm_x4(kb, &tile[krow1][((((ds + 1u) << 1u) | l_ch) ^ l_row7) << 4u]);
-        }
-        float w00 = w_reg[0][0], w01 = w_reg[0][1], w10 = w_reg[1][0], w11 = w_reg[1][1];
-        acc[4] = fmaxf(s0[0][0], 0.f) * w00 + fmaxf(s0[0][2], 0.f) * w01;
-        acc[5] = fmaxf(s0[0][1], 0.f) * w00 + fmaxf(s0[0][3], 0.f) * w01;
-        idx_relu_accum(acc + 4u, s1[0], w10, w11);
-        acc[6] = fmaxf(s0[1][0], 0.f) * w00 + fmaxf(s0[1][2], 0.f) * w01;
-        acc[7] = fmaxf(s0[1][1], 0.f) * w00 + fmaxf(s0[1][3], 0.f) * w01;
-        idx_relu_accum(acc + 6u, s1[1], w10, w11);
-    }
+    idx_mx8_half16<false>(tile, qa, q_sa, w_reg, krow1, 0u, l_ch, l_row7, kb, acc + 4u);
 }
 static __device__ __forceinline__ void idx_qtile_fp8_subtile(
     const u8 tile[32][128], const u32 qa[2][4][4], const u32 q_sa[2], const float w_reg[2][2],

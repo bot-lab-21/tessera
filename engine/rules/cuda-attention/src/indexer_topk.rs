@@ -24,12 +24,22 @@ tessera_registry::knob_table! {
     min_blocks, knob 1..=8, unset;
 }
 
+/// Shared key-cache layout metadata for indexer kernels.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct IdxCache {
+    pub(crate) rows: usize,
+    pub(crate) out_keys: usize,
+    pub(crate) keys: Extent,
+    pub(crate) context: usize,
+    pub(crate) kept: &'static dyn Layout,
+}
+
 /// Fused lossless reverse-order streaming MXFP8 Lightning Indexer + Top-K.
 #[derive(Clone, Copy, Debug, Kernel)]
 #[launch(
     name = "fast_indexer_topk",
-    sizes = [self.rows, self.out_keys, self.k],
-    work = self.rows * self.out_keys * 32 * 128,
+    sizes = [self.cache.rows, self.cache.out_keys, self.k],
+    work = self.cache.rows * self.cache.out_keys * 32 * 128,
     accepts = idxtk_accepts,
     emits = form.name() == "u32",
     needs = idxtk_needs(),
@@ -38,11 +48,11 @@ tessera_registry::knob_table! {
     launches = idxtk_launches,
     load = idxtk_load,
     load_key = tessera_lower::load_key((
-        self.rows,
-        self.out_keys,
-        self.keys,
-        self.context,
-        self.kept.name(),
+        self.cache.rows,
+        self.cache.out_keys,
+        self.cache.keys,
+        self.cache.context,
+        self.cache.kept.name(),
         self.k,
         self.whole,
         self.min_blocks,
@@ -52,11 +62,7 @@ tessera_registry::knob_table! {
     unproven,
 )]
 struct FastIndexerTopk {
-    rows: usize,
-    out_keys: usize,
-    keys: Extent,
-    context: usize,
-    kept: &'static dyn Layout,
+    cache: IdxCache,
     k: usize,
     whole: usize,
     min_blocks: Option<u32>,
@@ -92,15 +98,16 @@ fn idxtk_needs() -> Needs {
 }
 
 fn idxtk_load(k: &FastIndexerTopk, _: usize) -> Option<Load> {
-    let blocks = k.rows.div_ceil(8);
+    let c = k.cache;
+    let blocks = c.rows.div_ceil(8);
     let q_elem = if k.x_bf16 { 2 } else { 4 };
-    let q_bytes = (q_elem * k.rows * 32 * 128) as f64;
-    let k_bytes = (blocks * k.out_keys * 128) as f64;
-    let out_bytes = (4 * k.rows * k.k) as f64;
+    let q_bytes = (q_elem * c.rows * 32 * 128) as f64;
+    let k_bytes = (blocks * c.out_keys * 128) as f64;
+    let out_bytes = (4 * c.rows * k.k) as f64;
     Some(Load {
         threads: blocks * 256,
         group: 256,
-        trips: k.out_keys.div_ceil(32) as f64 * 2.0,
+        trips: c.out_keys.div_ceil(32) as f64 * 2.0,
         reads: vec![k_bytes, q_bytes],
         written: out_bytes,
         flight: 1024.0,
@@ -108,31 +115,43 @@ fn idxtk_load(k: &FastIndexerTopk, _: usize) -> Option<Load> {
     })
 }
 
-fn idxtk_launches(k: &FastIndexerTopk, step: &Step) -> Vec<Launch> {
-    let shape = Shape::Grid {
-        across: k.rows.div_ceil(8),
-        down: 1,
-        threads: 256,
-    };
-    let shift = page_shift(k.kept);
-    let table = step.kept_for(k.kept, true).unwrap_or_else(|| step.read(3));
-    let args = vec![
+pub(crate) fn idx_launch_args(
+    step: &Step,
+    c: IdxCache,
+    extra_out: bool,
+    tail: impl IntoIterator<Item = Arg>,
+) -> Vec<Arg> {
+    let shift = page_shift(c.kept);
+    let table = step.kept_for(c.kept, true).unwrap_or_else(|| step.read(3));
+    let mut args = vec![
         step.read(0),
         step.read(1),
         step.read(2),
         step.read(3),
         step.read(4),
         step.out(),
-        step.out_at(1),
-        Arg::count(k.rows),
-        Arg::count(k.out_keys),
-        Arg::size(k.keys),
-        Arg::count(k.context),
-        Arg::count(k.k),
-        Arg::count(k.whole),
-        table,
-        Arg::count(shift),
     ];
+    if extra_out {
+        args.push(step.out_at(1));
+    }
+    args.extend([
+        Arg::count(c.rows),
+        Arg::count(c.out_keys),
+        Arg::size(c.keys),
+        Arg::count(c.context),
+    ]);
+    args.extend(tail);
+    args.extend([table, Arg::count(shift)]);
+    args
+}
+
+fn idxtk_launches(k: &FastIndexerTopk, step: &Step) -> Vec<Launch> {
+    let shape = Shape::Grid {
+        across: k.cache.rows.div_ceil(8),
+        down: 1,
+        threads: 256,
+    };
+    let args = idx_launch_args(step, k.cache, true, [Arg::count(k.k), Arg::count(k.whole)]);
     vec![Launch { args, shape }]
 }
 
@@ -183,6 +202,7 @@ pub(crate) fn check_indexer_topk(tree: &Tree, at: T) -> Option<Result<Vec<Draft>
         || !plain_io(q_node.form)
         || !plain_io(tree.node(by_head).form)
         || q_node.extents[0].runtime()
+        || crate::tune::indexer(tree, rows).fp8_q() == 0
     {
         return None;
     }
@@ -193,11 +213,13 @@ pub(crate) fn check_indexer_topk(tree: &Tree, at: T) -> Option<Result<Vec<Draft>
     let (_, raw_ctx) = tree.kept_rows(ki)?;
     let (context, kept) = kept_stride(tree.kept, raw_ctx)?;
     let kernel = FastIndexerTopk {
-        rows,
-        out_keys,
-        keys: k_node.extents[1],
-        context,
-        kept,
+        cache: IdxCache {
+            rows,
+            out_keys,
+            keys: k_node.extents[1],
+            context,
+            kept,
+        },
         k,
         whole,
         min_blocks: tune.min_blocks().map(|v| v as u32),

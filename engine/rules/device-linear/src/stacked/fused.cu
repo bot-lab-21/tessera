@@ -95,7 +95,19 @@ static __device__ __forceinline__ uint2 sf_ld_xb4(const u8* xb, u64 off, u32 x_b
 #define SF_GATE_PARAMS , const u8* gate, u32 gate_bf16
 #define SF_GATE_ARGS , gate, gate_bf16
 #define SF_GATE_ADV(OFF) gate += ((OFF) << (gate_bf16 ? 1ull : 2ull));
-static __device__ __forceinline__ float sf_sigmoid(float x) { return 1.0f / (1.0f + __expf(-x)); }
+static __device__ __forceinline__ float sf_bf16_round(float v) {
+    return __uint_as_float(u32(mma::f32_to_bf16(v)) << 16u);
+}
+static __device__ __forceinline__ float sf_gate_mul(float v, float gx) {
+    float s = 1.0f / (1.0f + expf(-gx));
+#if defined(SF_GATE_ROUND_M) && SF_GATE_ROUND_M != 0
+    v = sf_bf16_round(v);
+#endif
+#if defined(SF_GATE_ROUND_S) && SF_GATE_ROUND_S != 0
+    s = sf_bf16_round(s);
+#endif
+    return v * s;
+}
 static __device__ __forceinline__ float2 sf_ld_xf2(const u8* xb, u64 off, u32 bf) {
     if (!bf) return *reinterpret_cast<const float2*>(reinterpret_cast<const float*>(xb) + off);
     u32 h = *reinterpret_cast<const u32*>(reinterpret_cast<const u16*>(xb) + off);
@@ -109,7 +121,7 @@ static __device__ __forceinline__ float2 sf_ld_xf2(const u8* xb, u64 off, u32 bf
 
 static __device__ __forceinline__ void sf_st_out1(u8* ob, u64 off, u32 out_bf16, float v SF_GATE_PARAMS) {
 #if defined(SF_GATE) && SF_GATE != 0
-    v *= sf_sigmoid(sf_ld_x1(gate, off, gate_bf16));
+    v = sf_gate_mul(v, sf_ld_x1(gate, off, gate_bf16));
 #endif
     if (out_bf16 != 0u) reinterpret_cast<u16*>(ob)[off] = mma::f32_to_bf16(v);
     else reinterpret_cast<float*>(ob)[off] = v;
@@ -118,7 +130,7 @@ static __device__ __forceinline__ void sf_st_out1(u8* ob, u64 off, u32 out_bf16,
 static __device__ __forceinline__ void sf_st_out2(u8* ob, u64 off, u32 out_bf16, float a, float b SF_GATE_PARAMS) {
 #if defined(SF_GATE) && SF_GATE != 0
     float2 g = sf_ld_xf2(gate, off, gate_bf16);
-    a *= sf_sigmoid(g.x); b *= sf_sigmoid(g.y);
+    a = sf_gate_mul(a, g.x); b = sf_gate_mul(b, g.y);
 #endif
     if (out_bf16 != 0u) {
         *reinterpret_cast<u32*>(reinterpret_cast<u16*>(ob) + off) = mma::f32x2_to_bf16x2(a, b);
@@ -131,7 +143,8 @@ static __device__ __forceinline__ void sf_st_out2(u8* ob, u64 off, u32 out_bf16,
 static __device__ __forceinline__ void sf_st_out4(u8* ob, u64 off, u32 out_bf16, float4 s SF_GATE_PARAMS) {
 #if defined(SF_GATE) && SF_GATE != 0
     float4 g = sf_ld_xf4(gate, off, gate_bf16);
-    s.x *= sf_sigmoid(g.x); s.y *= sf_sigmoid(g.y); s.z *= sf_sigmoid(g.z); s.w *= sf_sigmoid(g.w);
+    s.x = sf_gate_mul(s.x, g.x); s.y = sf_gate_mul(s.y, g.y);
+    s.z = sf_gate_mul(s.z, g.z); s.w = sf_gate_mul(s.w, g.w);
 #endif
     if (out_bf16 != 0u) {
         *reinterpret_cast<uint2*>(reinterpret_cast<u16*>(ob) + off) =

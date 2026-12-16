@@ -68,36 +68,17 @@ static __device__ __forceinline__ void mla_attend_32_int4_body(const mla_args& a
         bool ok0 = ((vmask >> c) & 1u) != 0u, ok1 = ((vmask >> (c + 16u)) & 1u) != 0u;
 #pragma unroll
         for (u32 gp = 0u; gp < 2u; gp++) {
-            if (hg == gp) {
-                *reinterpret_cast<float2*>(&sm.red[wl][g][rc0]) = make_float2(s0[0], s0[1]);
-                *reinterpret_cast<float2*>(&sm.red[wl][g + 8u][rc0]) = make_float2(s0[2], s0[3]);
-                if (do_hi) {
-                    *reinterpret_cast<float2*>(&sm.red[wl][g][rc1]) = make_float2(s1[0], s1[1]);
-                    *reinterpret_cast<float2*>(&sm.red[wl][g + 8u][rc1]) = make_float2(s1[2], s1[3]);
-                }
-            }
+            if (hg == gp) mla_store_red(sm.red, wl, g, rc0, rc1, s0, s1, do_hi);
             prim::block_sync();
             if (gp == 0u && has_next) {
                 u32 nj = mla_tile_id(a.from_list, sm.tile_ids, tk, p0 + 32u + tk, p_end);
                 mla_prefetch_row<3u, K_DIM>(kv_u8, kv_host_u8, st.kv, a.page_table, slot, nj, a.context, a.page_shift, l16, pref);
             }
             if (hg == gp) {
-                u32 gh = (gp << 4u) + h;
-                float v0 = ok0 ? (sm.red[0][h][sc0] + sm.red[1][h][sc0] + sm.red[2][h][sc0] + sm.red[3][h][sc0]) * scale2 : attn_neg_inf();
-                float v1 = ok1 ? (sm.red[0][h][sc1] + sm.red[1][h][sc1] + sm.red[2][h][sc1] + sm.red[3][h][sc1]) * scale2 : attn_neg_inf();
-                float tmax = fmaxf(v0, v1);
-                for (u32 m = 1u; m < 16u; m <<= 1u) tmax = fmaxf(tmax, __shfl_xor_sync(0xFFFFFFFFu, tmax, m));
-                float om = sm.m[gh], ol = sm.l[gh], nm = (om > tmax) ? om : tmax;
-                float cv = (ol > 0.0f) ? ((nm > om) ? attn_exp2(om - nm) : 1.0f) : 0.0f;
-                float pv0 = ok0 ? attn_exp2(v0 - nm) : 0.0f, pv1 = ok1 ? attn_exp2(v1 - nm) : 0.0f;
-                float pv0n = __shfl_xor_sync(0xFFFFFFFFu, pv0, 1u), pv1n = __shfl_xor_sync(0xFFFFFFFFu, pv1, 1u);
-                if ((c & 1u) == 0u) {
-                    sm.p16[gp][h][c >> 1u] = attn_pack2<true>(pv0, pv0n);
-                    sm.p16[gp][h][8u + (c >> 1u)] = attn_pack2<true>(pv1, pv1n);
-                }
-                float ps = pv0 + pv1;
-                for (u32 m = 1u; m < 16u; m <<= 1u) ps += __shfl_xor_sync(0xFFFFFFFFu, ps, m);
-                if (c == 0u) { sm.m[gh] = nm; sm.l[gh] = ol * cv + ps; sm.corr[gh] = cv; }
+                u32 h_off = gp << 4u;
+                mla_softmax_step<true>(
+                    sm.red, sm.p16[gp], sm.m + h_off, sm.l + h_off, sm.corr + h_off,
+                    h, c, sc0, sc1, ok0, ok1, scale2);
             }
             prim::block_sync();
         }
