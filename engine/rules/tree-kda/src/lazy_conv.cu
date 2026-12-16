@@ -21,12 +21,16 @@ TESSERA_FN float4 lc_zero4() { return make_float4(0.0f, 0.0f, 0.0f, 0.0f); }
 TESSERA_FN float4 lc_ld_f4(const float* p) { return *reinterpret_cast<const float4*>(p); }
 TESSERA_FN void lc_st_f4(float* p, float4 v) { *reinterpret_cast<float4*>(p) = v; }
 
+TESSERA_FN float lc_bf16_low(u32 bits) { return prim::from_bf16(static_cast<u16>(bits)); }
+TESSERA_FN float lc_bf16_high(u32 bits) { return prim::from_bf16(static_cast<u16>(bits >> 16u)); }
+
 template <bool IO_BF16>
 TESSERA_FN float4 lc_ld_io4(const void* p, u64 off) {
     if constexpr (!IO_BF16) return lc_ld_f4(static_cast<const float*>(p) + off);
-    const u16* q = static_cast<const u16*>(p) + off;
-    return make_float4(prim::from_bf16(q[0]), prim::from_bf16(q[1]),
-                       prim::from_bf16(q[2]), prim::from_bf16(q[3]));
+    const uint2* src = reinterpret_cast<const uint2*>(static_cast<const u16*>(p) + off);
+    uint2 raw = src[0];
+    return make_float4(lc_bf16_low(raw.x), lc_bf16_high(raw.x),
+                       lc_bf16_low(raw.y), lc_bf16_high(raw.y));
 }
 
 template <bool IO_BF16>
@@ -34,11 +38,8 @@ TESSERA_FN void lc_st_io4(void* p, u64 off, float4 v) {
     if constexpr (!IO_BF16) {
         lc_st_f4(static_cast<float*>(p) + off, v);
     } else {
-        u16* q = static_cast<u16*>(p) + off;
-        q[0] = prim::to_bf16(v.x);
-        q[1] = prim::to_bf16(v.y);
-        q[2] = prim::to_bf16(v.z);
-        q[3] = prim::to_bf16(v.w);
+        uint2* dst = reinterpret_cast<uint2*>(static_cast<u16*>(p) + off);
+        dst[0] = make_uint2(prim::to_bf16x2(v.x, v.y), prim::to_bf16x2(v.z, v.w));
     }
 }
 

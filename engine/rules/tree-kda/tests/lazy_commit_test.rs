@@ -54,6 +54,7 @@ fn steps() -> Vec<Case> {
         (16, tpa.clone(), tdp, vec![0, 8, 11, 12, 13]),
         (8, lin(8), vec![15, 16, 0, 1, 2, 2, 3, 4], (0..7).collect()),
         (16, tpa, trs, vec![0, 4, 6, 7]),
+        (32, lin(32), (0..32).collect(), (0..32).collect()),
     ]);
     out
 }
@@ -167,11 +168,8 @@ fn lazy_commit_regressions() {
     assert!(odc == rdc && dcl == dcr && dcl[16..] == vec![1.5f32; wl][..]);
     // 3. Exceptional decays: -inf, NaN, -120, +0.5, and +50,+50.
     let (q2, k2, v2, kz) = (&q3[..32], &k3[..32], &v3[..16], vec![0.0f32; 32]);
-    let (z128, t2, r2) = (
-        vec![0.0f32; 128],
-        [&[0, 0][..], &[1, 2], &[ROOT, 0]],
-        [0.5, 0.9],
-    );
+    let t2 = [&[0, 0][..], &[1, 2], &[ROOT, 0]];
+    let (z128, r2) = (vec![0.0f32; 128], [0.5, 0.9]);
     for dv in [f32::NEG_INFINITY, -120.0, 0.0, 0.5] {
         let dd = vec![dv; 32];
         let st = KdaStep::new([q2, &kz, v2, &dd, &r2], t2, d1, 1.0);
@@ -198,12 +196,8 @@ fn lazy_commit_regressions() {
     assert!((oul[1] - 6.813_557e12).abs() / 6.813_557e12 < 1e-4);
     assert!((sul[0] - 6.813_556e-8).abs() / 6.813_556e-8 < 1e-4);
     let t3 = [&[0][..], &[3], &[ROOT]];
-    let stz = KdaStep::new(
-        [&qu[128..], &ku[..128], &vu[..1], &z128, &[0.0]],
-        t3,
-        d_u,
-        1.0,
-    );
+    let stz_in = [&qu[128..], &ku[..128], &vu[..1], &z128, &[0.0]];
+    let stz = KdaStep::new(stz_in, t3, d_u, 1.0);
     assert_eq!(
         lazy_kda_step(&mut sul.clone(), None, &[], Some(&stz), d_u).0[0],
         oul[1]
@@ -340,4 +334,27 @@ fn lazy_commit_regressions() {
     assert!(bc.iter().all(|b| check_conv_launch(b).is_err()));
     let max_seq = LazyConvLaunch::new([65_535, 4, 0], 1, pm, &[], &[ROOT]);
     assert_eq!(check_conv_launch(&max_seq).unwrap().grid_y, 65_535);
+    // 33 and 64 rows avoid mask overflow and launch.
+    for n in [33usize, 64] {
+        let (one, zero) = (vec![1.0f32; n], vec![0.0f32; n]);
+        let (pa, po, sl) = (lin(n), (0..n as u32).collect::<Vec<_>>(), vec![0u32; n]);
+        let arr: [&[f32]; 5] = [&one, &one, &one, &zero, &one];
+        let st = KdaStep::new(arr, [&sl, &po, &pa], [1; 5], 1.0);
+        let mut s = vec![0.0f32; 1];
+        let o = serial_kda_peek_commit(&mut s, &st, &[n - 1]);
+        assert!(o.iter().all(|&x| x == 1.0) && s == vec![1.0], "chain n={n}");
+        let acc: Vec<u32> = (0..n as u32).collect();
+        let (pk, prev, ck, cprev) = (
+            LazyKdaLaunch::new([1, 1, 1, 128, 1], n, [&sl, &po, &pa], &[], &pa),
+            LazyKdaLaunch::new([1, 1, 1, 128, 1], 1, [&sl, &po, &pa], &acc, &[ROOT]),
+            LazyConvLaunch::new([1, 4, 0], n, [&sl, &po, &pa], &[], &pa),
+            LazyConvLaunch::new([1, 4, 0], 1, [&sl, &po, &pa], &acc, &[ROOT]),
+        );
+        assert!(check_kda_launch(&pk).is_err() && check_kda_launch(&prev).is_err());
+        assert!(check_conv_launch(&ck).is_err() && check_conv_launch(&cprev).is_err());
+    }
+    let (pa32, po32, sl32) = (lin(32), (0..32).collect::<Vec<_>>(), vec![0u32; 32]);
+    let k32 = LazyKdaLaunch::new([1, 1, 1, 128, 1], 32, [&sl32, &po32, &pa32], &[0], &pa32);
+    let c32 = LazyConvLaunch::new([1, 4, 0], 32, [&sl32, &po32, &pa32], &[0], &pa32);
+    assert!(check_kda_launch(&k32).is_ok() && check_conv_launch(&c32).is_ok());
 }

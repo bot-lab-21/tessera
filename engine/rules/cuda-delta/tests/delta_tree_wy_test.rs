@@ -6,7 +6,7 @@ use tessera_cuda_delta::tree_wy_vd::{
 };
 use tessera_gpukit::platform::Platform;
 use tessera_graph::DType::{self, Bf16 as Bf, F16 as Fh, F32};
-use tessera_graph::{Bf16, DimName::HeadDim, DimName::Rows, F16, Graph, NodeId, Op};
+use tessera_graph::{Bf16, DimName::HeadDim, DimName::Rows, F16, Graph, Op};
 use tessera_interp::{Store, Tensor, run_kept};
 use tessera_kernels as _;
 use tessera_lower::Compute::{self, Bf16 as Cbf, Exact};
@@ -17,6 +17,7 @@ use tessera_rule_cases::testing::cuda::{step_entry, step_text};
 use tessera_rule_cases::testing::{close, gpu_runs, retyped, to_f32, tuned};
 use tessera_run::{Run, open};
 use tessera_testkit::{Noise, graphs::ragged_delta};
+use tessera_tree_kda as _;
 
 type T7 = [Tensor; 7];
 const TWY: &str = "cuda_delta_tree_wy_128";
@@ -40,6 +41,43 @@ fn pack(sh: &[usize], dt: DType, xs: &[f32]) -> (Tensor, Tensor) {
     let (b, r): (Vec<_>, Vec<_>) = xs.iter().map(|&x| f(x)).unzip();
     let t = Tensor::from_bytes(sh.into(), dt, b.as_flattened());
     (t, Tensor::f32(sh.into(), r))
+}
+fn vd_tree_g() -> Graph {
+    use tessera_graph::DimName::{Heads, Hidden, KvHeads, Seqs};
+    use tessera_graph::{Dim, EntryKind, Port, Role, TensorType};
+    use tessera_trace::Model;
+    let dims = vec![
+        Dim::bounded(Rows, 64),
+        Dim::fixed(Seqs, 2),
+        Dim::fixed(Heads, 4),
+        Dim::fixed(KvHeads, 2),
+        Dim::fixed(HeadDim, 128),
+        Dim::fixed(Hidden, 128),
+    ];
+    let m = Model::new(dims);
+    let tok = |ty: TensorType| Port {
+        role: Role::Tokens,
+        ty,
+    };
+    let q = tok(TensorType::new([Rows, KvHeads, HeadDim], Bf));
+    let k = tok(TensorType::new([Rows, KvHeads, HeadDim], Bf));
+    let v = tok(TensorType::new([Rows, Heads, Hidden], Bf));
+    let dc = tok(TensorType::new([Rows, Heads, HeadDim], Bf));
+    let r = tok(TensorType::new([Rows, Heads], Bf));
+    let id = || Port {
+        role: Role::Slots,
+        ty: TensorType::new([Rows], tessera_graph::DType::U32),
+    };
+    let [q, k, v, dc, r, sl, po, pa] = m.entry(EntryKind::Step, [q, k, v, dc, r, id(), id(), id()]);
+    let st = m.kept(TensorType::new([Seqs, Heads, HeadDim, Hidden], F32));
+    let o = m.delta_tree_rows(
+        1.0 / 128f32.sqrt(),
+        &st,
+        [&q, &k, &v],
+        [&dc, &r],
+        [&sl, &po, &pa],
+    );
+    m.finish([(Role::Logits, &o)])
 }
 fn batch(dm: [usize; 4], sl: &[u32], po: &[u32], dt: DType, sd: i64) -> (T7, T7) {
     let ([h, kh, dk, dv], n, sp) = (dm, sl.len(), usize::from(sd < 0));
@@ -108,21 +146,13 @@ fn twy_cuda_parity() {
         g
     };
     let gvd = vd_g(dg(2, [4, 2, 128, 128], Bf, Bf), None);
-    let mut gvt = gvd.clone();
-    gvt.entries[0].inputs.push(gvd.entries[0].inputs[6].clone());
-    let (mut pn, pid) = (gvd.nodes[6].clone(), NodeId(gvt.nodes.len() as u32));
-    pn.op = Op::Input { entry: 0, port: 7 };
-    gvt.nodes.push(pn);
-    for n in &mut gvt.nodes {
-        if let Op::Delta(ref mut d) = n.op {
-            d.tree = true;
-            n.args.push(pid);
-        }
-    }
+    let gvt = vd_tree_g();
     let no_g = |dm| !hit(&dg(2, dm, Bf, Bf), 16, &s1, TWY);
     // Bar `fast_delta_rows` to test vector-decay tree WY.
     let s1_vd = s1.clone().without("fast_delta_rows");
-    assert!(hit(&gvd, 16, &s1_vd, TWY_VD) && !hit(&gvt, 16, &s1_vd, TWY_VD));
+    assert!(hit(&gvd, 16, &s1_vd, TWY_VD));
+    let tv = lo(&gvt, &[(Rows, 16)], &s1_vd).unwrap();
+    assert_ne!(step_entry(&tv.steps[0]), TWY_VD);
     assert!(no_g([4, 2, 64, 128]) && no_g([4, 2, 128, 20]));
     let pk_vd = lo(&gvd, &[(Rows, 16), (PEEK, 1)], &s1_vd).unwrap();
     assert_eq!(step_entry(&pk_vd.steps[0]), TWY_VD);
@@ -150,6 +180,15 @@ fn twy_cuda_parity() {
     let iv = |i, v: u32| matches!(av(i), Arg::Value(b) if b.as_slice() == v.to_ne_bytes());
     assert!(step_entry(&pk.steps[0]) == TWY && step_entry(&pk.steps[cm]) == TWY_CM);
     assert!(iv(0, 0) && iv(cm, 1));
+    // Default competition for vector-decay trees stays between capable rules.
+    for dev in [&s1, &tuned(&s1, &all)] {
+        let p = lo(&gvd, &[(Rows, 16)], dev).unwrap();
+        let e = step_entry(&p.steps[0]);
+        assert!(
+            e == TWY_VD || e == "tessera_fast_delta_rows",
+            "unexpected {e}"
+        );
+    }
     let d_m = td(&s1, "cuda_delta_tree_wy:min_rows=8");
     let cap = "cuda_delta_tree_wy:max_rows=16,chip=sm_121";
     assert!(!hit(&q4, 4, &d_m, TWY) && hit(&q4, 8, &d_m, TWY));
@@ -175,7 +214,7 @@ fn twy_cuda_parity() {
     let Some(set) = gpu_runs(Backend::Cuda) else {
         return;
     };
-    let base = tuned(&Device::guess(&set).with_compute(Cbf), &all);
+    let base = tuned(&Device::guess(&set).with_compute(Cbf), &all).without("fast_delta_rows");
     let (d_bf, d_f16) = (base.clone().pinned(p_bf), base.clone().pinned(pf16));
     let d_mx = base.clone().pinned(pin(BF16_FORM, F32_FORM));
     let d_fb = base.pinned(pin(F32_FORM, BF16_FORM));

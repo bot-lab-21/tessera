@@ -400,6 +400,11 @@ pub fn lazy_kda_step(
     assert!(prev_acc.len() <= LAZY_MAX_NODES);
     let (g_ratio, slot_stride) = (heads / kv_heads, heads * dk * dv);
     assert_eq!(state.len(), seqs * slot_stride);
+    let m = step.map_or(0, |st| {
+        let m = st.pos.len();
+        assert!(m <= LAZY_MAX_NODES && st.seqs == seqs);
+        m
+    });
 
     // Phase 1: rooted per-slot accepts, duplicate before reset.
     if let Some(pb) = prev
@@ -453,8 +458,6 @@ pub fn lazy_kda_step(
     let Some(st) = step else {
         return (Vec::new(), LazyKdaBuf::default());
     };
-    let m = st.pos.len();
-    assert!(m <= LAZY_MAX_NODES && st.seqs == seqs);
     let (mut out, mut next_c, mut next_k, mut next_d) = (
         vec![0.0f32; m * heads * dv],
         vec![0.0f32; m * heads * dv],
@@ -737,16 +740,15 @@ pub fn serial_kda_peek_commit(state: &mut [f32], st: &KdaStep<'_>, acc: &[usize]
     assert_eq!(state.len(), seqs * slot_stride);
     let (mut out, mut node_s) = (vec![0.0f32; m * heads * dv], vec![Vec::new(); m]);
     for s in 0..seqs {
-        let (mut active, mut dup_src) = (0u32, vec![usize::MAX; m]);
+        let (mut active, mut dup_src) = (vec![false; m], vec![usize::MAX; m]);
         let slot_s = &state[s * slot_stride..(s + 1) * slot_stride];
         for r in 0..m {
             let p = st.parents[r];
-            if st.slots[r] != s as u32
-                || (p != ROOT && ((p as usize) >= r || ((active >> p) & 1) == 0))
+            if st.slots[r] != s as u32 || (p != ROOT && ((p as usize) >= r || !active[p as usize]))
             {
                 continue;
             }
-            active |= 1u32 << r;
+            active[r] = true;
             if p != ROOT && (p as usize) < r && st.pos[r] == st.pos[p as usize] {
                 let pu = p as usize;
                 let src = if dup_src[pu] != usize::MAX {
@@ -891,6 +893,11 @@ pub fn lazy_conv_step(
     assert!(seqs > 0 && width > 0 && width.is_multiple_of(4) && prev_acc.len() <= LAZY_MAX_NODES);
     let slot_stride = 3 * width;
     assert_eq!(state.len(), seqs * slot_stride);
+    let m = step.map_or(0, |st| {
+        let m = st.pos.len();
+        assert!(m <= LAZY_MAX_NODES && st.seqs == seqs);
+        m
+    });
 
     if let Some(pb) = prev
         && !prev_acc.is_empty()
@@ -921,8 +928,6 @@ pub fn lazy_conv_step(
     let Some(st) = step else {
         return (Vec::new(), LazyConvBuf::default());
     };
-    let m = st.pos.len();
-    assert!(m <= LAZY_MAX_NODES && st.seqs == seqs);
     let mut out = vec![0.0f32; m * width];
     for s in 0..seqs {
         let mut active = 0u32;
