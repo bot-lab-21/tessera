@@ -117,3 +117,122 @@ fn hy4_vision_runs() {
         2 * vc.out_hidden as usize
     );
 }
+
+fn open_rank(
+    graph: fn() -> tessera_graph::Graph,
+    links: Option<[tessera_engine::comm::Sockets; 2]>,
+    recipe: &tessera_lower::Recipe,
+    ctx: usize,
+) -> tessera_engine::Engine {
+    use tessera_engine::comm::Transport;
+    use tessera_engine::testing::{float_weights, two_place};
+    let settings = host_settings();
+    let g = graph();
+    let stored = float_weights(&g, 3);
+    let mut eng = match links {
+        Some([sums, ctl]) => {
+            let ctl: Box<dyn Transport> = Box::new(ctl);
+            tessera_engine::Engine::open_ranked(
+                g,
+                ctx,
+                (recipe, &settings),
+                two_place(false),
+                sums,
+                ctl,
+            )
+            .unwrap()
+        }
+        None => tessera_engine::Engine::open(g, ctx, recipe, &settings).unwrap(),
+    };
+    eng.load(&stored).unwrap();
+    eng
+}
+
+fn with_pair(
+    graph: fn() -> tessera_graph::Graph,
+    recipe: &tessera_lower::Recipe,
+    ctx: usize,
+    body: impl FnOnce(&mut tessera_engine::Engine, &mut tessera_engine::Engine),
+) {
+    let [[s0, s1], [c0, c1]] = tessera_engine::testing::loopback_links();
+    let cloned = recipe.clone();
+    let follower = std::thread::spawn(move || {
+        open_rank(graph, Some([s1, c1]), &cloned, ctx)
+            .follow()
+            .unwrap();
+    });
+    let mut lead = open_rank(graph, Some([s0, c0]), recipe, ctx);
+    let mut alone = open_rank(graph, None, recipe, ctx);
+    body(&mut lead, &mut alone);
+    lead.dismiss().unwrap();
+    follower.join().unwrap();
+}
+
+#[test]
+fn ranks_snap_floor() {
+    use tessera_models::qwen4_exp;
+    for (floor, saved) in [(u32::MAX, false), (0, true)] {
+        let mut shape = tessera_lower::Knobs::default();
+        shape.parse(&format!("kv:snap_floor_mib={floor}")).unwrap();
+        let recipe = tessera_lower::Recipe {
+            shape,
+            ..tessera_lower::Recipe::default()
+        };
+        with_pair(
+            || qwen4_exp::stepper::<qwen4_exp::Moe>(&qwen4_exp::Config::tiny()),
+            &recipe,
+            16,
+            |lead, _| {
+                let got = [
+                    lead.copy_state(0, 4, true).unwrap(),
+                    lead.copy_state(0, 4, false).unwrap(),
+                    lead.copy_state(0, 2, true).unwrap(),
+                ];
+                assert_eq!(got, [saved, saved, true]);
+            },
+        );
+    }
+}
+
+#[test]
+fn ranks_coalesce() {
+    use tessera_engine::testing::{collect_ids, req};
+    use tessera_engine::{Batch, Engine, Fair};
+    let mut shape = tessera_lower::Knobs::default();
+    shape.parse("batch:rows=4").unwrap();
+    shape.parse("coalesce:min_prefix=4").unwrap();
+    let recipe = tessera_lower::Recipe {
+        shape,
+        ..tessera_lower::Recipe::default()
+    };
+    let graph = || {
+        let mut c = Config::hy4_small();
+        c.stack.max_seqs = 4;
+        stepper::<PlainLatent>(&c)
+    };
+    let pfx: Vec<u32> = (0..12).map(|i| (i * 3) % 29 + 1).collect();
+    let run = |e: &mut Engine| {
+        let mut b = Batch::new(e, Box::new(Fair));
+        b.reuse();
+        let taken: Vec<_> = [40u32, 45]
+            .into_iter()
+            .map(|t| {
+                let mut toks = pfx.clone();
+                toks.extend([t, t + 1]);
+                let (tx, rx) = std::sync::mpsc::channel();
+                b.submit(req(&toks, 3), Box::new(move |ev| tx.send(ev).is_ok()));
+                rx
+            })
+            .collect();
+        while b.step().unwrap() {}
+        taken
+            .into_iter()
+            .map(|r| collect_ids(&r.try_iter().collect::<Vec<_>>()))
+            .collect::<Vec<_>>()
+    };
+    with_pair(graph, &recipe, 32, |lead, alone| {
+        let got = run(lead);
+        assert_eq!(got, run(alone));
+        assert_eq!((got[0].len(), got[1].len()), (3, 3));
+    });
+}

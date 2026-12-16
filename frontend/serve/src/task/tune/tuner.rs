@@ -389,6 +389,8 @@ pub(crate) struct Tuner {
     world_size: usize,
     /// Answers the engine runs at once.
     slots: usize,
+    /// Cross-rank sum transport flag (`--sums`), if given.
+    sums: Option<String>,
     /// Reload mode for `/tune/apply`.
     mode: ReloadMode,
     /// Recent explains, oldest first. A matching apply skips lowering.
@@ -430,6 +432,7 @@ impl Tuner {
             ranked: false,
             world_size: 1,
             slots: 1,
+            sums: None,
             mode: ReloadMode::Full,
             explained: Mutex::new(VecDeque::new()),
         }
@@ -485,6 +488,12 @@ impl Tuner {
     /// The same tuner, measuring up to `slots` answers at once.
     pub(crate) fn slots(mut self, slots: usize) -> Self {
         self.slots = slots;
+        self
+    }
+
+    /// Records the `--sums` transport flag for `/tune/schema`.
+    pub(crate) fn sums(mut self, sums: Option<&str>) -> Self {
+        self.sums = sums.map(str::to_string);
         self
     }
 
@@ -696,6 +705,9 @@ impl Tune for Tuner {
         out["explain_spots"] = json!(true);
         out["explain_phase"] = json!(true);
         out["apply_force"] = json!(true);
+        if let Some(sums) = &self.sums {
+            out["sums"] = json!(sums);
+        }
         out["reload_mode"] = json!(match self.mode {
             ReloadMode::Full => "full",
             ReloadMode::SpecFull => "spec_full",

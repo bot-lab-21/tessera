@@ -252,6 +252,21 @@ fn spec_schema() {
         assert!(live.is_none());
         let refused = fixed.tune.unwrap().apply(br#"{"recipe": {}}"#).unwrap_err();
         assert!(refused.contains("cannot reload"), "{refused}");
+        // Ranked DFlash retune stays live (in-place target retune + live spec:*).
+        let (retuned, live_retune) = Served::new(
+            load,
+            words(),
+            engine,
+            Some(at),
+            None,
+            true,
+            Some(ReloadMode::Retune),
+        );
+        assert!(live_retune.is_some());
+        let rs = retuned.tune.unwrap().schema();
+        assert_eq!(rs["can_reload"], true);
+        assert_eq!(rs["draft_reload"], false);
+        assert_eq!(rs["reload_mode"], "retune");
         let mut schema = |batched| {
             let served = Served::new(load, words(), engine, Some(at), None, batched, None).0;
             served.tune.unwrap().schema()

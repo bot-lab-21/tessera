@@ -5,7 +5,9 @@ use super::generate::{
     open_towers, ready_ranks, repack_target, user_rules, wants_paged, warm_spec_cap,
 };
 use super::intake::Feed;
-use super::tune::{Asked, DraftInit, ReloadMode, Served, Tuner, reopen};
+use super::tune::{
+    Asked, DraftInit, ReloadMode, Served, Tuner, follow_retune, reopen, sync_retune,
+};
 use super::{Entry, Flag, Load, Pick, phase};
 use crate::ranks::{Grids, Links};
 use crate::start::Options;
@@ -694,12 +696,17 @@ fn serve_dflash(
     let modes = (batched && sl.is_adaptive()).then(|| mode_tokens(&served.generate));
     if o.ranks.follows() {
         load.ready();
-        return if batched {
-            dflash_batch(o, (engine, &mut drafter), &sl, modes.as_ref(), reuse)?.follow()
-        } else {
-            dflash_solo(o, (engine, &mut drafter), &sl)?.follow()
-        }
-        .map_err(|e| e.to_string());
+        let run = |eng: &mut Engine| {
+            if batched {
+                dflash_batch(o, (eng, &mut drafter), &sl, modes.as_ref(), reuse)?.follow()
+            } else {
+                dflash_solo(o, (eng, &mut drafter), &sl)?.follow()
+            }
+            .map_err(|e| e.to_string())
+        };
+        return follow_retune(engine, &mut current, o.max_batch_rows, run, |e, c, r| {
+            retune_step((o, settings), (e, c), r, caps)
+        });
     }
     let _abort = tuner.map(Tuner::guard);
     let mut jobs = served.queue(load);
@@ -722,6 +729,10 @@ fn serve_dflash(
             })?
         };
         let (Some(asked), Some(tuner)) = (slow, tuner) else {
+            if !o.ranks.alone() {
+                // Exit followers' `follow()`. Caller's `dismiss()` exits `heed()`.
+                let _ = engine.dismiss();
+            }
             break;
         };
         drafter = apply_slow_dflash(
@@ -750,9 +761,24 @@ fn apply_slow_dflash(
     let (mut fatal, mut target_done, mut draft_done) = (None, false, false);
     let err = match plan {
         ReloadPlan::TargetOnly => {
-            let (te, tf) = retune_step((o, settings), (engine, current), asked.recipe, caps);
-            (fatal, target_done) = (tf, true);
-            te
+            if o.ranks.alone() {
+                let (te, tf) = retune_step((o, settings), (engine, current), asked.recipe, caps);
+                (fatal, target_done) = (tf, true);
+                te
+            } else {
+                engine.dismiss().map_err(|e| e.to_string())?;
+                engine.tune_ranks(&asked.ask).map_err(|e| e.to_string())?;
+                match engine.agree(Ok(())).map_err(|e| e.to_string())? {
+                    Err(e) => Some(e),
+                    Ok(()) => {
+                        let (te, tf) = sync_retune(engine, current, asked.recipe, |e, c, r| {
+                            retune_step((o, settings), (e, c), r, caps)
+                        })?;
+                        (fatal, target_done) = (tf, true);
+                        te
+                    }
+                }
+            }
         }
         ReloadPlan::Both => Some(
             "cannot combine target retune and drafter reload: apply target and draft separately"

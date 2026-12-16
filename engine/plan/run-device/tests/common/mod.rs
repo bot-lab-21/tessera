@@ -31,6 +31,7 @@ struct StampOp {
 #[derive(Default)]
 pub struct MockState {
     pub events: Vec<String>,
+    pub fail_alloc: bool,
     pub fail_capture: bool,
     pub capture_msg: Option<String>,
     pub fail_finish: usize,
@@ -179,6 +180,10 @@ fn run_stamp(mem: &mut HashMap<u64, Vec<u8>>, clock: &mut u64, op: StampOp) {
 impl MockState {
     fn alloc_buf(&mut self, size: usize) -> Result<u64, GpuError> {
         assert!(!self.grid_running, "alloc while grid ran");
+        if self.fail_alloc {
+            self.fail_alloc = false;
+            return Err(GpuError::Cuda("out of memory".into()));
+        }
         let ptr = self.next_ptr;
         self.next_ptr += (size.max(4096) as u64).next_multiple_of(4096) + 4096;
         self.mem.insert(ptr, vec![0u8; size.max(1)]);

@@ -725,3 +725,43 @@ fn host_kv_opens() {
         assert_eq!((&kg[..], &vg[..]), (&pat[..], want_v));
     }
 }
+
+#[test]
+fn unified_snap_stage() {
+    let (_guard, ctx) = lock_ctx();
+    let rec = Slot::floats(0, 64);
+    let info = KeptInfo {
+        slots: 1,
+        context: 1,
+        width: 64,
+        page_rows: 1,
+        interleaved: false,
+        sparse: false,
+    };
+    let make = || {
+        let mut plan = make_plan(vec![256], Vec::new());
+        plan.id = Plan::fresh();
+        (plan.kept, plan.kept_info) = (vec![(0, rec)], vec![info]);
+        plan
+    };
+    // Discrete memory allocates the snap staging buffer during replan.
+    ctx.state().unified = false;
+    let before = ctx.state().allocs;
+    let mut discrete = device::<TinyDevice>(make(), &settings(None)).unwrap();
+    discrete.replan(&make()).unwrap();
+    let (discrete_allocs, d_stage) = (ctx.state().allocs - before, discrete.base().stage);
+    drop(discrete);
+
+    // Unified memory skips `stage` and declines host snaps on OOM.
+    ctx.state().unified = true;
+    let before = ctx.state().allocs;
+    let mut unified = device::<TinyDevice>(make(), &settings(None)).unwrap();
+    unified.replan(&make()).unwrap();
+    let (unified_allocs, u_stage) = (ctx.state().allocs - before, unified.base().stage);
+    assert_eq!((d_stage, u_stage), (256, 0));
+    assert_eq!(unified_allocs + 1, discrete_allocs);
+
+    assert!(unified.copy_state(0, 4, true).unwrap());
+    ctx.state().fail_alloc = true;
+    assert!(!unified.copy_state(0, 5, true).unwrap());
+}

@@ -459,17 +459,20 @@ impl Engine {
         let plan = self.runner.plan();
         let kept = self.kept_plan.as_ref().filter(|_| plan.kept.is_empty());
         let snap = stage_bytes(kept.unwrap_or(plan)) as u64;
-        // Ranks judge memory apart and could diverge: no floor there.
-        let ranked = self.control.as_ref().is_some_and(|c| c.ranks() > 1);
-        if snap == 0 || ranked || self.device.ranks() > 1 {
+        if snap == 0 {
             return true;
         }
+        // Followers replay rank 0's ops verbatim.
+        if self.control.as_ref().is_some_and(|c| c.rank() > 0) {
+            return true;
+        }
+        let per_snap = snap.saturating_mul(self.device.ranks().max(1) as u64);
         // Host-wide available memory, device buffers too on unified memory.
         let [total, free] = sizer::host();
         let quarter = || (8 << 30).min(total / 4) as usize >> 20;
         let floor = KvKnobs::at(&self.device.knobs, self.target(0)).snap_floor_mib(quarter);
         let need = (floor as u64).saturating_mul(1 << 20);
-        total == 0 || free >= need.saturating_add((n as u64).saturating_mul(snap))
+        total == 0 || free >= need.saturating_add((n as u64).saturating_mul(per_snap))
     }
 
     pub(crate) fn state_load(&mut self, d: u32, s: u32, id: u32, q: bool) -> Result<bool, Error> {

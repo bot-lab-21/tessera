@@ -118,7 +118,8 @@ fn build_tuner(
     let mut tuner = Tuner::new(&load.info.name, engine, graph, chunk, recipe, waker)
         .ranked(!o.ranks.alone())
         .world_size(o.ranks.count())
-        .slots(slots);
+        .slots(slots)
+        .sums(load.given("--sums"));
     if let Some((probe, dr)) = draft {
         tuner = tuner.with_draft(probe, dr);
     }
@@ -141,7 +142,7 @@ impl Served {
         let (tune, live, tuner) = match at {
             Some(at) => {
                 let tuner = build_tuner(load, engine, at, draft, &wake, batched);
-                match mode.filter(|_| load.options.ranks.alone()) {
+                match mode.filter(|m| load.options.ranks.alone() || *m == ReloadMode::Retune) {
                     Some(mode) => {
                         let tuner = Arc::new(tuner.reload_mode(mode));
                         (
@@ -193,5 +194,61 @@ impl Served {
             self.tune,
             self.recall,
         )
+    }
+}
+
+/// Runs rank-coordinated `retune` with rollback on peer failure.
+pub(in crate::task) fn sync_retune(
+    engine: &mut Engine,
+    current: &mut Recipe,
+    recipe: Recipe,
+    step: impl FnOnce(&mut Engine, &mut Recipe, Recipe) -> (Option<String>, Option<String>),
+) -> Result<(Option<String>, Option<String>), String> {
+    let prev = current.clone();
+    let (mut err, mut fatal) = step(engine, current, recipe);
+    let mine = err.as_ref().map_or(Ok(()), |e| Err(e.clone()));
+    if let Err(e) = engine.agree(mine).map_err(|e| e.to_string())?
+        && err.is_none()
+    {
+        err = Some(e.clone());
+        match engine.retune(&prev) {
+            Ok(true) => *current = prev,
+            Ok(false) => fatal = Some(format!("{e}: rollback needs a full reload")),
+            Err(r) => fatal = Some(format!("{e}: rollback failed: {r}")),
+        }
+    }
+    let my_fatal = fatal.as_ref().map_or(Ok(()), |e| Err(e.clone()));
+    if let Err(e) = engine.agree(my_fatal).map_err(|e| e.to_string())?
+        && fatal.is_none()
+    {
+        fatal = Some(e);
+    }
+    Ok((err, fatal))
+}
+
+/// Follows a ranked retune loop until `heed()` ends.
+pub(in crate::task) fn follow_retune(
+    engine: &mut Engine,
+    current: &mut Recipe,
+    max_rows: Option<usize>,
+    mut follow_once: impl FnMut(&mut Engine) -> Result<(), String>,
+    mut step: impl FnMut(&mut Engine, &mut Recipe, Recipe) -> (Option<String>, Option<String>),
+) -> Result<(), String> {
+    loop {
+        follow_once(engine)?;
+        let Some(ask) = engine.heed().map_err(|e| e.to_string())? else {
+            return Ok(());
+        };
+        let chunk = engine.chunk(max_rows);
+        let tried = prepare(engine, current, &ask, chunk);
+        let mine = tried.as_ref().map(drop).map_err(String::clone);
+        let agreed = engine.agree(mine).map_err(|e| e.to_string())?;
+        let (Ok(recipe), Ok(())) = (tried, agreed) else {
+            continue;
+        };
+        let (_, fatal) = sync_retune(engine, current, recipe, &mut step)?;
+        if let Some(f) = fatal {
+            return Err(f);
+        }
     }
 }

@@ -10,13 +10,22 @@ const LOSSY_KNOBS = new Set([
   "fp8_score",
   "mx8",
   "mx8_f16",
+  "mx8_tc",
+  "mx8_tc_min_rpe",
+  "mx8_dual_ob",
+  "mla_mx8",
+  "gqa_mx8",
+  "qt_mx8",
   "tc_mx8",
   "fast_math",
+  "fast_exp2",
+  "fast_tanh",
   "down_acc",
   "atomic_mix",
   "a8",
   "a8_scale",
   "w8a16_rows",
+  "mxint8_bf16_x",
 ]);
 const FILLER =
   "alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu nu xi omicron pi rho sigma tau upsilon phi chi psi omega ";
@@ -73,8 +82,17 @@ function spentByFamily(spent) {
   return { byFamily, totalMs };
 }
 
+const FAMILY_ALIASES = {
+  arx_sum: ["tessera_arx"],
+  cuda_screened_head: ["cuda_dh"],
+  dualhead: ["cuda_dh"],
+};
+
 function familyMatches(fam, name) {
-  return Boolean(name && (fam === name || fam.startsWith(`${name}_`) || fam.startsWith(`${name}:`)));
+  if (!name) return false;
+  if (fam === name || fam.startsWith(`${name}_`) || fam.startsWith(`${name}:`)) return true;
+  const aliases = FAMILY_ALIASES[name];
+  return Boolean(aliases && aliases.some((a) => fam === a || fam.startsWith(`${a}_`) || fam.startsWith(`${a}:`)));
 }
 
 function matchedFamilies(knob, byFamily) {
@@ -333,7 +351,21 @@ function knobKey(kernel, name) {
   return `${kernel}:${name}`;
 }
 
-function targetReports(explained, target, streams) {
+function draftBlock(schema) {
+  return schema && schema.draft && typeof schema.draft.block === "number" && schema.draft.block > 0
+    ? schema.draft.block
+    : 0;
+}
+
+function verifyRowsOf(streams, schema) {
+  const block = draftBlock(schema);
+  return block > 0 ? streams * (block + 1) : streams;
+}
+
+const THRESHOLD_KNOB =
+  /^(enable|enabled|fuse_|min_rows|max_rows|min_rows_per_expert|dual_ob)|_(min|max)_rows($|_)|_(min|max)_rpe($|_)/;
+
+function targetReports(explained, target, streams, schema) {
   const reports = [];
   if (!explained) return reports;
   if (target === "prefill") {
@@ -342,7 +374,10 @@ function targetReports(explained, target, streams) {
   }
   if (explained.decode) {
     const all = Array.isArray(explained.decode) ? explained.decode : [explained.decode];
-    const primary = all.filter((r) => r && r.target && r.target.rows === streams);
+    const verifyRows = verifyRowsOf(streams, schema);
+    const primary = all.filter(
+      (r) => r && r.target && (r.target.rows === streams || (verifyRows > 0 && r.target.rows === verifyRows)),
+    );
     reports.push(...(primary.length > 0 ? primary : all));
   }
   if (reports.length === 0 && explained.prefill) reports.push(explained.prefill);
@@ -355,16 +390,16 @@ function activeKnobs(schema, explained, filters, target, streams) {
     byKey.set(knobKey(k.kernel, k.name), k);
   }
   const found = new Map();
-  for (const rep of targetReports(explained, target, streams)) {
+  for (const rep of targetReports(explained, target, streams, schema)) {
     for (const v of rep.values || []) {
-      if (v.chosen === false) continue;
       const key = knobKey(v.kernel, v.name);
+      const explicit = Boolean(
+        filters && filters.length > 0 && filters.some((f) => key === f || key.startsWith(`${f}:`) || v.kernel === f),
+      );
+      if (v.chosen === false && !explicit && !THRESHOLD_KNOB.test(v.name)) continue;
       const meta = byKey.get(key);
       if (!meta || found.has(key)) continue;
-      if (filters && filters.length > 0) {
-        const matched = filters.some((f) => key === f || key.startsWith(`${f}:`) || v.kernel === f);
-        if (!matched) continue;
-      }
+      if (filters && filters.length > 0 && !explicit) continue;
       found.set(key, {
         key,
         kernel: v.kernel,
@@ -459,9 +494,9 @@ function candidateValues(knob, limit) {
   return capCandidates(sorted, knob.current, cap);
 }
 
-function spotKey(key, config) {
+function spotKey(key, config, schema) {
   if (!config.scope_rows) return key;
-  const rows = config.target === "prefill" ? config.prompt_tokens : config.streams;
+  const rows = config.target === "prefill" ? config.prompt_tokens : verifyRowsOf(config.streams, schema);
   return `${key},rows=${rows}..${rows}`;
 }
 

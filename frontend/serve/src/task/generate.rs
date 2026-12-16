@@ -877,7 +877,8 @@ pub(super) fn open(load: &Load, settings: Settings) -> Result<(), String> {
             tuner
                 .ranked(!o.ranks.alone())
                 .world_size(o.ranks.count())
-                .slots(o.slots),
+                .slots(o.slots)
+                .sums(load.given("--sums")),
         )
     });
     let tune = tuner.clone().map(|t| t as Arc<dyn Tune>);
