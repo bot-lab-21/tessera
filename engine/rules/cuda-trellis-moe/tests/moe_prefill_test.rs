@@ -884,40 +884,42 @@ fn pf_cuda_wg2_parity() {
 
 #[test]
 fn pf_compact_scales() {
-    use tessera_lower::form::{B128_F16_FORM, F16_FORM};
-    use tessera_rule_cases::testing::trellis::moe_pins;
-    let g = moe_graph(MoeSpec::default(), None);
-    let p = moe_pins("trellis_k1_q7x", true)
-        .pin("su", B128_F16_FORM)
-        .pin("su.gate", B128_F16_FORM)
-        .pin("sv.down", B128_F16_FORM)
-        .pin("sv", F16_FORM)
-        .pin("sv.gate", F16_FORM)
-        .pin("su.down", F16_FORM);
-    let dec = low(
-        &g,
-        1,
-        &Device::default()
-            .on(gb10())
-            .with_compute(Compute::Bf16)
-            .pinned(p.clone()),
+    use tessera_rule_cases::testing::{check_compact_parity, compact_scale_pins};
+    let (spec, g) = (MoeSpec::default(), moe_graph(MoeSpec::default(), None));
+    let dev = Device::default()
+        .on(gb10())
+        .with_compute(Compute::Bf16)
+        .pinned(compact_scale_pins("trellis_k1_q7x", true));
+    let dec = low(&g, 1, &dev);
+    assert!(
+        dec.steps.iter().any(|s| s.rule == "picked_trellis_decode")
+            && dec.steps.iter().all(|s| s.kernel.name() != "widen")
     );
-    assert!(dec.steps.iter().any(|s| s.rule == "picked_trellis_decode"));
-    assert!(dec.steps.iter().all(|s| s.kernel.name() != "widen"));
     for (k, w) in [
         (
             "fuse_prep=0",
             &["pf_prep2", "pf_fc1_k1_q7x", "pf_dn1_k1_q7x"][..],
         ),
         ("fuse_prep=1", &["pf_fc1f1_k1_q7x", "pf_dn1_k1_q7x"][..]),
+        (
+            "bm=128",
+            &["pf_prep2", "pf_fc1_k1_q7x", "pf_dn2_k1_q7x"][..],
+        ),
     ] {
-        let mut d = Device::default()
-            .on(gb10())
-            .with_compute(Compute::Bf16)
-            .pinned(p.clone());
+        let mut d = dev.clone();
         set_knobs(&mut d, [k]);
         let pl = low(&g, 128, &d);
         assert_entries(k, &pl, w);
         assert!(pl.steps.iter().all(|s| s.kernel.name() != "widen"));
     }
+    let Some(ctx) = live_fp16_cuda() else { return };
+    let mut cases: Vec<(usize, &str, &[&str])> = vec![
+        (1, "picked_trellis_decode", &[]),
+        (128, MOE_PF, &["fuse_prep=0", "ordered=1"]),
+        (128, MOE_PF, &["fuse_prep=1", "ordered=1"]),
+    ];
+    if ctx.1.row.as_ref().and_then(|r| r.mxfp8_tile).is_some() {
+        cases.push((128, MOE_PF, &["bm=128", "ordered=1"]));
+    }
+    check_compact_parity(&ctx, spec, "trellis_k1_q7x", &cases);
 }

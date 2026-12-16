@@ -688,58 +688,79 @@ fn q7x_widths() {
 fn routed_compact_scales() {
     use tessera_engine::storage::{Block128F16, F16, named};
     assert_eq!(named("b128_f16").map(Form::name), Some("b128_f16"));
-    assert_eq!(
-        (
-            Block128F16.narrow(),
-            Block128F16.packs(),
-            Block128F16.offset(3 * 3584)
-        ),
-        (true, false, 168)
-    );
-    assert!(
-        Block128F16
-            .share(&[0u8; 8], [2, 256, 1], [64, 64])
-            .is_none()
-    );
-    let dir = tessera_testkit::scratch(&format!("{}-exlr8-compact-scales", std::process::id()));
+    assert_eq!((Block128F16.narrow(), Block128F16.packs()), (true, false));
+    assert_eq!(Block128F16.offset(3 * 3584), 168);
+    let bad = Block128F16.share(&[0u8; 8], [2, 256, 1], [64, 64]);
+    assert!(bad.is_none());
+    let dir = tessera_testkit::scratch(&format!("{}-exlr8-cs", std::process::id()));
     write_dense_stubs(&dir, 2);
-    write_layer(&dir, 1, &[2, 3], "");
-    let mix = r#"{"layers":{"1":{"gate":[3,2],"up":[3,3],"down":[2,3]}}}"#;
-    write_manifest(&dir, "mix", mix);
-    let rel = Release::open(&dir).manifest("mix").unwrap();
-    for (leaf, wf, wb) in [
-        ("gate.su", "b128_f16", 4usize),
-        ("up.su", "b128_f16", 4),
-        ("down.sv", "b128_f16", 4),
-        ("gate.sv", "f16", 512),
-        ("up.sv", "f16", 512),
-        ("down.su", "f16", 512),
-    ] {
-        let name = format!("model.layers.1.mlp.experts.{leaf}");
-        let raw = rel.packed(&name, None).unwrap();
-        assert_eq!((form_name(&rel, &name), raw.len()), (wf, wb), "{leaf}");
-        let form: &dyn Form = if wf == "b128_f16" { &Block128F16 } else { &F16 };
-        let (wide, f32s) = (form.unpack_all(&raw), rel.floats(&name).unwrap());
-        assert!(
-            wide.len() == f32s.len()
-                && wide
-                    .iter()
-                    .zip(&f32s)
-                    .all(|(a, b)| a.to_bits() == b.to_bits())
-        );
-        let e1 = form.share(&raw, [1, 2, 128], [1, 1]).unwrap();
-        assert_eq!(rel.packed_share(&name, (1, 1)).unwrap(), e1);
-        assert_eq!(rel.packed_axis(&name, 1, (0, 128)).unwrap(), raw);
-        assert_eq!(rel.packed_axes(&name, (1, 1), (1, 0, 128)).unwrap(), e1);
+    let hi = 1.0f32 + 1.0 / 4096.0;
+    let mut owned: Vec<Entry> = Vec::new();
+    let bk = ["gate.su_block", "up.su_block", "down.sv_block"];
+    for (i, k) in bk.iter().enumerate() {
+        let b = halves(&[1.0 + i as f32, -2.5, 0.5, 3.75]);
+        owned.push((format!("k3.{k}"), "F16", vec![2, 2], b));
+    }
+    for (i, k) in ["gate.svh", "up.svh", "down.suh"].iter().enumerate() {
+        let v: Vec<_> = (0..512)
+            .map(|j| 1.0 + i as f32 + (j % 17) as f32 * 0.0625)
+            .collect();
+        owned.push((format!("k3.{k}"), "F16", vec![2, 256], halves(&v)));
+    }
+    let (f32b, f32c) = (floats(&[hi; 4]), floats(&[hi; 512]));
+    owned.push(("k2.gate.su_block".into(), "F32", vec![2, 2], f32b));
+    owned.push(("k2.gate.svh".into(), "F32", vec![2, 256], f32c));
+    let mut index: Vec<Tensor> = vec![
+        ("signs.in", "I8", vec![256], vec![1u8; 256]),
+        ("signs.out", "I8", vec![256], vec![1u8; 256]),
+    ];
+    index.extend(refs(&owned));
+    put(&dir, "experts/exlr8-layer-001.index.safetensors", &index);
+    let n = 2 * 256 * 256 * 3 / 8;
+    let mut cs = Vec::new();
+    for (i, p) in ["gate", "up", "down"].iter().enumerate() {
+        cs.push(codes(format!("trellis.{p}"), &ramp(n, 3 + i)));
+    }
+    put_l1(&dir, "k3", &cs);
+    let c2 = codes("trellis.gate".into(), &ramp(2 * 256 * 256 * 2 / 8, 9));
+    put_l1(&dir, "k2", &[c2]);
+    let rel = Release::open(&dir).width(3);
+    let leaves = ["gate.su", "up.su", "down.sv", "gate.sv", "up.sv", "down.su"];
+    for (idx, leaf) in leaves.into_iter().enumerate() {
+        let f: &dyn Form = if idx < 3 { &Block128F16 } else { &F16 };
+        let (wf, wb) = if idx < 3 {
+            ("b128_f16", 8)
+        } else {
+            ("f16", 1024)
+        };
+        let nm = format!("model.layers.1.mlp.experts.{leaf}");
+        let raw = rel.packed(&nm, None).unwrap();
+        assert_eq!((form_name(&rel, &nm), raw.len()), (wf, wb), "{leaf}");
+        let (w, u) = (f.unpack_all(&raw), rel.floats(&nm).unwrap());
+        assert_eq!(w.len(), u.len());
+        assert!(w.iter().zip(&u).all(|(a, b)| a.to_bits() == b.to_bits()));
+        let e1 = f.share(&raw, [1, 2, 256], [1, 1]).unwrap();
+        let tp1 = rel.packed_axis(&nm, 1, (128, 128)).unwrap();
+        let g1 = rel.packed_axes(&nm, (1, 1), (1, 128, 128)).unwrap();
+        assert_eq!(rel.packed_share(&nm, (1, 1)).unwrap(), e1);
+        assert_eq!(Some(&tp1), f.share(&raw, [2, 256, 1], [128, 128]).as_ref());
+        assert_eq!(Some(&g1), f.share(&e1, [1, 256, 1], [128, 128]).as_ref());
+        assert_ne!(tp1, rel.packed_axis(&nm, 1, (0, 128)).unwrap());
+        assert_ne!(g1, rel.packed_axes(&nm, (1, 1), (1, 0, 128)).unwrap());
+    }
+    // Reject non-F16 scales instead of silently narrowing.
+    let f32_rel = Release::open(&dir).width(2);
+    for leaf in ["gate.su", "gate.sv"] {
+        let nm = format!("model.layers.1.mlp.experts.{leaf}");
+        let err = f32_rel.packed(&nm, None);
+        assert!(matches!(err, Err(crate::Error::DType(_))));
+        assert_eq!(f32_rel.floats(&nm).unwrap()[0], hi);
     }
     std::fs::remove_dir_all(dir).unwrap();
     // Kimi-K3.1-Pro per-rank RAM savings (92L, 896E, 3584h, 3072ffn).
-    let saved = |ep: usize, tp: usize| {
+    let gib = |ep: usize, tp: usize| {
         (92 * 3 * (896 / ep) * (3584 * 4 - 56 + (3072 / tp) * 2)) as f64 / 1024.0_f64.powi(3)
     };
-    assert!(
-        (saved(2, 2) - 1.998).abs() < 0.002
-            && (saved(1, 4) - 3.643).abs() < 0.002
-            && (saved(1, 6) - 3.525).abs() < 0.002
-    );
+    assert!((gib(2, 2) - 1.998).abs() < 0.002 && (gib(1, 4) - 3.643).abs() < 0.002);
+    assert!((gib(1, 6) - 3.525).abs() < 0.002);
 }

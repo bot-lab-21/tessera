@@ -16,7 +16,7 @@ pub use kit::{
     KnobTarget, as_f32, assert_bad_knobs, bits, close, diff_cos, fixed_src, gpu_runs, grid,
     has_step, head_rows, retyped, rows_times, rule_step, run_step, test_platform, to_f32, tuned,
 };
-pub use parity::{cuda_gpu, gap, names};
+pub use parity::{check_compact_parity, compact_scale_pins, cuda_gpu, gap, names};
 
 use case::Case;
 

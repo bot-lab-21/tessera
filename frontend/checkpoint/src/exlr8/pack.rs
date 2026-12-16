@@ -307,14 +307,13 @@ fn scale_meta(
 
 /// Reads an index scale tensor as raw f16 bytes.
 fn read_f16_bytes(idx: super::overlay::View<'_>, key: &str) -> Result<Vec<u8>, Error> {
-    if idx.dtype(key) == Some("F16") {
-        return idx.bytes(key);
+    match idx.dtype(key) {
+        Some("F16") => idx.bytes(key),
+        Some(other) => Err(Error::DType(format!(
+            "{key}: expected F16 scale, got {other}"
+        ))),
+        None => Err(Error::Missing(key.into())),
     }
-    Ok(idx
-        .floats(key)?
-        .into_iter()
-        .flat_map(|x| tessera_engine::F16::from(x).0.to_le_bytes())
-        .collect())
 }
 
 /// Compact f16 or block-128 f16 routed scale bytes, optionally sliced.
