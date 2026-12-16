@@ -120,12 +120,21 @@ fn twy_cuda_parity() {
         }
     }
     let no_g = |dm| !hit(&dg(2, dm, Bf, Bf), 16, &s1, TWY);
-    assert!(hit(&gvd, 16, &s1, TWY_VD) && !hit(&gvt, 16, &s1, TWY_VD));
+    // Bar `fast_delta_rows` to test vector-decay tree WY.
+    let s1_vd = s1.clone().without("fast_delta_rows");
+    assert!(hit(&gvd, 16, &s1_vd, TWY_VD) && !hit(&gvt, 16, &s1_vd, TWY_VD));
     assert!(no_g([4, 2, 64, 128]) && no_g([4, 2, 128, 20]));
-    let pk_vd = lo(&gvd, &[(Rows, 16), (PEEK, 1)], &s1).unwrap();
+    let pk_vd = lo(&gvd, &[(Rows, 16), (PEEK, 1)], &s1_vd).unwrap();
     assert_eq!(step_entry(&pk_vd.steps[0]), TWY_VD);
     assert_eq!(step_entry(&pk_vd.steps[pk_vd.commit().start]), TWY_VD_CM);
-    let no_v = |a, kb, c| !hit(&gvd, 16, &dev(a, kb, c, p_bf.clone()), TWY_VD);
+    let no_v = |a, kb, c| {
+        !hit(
+            &gvd,
+            16,
+            &dev(a, kb, c, p_bf.clone()).without("fast_delta_rows"),
+            TWY_VD,
+        )
+    };
     assert!(no_v("sm_75", 48, Cbf) && no_v("sm_121", 48, Exact) && no_v("sm_121", 47, Cbf));
     let (q30, g20) = (dg(30, [32, 16, 128, 128], Bf, Bf), GUESS * 0.20);
     let g_of = |g, sz, d| lo(g, sz, d).unwrap().steps[0].kernel.guess();
@@ -149,7 +158,10 @@ fn twy_cuda_parity() {
     assert!(txt(&s1).contains("TWY_GROUPS 3\n"));
     assert!(txt(&td(&s1, "delta_tree_wy:twy_groups=1")).contains("TWY_GROUPS 1\n"));
     let gvwr = vd_g(ragged_delta(1, [1, 1, 128, 128], 128), Some(1.0));
-    let (gvw, d_fb0) = (retyped(gvwr.clone(), F32, Bf), d1(pin(F32_FORM, BF16_FORM)));
+    let (gvw, d_fb0) = (
+        retyped(gvwr.clone(), F32, Bf),
+        d1(pin(F32_FORM, BF16_FORM)).without("fast_delta_rows"),
+    );
     let wkn = [
         (1, "delta_tree_wy:twy_wide=1"),
         (0, "delta_tree_wy:twy_wide=0"),
