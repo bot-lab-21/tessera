@@ -1,5 +1,52 @@
 # Changelog
 
+## [0.8.3](https://github.com/kindlingai/tessera/compare/v0.8.2...v0.8.3) (2026-12-16)
+
+
+### Features
+
+* **cuda-attention:** add CUDA Tensor-Core tree-verify group indexer ([#3373](https://github.com/kindlingai/tessera/issues/3373)) ([771c567](https://github.com/kindlingai/tessera/commit/771c56765695733dfc36ea73ca56d4af1d605f9d))
+* **engine,speculate:** support stateful tree-verify peek, commit_rows, and TreeParents ([#3367](https://github.com/kindlingai/tessera/issues/3367)) ([8a63d15](https://github.com/kindlingai/tessera/commit/8a63d15a14aeff5057d3512abf47df730427aedc))
+* **glm53f:** enable stateful KDA+DSA tree-verify wiring and parity tests ([#3376](https://github.com/kindlingai/tessera/issues/3376)) ([b2b12a9](https://github.com/kindlingai/tessera/commit/b2b12a988144fb17c6641aba33415ebb6955dfb7))
+* **ir:** add tree-verify mode to Op::GroupIndex and reference interpreter ([#3365](https://github.com/kindlingai/tessera/issues/3365)) ([585b7c0](https://github.com/kindlingai/tessera/commit/585b7c0c1bb626b888db6f2beed9b2c06fbd2d7e))
+* **rope:** apply yarn and llama3 rope scaling from host tables ([#3407](https://github.com/kindlingai/tessera/issues/3407)) ([13d7aa8](https://github.com/kindlingai/tessera/commit/13d7aa87d5b8ee6a01e54d18bec22f48397788db))
+* **serve,engine:** support /v1/completions echo and prompt_logprobs ([#3279](https://github.com/kindlingai/tessera/issues/3279)) ([6671fd6](https://github.com/kindlingai/tessera/commit/6671fd614ba2cda055e091d5e746c5571f3eef30))
+* **tree-attn:** add portable CPU/GPU tree-verify group indexer rules ([#3371](https://github.com/kindlingai/tessera/issues/3371)) ([8ea93ae](https://github.com/kindlingai/tessera/commit/8ea93ae05a6eb117cc288c4d8500611407367982))
+* **tree-kda:** lift tree width to 64 nodes and add portable GPU rules ([#3357](https://github.com/kindlingai/tessera/issues/3357)) ([b16deab](https://github.com/kindlingai/tessera/commit/b16deab40873c67c7d3456f8401a1b5fccd01329))
+
+
+### Bug Fixes
+
+* **cuda-attention:** resolve cuda_delta_dec_fast knobs at plan Rows ([#3352](https://github.com/kindlingai/tessera/issues/3352)) ([49e8ac4](https://github.com/kindlingai/tessera/commit/49e8ac43dc28ab7197e018de9d7757563fce9810))
+* **cuda-relu2:** add a knob for the ReLU^2 decode handoff bound ([#3355](https://github.com/kindlingai/tessera/issues/3355)) ([243843d](https://github.com/kindlingai/tessera/commit/243843db6b33e770535f08b4715288ee8d97f54c))
+* **engine:** replay host-tier KV moves across TP ranks ([#3418](https://github.com/kindlingai/tessera/issues/3418)) ([2bbe6ed](https://github.com/kindlingai/tessera/commit/2bbe6ed99c9dd8e09744a7bbdd867aeb052054b1))
+* **moe:** refuse rope scaling the mla graph cannot apply ([#3403](https://github.com/kindlingai/tessera/issues/3403)) ([7391e9a](https://github.com/kindlingai/tessera/commit/7391e9aab06c2f08d975b682648674638d9ff176))
+* **run,lower,platform,speculate,arx:** bound unified-memory caches and reclaim host/ARX memory ([#3375](https://github.com/kindlingai/tessera/issues/3375)) ([3a37bbb](https://github.com/kindlingai/tessera/commit/3a37bbbda6af5ced1f477f6e8912d35ab00725c7))
+* **run:** forward has_state_snap through Rank ([#3416](https://github.com/kindlingai/tessera/issues/3416)) ([db182c6](https://github.com/kindlingai/tessera/commit/db182c65efcda2a380c16a2b78b4cc66115b1ffd))
+
+
+### Performance
+
+* **comm,device-grid:** keep RDMA control under GPU grids, tune arx_sum GB10 defaults, harden stop & Sockets ([#3326](https://github.com/kindlingai/tessera/issues/3326)) ([1e0b532](https://github.com/kindlingai/tessera/commit/1e0b532fbf71384ef0e15fbe01d40fb8896fef69))
+* **cuda-kernels:** add native Q8_0 support to rocm_hc_up_mix ([#3399](https://github.com/kindlingai/tessera/issues/3399)) ([4a11e41](https://github.com/kindlingai/tessera/commit/4a11e4192a5cfbfe8f3e488c452dd1088608c47e))
+* **cuda-kernels:** optimize gfx12 rocm_hc_up_mix decode and prefill ([#3114](https://github.com/kindlingai/tessera/issues/3114)) ([cd9118e](https://github.com/kindlingai/tessera/commit/cd9118e5f018ec923a340562827eb35aa984cbff))
+* **engine,speculate:** warm deep contexts and sampled drafter plans in parallel ([#3368](https://github.com/kindlingai/tessera/issues/3368)) ([716e95f](https://github.com/kindlingai/tessera/commit/716e95ff061d1048967258bc9e7902948313b57d))
+* **rocm-attention:** vectorize and pipeline gfx12 int4_g32 KV block staging in listed and sunk attention ([#3112](https://github.com/kindlingai/tessera/issues/3112)) ([a308cff](https://github.com/kindlingai/tessera/commit/a308cfffad2a8841ef3639ec947f3df3887c79dc))
+* **rocm-kernels:** specialize multi-row rocm_route_gemv and run SwiGLU in parallel ([#3408](https://github.com/kindlingai/tessera/issues/3408)) ([5ef9c03](https://github.com/kindlingai/tessera/commit/5ef9c03e21e5697888cc4bc32a414504b337476b))
+* **rocm-linear,rules:** optimize gfx12 small-M BF16 matmuls (mv8/mv8_w8 and 2-col narrow multi) ([#3111](https://github.com/kindlingai/tessera/issues/3111)) ([b5939f9](https://github.com/kindlingai/tessera/commit/b5939f9359497a4dfdc7cb44ee020229b1acf4e6))
+* **rocm-linear:** add 64-V-col rocm_delta_wy64 on gfx12 to fill all 64 CUs ([#3118](https://github.com/kindlingai/tessera/issues/3118)) ([52797ce](https://github.com/kindlingai/tessera/commit/52797ce2795d6ea55e9958d4c57935985a7c9d4b))
+* **rocm-linear:** add dedicated pmul1x-f16 MoE entries and grouped prefill prefetch ([#3396](https://github.com/kindlingai/tessera/issues/3396)) ([663dd79](https://github.com/kindlingai/tessera/commit/663dd79dc2b78e5b32e3a323cff9ae35d11a18bc))
+* **rocm-linear:** add native q8_0 GEMV and FP16-WMMA GEMM kernels ([#3394](https://github.com/kindlingai/tessera/issues/3394)) ([f2c067b](https://github.com/kindlingai/tessera/commit/f2c067beafffddf623ef14631b9a1d60312f8b18))
+* **rocm-linear:** fuse multi-row decode conv into rocm_delta_conv128 ([#3422](https://github.com/kindlingai/tessera/issues/3422)) ([32f76ce](https://github.com/kindlingai/tessera/commit/32f76ce676b75cae16c000b5ad90fa4cdb0150ca))
+* **rocm-linear:** pipeline gfx12 Trellis FP8 prefill, direct-LDS decode, and rocm_pick_prep ([#3110](https://github.com/kindlingai/tessera/issues/3110)) ([a050080](https://github.com/kindlingai/tessera/commit/a0500808beee52d58503b0c4c2d56b240c1f5d0d))
+* **rocm-linear:** prefetch row-tile groups in trellis prefill at every tile size ([#3388](https://github.com/kindlingai/tessera/issues/3388)) ([a46db88](https://github.com/kindlingai/tessera/commit/a46db88780278034372ade176bfa7135eca1ea02))
+* **rocm:** fuse multi-output Q8_0 prefill WMMA GEMMs ([#3421](https://github.com/kindlingai/tessera/issues/3421)) ([eefb160](https://github.com/kindlingai/tessera/commit/eefb1600c853bb2b4385bf9ac3690baa5ac5bb58))
+* **rocm:** nontemporal stores and flag specialization in hc_post ([#3410](https://github.com/kindlingai/tessera/issues/3410)) ([0b7554b](https://github.com/kindlingai/tessera/commit/0b7554b7aeac05fc34879609c575a27cccac9d17))
+* **rocm:** stage activations in LDS for narrow Q8_0 multi-row decode ([#3414](https://github.com/kindlingai/tessera/issues/3414)) ([409ac2d](https://github.com/kindlingai/tessera/commit/409ac2de70099872bcab282fe98d13e6036a0154))
+* **rocm:** use packed v_perm magic-bias Q8_0 dequant in rocm_mm ([#3413](https://github.com/kindlingai/tessera/issues/3413)) ([fbd1c20](https://github.com/kindlingai/tessera/commit/fbd1c209bf9470263199e20128e6ab4dc303e785))
+* **rules:** add rocm_q8_multi fused Q8_0 decode GEMV ([#3402](https://github.com/kindlingai/tessera/issues/3402)) ([be34ab5](https://github.com/kindlingai/tessera/commit/be34ab5c6d03ec5903e5597b377510e3cf214825))
+* **rules:** add rocm_q8_pf BN=256 narrow-N Q8_0 prefill WMMA kernel ([#3409](https://github.com/kindlingai/tessera/issues/3409)) ([3526981](https://github.com/kindlingai/tessera/commit/3526981c0e4838550506965d1beadc2b60728b2d))
+
 ## [0.8.2](https://github.com/kindlingai/tessera/compare/v0.8.1...v0.8.2) (2026-12-16)
 
 
