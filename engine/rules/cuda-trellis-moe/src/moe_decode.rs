@@ -367,18 +367,24 @@ pub(crate) struct DecFc1 {
     pub(crate) knobs: DecKnobs,
 }
 fn fc1_accepts(k: &DecFc1, input: usize, form: &dyn Stored) -> bool {
-    let has_sg = (k.flags & DEC_HAS_SIGNS_IN) != 0;
+    const SHIFTS: [(usize, u32); 5] = [
+        (3, DEC_GSU_SHIFT),
+        (4, DEC_GSV_SHIFT),
+        (6, DEC_USU_SHIFT),
+        (7, DEC_USV_SHIFT),
+        (8, DEC_DSU_SHIFT),
+    ];
+    if let Some(&(_, s)) = SHIFTS.iter().find(|&&(i, _)| i == input) {
+        return scale_accepts(k.flags, s, form);
+    }
     match input {
         0 => x_accepts((k.flags & DEC_X_BF16) != 0, form),
         1 => form.name() == "u32",
         2 => form.name() == k.gate_form.name(),
-        3 => scale_accepts(k.flags, DEC_GSU_SHIFT, form),
-        4 => scale_accepts(k.flags, DEC_GSV_SHIFT, form),
         5 => form.name() == k.up_form.name(),
-        6 => scale_accepts(k.flags, DEC_USU_SHIFT, form),
-        7 => scale_accepts(k.flags, DEC_USV_SHIFT, form),
-        8 => scale_accepts(k.flags, DEC_DSU_SHIFT, form),
-        9 if has_sg => x_accepts((k.flags & DEC_SIGNS_IN_BF16) != 0, form),
+        9 if (k.flags & DEC_HAS_SIGNS_IN) != 0 => {
+            x_accepts((k.flags & DEC_SIGNS_IN_BF16) != 0, form)
+        }
         _ => false,
     }
 }
