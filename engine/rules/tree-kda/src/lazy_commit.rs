@@ -234,7 +234,6 @@ pub struct LazyConvLaunch<'a> {
     pub prev_acc: &'a [u32],
     pub parents: &'a [u32],
     pub block_dim: [u32; 3],
-    pub io_bf16: bool,
     pub flush_only: bool,
     pub align_ok: bool,
 }
@@ -260,7 +259,6 @@ impl<'a> LazyConvLaunch<'a> {
             prev_acc,
             parents,
             block_dim: [LCONV_THREADS, 1, 1],
-            io_bf16: true,
             flush_only: false,
             align_ok: true,
         }

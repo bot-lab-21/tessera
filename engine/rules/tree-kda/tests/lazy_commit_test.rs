@@ -334,7 +334,6 @@ fn lazy_commit_regressions() {
     assert!(bc.iter().all(|b| check_conv_launch(b).is_err()));
     let max_seq = LazyConvLaunch::new([65_535, 4, 0], 1, pm, &[], &[ROOT]);
     assert_eq!(check_conv_launch(&max_seq).unwrap().grid_y, 65_535);
-    // 33 and 64 rows avoid mask overflow and launch.
     for n in [33usize, 64] {
         let (one, zero) = (vec![1.0f32; n], vec![0.0f32; n]);
         let (pa, po, sl) = (lin(n), (0..n as u32).collect::<Vec<_>>(), vec![0u32; n]);
