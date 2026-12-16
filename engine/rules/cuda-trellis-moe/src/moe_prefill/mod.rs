@@ -96,15 +96,15 @@ tessera_registry::knob_table! {
     fuse_f16_max_rpe = 24, chip "sm_120";
     min_rows_per_expert = 2, chip "sm_121";
     down_swizzle = 1, chip "sm_121";
-    swizzle_wide_mb = 12, chip "sm_121";
+    swizzle_wide_mb = 10, chip "sm_121";
     fused_cast = 1, chip "sm_121";
-    single_ob_max_k = 512, chip "sm_121";
-    single_ob_max_mb = 10, chip "sm_121";
+    single_ob_max_k = 1536, chip "sm_121";
+    single_ob_max_mb = 12, chip "sm_121";
     single_ob_l2_mb = 24, chip "sm_121";
-    bm16_max_rpe = 3, chip "sm_121";
-    bm32_max_rpe = 6, chip "sm_121";
+    bm16_max_rpe = 11, chip "sm_121";
+    bm32_max_rpe = 28, chip "sm_121";
     fuse_max_rpe = 32, chip "sm_121";
-    fuse_wide_max_rpe = 6, chip "sm_121";
+    fuse_wide_max_rpe = 24, chip "sm_121";
     down_pipe_w = 1, chip "sm_121";
     down_btab_l1 = 1, chip "sm_121";
 }
@@ -665,12 +665,15 @@ fn propose_moe_prefill(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     } else {
         base_lim
     };
+    // q7x two-way fc1 spills, so it stays on fc1f1.
+    let q7x_ok = !is_q7x(m.gbook);
     let hi = ex.saturating_mul(tune.fuse_max_rpe());
     let mx8_f2 = mx8
         && can_fuse
         && ffn_ok
+        && q7x_ok
         && x_bytes <= (16 << 20)
-        && m.total_rows >= ex.saturating_mul(8)
+        && m.total_rows >= ex.saturating_mul(4)
         && m.total_rows <= hi;
     let (bm16_u, bm32_u) = (is_set("bm16_max_rpe"), is_set("bm32_max_rpe"));
     if let Some(v) = tune.bm()
@@ -678,12 +681,17 @@ fn propose_moe_prefill(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     {
         return None;
     }
+    let bm16_lim = if !bm16_u && mx8_f2 {
+        tune.bm16_max_rpe().min(3)
+    } else {
+        tune.bm16_max_rpe()
+    };
     let bm_base = pick_pf_bm(
         [m.total_rows, ex, bm_lim],
         [mx8, is_batched(tree), bm16_u, bm32_u, mx8_f2],
         tune.bm(),
         [
-            tune.bm16_max_rpe(),
+            bm16_lim,
             tune.bm32_max_rpe(),
             tune.batch_bm16_max_rpe(),
             tune.batch_bm32_max_rpe(),
@@ -775,12 +783,14 @@ fn propose_moe_prefill(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     }
     let pre_bytes = 2 * pre_len(m.total_rows, m.down.count, m.gate.k, bm, mx8) * 4;
     let wide_fuse = mx8 && m.total_rows <= ex.saturating_mul(tune.fuse_wide_max_rpe());
-    // q7x two-way fc1 spills, so it stays on fc1f1.
-    let q7x_ok = !is_q7x(m.gbook);
     let can_dual_c = q7x_ok && bm <= 32 && m.gate.n >= 256 && (m.gk2 <= 4 || (mx8 && m.gk2 <= 9));
     let fuse_ok = (m.gate.n <= 512 || wide_fuse) && x_bytes <= (16 << 20) && pre_bytes >= (4 << 20);
     let max_fuse = 1 + u8::from(can_dual_c);
-    let auto_ways = if bm == 16 && mx8 { 1 } else { max_fuse };
+    let auto_ways = if (bm == 16 || m.gate.n > 512) && mx8 {
+        1
+    } else {
+        max_fuse
+    };
     let rpe_ok = if mx8 {
         m.total_rows <= hi
     } else {

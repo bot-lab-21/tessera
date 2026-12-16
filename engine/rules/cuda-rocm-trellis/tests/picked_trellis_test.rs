@@ -376,6 +376,10 @@ fn cuda_picked_trellis_parity() {
         ("trellis_k4", 1, 0, 2, 64),
         ("trellis_k4_pmul1x", 1, 0, 2, 64),
         ("trellis_mix_pmul1x", 5, 0, 1, 64),
+        ("trellis_k0p75_q7x", 1, 0, 1, 1),
+        ("trellis_k1_q7x", 0, 1, 2, 4),
+        ("trellis_k1_q7x", 1, 0, 1, 64),
+        ("trellis_k1p25_q7x", 1, 0, 2, 64),
     ];
     // flags: bit0=repeat, bit1=not-turned, bit2=mix_w
     for (fname, f, post, side, m) in cases {
