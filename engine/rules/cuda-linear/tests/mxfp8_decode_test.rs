@@ -170,20 +170,21 @@ type Case = (usize, usize, usize, &'static str);
 
 fn cuda_run_case(
     s: &Settings,
+    wf: &str,
     bf16: bool,
     c: Case,
     w: &Tensor,
     x: &[f32],
     r: Option<&[f32]>,
 ) -> Vec<f32> {
-    let ((rows, n, k, entry), mx8) = (c, named("mxfp8").unwrap());
+    let ((rows, n, k, entry), form) = (c, named(wf).unwrap());
     let act = if bf16 { BF16_FORM } else { F32_FORM };
     let rule = if entry.contains("_nar") {
         "cuda_mxfp8_decode_narrow"
     } else {
         "cuda_mxfp8_decode"
     };
-    let pins = Pins::default().pin("w", mx8).activations(act).outputs(act);
+    let pins = Pins::default().pin("w", form).activations(act).outputs(act);
     let mut dev = Device::guess(s).pinned(pins).favoring(rule);
     let kvs: &[&str] = if entry.contains("_wide_") {
         &["narrow_max_n=0", "narrow8_max_n=0"]
@@ -197,6 +198,10 @@ fn cuda_run_case(
     let epi = if r.is_some() { Epi::Add } else { Epi::Plain };
     let plan = run_plan(&dev, rows as u64, n as u64, k as u64, bf16, epi);
     assert_eq!((plan.steps.len(), step_entry(&plan.steps[0])), (1, entry));
+    assert_eq!(
+        step_text(&plan.steps[0]).contains("#define W_I8 1"),
+        wf == "mxint8"
+    );
     let mut ins = vec![act_in(vec![rows, k], x, bf16)];
     if let Some(rv) = r {
         ins.push(act_in(vec![rows, n], rv, bf16));
@@ -207,7 +212,6 @@ fn cuda_run_case(
 #[test]
 fn mxfp8_decode_cuda_parity() {
     let Some(s) = cuda_settings() else { return };
-    let mx8 = named("mxfp8").unwrap();
     let cases = [
         ((1, 1024, 2048, "cuda_mxfp8_dec_wide_m1"), false),
         ((1, 1024, 256, "cuda_mxfp8_dec_wide_m1"), false),
@@ -231,28 +235,40 @@ fn mxfp8_decode_cuda_parity() {
         ((2, 1025, 608, "cuda_mxfp8_dec_wide_m2"), false),
         ((4, 1025, 896, "cuda_mxfp8_dec_wide_m4"), true),
     ];
-    for bf16 in [false, true] {
-        let act = if bf16 { BF16_FORM } else { F32_FORM };
-        for (c, add) in cases {
-            let (rows, n, k, e) = c;
-            let mut rng = Noise(9000 + (rows + n + k + usize::from(add)) as u64);
-            let w_t = rand_tensor(&mut rng, vec![n, k], 0.25, mx8);
-            let x_r: Vec<_> = (0..rows * k).map(|_| rng.draw() * 0.5).collect();
-            let r_r = add.then(|| (0..rows * n).map(|_| rng.draw() * 0.5).collect::<Vec<_>>());
-            let mut ins = vec![Tensor::f32(vec![rows, k], act.roundtrip(&x_r))];
-            if let Some(rv) = &r_r {
-                ins.push(Tensor::f32(vec![rows, n], act.roundtrip(rv)));
+    let tail_i8 = [
+        ((1, 1025, 576, "cuda_mxfp8_dec_wide_m1"), false),
+        ((2, 1025, 608, "cuda_mxfp8_dec_wide_m2"), false),
+        ((4, 1025, 896, "cuda_mxfp8_dec_wide_m4"), true),
+        ((2, 256, 2080, "cuda_mxfp8_dec_nar4_m2"), false),
+    ];
+    for (wf, list) in [("mxfp8", &cases[..]), ("mxint8", &tail_i8[..])] {
+        let form = named(wf).unwrap();
+        for bf16 in [false, true] {
+            let act = if bf16 { BF16_FORM } else { F32_FORM };
+            for &(c, add) in list {
+                let (rows, n, k, e) = c;
+                let mut rng = Noise(9000 + (rows + n + k + usize::from(add)) as u64);
+                let w_t = rand_tensor(&mut rng, vec![n, k], 0.25, form);
+                let x_r: Vec<_> = (0..rows * k).map(|_| rng.draw() * 0.5).collect();
+                let r_r = add.then(|| (0..rows * n).map(|_| rng.draw() * 0.5).collect::<Vec<_>>());
+                let mut ins = vec![Tensor::f32(vec![rows, k], act.roundtrip(&x_r))];
+                if let Some(rv) = &r_r {
+                    ins.push(Tensor::f32(vec![rows, n], act.roundtrip(rv)));
+                }
+                let g = linear_graph(
+                    n as u64,
+                    k as u64,
+                    false,
+                    if add { Epi::Add } else { Epi::Plain },
+                );
+                let exp = ref_out(&g, std::slice::from_ref(&w_t), &ins);
+                let got = cuda_run_case(&s, wf, bf16, c, &w_t, &x_r, r_r.as_deref());
+                let (tol, tag) = (
+                    if bf16 { 0.2 } else { 1e-3 },
+                    format!("{wf} {e} {add} {bf16}"),
+                );
+                assert_close(&exp, &got, 0.9999, tol, &tag);
             }
-            let g = linear_graph(
-                n as u64,
-                k as u64,
-                false,
-                if add { Epi::Add } else { Epi::Plain },
-            );
-            let exp = ref_out(&g, std::slice::from_ref(&w_t), &ins);
-            let got = cuda_run_case(&s, bf16, c, &w_t, &x_r, r_r.as_deref());
-            let (tol, tag) = (if bf16 { 0.2 } else { 1e-3 }, format!("{e} {add} {bf16}"));
-            assert_close(&exp, &got, 0.9999, tol, &tag);
         }
     }
 }
@@ -342,6 +358,8 @@ fn mxfp8_decode_scale_finite() {
     let (mx8, wv, xv) = (named("mxfp8").unwrap(), 2f32.powi(-96), 2f32.powi(125));
     // Tiny weight times huge activation stays finite when pre-scaled.
     assert_eq!(mx8.roundtrip(&[wv; 32])[0], wv);
+    assert_eq!(mx8.roundtrip(&[1.0; 32])[0], 1.0);
+    assert_eq!(named("mxint8").unwrap().roundtrip(&[1.0; 32])[0], 1.0);
     let Some(s) = cuda_settings() else { return };
     for c in [
         (1, 1024, 2048, "cuda_mxfp8_dec_wide_m1"),
@@ -355,7 +373,7 @@ fn mxfp8_decode_scale_finite() {
         (0..rows).for_each(|r| xr[r * k] = xv);
         let w_t = Tensor::f32(vec![n, k], mx8.roundtrip(&wr));
         for bf16 in [false, true] {
-            let got = cuda_run_case(&s, bf16, c, &w_t, &xr, None);
+            let got = cuda_run_case(&s, "mxfp8", bf16, c, &w_t, &xr, None);
             (0..rows).for_each(|r| assert_eq!(got[r * n], 2f32.powi(29), "{e} bf16={bf16}"));
         }
     }
@@ -365,8 +383,27 @@ fn mxfp8_decode_scale_finite() {
     (wr[0], wr[32], xr[0], xr[32], rr[0]) = (1.0, eps, 1.0, 1.0, -1.0);
     let w_t = Tensor::f32(vec![n, k], mx8.roundtrip(&wr));
     let c = (2, n, k, "cuda_mxfp8_dec_wide_m2");
-    assert_eq!(cuda_run_case(&s, true, c, &w_t, &xr, Some(&rr))[0], 0.0);
-    assert_eq!(cuda_run_case(&s, false, c, &w_t, &xr, Some(&rr))[0], eps);
+    assert_eq!(
+        cuda_run_case(&s, "mxfp8", true, c, &w_t, &xr, Some(&rr))[0],
+        0.0
+    );
+    assert_eq!(
+        cuda_run_case(&s, "mxfp8", false, c, &w_t, &xr, Some(&rr))[0],
+        eps
+    );
+    // Ascending tail FMA keeps [-A,0,A,A] finite.
+    let (a, c_tail) = (2.0f32.powi(127), (1, 1024, 768, "cuda_mxfp8_dec_wide_m1"));
+    for wf in ["mxfp8", "mxint8"] {
+        let form = named(wf).unwrap();
+        let (mut wr, mut xr) = (vec![0.0; 1024 * 768], vec![0.0; 768]);
+        wr[..768].fill(1.0);
+        xr[512..516].copy_from_slice(&[-a, 0.0, a, a]);
+        let w_t = Tensor::f32(vec![1024, 768], form.roundtrip(&wr));
+        for bf16 in [false, true] {
+            let got = cuda_run_case(&s, wf, bf16, c_tail, &w_t, &xr, None);
+            assert_eq!(got[0], a, "{wf} bf16={bf16}");
+        }
+    }
 }
 
 #[test]

@@ -59,6 +59,10 @@ TESSERA_FN float mxd_fma4(float2 a, float2 b, u32 x0, u32 x1, float acc) {
     return fmaf(a.x, __uint_as_float(x0 << 16u), fmaf(a.y, __uint_as_float(x0 & 0xFFFF0000u),
                 fmaf(b.x, __uint_as_float(x1 << 16u), fmaf(b.y, __uint_as_float(x1 & 0xFFFF0000u), acc))));
 }
+TESSERA_FN float mxd_fma4_asc(float2 a, float2 b, u32 x0, u32 x1, float acc) {
+    return fmaf(b.y, __uint_as_float(x1 & 0xFFFF0000u), fmaf(b.x, __uint_as_float(x1 << 16u),
+                fmaf(a.y, __uint_as_float(x0 & 0xFFFF0000u), fmaf(a.x, __uint_as_float(x0 << 16u), acc))));
+}
 // 8 elements/lane (256 elements per step).
 template <u32 M, u32 STEPS, u32 UNROLL = STEPS>
 TESSERA_FN void mxd_accum8(float acc[M], const u32* sm_u32, const u8* sm_u8, u32 mis, const mma::x_t* __restrict__ x, u64 k_off, u32 k, u32 lane) {
@@ -126,16 +130,16 @@ TESSERA_FN void mxd_tail_k32(float acc[M], const mma::x_t* __restrict__ x, const
 #pragma unroll
         for (u32 r = 0u; r < M; r++) {
             uint4 xh = __ldg(reinterpret_cast<const uint4*>(x + u64(r) * u64(k) + col));
-            acc[r] = mxd_fma4(wa0, wa1, xh.x, xh.y, acc[r]);
-            acc[r] = mxd_fma4(wb0, wb1, xh.z, xh.w, acc[r]);
+            acc[r] = mxd_fma4_asc(wa0, wa1, xh.x, xh.y, acc[r]);
+            acc[r] = mxd_fma4_asc(wb0, wb1, xh.z, xh.w, acc[r]);
         }
 #else
 #pragma unroll
         for (u32 r = 0u; r < M; r++) {
             float4 xa = *reinterpret_cast<const float4*>(x + u64(r) * u64(k) + col);
             float4 xb = *reinterpret_cast<const float4*>(x + u64(r) * u64(k) + col + 4u);
-            acc[r] = fmaf(wa0.x, xa.x, fmaf(wa0.y, xa.y, fmaf(wa1.x, xa.z, fmaf(wa1.y, xa.w, acc[r]))));
-            acc[r] = fmaf(wb0.x, xb.x, fmaf(wb0.y, xb.y, fmaf(wb1.x, xb.z, fmaf(wb1.y, xb.w, acc[r]))));
+            acc[r] = fmaf(wa1.y, xa.w, fmaf(wa1.x, xa.z, fmaf(wa0.y, xa.y, fmaf(wa0.x, xa.x, acc[r]))));
+            acc[r] = fmaf(wb1.y, xb.w, fmaf(wb1.x, xb.z, fmaf(wb0.y, xb.y, fmaf(wb0.x, xb.x, acc[r]))));
         }
 #endif
     }
