@@ -218,9 +218,9 @@ impl DraftCore {
             let slot = *inputs
                 .get(copy.input)
                 .ok_or(RunError::InputShape(copy.input))?;
-            let plain = slot.form.block() == 1 && matches!(slot.form.name(), "f32" | "bf16");
+            let plain4 = slot.form.block() == 1 && slot.form.bytes(1) == 4;
             let need = copy.pad_to.max(copy.dst_row + copy.rows) * copy.width;
-            if !plain || need > slot.len {
+            if !plain4 || need > slot.len {
                 return Err(RunError::InputShape(copy.input).into());
             }
             fill_d2d(&mut *self.runner, slot, copy)?;

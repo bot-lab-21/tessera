@@ -5,7 +5,8 @@ use tessera_engine_hooks::TapsIn;
 use tessera_graph::DimName::{Context, Picks, Rows, Segments, Seqs};
 use tessera_graph::Role;
 use tessera_interp::Tensor;
-use tessera_lower::{Cache, Device, Wants};
+use tessera_lower::form::{BF16_FORM, F32_FORM};
+use tessera_lower::{Cache, Device, Slot, Wants};
 use tessera_models::dflash;
 use tessera_models::{decoder, shared::Swiglu};
 
@@ -25,43 +26,50 @@ fn open_pair(slots: u64, seed: u64) -> (crate::Drafter, crate::Drafter) {
     (mk(), mk())
 }
 
+fn batch_eq(r: &mut crate::Drafter, o: &mut crate::Drafter, jobs: &[TapJob<'_>], w: Wants) {
+    let rs = r.run_taps_batch(jobs, w).unwrap();
+    let os = o.run_taps_batch(jobs, w).unwrap();
+    let g = [None, None];
+    assert_eq!(
+        r.read_draft_coupled(&rs, &g).unwrap(),
+        o.read_draft_coupled(&os, &g).unwrap()
+    );
+}
+
 #[test]
 fn ctx_pre_matches_entry0() {
     let (mut r, mut o) = open_pair(1, 77);
-    let (tw, wants) = (r.tap_width(), r.draft_wants());
+    let (tw, w) = (r.tap_width(), r.draft_wants());
     let seed = wave(4 * tw, 13, 6.0, 0.05);
-    let r0 = r.run_taps(0, 3, 4, 0, TapsIn::Host(&seed), wants).unwrap();
-    let o0 = o.run_taps(0, 3, 4, 0, TapsIn::Host(&seed), wants).unwrap();
+    let r0 = r.run_taps(0, 3, 4, 0, TapsIn::Host(&seed), w).unwrap();
+    let o0 = o.run_taps(0, 3, 4, 0, TapsIn::Host(&seed), w).unwrap();
     assert_eq!(r.read_draft(&r0).unwrap(), o.read_draft(&o0).unwrap());
     let blk = wave(4 * tw, 17, 8.0, 0.04);
-    let r1 = r
-        .run_taps(0, 7, 6, 4, TapsIn::Host(&blk[..2 * tw]), wants)
-        .unwrap();
+    let h = TapsIn::Host(&blk[..2 * tw]);
+    let r1 = r.run_taps(0, 7, 6, 4, h, w).unwrap();
     let pre = [
         Some(Tensor::f32(vec![4, tw], blk)),
         Some(Tensor::u32(vec![4], vec![4, 5, 6, 7])),
         Some(Tensor::u32(vec![4], vec![0; 4])),
     ];
-    o.core
-        .exec_entry(2, &pre, &[], &o.ctx_pre_sizes(8), Wants::NONE, true)
+    let sz = o.ctx_pre_sizes(8);
+    let _ = o
+        .core
+        .exec_entry(2, &pre, &[], &sz, Wants::NONE, true)
         .unwrap();
-    let o1 = o.run_cached_query(0, 7, 6, wants).unwrap();
+    let o1 = o.run_cached_query(0, 7, 6, w).unwrap();
     assert_eq!(r.read_draft(&r1).unwrap(), o.read_draft(&o1).unwrap());
 
     // Intermediate prefill ingestion uses Entry-2 and matches Entry-0 KV.
     let (mut pr, mut po) = open_pair(1, 77);
     let chunk = wave(6 * tw, 19, 9.0, 0.04);
-    pr.run_taps(0, 5, 6, 0, TapsIn::Host(&chunk), wants)
-        .unwrap();
+    pr.run_taps(0, 5, 6, 0, TapsIn::Host(&chunk), w).unwrap();
     po.ingest_prefill_taps(0, 5, 6, 0, TapsIn::Host(&chunk))
         .unwrap();
     assert_eq!(po.last_entry, 2);
-    let pr1 = pr
-        .run_taps(0, 9, 9, 6, TapsIn::Host(&seed[..3 * tw]), wants)
-        .unwrap();
-    let po1 = po
-        .run_taps(0, 9, 9, 6, TapsIn::Host(&seed[..3 * tw]), wants)
-        .unwrap();
+    let sh = TapsIn::Host(&seed[..3 * tw]);
+    let pr1 = pr.run_taps(0, 9, 9, 6, sh, w).unwrap();
+    let po1 = po.run_taps(0, 9, 9, 6, sh, w).unwrap();
     assert_eq!(pr.read_draft(&pr1).unwrap(), po.read_draft(&po1).unwrap());
 
     let mut t_cfg = decoder::Config::toy(1, 32);
@@ -76,50 +84,36 @@ fn ctx_pre_matches_entry0() {
         (Picks, 4),
     ];
     let mut cache = Cache::default();
-    let (tp, _) = cache
-        .wanting(&tg, 0, tw, &ts, &[], &Device::default())
-        .unwrap();
+    let dev = Device::default();
+    let (tp, _) = cache.wanting(&tg, 0, tw, &ts, &[], &dev).unwrap();
     let ti = tg.entries[0]
         .outputs
         .iter()
         .filter(|o| matches!(o.role, Role::Tokens | Role::Taps))
         .position(|o| o.role == Role::Taps)
         .unwrap();
-    assert!(
-        tessera_run::slice::tap_split(tp, tp.outputs[ti].slot)
-            .is_some_and(|s| s < tp.forward().end)
-    );
+    let sp = tessera_run::slice::tap_split(tp, tp.outputs[ti].slot);
+    assert!(sp.is_some_and(|s| s < tp.forward().end));
 }
 
 #[test]
 fn ctx_pre_batch_parity() {
     let (mut r, mut o) = open_pair(4, 91);
-    let (tw, wants) = (r.tap_width(), r.draft_wants());
+    let (tw, w) = (r.tap_width(), r.draft_wants());
     let (s0, s1) = (wave(4 * tw, 13, 6.0, 0.05), wave(4 * tw, 11, 5.0, 0.06));
-    let job = |slot, anchor, start, ctx_pos, taps| TapJob {
+    let j = |slot, anchor, start, ctx_pos, t| TapJob {
         slot,
         anchor,
         start,
         ctx_pos,
-        taps: TapsIn::Host(taps),
+        taps: TapsIn::Host(t),
         gumbel: None,
     };
-    let init = [job(0, 3, 4, 0, &s0), job(2, 5, 4, 0, &s1)];
-    let (r0, o0) = (
-        r.run_taps_batch(&init, wants).unwrap(),
-        o.run_taps_batch(&init, wants).unwrap(),
-    );
-    assert_eq!(
-        r.read_draft_coupled(&r0, &[None, None]).unwrap(),
-        o.read_draft_coupled(&o0, &[None, None]).unwrap()
-    );
+    batch_eq(&mut r, &mut o, &[j(0, 3, 4, 0, &s0), j(2, 5, 4, 0, &s1)], w);
     // Slot 0 accepts 2, slot 2 accepts 3.
     let (b0, b1) = (wave(4 * tw, 17, 8.0, 0.04), wave(4 * tw, 19, 9.0, 0.03));
-    let next = [
-        job(0, 7, 6, 4, &b0[..2 * tw]),
-        job(2, 11, 7, 4, &b1[..3 * tw]),
-    ];
-    let r1 = r.run_taps_batch(&next, wants).unwrap();
+    let next = [j(0, 7, 6, 4, &b0[..2 * tw]), j(2, 11, 7, 4, &b1[..3 * tw])];
+    let r1 = r.run_taps_batch(&next, w).unwrap();
     let both = [b0.as_slice(), b1.as_slice()].concat();
     let pre = [
         Some(Tensor::f32(vec![8, tw], both)),
@@ -127,14 +121,26 @@ fn ctx_pre_batch_parity() {
         Some(Tensor::u32(vec![8], vec![0, 0, 0, 0, 2, 2, 2, 2])),
     ];
     let sz = o.ctx_pre_sizes_rows(8, 11);
-    o.core
+    let _ = o
+        .core
         .exec_entry(2, &pre, &[], &sz, Wants::NONE, true)
         .unwrap();
     let o1 = o
-        .run_cached_query_batch(&[(0, 7, 6), (2, 11, 7)], wants)
+        .run_cached_query_batch(&[(0, 7, 6), (2, 11, 7)], w)
         .unwrap();
+    let g = [None, None];
     assert_eq!(
-        r.read_draft_coupled(&r1, &[None, None]).unwrap(),
-        o.read_draft_coupled(&o1, &[None, None]).unwrap()
+        r.read_draft_coupled(&r1, &g).unwrap(),
+        o.read_draft_coupled(&o1, &g).unwrap()
     );
+    // Width mismatch declines overlap and falls back cleanly.
+    for (form, elem) in [(F32_FORM, 2usize), (BF16_FORM, 4usize)] {
+        let mut s = Slot::floats(0, 8 * tw);
+        s.form = form;
+        o.arm_tap_slot(s, 8, 8);
+        o.queue_ctx_pre(0x1000, elem).unwrap();
+        assert!(!o.take_overlap_launched());
+    }
+    let fb = [j(0, 9, 8, 6, &s0[..2 * tw]), j(2, 12, 9, 7, &s1[..2 * tw])];
+    batch_eq(&mut r, &mut o, &fb, w);
 }

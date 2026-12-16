@@ -70,6 +70,16 @@ impl Drafter {
         self.ctx_pre_sizes_rows(self.block, end)
     }
 
+    #[cfg(test)]
+    pub(crate) fn arm_tap_slot(&mut self, tap_slot: Slot, n_rows: usize, filled: usize) {
+        self.overlap.prep = Some(OverlapPrep {
+            tap_slot,
+            n_steps: 1,
+            n_rows,
+            filled,
+        });
+    }
+
     pub(crate) fn ctx_pre_sizes_rows(
         &self,
         rows: usize,
