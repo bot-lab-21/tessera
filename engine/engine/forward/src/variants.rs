@@ -16,7 +16,7 @@ pub(crate) fn build_owned(
     graph: &Graph,
     min: usize,
     attn: bool,
-    max_unshard: usize,
+    (max_unshard, pairs): (usize, bool),
 ) -> Option<(Graph, usize)> {
     let has_sum = graph.nodes.iter().any(|n| {
         matches!(
@@ -28,7 +28,7 @@ pub(crate) fn build_owned(
         return None;
     }
     let out = if attn {
-        tessera_graph_passes::own_rows_attn_with(graph, max_unshard)
+        tessera_graph_passes::own_rows_attn_with(graph, max_unshard, pairs)
     } else {
         tessera_graph_passes::own_rows(graph)
     };

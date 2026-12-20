@@ -6,6 +6,8 @@ use tessera_graph::{
     Row, Select, Stage, TypeError, VerifyError, View, verify,
 };
 
+mod pairs;
+
 fn gather_op() -> Op {
     Op::Row(Row(vec![Stage::GatherRows]))
 }
@@ -479,20 +481,22 @@ fn own_router_masks(g: &mut Graph, at: usize, ri: usize, row_dim: &DimExpr, cone
 }
 
 /// Gathers owned inputs of split regions starting at `at`.
-fn enter_regions(g: &mut Graph, at: usize, wire: Option<DType>, owned_attn: &[bool]) -> bool {
+fn enter_regions(g: &mut Graph, at: usize, wire: Option<DType>, own: [&[bool]; 2]) -> bool {
     let (mut found, mut router_ri) = (None, None);
     for (ri, r) in g.regions.iter().enumerate() {
-        if r.start.0 as usize != at || !splits(ri, r, owned_attn) {
+        if r.start.0 as usize != at || !splits(ri, r, own[0]) {
             continue;
         }
         let (start, end) = (r.start.0 as usize, r.end.0 as usize);
         let cone = moe_router_cone(g, r);
+        let keep = pairs::own_readers(g, r, own[1], cone.as_deref());
         for &i in r.inputs.iter().filter(|&&i| owned(g, i)) {
-            if let Some(c) = cone.as_ref() {
-                if (start..end).any(|u| !c[u - start] && g.nodes[u].args.contains(&i)) {
-                    found = Some((i, Some(c.clone())));
+            if let Some(k) = keep.as_ref() {
+                if (start..end).any(|u| !k[u - start] && g.nodes[u].args.contains(&i)) {
+                    found = Some((i, Some(k.clone())));
                     break;
                 }
+                let Some(c) = cone.as_ref() else { continue };
                 router_ri.get_or_insert_with(|| (ri, g.node(i).ty.shape.0[0].clone(), c.clone()));
                 continue;
             }
@@ -512,7 +516,7 @@ fn enter_regions(g: &mut Graph, at: usize, wire: Option<DType>, owned_attn: &[bo
     let (whole, new) = gathered(g, from, at, at, at as u32, wire);
     let first = at + usize::from(new);
     for ri in 0..g.regions.len() {
-        if g.regions[ri].start.0 as usize != first || !splits(ri, &g.regions[ri], owned_attn) {
+        if g.regions[ri].start.0 as usize != first || !splits(ri, &g.regions[ri], own[0]) {
             continue;
         }
         let end = g.regions[ri].end.0 as usize;
@@ -584,18 +588,18 @@ fn enter_owned_attn(g: &mut Graph, at: usize, owned_attn: &[bool]) -> bool {
 
 /// Sums over rows scatter. Readers of all rows gather.
 pub fn own_rows(g: &Graph) -> Result<Graph, VerifyError> {
-    own_rows_with(g, false, false, 0)
+    own_rows_with(g, false, false, (0, false))
 }
 
 /// Row ownership with replicated-cache attention run on owned rows.
 pub fn own_rows_attn(g: &Graph) -> Result<Graph, VerifyError> {
-    own_rows_attn_with(g, 0)
+    own_rows_attn_with(g, 0, false)
 }
 
-/// Row ownership with attention and optional small-weight unsharding.
-pub fn own_rows_attn_with(g: &Graph, cap: usize) -> Result<Graph, VerifyError> {
-    own_rows_with(g, true, true, cap).or_else(|e| {
-        let o = own_rows_with(g, false, true, cap)?;
+/// Row ownership with attention, small-weight and pair unsharding.
+pub fn own_rows_attn_with(g: &Graph, cap: usize, pairs: bool) -> Result<Graph, VerifyError> {
+    own_rows_with(g, true, true, (cap, pairs)).or_else(|e| {
+        let o = own_rows_with(g, false, true, (cap, pairs))?;
         let hit = o
             .weights
             .iter()
@@ -856,7 +860,7 @@ fn own_embed_outputs(g: &mut Graph, owned_attn: &[bool]) {
     }
 }
 
-fn own_rows_with(g: &Graph, attn: bool, ple: bool, cap: usize) -> Result<Graph, VerifyError> {
+fn own_rows_with(g: &Graph, attn: bool, ple: bool, u: (usize, bool)) -> Result<Graph, VerifyError> {
     let mut out = g.clone();
     let mut wire = None;
     for n in &out.nodes {
@@ -872,8 +876,9 @@ fn own_rows_with(g: &Graph, attn: bool, ple: bool, cap: usize) -> Result<Graph, 
         vec![false; out.regions.len()]
     };
     if ple {
-        unshard_ple_matmuls(&mut out, &mut owned_attn, cap);
+        unshard_ple_matmuls(&mut out, &mut owned_attn, u.0);
     }
+    let ups = pairs::unshard_pairs(&mut out, &mut owned_attn, ple && u.1);
     for n in &mut out.nodes {
         if let Op::Row(r) = &mut n.op
             && n.ty.rank() >= 2
@@ -888,7 +893,7 @@ fn own_rows_with(g: &Graph, attn: bool, ple: bool, cap: usize) -> Result<Graph, 
     own_embed_outputs(&mut out, &owned_attn);
     let mut at = 0;
     while at < out.nodes.len() {
-        if enter_regions(&mut out, at, wire, &owned_attn)
+        if enter_regions(&mut out, at, wire, [&owned_attn, &ups])
             || enter_owned_attn(&mut out, at, &owned_attn)
         {
             continue;

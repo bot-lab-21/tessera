@@ -151,6 +151,27 @@ pub fn open_on(
     eng
 }
 
+pub fn open_ready(
+    g: Graph,
+    [sums, ctrl]: [Sockets; 2],
+    (ctx, recipe, settings): (usize, &Recipe, &Settings),
+    (seed, moe_tp): (u64, bool),
+) -> Engine {
+    let stored = float_weights(&g, seed);
+    let mut eng = Engine::open_ranked(
+        g,
+        ctx,
+        (recipe, settings),
+        two_place(moe_tp),
+        sums,
+        Box::new(ctrl),
+    )
+    .unwrap();
+    eng.ready().unwrap();
+    eng.load(&stored).unwrap();
+    eng
+}
+
 pub fn open_ranked_target<C: Transport + 'static>(
     g: Graph,
     ctx: usize,
@@ -290,4 +311,25 @@ pub fn small_band() -> crate::BoundedKvConfig {
 /// Lowers `engine`'s memory budget after open for OOM tests.
 pub fn set_budget(engine: &mut Engine, bytes: u64) {
     engine.runner.base_mut().budget = Some(bytes);
+}
+
+pub fn with_ready_ranks(
+    graph: fn() -> Graph,
+    recipe: &Recipe,
+    settings: &Settings,
+    (ctx, seed, moe_tp): (usize, u64, bool),
+    body: impl FnOnce(&mut Engine, &mut Engine),
+) -> Engine {
+    let ([[s0, s1], [c0, c1]], r1, cfg1) = (loopback_links(), recipe.clone(), settings.clone());
+    let peer = std::thread::spawn(move || {
+        open_ready(graph(), [s1, c1], (ctx, &r1, &cfg1), (seed, moe_tp))
+            .follow()
+            .unwrap();
+    });
+    let mut lead = open_ready(graph(), [s0, c0], (ctx, recipe, settings), (seed, moe_tp));
+    let mut alone = open_on(graph(), None, (ctx, recipe, settings), (seed, false));
+    body(&mut lead, &mut alone);
+    lead.dismiss().unwrap();
+    peer.join().unwrap();
+    lead
 }

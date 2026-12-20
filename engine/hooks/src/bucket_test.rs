@@ -103,15 +103,15 @@ fn own_unshard_opt_in() {
     let off = own_rows_attn(&body).unwrap();
     assert_eq!(off.weights[2].ty.placement, Placement::split(0));
     assert!(off.nodes.iter().any(|n| n.op == ag));
-    let below = own_rows_attn_with(&body, cap - 1).unwrap();
+    let below = own_rows_attn_with(&body, cap - 1, false).unwrap();
     assert_eq!(below.weights[2].ty.placement, Placement::split(0));
-    let ok = own_rows_attn_with(&body, cap).unwrap();
+    let ok = own_rows_attn_with(&body, cap, false).unwrap();
     assert_eq!(ok.weights[2].ty.placement, Placement::Replicated);
     assert!(ok.nodes.iter().all(|n| n.op != ag));
     let mut head = body;
     head.weights[2].path = vec![PathSeg::Field("head".into())];
     assert_eq!(head.weights[2].ty.placement, Placement::split(0));
-    let hd = own_rows_attn_with(&head, usize::MAX).unwrap();
+    let hd = own_rows_attn_with(&head, usize::MAX, false).unwrap();
     assert_eq!(hd.weights[2].ty.placement, Placement::split(0));
 }
 

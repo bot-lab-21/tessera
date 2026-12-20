@@ -14,11 +14,17 @@ tessera_lower::knob_table! {
     kernel "shard" as ShardKnobs;
     min_gather_elems = DEFAULT_MIN_GATHER_ELEMS, knob 0..=usize::MAX as u64;
     own_unshard_elems = 0, knob 0..=usize::MAX as u64;
+    own_shared = 0, knob 0..=1;
 }
 
 /// Max elements unsharded in owned graphs (`0` disables).
 pub fn own_unshard_elems(knobs: &Knobs) -> usize {
     ShardKnobs::of(knobs).own_unshard_elems()
+}
+
+/// Whether owned graphs run split up/down matmul pairs whole.
+pub fn own_shared(knobs: &Knobs) -> bool {
+    ShardKnobs::of(knobs).own_shared() != 0
 }
 
 /// Accuracy-sensitive sites kept in f32 under native narrow activations.

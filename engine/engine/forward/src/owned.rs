@@ -61,6 +61,15 @@ fn probe_shapes(
     ((prefill, bucket_clamped(verify)), (reserve, held_reserve))
 }
 
+/// Unsharding limits of owned graphs: element cap, pair switch.
+fn whole_of(device: &Device) -> (usize, bool) {
+    let knobs = &device.knobs;
+    (
+        tessera_engine_hooks::own_unshard_elems(knobs),
+        tessera_engine_hooks::own_shared(knobs),
+    )
+}
+
 /// Builds owned graph and stages (or defers) whole attention weights.
 fn stage_owned(
     (runtime_base, base, split): (&Graph, &Graph, &Variant),
@@ -71,8 +80,8 @@ fn stage_owned(
     defer: bool,
     buckets: fn(&Device, usize) -> Buckets,
 ) -> Result<(Variant, bool, Option<Plan>, u64), Error> {
-    let max_unshard = tessera_engine_hooks::own_unshard_elems(&device.knobs);
-    let fb = || Ok((build_owned(base, min, false, 0), false, None, 0));
+    let max_unshard = whole_of(device);
+    let fb = || Ok((build_owned(base, min, false, (0, false)), false, None, 0));
     let p = device.division();
     let ranks = p.ranks();
     let is_even = |r: usize| {
@@ -212,7 +221,7 @@ fn stage_owned(
 fn fallback_pair(
     own_src: &Graph,
     split: &Variant,
-    (own_rows, max_unshard): (usize, usize),
+    (own_rows, max_unshard): (usize, (usize, bool)),
     used_attn: bool,
     pending: Option<Plan>,
     host_need: u64,
@@ -228,12 +237,12 @@ fn fallback_pair(
         return None;
     }
     let ofb = used_attn
-        .then(|| build_owned(own_src, own_rows, false, 0))
+        .then(|| build_owned(own_src, own_rows, false, (0, false)))
         .flatten();
     let sfb = split
         .as_ref()
         .zip(ofb.as_ref())
-        .and_then(|((sg, smin), _)| build_owned(sg, *smin, false, 0));
+        .and_then(|((sg, smin), _)| build_owned(sg, *smin, false, (0, false)));
     Some((ofb, sfb, pending, host_need))
 }
 
@@ -270,7 +279,7 @@ pub fn stage_ranked(
         buckets,
     )?;
     let (owned, used_attn, pending, host_need) = staged;
-    let max_unshard = tessera_engine_hooks::own_unshard_elems(&device.knobs);
+    let max_unshard = whole_of(device);
     let split_owned = split
         .as_ref()
         .zip(owned.as_ref())
