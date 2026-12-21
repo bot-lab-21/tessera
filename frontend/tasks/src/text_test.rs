@@ -27,7 +27,16 @@ fn decode(ids: &[u32]) -> String {
     }
 }
 
-fn check_spool(ids: &[u32]) -> (Vec<String>, usize) {
+/// Byte fallback: a broken byte run decodes to placeholders.
+fn fallback(ids: &[u32]) -> String {
+    let piece = |run: &[u32]| {
+        String::from_utf8(run.iter().map(|id| (id & 255) as u8).collect())
+            .unwrap_or_else(|_| "\u{fffd}".repeat(run.len()))
+    };
+    ids.split(|id| *id == 7).map(piece).collect::<Vec<_>>().join("ab")
+}
+
+fn check_spool(ids: &[u32], decode: fn(&[u32]) -> String) -> (Vec<String>, usize) {
     let calls = Cell::new(0usize);
     let mut spool = Spool::default();
     let pieces: Vec<String> = ids
@@ -45,13 +54,13 @@ fn check_spool(ids: &[u32]) -> (Vec<String>, usize) {
 
 #[test]
 fn whole_characters() {
-    let (pieces, _) = check_spool(&[7, 1, 2, 7, 3, 4, 5, 6, 7]);
+    let (pieces, _) = check_spool(&[7, 1, 2, 7, 3, 4, 5, 6, 7], decode);
     assert_eq!(
         pieces,
         ["ab", "", "\u{e9}", "ab", "", "", "", "\u{1f600}", "ab"]
     );
     assert_eq!(
-        check_spool(&[10, 20, 30, 20]).0,
+        check_spool(&[10, 20, 30, 20], decode).0,
         ["hello", " world", " ", " world"]
     );
     let mut seq: Vec<u32> = (0..2_000)
@@ -60,26 +69,35 @@ fn whole_characters() {
     seq.extend(std::iter::repeat_n(9, 100));
     seq.extend(std::iter::repeat_n(30, 100));
     seq.push(20);
-    assert!(check_spool(&seq).1 < 15_000);
+    assert!(check_spool(&seq, decode).1 < 15_000);
     for n in [16usize, 200] {
         let mut lead: Vec<u32> = std::iter::repeat_n(9, n).collect();
         lead.push(20);
-        let (p, v) = check_spool(&lead);
+        let (p, v) = check_spool(&lead, decode);
         assert!(p.concat() == " world" && v < n * 20);
     }
     for tail in [2u32, 7, 20] {
         let mut bad: Vec<u32> = std::iter::repeat_n(1, 2_000).collect();
         bad.push(tail);
-        assert!(check_spool(&bad).1 < 25_000);
+        assert!(check_spool(&bad, decode).1 < 25_000);
     }
     let mut mix: Vec<u32> = std::iter::repeat_n(8, 500).collect();
     mix.push(2);
-    assert!(check_spool(&mix).1 < 10_000);
+    assert!(check_spool(&mix, decode).1 < 10_000);
     let mut stall = vec![1u32];
     stall.extend(std::iter::repeat_n(9, 500));
     stall.push(2);
-    let (p, v) = check_spool(&stall);
+    let (p, v) = check_spool(&stall, decode);
     assert!(p.concat() == "\u{e9}" && v < 12_000);
+}
+
+#[test]
+fn byte_fallback() {
+    let bytes = |s: &str| s.bytes().map(|b| 256 + u32::from(b)).collect::<Vec<_>>();
+    for run in [bytes("\u{be44}\u{be54}"), bytes("\u{1f600}"), [0x1eb].repeat(5)] {
+        check_spool(&[run.clone(), vec![7]].concat(), fallback);
+        check_spool(&[vec![7], run, vec![7]].concat(), fallback);
+    }
 }
 
 #[test]

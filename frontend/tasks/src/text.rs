@@ -10,18 +10,19 @@ pub(crate) struct Spool {
     sent: String,
 }
 
+/// The most pending bytes of one UTF-8 character.
+const PENDING: usize = 3;
+
+/// Bytes of the prefix `a` and `b` share.
+fn shared(a: &str, b: &str) -> usize {
+    let same = a.chars().zip(b.chars()).take_while(|(x, y)| x == y);
+    same.map(|(c, _)| c.len_utf8()).sum()
+}
+
 fn fresh_tail(safe: &str, sent: &str) -> String {
     match safe.strip_prefix(sent) {
         Some(rest) => rest.to_string(),
-        None => {
-            let same = safe
-                .chars()
-                .zip(sent.chars())
-                .take_while(|(a, b)| a == b)
-                .map(|(c, _)| c.len_utf8())
-                .sum();
-            safe[same..].to_string()
-        }
+        None => safe[shared(safe, sent)..].to_string(),
     }
 }
 
@@ -32,7 +33,7 @@ impl Spool {
         let full = decode(&self.buf);
         let trailing = full.ends_with('\u{fffd}');
         let safe = match trailing {
-            true => &full[..full.len() - '\u{fffd}'.len_utf8()],
+            true => self.settled(&full),
             false => full.as_str(),
         };
         if safe.len() < self.sent.len() {
@@ -45,9 +46,22 @@ impl Spool {
         }
         match trailing {
             false => self.compact_clean(full, &decode),
-            true => self.compact_trailing(safe, &decode),
+            true => self.compact_trailing(safe, &full[safe.len()..], &decode),
         }
         fresh
+    }
+
+    /// `full` less the placeholders its tail can still replace.
+    fn settled<'a>(&self, full: &'a str) -> &'a str {
+        let all = full.trim_end_matches('\u{fffd}');
+        let same = shared(full, &self.sent);
+        let unsent = (full.len() - same.max(all.len())) / '\u{fffd}'.len_utf8();
+        // Byte fallback also replaces the finished bytes of its run.
+        let taken = self.sent.len() - same;
+        match unsent.saturating_sub(taken) <= PENDING {
+            true => all,
+            false => &full[..full.len() - '\u{fffd}'.len_utf8()],
+        }
     }
 
     fn compact_idle(
@@ -101,7 +115,7 @@ impl Spool {
         self.sent = full;
     }
 
-    fn compact_trailing(&mut self, safe: &str, decode: &impl Fn(&[u32]) -> String) {
+    fn compact_trailing(&mut self, safe: &str, held: &str, decode: &impl Fn(&[u32]) -> String) {
         self.sent = safe.to_string();
         if self.anchor == 0 {
             let lo = self.buf.len().saturating_sub(4).max(1);
@@ -126,10 +140,10 @@ impl Spool {
         cand.extend_from_slice(&self.buf[..keep]);
         cand.push(self.buf[last]);
         let combined = decode(&cand);
-        if combined.ends_with('\u{fffd}') && combined.strip_prefix(&head) == Some(tail.as_str()) {
+        if combined.ends_with(held) && combined.strip_prefix(&head) == Some(tail.as_str()) {
             self.buf = cand;
             self.anchor = keep;
-            self.sent = combined[..combined.len() - '\u{fffd}'.len_utf8()].to_string();
+            self.sent = combined[..combined.len() - held.len()].to_string();
         }
     }
 }
