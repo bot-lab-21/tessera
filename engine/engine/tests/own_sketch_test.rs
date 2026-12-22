@@ -35,6 +35,7 @@ fn own_sketch_parity() {
         all
     };
     let norm = |v: &[f32]| v.iter().map(|x| x * x).sum::<f32>().sqrt();
+    let phase = std::cell::Cell::new(0u64);
     // Logit error and sum count. `split` takes two halves.
     let run = |block: u64, split: bool| {
         let n = if split { 8 } else { 4 };
@@ -46,6 +47,9 @@ fn own_sketch_parity() {
         }
         if block > 0 {
             r.shape.set("ranks:own_sketch", block).unwrap();
+        }
+        if phase.get() > 0 {
+            r.shape.set("ranks:phase_heavy", phase.get()).unwrap();
         }
         let [[s0, s1], [c0, c1]] = loopback_links();
         let theirs = r.clone();
@@ -92,6 +96,15 @@ fn own_sketch_parity() {
         assert!(
             exact.1 > plain.1 && cut.1 == exact.1,
             "{split} {plain:?} {exact:?} {cut:?}"
+        );
+    }
+    // Grouped sums keep the two-half result at any cut.
+    for heavy in [1, 2, 4] {
+        phase.set(heavy);
+        let [plain, exact] = [0, 1].map(|block| run(block, true));
+        assert!(
+            plain.0 < 1e-5 && exact.0 < 1e-5,
+            "{heavy} {plain:?} {exact:?}"
         );
     }
 }

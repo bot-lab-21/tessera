@@ -742,6 +742,21 @@ impl Knobs {
         RankKnobs::of(self).own_part8() != 0
     }
 
+    /// Rows from which cross-rank launches skip graph replay.
+    pub fn eager_rows(&self) -> u64 {
+        RankKnobs::of(self).eager_rows() as u64
+    }
+
+    /// The `ranks:phase_heavy` cut factor for sum groups, zero off.
+    pub fn phase_heavy(&self) -> u64 {
+        RankKnobs::of(self).phase_heavy() as u64
+    }
+
+    /// `ranks:phase_lane`: the lane a sum group's readers run on.
+    pub fn phase_lane(&self) -> u8 {
+        RankKnobs::of(self).phase_lane() as u8
+    }
+
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
     }
@@ -754,6 +769,9 @@ knob_table! {
     own_sketch = 0, knob 0..=32;
     own_sketch_bare = 0, knob 0..=1;
     own_part8 = 0, knob 0..=1;
+    eager_rows = 0, knob 0..=(u32::MAX as u64);
+    phase_heavy = 0, knob 0..=64;
+    phase_lane = 3, knob 1..=3;
 }
 
 impl TryFrom<Vec<(String, u64)>> for Knobs {

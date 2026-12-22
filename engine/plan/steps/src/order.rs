@@ -21,12 +21,17 @@ fn distinct_base<'a>(s: &'a Selected, reads: &'a [Val]) -> impl Iterator<Item = 
 
 /// Runs the ready op that grows live memory least.
 pub fn schedule(s: &Selected) -> Vec<usize> {
-    order(s, None)
+    order(s, None, 0)
+}
+
+/// As [`schedule`], grouping each row half's sums under `heavy`.
+pub fn schedule_phased(s: &Selected, heavy: u64) -> Vec<usize> {
+    order(s, None, heavy)
 }
 
 /// Runs ready ops in concurrent waves with low growth.
 pub fn schedule_waves(s: &Selected, copy: CopyKernel) -> Vec<usize> {
-    order(s, Some(copy))
+    order(s, Some(copy), 0)
 }
 
 fn link(after: &mut [Vec<usize>], waiting: &mut [usize], from: usize, to: usize) {
@@ -223,7 +228,7 @@ fn op_meta(s: &Selected) -> OpMeta {
     )
 }
 
-fn order(s: &Selected, waves: Option<CopyKernel>) -> Vec<usize> {
+fn order(s: &Selected, waves: Option<CopyKernel>, heavy: u64) -> Vec<usize> {
     // Track RAW, WAR, and WAW edges for shared kept buffers.
     let mut last_writer = vec![None::<usize>; s.values.len()];
     let mut readers_since = vec![Vec::<usize>::new(); s.values.len()];
@@ -284,6 +289,22 @@ fn order(s: &Selected, waves: Option<CopyKernel>) -> Vec<usize> {
     }
     let early = early_ops(s, &before, &is_comm);
     let mut allowed = direct_joins(s, &after, &before, &waiting, &is_comm, &depth, &comms);
+    let phased = crate::phase::phases(s, heavy).map(|ph| {
+        let (mut a, mut w) = (after.clone(), waiting.clone());
+        let mut grouped = comms.clone();
+        grouped.sort_by_key(|&i| {
+            (
+                ph.key(i),
+                depth[i],
+                s.ops[i].covers.iter().copied().min(),
+                i,
+            )
+        });
+        for pair in grouped.windows(2) {
+            link(&mut a, &mut w, pair[0], pair[1]);
+        }
+        (a, w)
+    });
     for w in comms.windows(2) {
         link(&mut after, &mut waiting, w[0], w[1]);
     }
@@ -298,6 +319,14 @@ fn order(s: &Selected, waves: Option<CopyKernel>) -> Vec<usize> {
             })
             .collect();
     let meta = op_meta(s);
+    if let Some((a, w)) = &phased {
+        let (c, e) = (&is_comm, &early);
+        let ord = meta.greedy_order(waves.is_some(), a, w, c, e, &weight_only, &next_strip, None);
+        // A grouped chain that crosses another dependency leaves ops unplaced.
+        if ord.len() == s.ops.len() {
+            return ord;
+        }
+    }
     let greedy = |earliest: Option<&[u32]>| {
         let (a, w, c, e) = (&after, &waiting, &is_comm, &early);
         meta.greedy_order(waves.is_some(), a, w, c, e, &weight_only, &next_strip, earliest)

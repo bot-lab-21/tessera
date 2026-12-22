@@ -716,6 +716,41 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
         Ok(())
     }
 
+    /// Whether `rows` launch step by step, keeping stream priority.
+    pub(super) fn eager(&self, rows: u64, steps: &Range<usize>) -> bool {
+        let min = self.knobs.eager_rows();
+        min > 0 && rows >= min && self.can_record(steps)
+    }
+
+    /// Launches a cross-rank range step by step, then drains.
+    pub(super) fn run_eager(
+        &mut self,
+        l2: (u64, usize, usize),
+        steps: Range<usize>,
+        timed: bool,
+        maintain: bool,
+        mut sums: Option<&mut (dyn Sum + 'static)>,
+    ) -> Result<(Option<f64>, Option<usize>), Error> {
+        if let Some(grid) = sums.as_deref_mut() {
+            let need = super::fuse_ar::rs_scratch_bytes(&self.base.plan, steps.clone(), grid);
+            if need > 0 {
+                grid.prep_rs_scratch(need)?;
+            }
+            grid.sum(0, 0, 0, tessera_mem::DType::F32)?;
+        }
+        let eager = |r: &Self| {
+            r.ctx.with_l2_persist(l2, || {
+                r.launch_all(steps.clone(), sums.as_deref_mut(), false)
+                    .map_err(Capture::into_error)
+            })
+        };
+        let secs = self.settle_run(true, self.waited(true, timed, eager))?;
+        self.note_pager_sync(true);
+        self.io_stage.borrow_mut().note_synced();
+        self.maintain_pager(maintain, &steps, sums)?;
+        Ok((secs, None))
+    }
+
     /// Records `steps` as a graph, retrying once after freeing graphs.
     pub(super) fn capture_steps(
         &mut self,

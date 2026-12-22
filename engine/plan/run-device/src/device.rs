@@ -415,6 +415,9 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
                 self.base.bound.get(&DimName::Rows).copied().unwrap_or(0) as u64
             });
         let l2 = self.resolve_l2_persist(rows);
+        if cross && !profiled && self.eager(rows, &steps) {
+            return self.run_eager(l2, steps, timed, maintain, sums);
+        }
         if !self.can_record(&steps) {
             if profiled {
                 self.flush_stamps()?;

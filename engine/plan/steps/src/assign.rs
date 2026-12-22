@@ -54,6 +54,10 @@ pub struct Packing {
     pub side: bool,
     /// Split arenas above this many bytes.
     pub max_buf: Option<u64>,
+    /// Place the sum groups of this `ranks:phase_heavy` factor. Zero: none.
+    pub heavy: u64,
+    /// The `ranks:phase_lane` choice for a sum group's readers.
+    pub lane: u8,
 }
 
 /// Exact `assign(..).scratch()` bytes without building steps.
@@ -78,6 +82,8 @@ fn assign_with(
         waves,
         side,
         max_buf,
+        heavy,
+        lane,
     } = how;
     let nvals = s.values.len();
     let (mut last, mut last_write) = (vec![0usize; nvals], vec![0usize; nvals]);
@@ -142,6 +148,9 @@ fn assign_with(
                 }
             }
         }
+    }
+    if let Some(ph) = crate::phase::phases(s, heavy) {
+        ph.place(s, order, lane, &mut lanes, &mut last, &mut extended);
     }
     for (v, value) in s.values.iter().enumerate() {
         if value.home != Home::Temp {

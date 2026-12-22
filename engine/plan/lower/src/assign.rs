@@ -46,6 +46,25 @@ pub(crate) fn assign_capped(
         waves,
         side,
         max_buf,
+        ..Packing::default()
+    };
+    packing::assign(s, order, how, copy)
+}
+
+/// As [`assign_capped`] without waves, placing sum groups.
+pub(crate) fn assign_phased(
+    s: &Selected,
+    order: &[usize],
+    side: bool,
+    max_buf: Option<u64>,
+    (heavy, lane): (u64, u8),
+) -> Plan {
+    let how = Packing {
+        waves: false,
+        side,
+        max_buf,
+        heavy,
+        lane,
     };
     packing::assign(s, order, how, copy)
 }

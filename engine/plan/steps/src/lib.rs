@@ -19,7 +19,7 @@ pub use kernel::{
     COMMIT, Collective, Crossing, Keeping, Kernel, KernelRef, KeyPart, Lanes, Needs, PEEK,
     Resident, Ring, RowPlan, SourceKey, kernel_identity, load_key, source_key,
 };
-pub use order::{peak, schedule, schedule_waves, strip_l2};
+pub use order::{peak, schedule, schedule_phased, schedule_waves, strip_l2};
 pub use plan::{
     KeptInfo, Loaded, Output, Plan, Scratch, Share, Slot, Step, WeightShare, pack_shape, slot_span,
 };

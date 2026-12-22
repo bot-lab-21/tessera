@@ -171,7 +171,15 @@ fn pack(
             &device.platform.arch,
             batch_rows.unwrap_or(0),
         );
-        assign::assign_capped(picked, &schedule(picked), false, side, max_buf)
+        let heavy = device.knobs.phase_heavy();
+        let order = tessera_steps::schedule_phased(picked, heavy);
+        assign::assign_phased(
+            picked,
+            &order,
+            side,
+            max_buf,
+            (heavy, device.knobs.phase_lane()),
+        )
     };
     plan.batch_rows = batch_rows;
     plan
