@@ -692,7 +692,7 @@ TESSERA_FN void cmx_128_run(const void* __restrict__ xp, const u8* __restrict__ 
     u32 nb = (n + 127u) >> 7u, mb = (m + 127u) >> 7u, ob = SPLIT ? (blockIdx.x % nb) : blockIdx.x, p = SPLIT ? (blockIdx.x / nb) : 0u;
     if (ob >= nb || p >= ks || blockIdx.y >= mb) return;
     u32 bx = ob, by = blockIdx.y;
-    cmx_swizzle(nb, mb, bx, by);
+    matmul::swizzle(nb, mb, ob, blockIdx.y, bx, by);
     cmx_128_tile<EPI, SPLIT, INLINE, X_EVICT>(sm, xp, w, other, bias_p, out, m, n, k, mode, by, bx, p, ks);
 }
 template <u32 COUNT, bool SPLIT, bool FLAT = false>
