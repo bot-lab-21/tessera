@@ -370,37 +370,44 @@ fn site(tree: &Tree, at: T) -> Option<Site> {
         compute: _,
         body: _,
     } = tessera_composites::Named::find(tree, at, &MIX)?;
-    let [x, table, ids, w] = reads;
-    let Term::Op(Op::Mix(axis)) = tree.node(at).term else {
-        return None;
-    };
-    let (shape, axis) = (&tree.node(x).shape, axis as usize);
-    if axis + 1 >= shape.len() || matches!(tree.node(table).term, Term::Op(Op::Append(_))) {
-        return None;
+    Site::sized(tree, at, reads, eps)
+}
+
+impl Site {
+    /// The mix at `at`, when a kernel fits its sizes.
+    pub(super) fn sized(tree: &Tree, at: T, reads: [T; 4], eps: f32) -> Option<Self> {
+        let [x, table, ids, w] = reads;
+        let Term::Op(Op::Mix(axis)) = tree.node(at).term else {
+            return None;
+        };
+        let (shape, axis) = (&tree.node(x).shape, axis as usize);
+        if axis + 1 >= shape.len() || matches!(tree.node(table).term, Term::Op(Op::Append(_))) {
+            return None;
+        }
+        let outer: usize = shape[..axis].iter().product();
+        let count = shape[axis];
+        let inner: usize = shape[axis + 1..].iter().product();
+        let table_rows = *tree.node(table).shape.first()?;
+        let sized = outer > 0
+            && count > 0
+            && inner >= WIDE as usize
+            && inner.is_multiple_of(WIDE as usize)
+            && table_rows > 0
+            && tree.elements(w) == outer * count
+            && tree.elements(at) == outer * inner
+            && tree.elements(table) == table_rows * inner
+            && tree.elements(ids) == outer * count;
+        let float = |t: T| is_plain_float(tree.node(t).form);
+        let formed = tree.node(ids).form.name() == "u32" && float(x) && float(table) && float(w);
+        (sized && formed).then_some(Site {
+            reads,
+            eps,
+            outer,
+            count,
+            inner,
+            table_rows,
+        })
     }
-    let outer: usize = shape[..axis].iter().product();
-    let count = shape[axis];
-    let inner: usize = shape[axis + 1..].iter().product();
-    let table_rows = *tree.node(table).shape.first()?;
-    let sized = outer > 0
-        && count > 0
-        && inner >= WIDE as usize
-        && inner.is_multiple_of(WIDE as usize)
-        && table_rows > 0
-        && tree.elements(w) == outer * count
-        && tree.elements(at) == outer * inner
-        && tree.elements(table) == table_rows * inner
-        && tree.elements(ids) == outer * count;
-    let float = |t: T| is_plain_float(tree.node(t).form);
-    let formed = tree.node(ids).form.name() == "u32" && float(x) && float(table) && float(w);
-    (sized && formed).then_some(Site {
-        reads,
-        eps,
-        outer,
-        count,
-        inner,
-        table_rows,
-    })
 }
 
 fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {

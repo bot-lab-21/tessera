@@ -311,7 +311,8 @@ key_tags!(Act {
     Softplus,
     Exp,
     Tanh,
-    SignedSqrt
+    SignedSqrt,
+    Rsqrt
 });
 key_tags!(DType {
     F32,

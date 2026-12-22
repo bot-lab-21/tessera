@@ -22,6 +22,7 @@ pub enum Row {
     Exp,
     Tanh,
     SignedSqrt,
+    Rsqrt,
     Sin,
     Cos,
     /// Multiplies by `max(min(operand, s), -s)`.
@@ -29,7 +30,7 @@ pub enum Row {
 }
 
 impl Row {
-    const ALL: [Row; 19] = [
+    const ALL: [Row; 20] = [
         Row::Add,
         Row::Mul,
         Row::Square,
@@ -46,6 +47,7 @@ impl Row {
         Row::Exp,
         Row::Tanh,
         Row::SignedSqrt,
+        Row::Rsqrt,
         Row::Sin,
         Row::Cos,
         Row::MulClamp,
@@ -135,6 +137,7 @@ pub fn apply(stage: Row, out: &mut [f32], b: &[f32], s: f32) {
                 0.0
             }
         }),
+        Row::Rsqrt => each(out, |v| 1.0 / v.sqrt()),
         Row::Sin => each(out, f32::sin),
         Row::Cos => each(out, f32::cos),
         Row::MulClamp => out

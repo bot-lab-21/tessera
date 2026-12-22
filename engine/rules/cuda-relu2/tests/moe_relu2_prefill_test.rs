@@ -1,8 +1,10 @@
 //! Planner, needs, source, and CUDA tests for ReLU^2 prefill.
 
 mod common;
+mod prefill;
 
 use common::{R2Cfg, entry_of, ergo_moe_graph, l2, r2_knobs, rel_l2, shard4};
+use prefill::{R2Weights, with_run_means};
 use tessera_cuda_linear as _;
 use tessera_cuda_relu2 as _;
 use tessera_device::{Backend, flatten_for, flatten_local};
@@ -11,17 +13,15 @@ use tessera_graph_passes::MoeShard;
 use tessera_interp::Tensor;
 use tessera_lower::rule::ProposeFn;
 use tessera_lower::{
-    Compute, Device, Draft, Knobs, Plan, Platform, Rule, Settings, T, Term, Tree, Weight, form,
-    lower, rules,
+    Compute, Device, Draft, Knobs, Plan, Platform, Rule, Settings, T, Term, Tree, lower, rules,
 };
-use tessera_mem::trellis;
 use tessera_rule_cases::testing::cuda::{self, cuda_sized, find_step, opt_bf16_x};
 use tessera_rule_cases::testing::cuda::{ref_out, step_text};
 use tessera_rule_cases::testing::{cuda::without_prefix, names};
-use tessera_run::{Run, open};
-use tessera_testkit::{Noise, cosine_f32, graphs::with_bf16_x, x_pair_of};
+use tessera_run::open;
+use tessera_testkit::graphs::with_bf16_x;
+use tessera_testkit::{Noise, cosine_f32, x_pair_of};
 
-use form::{Load as Stored, named};
 use tessera_cuda_rocm_trellis as _;
 use tessera_cuda_trellis_moe as _;
 use tessera_device_linear as _;
@@ -581,95 +581,6 @@ fn cuda_mx8_runner() -> Option<(Settings, Platform)> {
     cuda::cuda_runner().filter(|(_, gpu)| gpu.mxfp8_tile().is_some())
 }
 
-fn rand_signs(len: usize, rng: &mut Noise) -> Tensor {
-    Tensor::f32(
-        vec![len],
-        (0..len)
-            .map(|_| if (rng.word() & 1) == 0 { 1.0 } else { -1.0 })
-            .collect(),
-    )
-}
-
-fn pack_trellis(e: usize, in_d: usize, out_d: usize, fname: &str, rng: &mut Noise) -> Vec<u8> {
-    let (k2, _) = trellis::parse_form_half(fname).unwrap();
-    let raw: Vec<u8> = (0..e * out_d * in_d * k2 as usize / 16)
-        .map(|_| (rng.word() & 0xFF) as u8)
-        .collect();
-    trellis::packed(in_d, out_d, 1, &raw)
-}
-
-struct R2Weights {
-    up_form: &'static dyn Stored,
-    dn_form: &'static dyn Stored,
-    signs_in: Option<Tensor>,
-    up_w: Vec<u8>,
-    up_su: Tensor,
-    up_sv: Tensor,
-    dn_w: Vec<u8>,
-    dn_su: Tensor,
-    dn_sv: Tensor,
-    signs_out: Option<Tensor>,
-    expert_norm: Option<Tensor>,
-}
-
-impl R2Weights {
-    fn make(cfg: R2Cfg, up_name: &str, dn_name: &str, rng: &mut Noise) -> Self {
-        let (e, h, f) = (cfg.experts as usize, cfg.hidden as usize, cfg.ffn as usize);
-        Self {
-            up_form: named(up_name).unwrap(),
-            dn_form: named(dn_name).unwrap(),
-            signs_in: cfg.signs_in.then(|| rand_signs(h, rng)),
-            up_w: pack_trellis(e, h, f, up_name, rng),
-            up_su: rng.scaled(&[e, h], false, 0.5),
-            up_sv: rng.scaled(&[e, f], false, 0.5),
-            dn_w: pack_trellis(e, f, h, dn_name, rng),
-            dn_su: rng.scaled(&[e, f], false, 0.5),
-            dn_sv: rng.scaled(&[e, h], false, 0.5),
-            signs_out: cfg.signs_out.then(|| rand_signs(h, rng)),
-            expert_norm: cfg.with_tail.then(|| rng.scaled(&[e, h], false, 0.8)),
-        }
-    }
-
-    fn ref_tensors(&self, cfg: R2Cfg) -> Vec<Tensor> {
-        let (e, h, f) = (cfg.experts as usize, cfg.hidden as usize, cfg.ffn as usize);
-        let mut out: Vec<Tensor> = self.signs_in.iter().cloned().collect();
-        out.push(Tensor::f32(
-            vec![e, f, h],
-            self.up_form.unpack_all(&self.up_w),
-        ));
-        out.extend([self.up_su.clone(), self.up_sv.clone()]);
-        out.push(Tensor::f32(
-            vec![e, h, f],
-            self.dn_form.unpack_all(&self.dn_w),
-        ));
-        out.extend([self.dn_su.clone(), self.dn_sv.clone()]);
-        out.extend(self.signs_out.iter().cloned());
-        out.extend(self.expert_norm.iter().cloned());
-        out
-    }
-
-    fn load_into(&self, r: &mut dyn Run) {
-        let mut wi = 0u32;
-        if let Some(t) = &self.signs_in {
-            r.load(wi, t.view()).unwrap();
-            wi += 1;
-        }
-        for (form, w, su, sv) in [
-            (self.up_form, &self.up_w, &self.up_su, &self.up_sv),
-            (self.dn_form, &self.dn_w, &self.dn_su, &self.dn_sv),
-        ] {
-            r.load_weight(wi, &Weight::Packed(form, w.clone())).unwrap();
-            r.load(wi + 1, su.view()).unwrap();
-            r.load(wi + 2, sv.view()).unwrap();
-            wi += 3;
-        }
-        for t in self.signs_out.iter().chain(&self.expert_norm) {
-            r.load(wi, t.view()).unwrap();
-            wi += 1;
-        }
-    }
-}
-
 fn make_ids(rows: usize, top_k: usize, experts: u32, rng: &mut Noise) -> Tensor {
     let mut ids = Vec::with_capacity(rows * top_k);
     for _ in 0..rows {
@@ -725,17 +636,16 @@ fn unfused_plan(g: &Graph, rows: u64, base_dev: &Device) -> Plan {
     p
 }
 
-fn eval_plan(plan: Plan, set: &Settings, w: &R2Weights, ins: &[Tensor]) -> Vec<f32> {
+fn eval_outs(plan: Plan, set: &Settings, w: &R2Weights, ins: &[Tensor]) -> Vec<Vec<f32>> {
     let mut runner = open(plan, set).unwrap();
     w.load_into(&mut *runner);
     let views: Vec<_> = ins.iter().map(Tensor::view).collect();
-    runner
-        .run(&views)
-        .unwrap()
-        .remove(0)
-        .floats()
-        .unwrap()
-        .to_vec()
+    let outs = runner.run(&views).unwrap();
+    outs.iter().map(|o| o.floats().unwrap().to_vec()).collect()
+}
+
+fn eval_plan(plan: Plan, set: &Settings, w: &R2Weights, ins: &[Tensor]) -> Vec<f32> {
+    eval_outs(plan, set, w, ins).remove(0)
 }
 
 fn eval_ref(base: &Graph, w: &R2Weights, cfg: R2Cfg, ins: &[Tensor]) -> Vec<f32> {
@@ -810,6 +720,50 @@ fn cuda_pf_knobs() {
         let plan = lower(&g, 0, &[(Rows, 96)], &dev).unwrap();
         assert_pf_selected(&plan, lbl);
         assert_pf_close(&eval_plan(plan, &set, &w, &g_ins), &ref_y, lbl);
+    }
+}
+
+#[test]
+fn run_means_fuse() {
+    let cfg = R2Cfg::new(256, 8, 8192, 4096, true, false, false);
+    let g = with_run_means(ergo_moe_graph(cfg), 8);
+    let f = "trellis_k4_mul1";
+    let dev = r2_dev(&gb10_plat(), f, f, true);
+    let plan = lower(&g, 0, &[(Rows, 2048)], &dev).unwrap();
+    let names = names(&plan);
+    let fused = names.contains(&"picked_trellis_r2_pf_down_runs") && !names.contains(&"mean");
+    assert!(fused, "{names:?}");
+    let entry = entry_of(&plan, "picked_trellis_r2_pf_down_runs");
+    assert_eq!(entry, "r2_pf16_dn1_k4_mul1");
+}
+
+#[test]
+fn cuda_pf_run_means() {
+    let cfg = R2Cfg::new(6, 2, 384, 256, true, false, false);
+    let Some((set, gpu, mut rng, base, w)) = pf_run(0x5E7C_0B12, cfg, "trellis_k4_mul1") else {
+        return;
+    };
+    let [r_ins, g_ins] = pf_inputs(cfg, 96, true, &mut rng);
+    let ref_y = eval_ref(&base, &w, cfg, &r_ins);
+    let knob_sets: &[(u64, &[(&str, u64)])] = &[
+        (4, &[("bm", 64), ("dual_ob", 0)]),
+        (8, &[("bm", 128), ("dual_ob", 0)]),
+        (16, &[("bm", 128), ("dual_ob", 1)]),
+        (32, &[("bm", 64), ("dual_ob", 1)]),
+    ];
+    for &(run, pairs) in knob_sets {
+        let g = with_run_means(with_bf16_x(base.clone()), run);
+        let mut dev = r2_dev(&gpu, "trellis_k4_mul1", "trellis_k4_mul1", true);
+        dev.knobs = pf_knobs(pairs);
+        let plan = lower(&g, 0, &[(Rows, 96)], &dev).unwrap();
+        let names = names(&plan);
+        let fused = names.contains(&"picked_trellis_r2_pf_down_runs") && !names.contains(&"mean");
+        assert!(fused, "run {run}: {names:?}");
+        let outs = eval_outs(plan, &set, &w, &g_ins);
+        assert_pf_close(&outs[1], &ref_y, &format!("run {run} partial"));
+        let mean = |c: &[f32]| c.iter().sum::<f32>() / run as f32;
+        let want: Vec<f32> = outs[1].chunks(run as usize).map(mean).collect();
+        assert!(cosine_f32(&outs[0], &want) >= 0.9999, "run {run} means");
     }
 }
 

@@ -14,6 +14,7 @@ use tessera_lower::{
 };
 
 mod group;
+mod runs;
 mod scales;
 pub(crate) use group::group_draft;
 pub(crate) use scales::Scales;

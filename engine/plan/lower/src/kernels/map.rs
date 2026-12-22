@@ -133,6 +133,7 @@ impl MapStage {
             MapStage::Act(Act::Exp) => (Row::Exp, 0.0),
             MapStage::Act(Act::Tanh) => (Row::Tanh, 0.0),
             MapStage::Act(Act::SignedSqrt) => (Row::SignedSqrt, 0.0),
+            MapStage::Act(Act::Rsqrt) => (Row::Rsqrt, 0.0),
             MapStage::Sin => (Row::Sin, 0.0),
             MapStage::Cos => (Row::Cos, 0.0),
             MapStage::MulClamp(c) => (Row::MulClamp, *c),
@@ -229,6 +230,7 @@ fn act_expr(a: Act) -> Expr {
             let sign = Expr::select(Expr::bin(BinOp::Gt, v(), lit(0.0)), lit(1.0), neg_sign);
             Expr::bin(BinOp::Mul, sign, root)
         }
+        Act::Rsqrt => call(Intrinsic::Rsqrt, vec![v()]),
     }
 }
 

@@ -10,7 +10,7 @@ use tessera_lower::form::{BF16_FORM, F32_FORM};
 use tessera_lower::{Device, Pins, lower};
 use tessera_run::open;
 use tessera_run_device::testing::runs;
-use tessera_testkit::graphs::{RmsMix, rms_mix};
+use tessera_testkit::graphs::{RmsMix, rms_mix, sketched_mix};
 use tessera_testkit::{Noise, max_abs_diff};
 use tessera_trace::{EntryKind, Model, Port, Role};
 
@@ -187,5 +187,44 @@ fn gather_split_matches() {
             }
         }
         assert!(max_abs_diff(&sum, want[0].floats().unwrap()) < 1e-5);
+    }
+}
+
+#[test]
+fn sketched_mix_fuses() {
+    let (mut noise, rows) = (Noise(77), 5usize);
+    let x = noise.tensor(vec![rows, 4, 64]);
+    let gates = noise.tensor(vec![rows, 4]);
+    let table = noise.tensor(vec![6, 64]);
+    let ids = (0..rows as u32 * 4).map(|i| (i * 5 + 1) % 6).collect();
+    let ids = Tensor::u32(vec![rows, 4], ids);
+    let turn = |i: usize| if (i * 7 + 3) % 5 < 2 { -1.0 } else { 1.0 };
+    let signs = Tensor::f32(vec![64], (0..64).map(turn).collect());
+    let forms: [Form; 2] = [(F32_FORM, 1e-4), (BF16_FORM, 6e-2)];
+    let cases = [4u64, 8, 16]
+        .into_iter()
+        .flat_map(|b| [(b, false), (b, true)]);
+    for (block, late) in cases {
+        let g = sketched_mix(block, late);
+        let ins = [x.clone(), ids.clone(), gates.clone()];
+        let want = run(&g, &[signs.clone(), table.clone()], 0, &ins).unwrap();
+        for settings in runs() {
+            for (act, tol) in forms {
+                let pins = Pins::all(F32_FORM).activations(act);
+                let dev = Device::guess(&settings).pinned(pins);
+                let plan = lower(&g, 0, &[(Rows, rows as u64)], &dev).unwrap();
+                let rules: Vec<_> = plan.steps.iter().map(|s| s.rule).collect();
+                // Strided runs take the plain mean.
+                for rule in &["sign_block_mean", "gather_scale_mix"][usize::from(late)..] {
+                    assert!(rules.contains(rule), "block {block}: {rules:?}");
+                }
+                let mut exe = open(plan, &settings).unwrap();
+                exe.load(0, signs.view()).unwrap();
+                exe.load(1, table.view()).unwrap();
+                let got = exe.run(&[x.view(), ids.view(), gates.view()]).unwrap();
+                let off = max_abs_diff(got[0].floats().unwrap(), want[0].floats().unwrap());
+                assert!(off < tol, "block {block}: {off}");
+            }
+        }
     }
 }

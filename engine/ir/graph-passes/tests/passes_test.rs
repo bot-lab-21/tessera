@@ -303,6 +303,15 @@ fn own_moe_router_local() {
         let exact = n.ty.dtype == DType::U32 || n.ty.shape.0.last() == Some(&DimExpr::Dim(TopK));
         !exact || n.numerics.and_then(|u| u.wire) == Some(DType::F32)
     }));
+    // Sketch on: the router runs on gathered rows.
+    tessera_graph_passes::set_own_sketch(8, false);
+    let sk = own_rows(&g).unwrap();
+    tessera_graph_passes::set_own_sketch(0, false);
+    assert!(
+        !sk.nodes
+            .iter()
+            .any(|n| matches!(n.op, Op::Select(Select::TopK { .. })) && n.ty.placement == owned)
+    );
 }
 
 #[test]

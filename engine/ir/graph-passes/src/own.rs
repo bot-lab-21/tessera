@@ -7,6 +7,9 @@ use tessera_graph::{
 };
 
 mod pairs;
+mod route;
+mod sketch;
+pub use sketch::set_own_sketch;
 
 fn gather_op() -> Op {
     Op::Row(Row(vec![Stage::GatherRows]))
@@ -392,39 +395,6 @@ fn splits(ri: usize, r: &Region, owned_attn: &[bool]) -> bool {
         || (r.kind == Composite::Attention && !owned_attn[ri])
 }
 
-/// Router cone feeding `Select::TopK` when all router matmuls are replicated.
-fn moe_router_cone(g: &Graph, r: &Region) -> Option<Vec<bool>> {
-    if r.kind != Composite::Moe {
-        return None;
-    }
-    let (start, end) = (r.start.0 as usize, r.end.0 as usize);
-    let mut cone = vec![false; end - start];
-    for i in (start..end).rev() {
-        let is_top = matches!(g.nodes[i].op, Op::Select(Select::TopK { .. }));
-        if !is_top && !cone[i - start] {
-            continue;
-        }
-        cone[i - start] = true;
-        for &a in &g.nodes[i].args {
-            let ai = a.0 as usize;
-            if ai >= start && ai < end {
-                cone[ai - start] = true;
-            }
-        }
-    }
-    let mut has_own_mm = false;
-    for i in start..end {
-        if !cone[i - start] || g.nodes[i].op != Op::Matmul {
-            continue;
-        }
-        if g.node(g.nodes[i].args[1]).ty.placement != Placement::Replicated {
-            return None;
-        }
-        has_own_mm |= owned(g, g.nodes[i].args[0]);
-    }
-    has_own_mm.then_some(cone)
-}
-
 /// Slices replicated `[Rows, 1]` masks for `cone`.
 fn own_router_masks(g: &mut Graph, at: usize, ri: usize, row_dim: &DimExpr, cone: &[bool]) -> bool {
     let (start, end) = (g.regions[ri].start.0 as usize, g.regions[ri].end.0 as usize);
@@ -488,7 +458,7 @@ fn enter_regions(g: &mut Graph, at: usize, wire: Option<DType>, own: [&[bool]; 2
             continue;
         }
         let (start, end) = (r.start.0 as usize, r.end.0 as usize);
-        let cone = moe_router_cone(g, r);
+        let cone = route::moe_router_cone(g, r);
         let keep = pairs::own_readers(g, r, own[1], cone.as_deref());
         for &i in r.inputs.iter().filter(|&&i| owned(g, i)) {
             if let Some(k) = keep.as_ref() {
@@ -870,6 +840,7 @@ fn own_rows_with(g: &Graph, attn: bool, ple: bool, u: (usize, bool)) -> Result<G
             wire = wire.or(n.numerics.and_then(|num| num.wire));
         }
     }
+    sketch::sketch_norms(&mut out).map_err(|error| VerifyError { node: None, error })?;
     let mut owned_attn = if attn {
         unshard_attn(&mut out)
     } else {

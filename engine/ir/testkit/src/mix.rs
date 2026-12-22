@@ -2,7 +2,7 @@
 
 use serde::Deserialize;
 use tessera_graph::DimName::{Experts, Hidden, Rows, Seqs, TopK};
-use tessera_graph::{DType, Dim, DimExpr, Graph, PathSeg, TensorType};
+use tessera_graph::{Act, DType, Dim, DimExpr, Graph, PathSeg, TensorType};
 use tessera_trace::{EntryKind, Model, Port, Role};
 
 /// One RMS mix graph over picked rows.
@@ -69,5 +69,48 @@ pub fn rms_mix(spec: &RmsMix) -> Graph {
         let mixed = scaled.mix(lead.len() as u32 + 1, &ins[2]);
         ([mixed], vec![("eps", normed)])
     });
+    m.finish([(Role::Logits, &out)])
+}
+
+/// A sketched pick mix. `late` turns signs after the mix.
+pub fn sketched_mix(block: u64, late: bool) -> Graph {
+    let m = Model::new(vec![
+        Dim::bounded(Rows, 8),
+        Dim::fixed(TopK, 4),
+        Dim::fixed(Experts, 6),
+        Dim::fixed(Hidden, 64),
+    ]);
+    let port = |ty| Port {
+        role: Role::Tokens,
+        ty,
+    };
+    let [x, ids, gates] = m.entry(
+        EntryKind::Forward,
+        [
+            port(TensorType::new([Rows, TopK, Hidden], DType::F32)),
+            port(TensorType::new([Rows, TopK], DType::U32)),
+            port(TensorType::new([Rows, TopK], DType::F32)),
+        ],
+    );
+    let weight = |name: &str, ty| m.weight(&[PathSeg::Field(name.into())], ty);
+    let signs = weight("signs_out", TensorType::new([Hidden], DType::F32));
+    let table = weight(
+        "expert_norm",
+        TensorType::new([Experts, Hidden], DType::F32),
+    );
+    let part = if late { x.clone() } else { x.mul(&signs) };
+    let runs: Vec<DimExpr> = vec![Rows.into(), TopK.into(), (64 / block).into(), block.into()];
+    let strided: Vec<DimExpr> = vec![Rows.into(), TopK.into(), block.into(), (64 / block).into()];
+    let means = if late {
+        x.reshape(strided).mean(2)
+    } else {
+        part.mul(&signs).reshape(runs).mean(3)
+    };
+    let scale = (means.mul(&means).mean(2))
+        .scale(block as f32)
+        .shift(1e-6)
+        .act(Act::Rsqrt);
+    let mixed = part.mul(&table.gather(&ids)).mix(1, &gates.mul(&scale));
+    let out = if late { mixed.mul(&signs) } else { mixed };
     m.finish([(Role::Logits, &out)])
 }

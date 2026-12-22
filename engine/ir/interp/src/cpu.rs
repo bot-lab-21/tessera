@@ -42,6 +42,7 @@ fn act(a: Act, x: f32) -> f32 {
         Act::Exp => x.exp(),
         Act::Tanh => x.tanh(),
         Act::SignedSqrt => signed_sqrt(x),
+        Act::Rsqrt => 1.0 / x.sqrt(),
     }
 }
 

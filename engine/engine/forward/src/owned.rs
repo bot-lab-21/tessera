@@ -80,6 +80,8 @@ fn stage_owned(
     defer: bool,
     buckets: fn(&Device, usize) -> Buckets,
 ) -> Result<(Variant, bool, Option<Plan>, u64), Error> {
+    // Read once, before any owned graph.
+    tessera_graph_passes::set_own_sketch(device.knobs.own_sketch(), device.knobs.own_sketch_bare());
     let max_unshard = whole_of(device);
     let fb = || Ok((build_owned(base, min, false, (0, false)), false, None, 0));
     let p = device.division();

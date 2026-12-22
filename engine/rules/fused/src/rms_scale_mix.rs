@@ -1,10 +1,11 @@
 //! Two-step RMS norm, scale multiply, and mix for small batches.
 
-use super::rms_gather_mix::Site;
+use super::rms_gather_mix::{Site, is_plain_float};
 use tessera_codegen::prelude::*;
-use tessera_lower::form::{Load as Stored, plain, writable};
+use tessera_graph::{Op, Select, Stage};
+use tessera_lower::form::{F32_FORM, Load as Stored, plain, writable};
 use tessera_lower::{
-    Arg, Draft, Kernel, Launch, Load, Needs, Read, Shape, Source, Step, T, ToArg, Tree,
+    Arg, Draft, Kernel, Launch, Load, Needs, Read, Shape, Source, Step, T, Term, ToArg, Tree,
 };
 
 const WIDE: u32 = 4;
@@ -86,7 +87,7 @@ fn rms_scale_mix(
     #[form(x_form)] x: Buf<Dyn>,
     #[form(s_form)] table: Buf<Dyn>,
     ids: Buf<U32>,
-    row_scales: Buf<F32>,
+    #[form(w_form)] row_scales: Buf<Dyn>,
     #[form(o_form)] mut out: BufMut<Dyn>,
     outer: u32,
     count: u32,
@@ -97,6 +98,7 @@ fn rms_scale_mix(
     #[build] group_w: u32,
     #[build] x_form: &'static dyn Stored,
     #[build] s_form: &'static dyn Stored,
+    #[build] w_form: &'static dyn Stored,
     #[build] o_form: &'static dyn Stored,
     #[build] exact: bool,
 ) {
@@ -292,6 +294,7 @@ fn scales_load(k: &RmsMixScales, _: usize) -> Option<Load> {
         self.group,
         self.x_form.name(),
         self.s_form.name(),
+        self.w_form.name(),
         self.o_form.name(),
     )),
 )]
@@ -304,6 +307,7 @@ struct RmsScaleMix {
     group: usize,
     x_form: &'static dyn Stored,
     s_form: &'static dyn Stored,
+    w_form: &'static dyn Stored,
     o_form: &'static dyn Stored,
 }
 
@@ -318,6 +322,7 @@ impl RmsScaleMix {
             self.group as u32,
             self.x_form,
             self.s_form,
+            self.w_form,
             self.o_form,
             exact,
         )
@@ -329,7 +334,7 @@ fn mix_accepts(k: &RmsScaleMix, input: usize, form: &dyn Stored) -> bool {
         0 => form.name() == k.x_form.name(),
         1 => form.name() == k.s_form.name(),
         2 => form.name() == "u32",
-        3 => form.name() == "f32",
+        3 => form.name() == k.w_form.name(),
         _ => false,
     }
 }
@@ -360,7 +365,7 @@ fn mix_load(k: &RmsScaleMix, _: usize) -> Option<Load> {
             k.x_form.bytes(elems) as f64,
             k.s_form.bytes(tbl_rows * k.inner) as f64,
             (4 * k.outer * k.count) as f64,
-            (4 * k.outer * k.count) as f64,
+            k.w_form.bytes(k.outer * k.count) as f64,
         ],
         written: k.o_form.bytes(k.outer * k.inner) as f64,
         flight: (k.x_form.element_bytes() + k.s_form.element_bytes()) * WIDE as f64,
@@ -413,6 +418,7 @@ pub(super) fn propose_small(tree: &Tree, at: T, site: &Site) -> Option<Vec<Draft
         group: mix_group,
         x_form,
         s_form,
+        w_form: F32_FORM,
         o_form,
     };
     Some(vec![
@@ -433,3 +439,171 @@ pub(super) fn propose_small(tree: &Tree, at: T, site: &Site) -> Option<Vec<Draft
         ),
     ])
 }
+
+/// A gathered table multiply mixed by given pick scales.
+fn propose_scaled(tree: &Tree, at: T) -> Option<Vec<Draft>> {
+    let [scaled, w] = tree.node(at).args[..] else {
+        return None;
+    };
+    if tree.lanes < 4 || tree.root(scaled) || tree.node(scaled).term != Term::Stage(Stage::Mul) {
+        return None;
+    }
+    let [x, rows] = tree.node(scaled).args[..] else {
+        return None;
+    };
+    let gathers = tree.node(rows).term == Term::Op(Op::Select(Select::Gather));
+    // Owned scales cross a row gather first.
+    let source = match tree.node(w).term {
+        Term::Stage(Stage::GatherRows) => tree.node(w).args[0],
+        _ => w,
+    };
+    // Scales the graph computes, on an `x` no norm made.
+    let made = tree.node(source).term == Term::Stage(Stage::Mul);
+    let normed = matches!(tree.node(x).term, Term::Stage(Stage::Rms { .. }));
+    if normed || tree.root(rows) || !gathers || !made {
+        return None;
+    }
+    let [table, ids] = tree.node(rows).args[..] else {
+        return None;
+    };
+    let Site {
+        reads,
+        outer,
+        count,
+        inner,
+        table_rows,
+        ..
+    } = Site::sized(tree, at, [x, table, ids, w], 0.0)?;
+    let tune = Tune::at(&tree.knobs, crate::plan_target(tree, outer));
+    let max_warps = (1024 / tree.lanes).clamp(1, 32);
+    let mix = RmsScaleMix {
+        outer,
+        count,
+        inner,
+        table_rows,
+        first: tree.share(table).and_then(|s| s.first_axis0()).unwrap_or(0),
+        group: (tune.mix_warps().min(max_warps) * tree.lanes).clamp(tree.lanes, 1024),
+        x_form: plain(tree.node(x).form),
+        s_form: plain(tree.node(table).form),
+        w_form: plain(tree.node(w).form),
+        o_form: writable(tree.node(at).form),
+    };
+    Some(vec![Draft::new(mix, reads, outer * inner)])
+}
+
+tessera_lower::rule!("gather_scale_mix", propose_scaled);
+
+/// Means of sign-turned runs, `quads * 4` values each.
+#[kernel]
+#[allow(clippy::too_many_arguments)]
+fn sign_block_mean(
+    #[form(x_form)] x: Buf<Dyn>,
+    #[form(s_form)] s: Buf<Dyn>,
+    #[form(o_form)] mut out: BufMut<Dyn>,
+    outs: u32,
+    bpr: u32,
+    #[build] quads: u32,
+    #[build] x_form: &'static dyn Stored,
+    #[build] s_form: &'static dyn Stored,
+    #[build] o_form: &'static dyn Stored,
+) {
+    let at = gid();
+    if at >= outs {
+        return;
+    }
+    let run = quads * WIDE;
+    let base = at as u64 * run as u64;
+    let col = (at % bpr) as u64 * run as u64;
+    let mut acc = 0.0f32;
+    for q in (0..quads).unroll(quads) {
+        let v = x.load4(base + (q * WIDE) as u64);
+        let t = s.load4(col + (q * WIDE) as u64);
+        acc += v.x * t.x + v.y * t.y + v.z * t.z + v.w * t.w;
+    }
+    out[at as u64] = acc / run as f32;
+}
+
+/// `outs` means, `bpr` to each sign row.
+#[derive(Clone, Copy, Debug, Kernel)]
+#[launch(
+    sign_block_mean(self.quads, self.x_form, self.s_form, self.o_form),
+    name = "sign_block_mean",
+    threads = self.outs,
+    work = self.outs * (self.quads * WIDE) as usize,
+    accepts = block_accepts,
+    emits = form.name() == self.o_form.name(),
+    source = block_source,
+    load = block_load,
+)]
+struct SignBlockMean {
+    outs: usize,
+    bpr: usize,
+    quads: u32,
+    x_form: &'static dyn Stored,
+    s_form: &'static dyn Stored,
+    o_form: &'static dyn Stored,
+}
+
+fn block_accepts(k: &SignBlockMean, input: usize, form: &dyn Stored) -> bool {
+    [k.x_form.name(), k.s_form.name()]
+        .get(input)
+        .is_some_and(|&want| form.name() == want)
+}
+
+fn block_source(k: &SignBlockMean) -> Source {
+    let body = sign_block_mean_ir(k.quads, k.x_form, k.s_form, k.o_form);
+    made_source(body, "plan_sign_block_mean")
+}
+
+fn block_load(k: &SignBlockMean, _: usize) -> Option<Load> {
+    let run = (k.quads * WIDE) as usize;
+    Some(Load {
+        threads: k.outs,
+        group: 256,
+        trips: 1.0,
+        trip: sign_block_mean_ir(k.quads, k.x_form, k.s_form, k.o_form).trip(),
+        reads: vec![
+            k.x_form.bytes(k.outs * run) as f64,
+            k.s_form.bytes(k.bpr * run) as f64,
+        ],
+        written: k.o_form.bytes(k.outs) as f64,
+        flight: (k.x_form.element_bytes() + k.s_form.element_bytes()) * WIDE as f64,
+        ..Load::default()
+    })
+}
+
+/// A last-axis mean over runs of a sign-turned value.
+fn propose_block_mean(tree: &Tree, at: T) -> Option<Vec<Draft>> {
+    let Term::Op(Op::Mean(axis)) = tree.node(at).term else {
+        return None;
+    };
+    let split = tree.node(at).args[0];
+    let [.., bpr, block] = tree.node(split).shape[..] else {
+        return None;
+    };
+    let [x, s] = tree.inner(tree.strip_reshapes(split), &Term::Stage(Stage::Mul))?[..] else {
+        return None;
+    };
+    let outs = tree.elements(at);
+    let sized = axis as usize + 1 == tree.node(split).shape.len()
+        && (WIDE as usize..=64).contains(&block)
+        && block.is_multiple_of(WIDE as usize)
+        && tree.node(s).shape.as_slice() == [bpr * block]
+        && tree.elements(x) == outs * block
+        && u32::try_from(outs).is_ok();
+    let (xf, sf, of) = (tree.node(x).form, tree.node(s).form, tree.node(at).form);
+    if !sized || ![xf, sf, of].into_iter().all(is_plain_float) {
+        return None;
+    }
+    let mean = SignBlockMean {
+        outs,
+        bpr,
+        quads: (block / WIDE as usize) as u32,
+        x_form: plain(xf),
+        s_form: plain(sf),
+        o_form: writable(of),
+    };
+    Some(vec![Draft::new(mean, [x, s], outs)])
+}
+
+tessera_lower::rule!("sign_block_mean", propose_block_mean);

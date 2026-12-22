@@ -133,3 +133,16 @@ fn lossy_knobs() {
         assert!(!crate::is_lossy_knob(name), "expected {name} lossless");
     }
 }
+
+#[test]
+fn own_sketch_knob() {
+    assert_eq!(Knobs::default().own_sketch(), 0);
+    let mut k = Knobs::default();
+    k.parse("ranks:own_sketch=8").unwrap();
+    assert_eq!(k.own_sketch(), 8);
+    assert_eq!(k.rank_thresholds(), Knobs::default().rank_thresholds());
+    assert!(k.parse("ranks:own_sketch=64").is_err());
+    assert!(!k.own_sketch_bare());
+    k.parse("ranks:own_sketch_bare=1").unwrap();
+    assert!(k.own_sketch_bare());
+}

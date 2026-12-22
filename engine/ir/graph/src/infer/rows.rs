@@ -481,10 +481,10 @@ pub(crate) fn shift(q: Placement, lead: usize) -> Placement {
     }
 }
 
-/// `x` without `axis`, as a sum over whole values.
+/// `x` without `axis`. Partial sums stay partial off rows.
 pub(crate) fn mean(axis: u32, x: &TensorType) -> Result<TensorType, TypeError> {
     need(
-        x.placement != Placement::Partial
+        (x.placement != Placement::Partial || axis != 0)
             && !matches!(
                 x.placement,
                 Placement::GroupEp {

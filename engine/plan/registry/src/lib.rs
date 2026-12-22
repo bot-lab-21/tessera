@@ -727,6 +727,16 @@ impl Knobs {
         (tune.own_rows(), tune.split_rows())
     }
 
+    /// Block width of `ranks:own_sketch` pick norms. Zero is off.
+    pub fn own_sketch(&self) -> u32 {
+        RankKnobs::of(self).own_sketch() as u32
+    }
+
+    /// Whether `ranks:own_sketch` covers partials with no sign turn.
+    pub fn own_sketch_bare(&self) -> bool {
+        RankKnobs::of(self).own_sketch_bare() != 0
+    }
+
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
     }
@@ -736,6 +746,8 @@ knob_table! {
     kernel "ranks" as RankKnobs;
     split_rows = 4096, knob 0..=(u32::MAX as u64), env "TESSERA_SPLIT_ROWS";
     own_rows = 64, knob 0..=(u32::MAX as u64), env "TESSERA_OWN_ROWS";
+    own_sketch = 0, knob 0..=32;
+    own_sketch_bare = 0, knob 0..=1;
 }
 
 impl TryFrom<Vec<(String, u64)>> for Knobs {

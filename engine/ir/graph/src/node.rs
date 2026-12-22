@@ -544,6 +544,8 @@ pub enum Act {
     Tanh,
     /// `sign(x) * sqrt(max(|x|, 1e-6))`.
     SignedSqrt,
+    /// `1 / sqrt(x)`.
+    Rsqrt,
 }
 
 impl Act {
@@ -551,7 +553,7 @@ impl Act {
     pub fn keeps_zero(self) -> bool {
         match self {
             Act::Gelu | Act::GeluTanh | Act::Silu | Act::Relu | Act::Tanh | Act::SignedSqrt => true,
-            Act::Sigmoid | Act::Softplus | Act::Exp => false,
+            Act::Sigmoid | Act::Softplus | Act::Exp | Act::Rsqrt => false,
         }
     }
 }
