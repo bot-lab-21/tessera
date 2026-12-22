@@ -1,6 +1,8 @@
 //! Fused CUDA decode 2-projection ReLU^2 rotated trellis MoE.
 
-use crate::relu2::{group_draft, match_relu2_chain, whole_experts};
+use crate::relu2::{group_draft, match_relu2_chain};
+use crate::{R2_DSU, R2_DSV, R2_USU, R2_USV, scale_accepts, scale_bits, scale_elem_bytes};
+use crate::whole_experts;
 use tessera_cuda_rocm_trellis::{dtr_needs, prefill_min_rows};
 use tessera_cuda_trellis_moe::relu2_defers;
 use tessera_device::io::{BLOCK, THREADS, x_accepts};
@@ -377,7 +379,7 @@ fn dec_up_accepts(k: &Relu2DecUp, input: usize, form: &dyn Stored) -> bool {
         0 => x_accepts((k.flags & R2_X_BF16) != 0, form),
         1 => form.name() == "u32",
         2 => form.name() == k.up_form.name(),
-        3..=5 => form.name() == "f32",
+        3..=5 => scale_accepts(k.flags, [R2_USU, R2_USV, R2_DSU][input - 3], form),
         6 if has_sg => x_accepts((k.flags & R2_SIGNS_IN_BF16) != 0, form),
         _ => false,
     }
@@ -450,8 +452,9 @@ fn dec_up_load(k: &Relu2DecUp, _: usize) -> Option<Load> {
         k.up_form.bytes(slots * k.hidden * k.ffn) as f64,
         (elem_bytes((k.flags & R2_X_BF16) != 0) * x_rows * k.hidden) as f64,
         ids_read_bytes(grouped, k.total_rows, k.count, bm),
-        (4 * slots * k.hidden) as f64,
-        (8 * slots * k.ffn) as f64,
+        scale_elem_bytes(k.flags, R2_USU) * (slots * k.hidden) as f64,
+        (scale_elem_bytes(k.flags, R2_USV) + scale_elem_bytes(k.flags, R2_DSU))
+            * (slots * k.ffn) as f64,
     ];
     if mid_bytes > 0.0 {
         reads.push(mid_bytes);
@@ -541,9 +544,10 @@ struct Relu2DecDown {
 fn dec_dn_accepts(k: &Relu2DecDown, input: usize, form: &dyn Stored) -> bool {
     let has_sg = (k.flags & R2_HAS_SIGNS_OUT) != 0;
     match input {
-        0 | 3 => form.name() == "f32",
+        0 => form.name() == "f32",
         1 => form.name() == "u32",
         2 => form.name() == k.down_form.name(),
+        3 => scale_accepts(k.flags, R2_DSV, form),
         4 if has_sg => x_accepts((k.flags & R2_SIGNS_OUT_BF16) != 0, form),
         _ => false,
     }
@@ -591,7 +595,7 @@ fn dec_dn_load(k: &Relu2DecDown, _: usize) -> Option<Load> {
         k.down_form.bytes(slots * k.out_dim * k.ffn) as f64,
         (4 * slots * chunks * btab_words(grouped, bm)) as f64,
         ids_read_bytes(grouped, k.total_rows, k.count, bm),
-        (4 * slots * k.out_dim) as f64,
+        scale_elem_bytes(k.flags, R2_DSV) * (slots * k.out_dim) as f64,
     ];
     if (k.flags & R2_HAS_SIGNS_OUT) != 0 {
         reads.push((elem_bytes((k.flags & R2_SIGNS_OUT_BF16) != 0) * k.out_dim) as f64);
@@ -677,8 +681,12 @@ fn propose_relu2_decode(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     } else {
         0
     };
-    let up_flags = base_up_flags | grp_flags;
-    let down_flags = base_down_flags | grp_flags;
+    let up_flags = base_up_flags
+        | grp_flags
+        | scale_bits(tree, m.up_reads[3], R2_USU)
+        | scale_bits(tree, m.up_reads[4], R2_USV)
+        | scale_bits(tree, m.down_reads[3], R2_DSU);
+    let down_flags = base_down_flags | grp_flags | scale_bits(tree, m.down_reads[4], R2_DSV);
     let btab_len = max_slots * chunks * btab_words(grouped, bm);
 
     let sk_ways = split_k_choices(

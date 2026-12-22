@@ -1,5 +1,7 @@
 //! Fused CUDA prefill 2-projection ReLU^2 rotated trellis MoE.
 
+use crate::{R2_DSU, R2_DSV, R2_USU, R2_USV, scale_accepts, scale_bits, scale_elem_bytes};
+use crate::whole_experts;
 use tessera_cuda_rocm_trellis::{coded_compute, dtr_needs, parse_trellis, prefill_min_rows};
 use tessera_device::flag;
 use tessera_device::io::{BLOCK, THREADS, x_accepts};
@@ -387,7 +389,7 @@ fn pf_prep_accepts(p: &Relu2PfPrep, input: usize, form: &dyn Stored) -> bool {
     match input {
         0 => x_accepts((p.flags & R2_X_BF16) != 0, form),
         1 => form.name() == "u32",
-        2 => form.name() == "f32",
+        2 => scale_accepts(p.flags, R2_USU, form),
         3 if has_sg => x_accepts((p.flags & R2_SIGNS_IN_BF16) != 0, form),
         _ => false,
     }
@@ -425,7 +427,7 @@ fn pf_prep_load(p: &Relu2PfPrep, _: usize) -> Option<Load> {
     let mut reads = vec![
         (elem(R2_X_BF16) * (p.d.rows / p.repeat) * p.d.k) as f64,
         (4 * meta_len(p.d.rows, p.d.count, p.d.bm)) as f64,
-        (4 * tiles.min(p.d.count) * p.d.k) as f64,
+        scale_elem_bytes(p.flags, R2_USU) * (tiles.min(p.d.count) * p.d.k) as f64,
     ];
     if (p.flags & R2_HAS_SIGNS_IN) != 0 {
         reads.push((elem(R2_SIGNS_IN_BF16) * p.d.k) as f64);
@@ -557,9 +559,10 @@ struct Relu2PfUp {
 
 fn pf_up_accepts(k: &Relu2PfUp, input: usize, form: &dyn Stored) -> bool {
     match input {
-        0 | 3 | 4 => form.name() == "f32",
+        0 => form.name() == "f32",
         1 => form.name() == "u32",
         2 => form.name() == k.up_form.name(),
+        3 | 4 => scale_accepts(k.flags, [R2_USV, R2_DSU][input - 3], form),
         _ => false,
     }
 }
@@ -589,8 +592,8 @@ fn pf_up_load(k: &Relu2PfUp, _: usize) -> Option<Load> {
             (elem * rows * k.d.k) as f64,
             (4 * meta_len(k.d.rows, k.d.count, k.d.bm)) as f64,
             k.up_form.bytes(tiles * k.d.n * k.d.k) as f64,
-            (4 * tiles * k.d.n) as f64,
-            (4 * tiles * k.d.n) as f64,
+            scale_elem_bytes(k.flags, R2_USV) * (tiles * k.d.n) as f64,
+            scale_elem_bytes(k.flags, R2_DSU) * (tiles * k.d.n) as f64,
         ],
         written: (elem * rows * k.d.n) as f64,
         threads: (k.d.n / BLOCK) * tiles * THREADS,
@@ -697,8 +700,9 @@ struct Relu2PfDown {
 fn pf_dn_accepts(k: &Relu2PfDown, input: usize, form: &dyn Stored) -> bool {
     let f = form.name();
     match input {
-        0 | 3 => f == "f32",
+        0 => f == "f32",
         1 => f == "u32",
+        3 => scale_accepts(k.flags, R2_DSV, form),
         2 => f == k.down_form.name(),
         4 if (k.flags & R2_HAS_SIGNS_OUT) != 0 => {
             x_accepts((k.flags & R2_SIGNS_OUT_BF16) != 0, form)
@@ -747,7 +751,7 @@ fn pf_dn_load(k: &Relu2PfDown, _: usize) -> Option<Load> {
         (if k.mx8 { 1 } else { 2 } * rows * k.d.k) as f64,
         (4 * meta_len(k.d.rows, k.d.count, k.d.bm)) as f64,
         k.down_form.bytes(tiles * k.d.n * k.d.k) as f64,
-        (4 * tiles * k.d.n) as f64,
+        scale_elem_bytes(k.flags, R2_DSV) * (tiles * k.d.n) as f64,
     ];
     if (k.flags & R2_HAS_SIGNS_OUT) != 0 {
         reads.push((elem(R2_SIGNS_OUT_BF16) * k.d.n) as f64);
@@ -824,16 +828,6 @@ fn sharded_rgm_consumer(tree: &Tree, at: T, m: &Relu2Chain) -> Option<T> {
     (matches!(mix.term, Term::Op(Op::Mix(_))) && mix.args.first() == Some(&mul_t)).then_some(mix_t)
 }
 
-pub(crate) fn whole_experts(tree: &Tree, table: T, count: usize) -> usize {
-    tree.share(table).map_or(count, |s| {
-        if s.axis == 0 {
-            s.whole
-        } else {
-            s.outer_axis.map_or(count, |[_, _, w]| w)
-        }
-    })
-}
-
 /// Builds a shared tile-grouping draft for routed ReLU^2 MoE picks.
 pub(crate) fn group_draft(dims: [usize; 4], ids: Read, min_blocks: Option<u32>) -> Draft {
     let [rows, count, first, bm] = dims;
@@ -879,6 +873,7 @@ fn propose_relu2_prefill(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         _ => 64,
     };
     let prep_flags = flag(m.x_bf16, R2_X_BF16)
+        | scale_bits(tree, m.up_reads[3], R2_USU)
         | m.signs_in.map_or(0, |(_, s)| {
             R2_HAS_SIGNS_IN | flag(s, R2_SIGNS_IN_BF16) | flag(m.up.x_bf16, R2_X_ROUND_BF16)
         });
@@ -890,7 +885,9 @@ fn propose_relu2_prefill(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     if let Some((vec, _)) = m.signs_in {
         prep_reads.push(Read::Node(vec));
     }
-    let up_flags = m.act_flags;
+    let up_flags = m.act_flags
+        | scale_bits(tree, m.up_reads[4], R2_USV)
+        | scale_bits(tree, m.down_reads[3], R2_DSU);
     let dual_ob = tune
         .dual_ob()
         .map_or(bm == 64 && (!mx8 || tune.mx8_dual_ob() != 0), |v| v != 0);
@@ -901,6 +898,7 @@ fn propose_relu2_prefill(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         .flatten();
     let split_half = bm == 128 && (dual_ob || tune.dn_split_half().is_some_and(|v| v != 0));
     let mut down_flags = flag(m.down.y_bf16, R2_OUT_BF16) | flag(split_half, R2_DN_SPLIT_HALF);
+    down_flags |= scale_bits(tree, m.down_reads[4], R2_DSV);
     let mut down_reads = vec![
         Read::Draft(2),
         Read::Draft(0),

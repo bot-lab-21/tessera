@@ -55,7 +55,7 @@ impl Pick {
 }
 
 /// Packed scale mode: 0 f32, 1 f16, 2 b128_f16.
-pub(crate) fn scale_mode(name: &str) -> u32 {
+pub fn scale_mode(name: &str) -> u32 {
     match name {
         "f16" => 1,
         "b128_f16" => 2,
@@ -63,7 +63,8 @@ pub(crate) fn scale_mode(name: &str) -> u32 {
     }
 }
 
-pub(crate) fn scale_accepts(flags: u32, shift: u32, form: &dyn tessera_lower::form::Load) -> bool {
+/// Whether `form` is the `flags` mode at `shift`.
+pub fn scale_accepts(flags: u32, shift: u32, form: &dyn tessera_lower::form::Load) -> bool {
     let want = match (flags >> shift) & 3 {
         1 => "f16",
         2 => "b128_f16",
@@ -72,7 +73,8 @@ pub(crate) fn scale_accepts(flags: u32, shift: u32, form: &dyn tessera_lower::fo
     form.name() == want
 }
 
-pub(crate) fn scale_elem_bytes(flags: u32, shift: u32) -> f64 {
+/// Bytes per element of the scale mode at `shift`.
+pub fn scale_elem_bytes(flags: u32, shift: u32) -> f64 {
     match (flags >> shift) & 3 {
         1 => 2.0,
         2 => 2.0 / 128.0,

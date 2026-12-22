@@ -10,7 +10,7 @@ use tessera_graph::{Graph, Op, Stage};
 use tessera_graph_passes::MoeShard;
 use tessera_interp::{Tensor, run};
 use tessera_lower::form::{Load, named};
-use tessera_lower::{Arg, Compute, Device, Limits, Plan, Platform, Settings, Weight, lower};
+use tessera_lower::{Arg, Compute, Device, Limits, Pins, Plan, Platform, Settings, Weight, lower};
 use tessera_mem::trellis;
 use tessera_rule_cases::testing::cuda::{cuda_runner, find_step, step_text};
 use tessera_rule_cases::testing::{names, scope};
@@ -284,7 +284,7 @@ fn run_pair(
     settings: &Settings,
     g: &Graph,
     ref_w: &[Tensor],
-    packed: [(usize, &'static dyn Load, &[u8]); 2],
+    packed: &[(usize, &'static dyn Load, &[u8])],
     inputs: &[Tensor],
 ) -> (Vec<f32>, Vec<f32>) {
     let mut runner = open(plan, settings).unwrap();
@@ -343,7 +343,7 @@ fn run_dec_parity(form_name: &str, k2: usize, softcap: f32, bf16s: &[bool], case
             let iv = (0..rows * 2).map(|i| (i % e) as u32).collect();
             let x = rand(vec![rows, h], 0.4, &mut rng);
             let ins = [x, Tensor::u32(vec![rows, 2], iv)];
-            let (gf, wf) = run_pair(plan, &settings, &g, &ref_w, pk, &ins);
+            let (gf, wf) = run_pair(plan, &settings, &g, &ref_w, &pk, &ins);
             let (cos, err) = (cosine_f32(&gf, &wf), max_abs_diff(&gf, &wf));
             let rl = rel_l2(&gf, &wf);
             let (lim, rlim) = if bf16 { (5e-2, 5e-2) } else { (5e-3, 1e-2) };
@@ -629,7 +629,7 @@ fn dec_softcap_bf16_parity() {
             assert_eq!(step_flags(&plan, step) & cm, cm);
             let xv = Tensor::f32(vec![rows, h], x_v.repeat(rows));
             let iv = Tensor::u32(vec![rows, 2], [0u32, 1].repeat(rows));
-            let (gf, wf) = run_pair(plan, &settings, &g, &ref_w, pk, &[xv, iv]);
+            let (gf, wf) = run_pair(plan, &settings, &g, &ref_w, &pk, &[xv, iv]);
             let (st, sb) = (sq_t / sq_f, sq_b / sq_f);
             let (t, b): (Vec<_>, Vec<_>) = wf.iter().map(|&v| (v * st, v * sb)).unzip();
             let (et, eb) = (rel_l2(&gf, &t), rel_l2(&gf, &b));
@@ -664,5 +664,84 @@ fn dec_softcap_noncanon_decline() {
         }
         assert!(names(&low(&canon, rows, &dev)).contains(&step));
         assert!(!names(&low(&non, rows, &dev)).contains(&step));
+    }
+}
+
+/// The compact stored forms of the routed scales.
+fn compact_forms() -> [&'static dyn Load; 2] {
+    ["b128_f16", "f16"].map(|n| named(n).unwrap())
+}
+fn compact_pins(pins: Pins) -> Pins {
+    let [wide, thin] = compact_forms();
+    pins.pin("su", wide)
+        .pin("sv.down", wide)
+        .pin("sv", thin)
+        .pin("su.down", thin)
+}
+
+#[test]
+fn compact_scales_stay() {
+    let g = ergo_moe_graph(R2Cfg::ergo());
+    let dev = k2_dev(&gb10(), 1, 0);
+    let dev = dev.clone().pinned(compact_pins(dev.pins));
+    for (rows, up) in [(16, UP), (2048, PF_UP)] {
+        let ns = names(&low(&g, rows, &dev));
+        assert!(ns.contains(&up) && !ns.contains(&"widen"), "{rows}: {ns:?}");
+    }
+}
+
+#[test]
+fn compact_scale_parity() {
+    let Some((settings, plat)) = cuda_runner() else {
+        return;
+    };
+    let (e, h, f) = (4usize, 256usize, 256usize);
+    let g = ergo_moe_graph(R2Cfg::new(4, 2, 256, 256, true, true, false));
+    let (form, mut rng) = (named(K2).unwrap(), Noise(61));
+    let rand = |sh: Vec<usize>, r: &mut Noise| {
+        let v = (0..sh.iter().product()).map(|_| r.draw() * 0.4).collect();
+        Tensor::f32(sh, v)
+    };
+    let up_p = pack_trellis(e, h, f, 4, &mut rng);
+    let dn_p = pack_trellis(e, f, h, 4, &mut rng);
+    let mut ref_w = vec![
+        rand(vec![h], &mut rng),
+        Tensor::f32(vec![e, f, h], form.unpack_all(&up_p)),
+        rand(vec![e, h], &mut rng),
+        rand(vec![e, f], &mut rng),
+        Tensor::f32(vec![e, h, f], form.unpack_all(&dn_p)),
+        rand(vec![e, f], &mut rng),
+        rand(vec![e, h], &mut rng),
+        rand(vec![h], &mut rng),
+    ];
+    let [wide, thin] = compact_forms();
+    let scales = [(2, wide), (3, thin), (5, thin), (6, wide)]
+        .map(|(i, sf)| (i, sf, sf.pack(ref_w[i].floats().unwrap())));
+    let mut pk = vec![(1, form, &up_p[..]), (4, form, &dn_p[..])];
+    for (i, sf, bytes) in &scales {
+        ref_w[*i] = Tensor::f32(ref_w[*i].shape.clone(), sf.unpack_all(bytes));
+        pk.push((*i, *sf, &bytes[..]));
+    }
+    let base = r2d(&plat, [K2; 2], true);
+    let base = base.clone().pinned(compact_pins(base.pins));
+    for (rows, up) in [(16usize, UP), (64, PF_UP)] {
+        let mut dev = base.clone();
+        if up == PF_UP {
+            dev = dev.without(UP).without(DN);
+        }
+        let plan = low(&g, rows as u64, &dev);
+        let ns = names(&plan);
+        assert!(ns.contains(&up) && !ns.contains(&"widen"), "{rows}: {ns:?}");
+        let iv = (0..rows * 2).map(|i| (i % e) as u32).collect();
+        let ins = [
+            rand(vec![rows, h], &mut rng),
+            Tensor::u32(vec![rows, 2], iv),
+        ];
+        let (got, want) = run_pair(plan, &settings, &g, &ref_w, &pk, &ins);
+        let (cos, rl) = (cosine_f32(&got, &want), rel_l2(&got, &want));
+        assert!(
+            cos > 0.999 && l2(&want) > 0.0 && rl < 5e-2,
+            "{rows}: {cos} {rl}"
+        );
     }
 }

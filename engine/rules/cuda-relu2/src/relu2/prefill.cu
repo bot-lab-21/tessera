@@ -334,7 +334,7 @@ static __device__ __forceinline__ void r2p_frag(u32* tile, u32 j, u32 lane, bool
 #if !defined(R2_PF_KIND) || R2_PF_KIND == 1
 // Rotates routed prefill inputs into one MXFP8 or FP16 slot.
 extern "C" __global__ __launch_bounds__(R2_THREADS, R2_PF_PREP_BLK) void R2_PF_FN(r2_pf_prep)(
-    const void* x, const u32* meta, const float* up_su, const void* signs_in, float* out,
+    const void* x, const u32* meta, const void* up_su, const void* signs_in, float* out,
     u32 rows, u32 hidden, u32 count, u32 repeat, u32 first, u32 bm, u32 flags) {
     TESSERA_PDL();
     u32 t = blockIdx.x, c0 = blockIdx.y, nblk = hidden >> 7u;
@@ -352,7 +352,7 @@ extern "C" __global__ __launch_bounds__(R2_THREADS, R2_PF_PREP_BLK) void R2_PF_F
     }
     prim::block_sync();
     (void)first;
-    float usu[4], sg[4]; trellis::load4(up_su + u64(b) * hidden + col, usu);
+    float usu[4], sg[4]; r2_load_scale4(up_su, u64(b) * hidden + col, (flags >> R2_USU_SHIFT) & 3u, usu);
     if (has_sg) {
         trellis::load_e4_as(signs_in, col, sg_bf16, sg);
         if (!x_rnd) {
@@ -420,7 +420,7 @@ template <u32 NT> static __device__ __forceinline__ bool r2p_up_start(
     return true;
 }
 template <u32 K2, u32 BOOK, u32 WW, u32 NT> static __device__ __forceinline__ void r2p_up_body(
-    const u8* up_w, const float* up_sv, const float* down_su, float* down_pre, u32 hidden, u32 ffn,
+    const u8* up_w, const void* up_sv, const void* down_su, float* down_pre, u32 hidden, u32 ffn,
     u32 flags, const r2_pf_up_tile& pt, r2_pf_up_smem<WW, NT>& sm) {
     constexpr u32 TB = 16u * K2; constexpr u32 BS = r2p_k_smem<WW, NT>::BS;
     constexpr u32 WS = r2p_k_smem<WW, NT>::WS; constexpr u32 STRIDE = R2_PF_SLOT(NT);
@@ -512,8 +512,8 @@ template <u32 K2, u32 BOOK, u32 WW, u32 NT> static __device__ __forceinline__ vo
     trellis::scale_acc<BOOK, NT>(acc);
     prim::block_sync();
     u32 chunks = ffn >> 7u, off_c = (pt.c << 7u) + (lane << 2u); u64 ev_off = u64(pt.raw) * ffn + off_c;
-    float usv[4], dsu[4]; trellis::load4(up_sv + ev_off, usv);
-    trellis::load4(down_su + ev_off, dsu); u32 col = (j << 4u) + (lane >> 2u), rc = (lane & 3u) << 1u;
+    float usv[4], dsu[4]; r2_load_scale4(up_sv, ev_off, (flags >> R2_USV_SHIFT) & 3u, usv);
+    r2_load_scale4(down_su, ev_off, (flags >> R2_DSU_SHIFT) & 3u, dsu); u32 col = (j << 4u) + (lane >> 2u), rc = (lane & 3u) << 1u;
     u32* base_dst = reinterpret_cast<u32*>(down_pre) + (u64(pt.t) * chunks + pt.c) * STRIDE;
     const uint4* src = reinterpret_cast<const uint4*>(sm.ep.rot);
 #pragma unroll
@@ -549,15 +549,15 @@ template <u32 K2, u32 BOOK, u32 WW, u32 NT> static __device__ __forceinline__ vo
 template <u32 NT> struct r2_pf_up_run {
     template <u32 K2, u32 BOOK> struct at {
         static __device__ __noinline__ void run(
-            const u8* up_w, const float* up_sv, const float* down_su, float* down_pre, u32 hidden,
+            const u8* up_w, const void* up_sv, const void* down_su, float* down_pre, u32 hidden,
             u32 ffn, u32 flags, const r2_pf_up_tile& pt, r2_pf_up_smem<2048u, NT>& sm) {
             r2p_up_body<K2, BOOK, 2048u, NT>(up_w, up_sv, down_su, down_pre, hidden, ffn, flags, pt, sm);
         }
     };
 };
 #define R2_PF_UP_ARGS                                                                              \
-    const float* xpre_f, const u32* meta, const u8* up_w, const float* up_sv,                      \
-    const float* down_su, float* down_pre, u32 rows, u32 hidden, u32 ffn, u32 count, u32 first,    \
+    const float* xpre_f, const u32* meta, const u8* up_w, const void* up_sv,                       \
+    const void* down_su, float* down_pre, u32 rows, u32 hidden, u32 ffn, u32 count, u32 first,     \
     u32 uk2, u32 ubook, u32 flags
 #define R2_PF_UP_FAST(NAME, K2, BOOK, WW, NT, BLK)                                                 \
     extern "C" __global__ __launch_bounds__(R2_THREADS, BLK) void NAME(R2_PF_UP_ARGS) {            \
@@ -663,11 +663,11 @@ template <bool DUAL, u32 NT> static __device__ __forceinline__ void r2p_dn_zero(
     }
 }
 template <u32 WW, u32 NT> static __device__ __forceinline__ void r2p_dn_epi(
-    const float acc[NT][4], const float* down_sv, const void* signs_out, void* out, u32 ob,
+    const float acc[NT][4], const void* down_sv, const void* signs_out, void* out, u32 ob,
     u32 raw, u32 nr, u32 n, u32 flags, bool sync0, u32 j, u32 lane, r2_pf_dn_smem<WW, NT>& sm) {
     u32 base_col = (ob << 7u) + (lane << 2u), col = (j << 4u) + (lane >> 2u), rc = (lane & 3u) << 1u;
     bool out_bf16 = (flags & R2_OUT_BF16) != 0u; float sc[4], sg[4];
-    trellis::load4(down_sv + u64(raw) * n + base_col, sc);
+    r2_load_scale4(down_sv, u64(raw) * n + base_col, (flags >> R2_DSV_SHIFT) & 3u, sc);
     if ((flags & R2_HAS_SIGNS_OUT) != 0u) {
         trellis::load_e4_as(signs_out, base_col, (flags & R2_SIGNS_OUT_BF16) != 0u, sg);
         sc[0] *= sg[0]; sc[1] *= sg[1]; sc[2] *= sg[2]; sc[3] *= sg[3];
@@ -690,7 +690,7 @@ template <u32 WW, u32 NT> static __device__ __forceinline__ void r2p_dn_epi(
     }
 }
 template <bool DUAL, u32 WW, u32 NT> static __device__ __forceinline__ void r2p_dn_flush(
-    float acc0[NT][4], float (*acc1)[4], const u32* meta, const float* down_sv,
+    float acc0[NT][4], float (*acc1)[4], const u32* meta, const void* down_sv,
     const void* signs_out, void* out, u32 rows, u32 n, u32 count, u32 flags, u32 tid, u32 j,
     u32 lane, r2_pf_dn_smem<WW, NT>& sm) {
     u32 ob0, t, half, nr; bool has1; const u32* td; const u32* rids;
@@ -700,7 +700,7 @@ template <bool DUAL, u32 WW, u32 NT> static __device__ __forceinline__ void r2p_
     if (DUAL && has1) r2p_dn_epi<WW, NT>(acc1, down_sv, signs_out, out, ob0 + 1u, td[0], nr, n, flags, true, j, lane, sm);
 }
 template <u32 K2, u32 BOOK, bool DUAL, u32 WW, u32 NT> static __device__ __forceinline__ void r2p_dn_body(
-    const float* down_pre_f, const u32* meta, const u8* down_w, const float* down_sv,
+    const float* down_pre_f, const u32* meta, const u8* down_w, const void* down_sv,
     const void* signs_out, void* out, u32 rows, u32 n, u32 ffn, u32 count, u32 flags,
     const r2_pf_dn_tile& pt, r2_pf_dn_smem<WW, NT>& sm) {
     constexpr u32 TB = 16u * K2; constexpr u32 BS = r2p_k_smem<WW, NT>::BS;
@@ -835,14 +835,14 @@ template <u32 K2, u32 BOOK, bool DUAL, u32 WW, u32 NT> static __device__ __force
 template <bool DUAL, u32 NT> struct r2_pf_dn_run {
     template <u32 K2, u32 BOOK> struct at {
         static __device__ __noinline__ void run(const float* down_pre_f, const u32* meta, const u8* down_w,
-            const float* down_sv, const void* signs_out, void* out, u32 rows, u32 n, u32 ffn, u32 count,
+            const void* down_sv, const void* signs_out, void* out, u32 rows, u32 n, u32 ffn, u32 count,
             u32 flags, const r2_pf_dn_tile& pt, r2_pf_dn_smem<2048u, NT>& sm) {
             r2p_dn_body<K2, BOOK, DUAL, 2048u, NT>(down_pre_f, meta, down_w, down_sv, signs_out, out, rows, n, ffn, count, flags, pt, sm);
         }
     };
 };
 #define R2_PF_DN_ARGS                                                                              \
-    const float* down_pre_f, const u32* meta, const u8* down_w, const float* down_sv,              \
+    const float* down_pre_f, const u32* meta, const u8* down_w, const void* down_sv,               \
     const void* signs_out, void* out, u32 rows, u32 n, u32 ffn, u32 count, u32 first, u32 dk2,     \
     u32 dbook, u32 flags
 #define R2_PF_DN_PROLOGUE(DUAL, K2ARG, WW, NT)                                                     \
