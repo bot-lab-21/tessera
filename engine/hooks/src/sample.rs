@@ -816,22 +816,23 @@ pub(crate) fn filter_top(
         cands.truncate(top_k);
     }
     if top_p < 1.0 && cands.len() > 1 {
-        let mut ranked = cands.clone();
-        ranked.sort_unstable_by(by_logit);
-        let fixed: Vec<u64> = ranked.iter().map(|&(_, v)| fix(v)).collect();
-        let total: u64 = fixed.iter().sum();
+        let mut ranked: Vec<_> = cands.iter().map(|&c| (c, fix(c.1))).collect();
+        let total: u64 = ranked.iter().map(|r| r.1).sum();
         let limit = (f64::from(top_p) * total as f64).ceil() as u64;
-        let mut acc = 0u64;
-        let mut keep = ranked.len();
-        for (i, &q) in fixed.iter().enumerate() {
-            acc += q;
-            if acc >= limit {
-                keep = i + 1;
-                break;
+        // Ranks before `lo` weigh `acc`, below the limit.
+        let (mut lo, mut hi, mut acc) = (0, ranked.len(), 0u64);
+        while hi - lo > 1 {
+            let mid = lo + (hi - lo) / 2;
+            ranked[lo..hi].select_nth_unstable_by(mid - lo, |a, b| by_logit(&a.0, &b.0));
+            let head: u64 = ranked[lo..mid].iter().map(|r| r.1).sum();
+            if acc + head >= limit {
+                hi = mid;
+            } else {
+                (lo, acc) = (mid, acc + head);
             }
         }
         // The last kept candidate bounds the set.
-        let edge = ranked[keep.max(1) - 1];
+        let edge = ranked[lo].0;
         cands.retain(|c| by_logit(c, &edge).is_le());
     }
     if parted {
