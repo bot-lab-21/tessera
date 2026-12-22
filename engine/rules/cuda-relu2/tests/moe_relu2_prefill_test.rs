@@ -4,7 +4,7 @@ mod common;
 mod prefill;
 
 use common::{R2Cfg, entry_of, ergo_moe_graph, l2, r2_knobs, rel_l2, shard4};
-use prefill::{R2Weights, with_run_means};
+use prefill::{R2Weights, with_mean_mix, with_run_means};
 use tessera_cuda_linear as _;
 use tessera_cuda_relu2 as _;
 use tessera_device::{Backend, flatten_for, flatten_local};
@@ -765,6 +765,52 @@ fn cuda_pf_run_means() {
         let want: Vec<f32> = outs[1].chunks(run as usize).map(mean).collect();
         assert!(cosine_f32(&outs[0], &want) >= 0.9999, "run {run} means");
     }
+}
+
+const PACKS: &str = "#define R2_PF_OUT_I8 1";
+
+#[test]
+fn part8_pairs() {
+    let cfg = R2Cfg::new(256, 8, 8192, 4096, true, false, false);
+    let f = "trellis_k4_mul1";
+    let mut dev = r2_dev(&gb10_plat(), f, f, true);
+    dev.knobs.set("ranks:own_part8", 1).unwrap();
+    let packs = |g: &Graph| {
+        let plan = lower(g, 0, &[(Rows, 2048)], &dev).unwrap();
+        has_def(&plan, "picked_trellis_r2_pf_down_runs", PACKS)
+    };
+    // A partial that is an output stays plain.
+    assert!(!packs(&with_run_means(ergo_moe_graph(cfg), 8)));
+    assert!(packs(&with_mean_mix(ergo_moe_graph(cfg), 256, 8)));
+}
+
+#[test]
+fn cuda_pf_part8() {
+    let cfg = R2Cfg::new(6, 2, 384, 256, true, false, true);
+    let f = "trellis_k4_mul1";
+    let Some((set, gpu, mut rng, _, w)) = pf_run(0x5E7C_0B13, cfg, f) else {
+        return;
+    };
+    let [_, g_ins] = pf_inputs(cfg, 96, true, &mut rng);
+    let bare = R2Cfg {
+        with_tail: false,
+        ..cfg
+    };
+    let g = with_mean_mix(with_bf16_x(ergo_moe_graph(bare)), cfg.experts, 8);
+    let run = |on: u64| {
+        let mut dev = r2_dev(&gpu, f, f, true);
+        dev.knobs.set("ranks:own_part8", on).unwrap();
+        let plan = lower(&g, 0, &[(Rows, 96)], &dev).unwrap();
+        let packs = has_def(&plan, "picked_trellis_r2_pf_down_runs", PACKS);
+        let mix = lkey(&plan, "rms_scale_mix");
+        (packs, mix, eval_outs(plan, &set, &w, &g_ins))
+    };
+    let (plain, plain_mix, want) = run(0);
+    let (packed, packed_mix, got) = run(1);
+    assert!(packed && !plain && packed_mix != plain_mix);
+    assert!(cosine_f32(&got[0], &want[0]) >= 0.9999, "means");
+    let ok = got[1].iter().all(|v| v.is_finite()) && cosine_f32(&got[1], &want[1]) >= 0.999;
+    assert!(ok, "mix of a packed partial");
 }
 
 #[test]

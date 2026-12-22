@@ -1,6 +1,7 @@
 //! An entry as trees: values with one reader join it.
 
 mod own;
+mod pair;
 mod pin;
 
 use crate::Extent;

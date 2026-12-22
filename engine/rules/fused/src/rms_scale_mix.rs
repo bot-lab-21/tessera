@@ -3,7 +3,7 @@
 use super::rms_gather_mix::{Site, is_plain_float};
 use tessera_codegen::prelude::*;
 use tessera_graph::{Op, Select, Stage};
-use tessera_lower::form::{F32_FORM, Load as Stored, plain, writable};
+use tessera_lower::form::{F32_FORM, Load as Stored, named, plain, writable};
 use tessera_lower::{
     Arg, Draft, Kernel, Launch, Load, Needs, Read, Shape, Source, Step, T, Term, ToArg, Tree,
 };
@@ -84,7 +84,7 @@ fn rms_mix_scales(
 #[kernel]
 #[allow(clippy::too_many_arguments)]
 fn rms_scale_mix(
-    #[form(x_form)] x: Buf<Dyn>,
+    #[form(x_read)] x: Buf<Dyn>,
     #[form(s_form)] table: Buf<Dyn>,
     ids: Buf<U32>,
     #[form(w_form)] row_scales: Buf<Dyn>,
@@ -96,7 +96,7 @@ fn rms_scale_mix(
     table_rows: u32,
     first: u32,
     #[build] group_w: u32,
-    #[build] x_form: &'static dyn Stored,
+    #[build] x_read: &'static dyn Stored,
     #[build] s_form: &'static dyn Stored,
     #[build] w_form: &'static dyn Stored,
     #[build] o_form: &'static dyn Stored,
@@ -293,6 +293,7 @@ fn scales_load(k: &RmsMixScales, _: usize) -> Option<Load> {
         self.table_rows,
         self.group,
         self.x_form.name(),
+        self.x_read.name(),
         self.s_form.name(),
         self.w_form.name(),
         self.o_form.name(),
@@ -306,6 +307,8 @@ struct RmsScaleMix {
     first: usize,
     group: usize,
     x_form: &'static dyn Stored,
+    /// The stored form of `x` under a packing writer.
+    x_read: &'static dyn Stored,
     s_form: &'static dyn Stored,
     w_form: &'static dyn Stored,
     o_form: &'static dyn Stored,
@@ -320,7 +323,7 @@ impl RmsScaleMix {
         let exact = self.inner.is_multiple_of(self.group * WIDE as usize);
         rms_scale_mix_ir(
             self.group as u32,
-            self.x_form,
+            self.x_read,
             self.s_form,
             self.w_form,
             self.o_form,
@@ -362,13 +365,13 @@ fn mix_load(k: &RmsScaleMix, _: usize) -> Option<Load> {
         trips: k.count as f64,
         trip: k.body().trip(),
         reads: vec![
-            k.x_form.bytes(elems) as f64,
+            k.x_read.bytes(elems) as f64,
             k.s_form.bytes(tbl_rows * k.inner) as f64,
             (4 * k.outer * k.count) as f64,
             k.w_form.bytes(k.outer * k.count) as f64,
         ],
         written: k.o_form.bytes(k.outer * k.inner) as f64,
-        flight: (k.x_form.element_bytes() + k.s_form.element_bytes()) * WIDE as f64,
+        flight: (k.x_read.element_bytes() + k.s_form.element_bytes()) * WIDE as f64,
     })
 }
 
@@ -417,6 +420,7 @@ pub(super) fn propose_small(tree: &Tree, at: T, site: &Site) -> Option<Vec<Draft
         first,
         group: mix_group,
         x_form,
+        x_read: x_form,
         s_form,
         w_form: F32_FORM,
         o_form,
@@ -484,11 +488,23 @@ fn propose_scaled(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         first: tree.share(table).and_then(|s| s.first_axis0()).unwrap_or(0),
         group: (tune.mix_warps().min(max_warps) * tree.lanes).clamp(tree.lanes, 1024),
         x_form: plain(tree.node(x).form),
+        x_read: plain(tree.node(x).form),
         s_form: plain(tree.node(table).form),
         w_form: plain(tree.node(w).form),
         o_form: writable(tree.node(at).form),
     };
-    Some(vec![Draft::new(mix, reads, outer * inner)])
+    let mut draft = Draft::new(mix, reads, outer * inner);
+    if let Some((mean, mixed)) = tree.mean_and_mix(x)
+        && tree.knobs.own_part8()
+        && inner.is_multiple_of(128)
+        && mixed == at
+    {
+        // Packed partial of a packing down launch.
+        let x_read = named("int8_g128").expect("int8_g128 is a block form");
+        let packed = RmsScaleMix { x_read, ..mix };
+        draft = draft.when_chosen(mean, "picked_trellis_relu2_prefill_runs", packed);
+    }
+    Some(vec![draft])
 }
 
 tessera_lower::rule!("gather_scale_mix", propose_scaled);

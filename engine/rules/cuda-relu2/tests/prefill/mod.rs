@@ -1,11 +1,14 @@
 //! Weight and graph fixtures of the ReLU^2 prefill tests.
 
 use crate::common::R2Cfg;
-use tessera_graph::{DimExpr, Graph, Op, Output, Role, TensorType, View};
+use tessera_graph::{
+    DType, DimExpr, Graph, NodeId, Op, Output, Port, Role, Row, Select, Stage, TensorType, View,
+};
 use tessera_interp::Tensor;
 use tessera_lower::Weight;
 use tessera_lower::form::{Load as Stored, named};
 use tessera_mem::trellis;
+use tessera_rule_cases::testing::cuda::push_f32_weight;
 use tessera_run::Run;
 use tessera_testkit::Noise;
 use tessera_testkit::graphs::push_node;
@@ -124,5 +127,40 @@ pub fn with_run_means(mut g: Graph, run: u64) -> Graph {
     let node = push_node(&mut g, Op::Mean(3), vec![split], shaped(&[width / run]));
     let role = Role::Logits;
     g.entries[0].outputs.insert(0, Output { node, role });
+    g
+}
+
+/// `g` with run means and a table mix as outputs.
+pub fn with_mean_mix(g: Graph, experts: u64, run: u64) -> Graph {
+    let mut g = with_run_means(g, run);
+    let part = g.entries[0].outputs[1].node;
+    let ty = g.nodes[part.0 as usize].ty.clone();
+    let [rows, picks, width] = &ty.shape.0[..] else {
+        panic!("a partial has three axes");
+    };
+    let gates_ty = TensorType::new(vec![rows.clone(), picks.clone()], DType::F32);
+    let ids = g
+        .nodes
+        .iter()
+        .position(|n| matches!(n.op, Op::Input { port: 1, .. }));
+    let ids = NodeId(ids.unwrap() as u32);
+    let port = Port {
+        role: Role::Logits,
+        ty: gates_ty.clone(),
+    };
+    let input = Op::Input { entry: 0, port: 2 };
+    g.entries[0].inputs.push(port);
+    let gates = push_node(&mut g, input, vec![], gates_ty.clone());
+    let dims = vec![DimExpr::Const(experts), width.clone()];
+    let table = push_f32_weight(&mut g, &["expert_norm"], dims);
+    let mul = || Op::Row(Row(vec![Stage::Mul]));
+    let gather = Op::Select(Select::Gather);
+    let picked = push_node(&mut g, gather, vec![table, ids], ty.clone());
+    let scaled = push_node(&mut g, mul(), vec![part, picked], ty.clone());
+    let scales = push_node(&mut g, mul(), vec![gates, gates], gates_ty);
+    let mix_ty = TensorType::new(vec![rows.clone(), width.clone()], DType::F32);
+    let node = push_node(&mut g, Op::Mix(1), vec![scaled, scales], mix_ty);
+    let role = Role::Logits;
+    g.entries[0].outputs[1] = Output { node, role };
     g
 }

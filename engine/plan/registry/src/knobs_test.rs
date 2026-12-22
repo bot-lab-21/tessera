@@ -146,3 +146,12 @@ fn own_sketch_knob() {
     k.parse("ranks:own_sketch_bare=1").unwrap();
     assert!(k.own_sketch_bare());
 }
+
+#[test]
+fn own_part8_knob() {
+    assert!(!Knobs::default().own_part8());
+    let mut k = Knobs::default();
+    k.parse("ranks:own_part8=1").unwrap();
+    assert!(k.own_part8());
+    assert!(k.parse("ranks:own_part8=2").is_err());
+}

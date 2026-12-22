@@ -85,6 +85,25 @@ static __device__ __forceinline__ void r2p_store4(void* p, u64 off, bool bf16, f
         asm volatile("st.global.cs.v4.f32 [%0], {%1,%2,%3,%4};" :: "l"(dst), "f"(v.x), "f"(v.y), "f"(v.z), "f"(v.w) : "memory");
     }
 }
+static __device__ __forceinline__ int r2p_code(float x) { return int(fminf(fmaxf(rintf(x), -127.0f), 127.0f)); }
+// One `int8_g128` block per warp.
+static __device__ __forceinline__ void r2p_store_blk(void* p, u64 blk, float4 v, u32 lane) {
+    float m = fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w)));
+    // A NaN stays the block's maximum.
+    float s = (v.x + v.y) + (v.z + v.w); if (s != s) m = s;
+#pragma unroll
+    for (u32 w = 1u; w < 32u; w <<= 1u) {
+        float t = __shfl_xor_sync(0xffffffffu, m, w); m = (t > m || t != t) ? t : m;
+    }
+    float want = m * (1.0f / 127.0f);
+    u32 h = want > 65504.0f ? 0x7c00u : u32(prim::to_fp16(want));
+    float sc = prim::from_fp16(u16(h)), inv = sc > 0.0f ? 1.0f / sc : 0.0f;
+    u32 lo = (u32(r2p_code(v.x * inv)) & 0xffu) | ((u32(r2p_code(v.y * inv)) & 0xffu) << 8u);
+    u32 hi = (u32(r2p_code(v.z * inv)) & 0xffu) | ((u32(r2p_code(v.w * inv)) & 0xffu) << 8u);
+    u16* dst = reinterpret_cast<u16*>(reinterpret_cast<u8*>(p) + blk * 130u);
+    if (lane == 0u) dst[0] = u16(h);
+    asm volatile("st.global.cs.u16 [%0], %1; st.global.cs.u16 [%0+2], %2;" :: "l"(dst + 1u + (lane << 1u)), "r"(lo), "r"(hi) : "memory");
+}
 #ifndef R2_PF_RUN
 #define R2_PF_RUN 0
 #endif
@@ -693,10 +712,15 @@ template <bool DUAL, u32 NT> static __device__ __forceinline__ void r2p_dn_zero(
     u32 tid = threadIdx.x, j = tid >> 5u, lane = tid & 31u;
     if (tid < pt.nr) rids[tid] = pt.rids[tid];
     prim::block_sync();
-    bool out_bf16 = (flags & R2_OUT_BF16) != 0u; float4 z = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    [[maybe_unused]] bool out_bf16 = (flags & R2_OUT_BF16) != 0u; float4 z = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
     for (u32 r = j; r < pt.nr; r += 8u) {
+#if defined(R2_PF_OUT_I8) && R2_PF_OUT_I8
+        u64 bbase = u64(rids[r]) * (n >> 7u) + pt.ob0; r2p_store_blk(out, bbase, z, lane);
+        if constexpr (DUAL) { if (pt.has1) r2p_store_blk(out, bbase + 1u, z, lane); }
+#else
         u64 rbase = u64(rids[r]) * n + (lane << 2u); r2p_store4(out, rbase + (pt.ob0 << 7u), out_bf16, z);
         if constexpr (DUAL) { if (pt.has1) r2p_store4(out, rbase + ((pt.ob0 + 1u) << 7u), out_bf16, z); }
+#endif
 #if R2_PF_RUN
         u64 mbase = u64(rids[r]) * (n / R2_PF_RUN), mcol = ((pt.ob0 << 7u) + (lane << 2u)) / R2_PF_RUN;
         r2p_run_mean(means, mbase + mcol, z, lane);
@@ -708,7 +732,7 @@ template <u32 WW, u32 NT> static __device__ __forceinline__ void r2p_dn_epi(
     const float acc[NT][4], const void* down_sv, const void* signs_out, void* out, u32 ob,
     u32 raw, u32 nr, u32 n, u32 flags, bool sync0, u32 j, u32 lane, r2_pf_dn_smem<WW, NT>& sm R2P_RUN_P) {
     u32 base_col = (ob << 7u) + (lane << 2u), col = (j << 4u) + (lane >> 2u), rc = (lane & 3u) << 1u;
-    bool out_bf16 = (flags & R2_OUT_BF16) != 0u; float sc[4], sg[4];
+    [[maybe_unused]] bool out_bf16 = (flags & R2_OUT_BF16) != 0u; float sc[4], sg[4];
     r2_scale4<0>(down_sv, u64(raw) * n + base_col, sc);
     if ((flags & R2_HAS_SIGNS_OUT) != 0u) {
         trellis::load_e4_as(signs_out, base_col, (flags & R2_SIGNS_OUT_BF16) != 0u, sg);
@@ -727,7 +751,11 @@ template <u32 WW, u32 NT> static __device__ __forceinline__ void r2p_dn_epi(
         for (u32 r = j; r < cnt; r += 8u) {
             float v[4]; trellis::load4(&sm.e.out[r][lane << 2u], v); trellis::wht128(v, trellis::INV_SQRT128);
             float4 o = make_float4(v[0] * sc[0], v[1] * sc[1], v[2] * sc[2], v[3] * sc[3]);
+#if defined(R2_PF_OUT_I8) && R2_PF_OUT_I8
+            r2p_store_blk(out, u64(sm.e.rids[r_off + r]) * (n >> 7u) + ob, o, lane);
+#else
             r2p_store4(out, u64(sm.e.rids[r_off + r]) * n + base_col, out_bf16, o);
+#endif
 #if R2_PF_RUN
             r2p_run_mean(means, u64(sm.e.rids[r_off + r]) * (n / R2_PF_RUN) + base_col / R2_PF_RUN, o, lane);
 #endif

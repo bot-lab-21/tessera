@@ -15,6 +15,8 @@ struct RunMeans {
     down: KernelRef,
     run: usize,
     bf16: bool,
+    /// Stores the partial as `int8_g128` blocks.
+    packed: bool,
 }
 
 impl Kernel for RunMeans {
@@ -29,6 +31,7 @@ impl Kernel for RunMeans {
         let defs = [
             ("R2_PF_RUN", self.run),
             ("R2_PF_RUN_BF16", usize::from(self.bf16)),
+            ("R2_PF_OUT_I8", usize::from(self.packed)),
         ];
         Source::cuda(cuda_prefixed(text[Backend::Cuda], defs), entry)
     }
@@ -117,8 +120,26 @@ fn propose_runs(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         down: down.kernel,
         run,
         bf16,
+        packed: false,
     };
-    drafts.push(Draft::new(means, down.reads, down.len / run).also(part, down.len));
+    let mut draft = Draft::new(means.clone(), down.reads, down.len / run).also(part, down.len);
+    let blocks = tree
+        .node(part)
+        .shape
+        .last()
+        .is_some_and(|n| n.is_multiple_of(128));
+    if let Some((mean, mix)) = tree.mean_and_mix(part)
+        && tree.knobs.own_part8()
+        && blocks
+        && mean == at
+    {
+        let packed = RunMeans {
+            packed: true,
+            ..means
+        };
+        draft = draft.when_chosen(mix, "gather_scale_mix", packed);
+    }
+    drafts.push(draft);
     Some(drafts)
 }
 

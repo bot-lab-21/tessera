@@ -737,6 +737,11 @@ impl Knobs {
         RankKnobs::of(self).own_sketch_bare() != 0
     }
 
+    /// Whether `ranks:own_part8` packs sketched prefill partials as int8.
+    pub fn own_part8(&self) -> bool {
+        RankKnobs::of(self).own_part8() != 0
+    }
+
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
     }
@@ -748,6 +753,7 @@ knob_table! {
     own_rows = 64, knob 0..=(u32::MAX as u64), env "TESSERA_OWN_ROWS";
     own_sketch = 0, knob 0..=32;
     own_sketch_bare = 0, knob 0..=1;
+    own_part8 = 0, knob 0..=1;
 }
 
 impl TryFrom<Vec<(String, u64)>> for Knobs {
