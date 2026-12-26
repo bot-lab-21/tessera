@@ -34,7 +34,7 @@ fn retune_rejects_incompatible() {
         ..base.clone()
     };
     let mut bad_mixed = base.clone();
-    bad_mixed.pins.mixed.insert("w0".into(), vec![2, 4]);
+    std::sync::Arc::make_mut(&mut bad_mixed.pins.mixed).insert("w0".into(), vec![2, 4]);
     for settings in runs() {
         let mut engine = open_engine(&graph, &w, 16, &base, &settings);
         let want = gen_ids(&mut engine, req(&[3, 9, 4], 5));

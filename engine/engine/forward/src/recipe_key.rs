@@ -91,7 +91,7 @@ pub fn recipe_words(recipe: &Recipe, graph: &Graph) -> Option<Vec<u32>> {
         push_sites(&mut out, sites);
     }
     out.push(mixed.len() as u32);
-    for (path, widths) in mixed {
+    for (path, widths) in mixed.iter() {
         push_str(&mut out, path);
         out.push(widths.len() as u32);
         out.extend(widths.iter().copied());

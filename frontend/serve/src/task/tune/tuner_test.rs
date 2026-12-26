@@ -20,7 +20,7 @@ fn toy() -> (Engine, Graph, Recipe) {
     let g = stepper::<Norm, Swiglu>(&Config::toy(1, 16));
     let mut recipe = Recipe::default();
     recipe.barred.push("k".into());
-    recipe.pins.mixed.insert("experts".into(), vec![2, 3]);
+    std::sync::Arc::make_mut(&mut recipe.pins.mixed).insert("experts".into(), vec![2, 3]);
     let engine = Engine::open(g.clone(), 16, &recipe, &host_settings()).unwrap();
     (engine, g, recipe)
 }

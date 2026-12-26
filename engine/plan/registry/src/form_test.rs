@@ -8,7 +8,7 @@ use tessera_steps::form::{BF16_FORM, F32_FORM, named};
 fn expert_split_sizes() {
     let (out, inp) = (128usize, 256usize);
     let mut pins = Pins::default().pin("w", named("trellis_mix").unwrap());
-    pins.mixed.insert("w".into(), vec![2, 2, 3, 4]);
+    std::sync::Arc::make_mut(&mut pins.mixed).insert("w".into(), vec![2, 2, 3, 4]);
     let size = |first| {
         let share = Share {
             axis: 0,
@@ -22,6 +22,14 @@ fn expert_split_sizes() {
     };
     // Widths 3 + 4 against 2 + 2: three more bits.
     assert_eq!(size(2) - size(0), out * inp / 8 * 3);
+}
+
+#[test]
+fn scoped_pins_share_widths() {
+    let mut pins = Pins::default();
+    std::sync::Arc::make_mut(&mut pins.mixed).insert("w".into(), vec![2; 4]);
+    let scoped = pins.at("layer.0");
+    assert!(std::sync::Arc::ptr_eq(&pins.mixed, &scoped.mixed));
 }
 
 #[test]

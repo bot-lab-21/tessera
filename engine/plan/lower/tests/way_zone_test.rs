@@ -545,7 +545,7 @@ fn mixed_span_streams() {
         vec![tessera_graph::PathSeg::Field("w".into())],
     );
     let mut pins = Pins::default().pin("w", named("trellis_mix_pmcgx").expect("mixed form"));
-    pins.mixed.insert("w".into(), vec![2; 32]);
+    std::sync::Arc::make_mut(&mut pins.mixed).insert("w".into(), vec![2; 32]);
     let dev = Device::guess(&tessera_lower::Settings::default())
         .on(gb10_platform())
         .pinned(pins);

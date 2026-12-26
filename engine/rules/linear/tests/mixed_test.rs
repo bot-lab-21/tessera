@@ -36,7 +36,7 @@ fn widened_mixed_loads() {
     let mix = named("trellis_mix").unwrap();
     let widths = vec![2, 3, 2, 4];
     let mut pins = Pins::all(F32_FORM).pin("w", mix);
-    pins.mixed.insert("w".into(), widths.clone());
+    std::sync::Arc::make_mut(&mut pins.mixed).insert("w".into(), widths.clone());
     let plan = lower(&g, 0, &[(Rows, 1)], &Device::guess(&host()).pinned(pins)).unwrap();
     let w = (g.weights.iter())
         .position(|w| PathSeg::dotted(&w.path) == "w")

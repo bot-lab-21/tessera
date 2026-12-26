@@ -196,7 +196,7 @@ pub struct Pins {
     /// Checkpoint input scale for each calibrated matrix, by graph path.
     pub input_scales: Arc<BTreeMap<String, f32>>,
     /// Per-expert widths for mixed trellis weights.
-    pub mixed: BTreeMap<String, Vec<u32>>,
+    pub mixed: Arc<BTreeMap<String, Vec<u32>>>,
     /// Per-weight `[out, in]` share alignment requirements, by graph path.
     pub share_align: Arc<BTreeMap<String, [usize; 2]>>,
 }
@@ -231,7 +231,7 @@ impl Pins {
             named: Vec::new(),
             spots: Vec::new(),
             input_scales: Arc::default(),
-            mixed: BTreeMap::new(),
+            mixed: Arc::default(),
             share_align: Arc::default(),
         }
     }

@@ -53,7 +53,7 @@ fn disk_recipe_isolation() {
     };
     let mixed = |split: Vec<u32>| {
         let mut r = base.clone();
-        r.pins.mixed.insert("w0".into(), split);
+        std::sync::Arc::make_mut(&mut r.pins.mixed).insert("w0".into(), split);
         r
     };
     let scaled = |scale: f32| {

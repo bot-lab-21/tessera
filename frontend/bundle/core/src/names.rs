@@ -718,7 +718,7 @@ pub(crate) fn attach_mixed(
             std::sync::Arc::make_mut(&mut pins.input_scales).insert(key(), v);
         }
         if let Some(widths) = offer.mixed_widths(&c.name) {
-            pins.mixed.insert(key(), widths);
+            std::sync::Arc::make_mut(&mut pins.mixed).insert(key(), widths);
         }
         let align = if c.parts.is_empty() {
             offer.share_align(&c.name)
