@@ -431,6 +431,10 @@
           "takes": true
         },
         {
+          "flag": "--verbs-pair",
+          "takes": true
+        },
+        {
           "flag": "--ring",
           "takes": true
         },
@@ -890,6 +894,10 @@
         },
         {
           "flag": "--verbs",
+          "takes": true
+        },
+        {
+          "flag": "--verbs-pair",
           "takes": true
         },
         {
@@ -1441,6 +1449,10 @@
           "takes": true
         },
         {
+          "flag": "--verbs-pair",
+          "takes": true
+        },
+        {
           "flag": "--ring",
           "takes": true
         },
@@ -1974,6 +1986,10 @@
         },
         {
           "flag": "--verbs",
+          "takes": true
+        },
+        {
+          "flag": "--verbs-pair",
           "takes": true
         },
         {
@@ -2702,6 +2718,10 @@
             },
             {
               "flag": "--verbs",
+              "takes": true
+            },
+            {
+              "flag": "--verbs-pair",
               "takes": true
             },
             {

@@ -21,6 +21,12 @@ pub enum Fabric {
     Mesh(Vec<Port>),
     /// Rank r reaches r-1 over `prev` and r+1 over `next`.
     Ring { prev: Vec<Port>, next: Vec<Port> },
+    /// A mesh, plus a cable to `partner` over `direct`.
+    Pair {
+        mesh: Vec<Port>,
+        direct: Vec<Port>,
+        partner: u32,
+    },
 }
 
 /// One link to a peer: a queue pair per lane.
@@ -49,6 +55,7 @@ impl Fabric {
         match self {
             Fabric::Mesh(ports) => ports.clone(),
             Fabric::Ring { prev, next } => [prev.clone(), next.clone()].concat(),
+            Fabric::Pair { mesh, direct, .. } => [mesh.clone(), direct.clone()].concat(),
         }
     }
 
@@ -56,6 +63,15 @@ impl Fabric {
         match self {
             Fabric::Mesh(ports) => ports.len(),
             Fabric::Ring { prev, .. } => prev.len(),
+            Fabric::Pair { mesh, .. } => mesh.len(),
+        }
+    }
+
+    /// The rank a cable reaches, if any.
+    fn partner(&self) -> Option<u32> {
+        match self {
+            Fabric::Pair { partner, .. } => Some(*partner),
+            Fabric::Mesh(_) | Fabric::Ring { .. } => None,
         }
     }
 
@@ -64,6 +80,7 @@ impl Fabric {
         let (ports, more) = match &mut self {
             Fabric::Mesh(ports) => (ports, None),
             Fabric::Ring { prev, next } => (prev, Some(next)),
+            Fabric::Pair { mesh, direct, .. } => (mesh, Some(direct)),
         };
         for port in ports.iter_mut().chain(more.into_iter().flatten()) {
             port.tclass = tclass;
@@ -77,18 +94,25 @@ impl Fabric {
         let fits = match self {
             Fabric::Mesh(_) => ranks >= 2,
             Fabric::Ring { prev, next } => (2..=4).contains(&ranks) && prev.len() == next.len(),
+            Fabric::Pair {
+                mesh,
+                direct,
+                partner,
+            } => mesh.len() == direct.len() && *partner < ranks && *partner != rank,
         };
         if !fits || lanes == 0 || rank >= ranks {
             let what = format!("rank {rank} of {ranks} over {lanes} lanes");
             return Err(Error::Fit(what));
         }
         Ok(match self {
-            Fabric::Mesh(_) => {
+            Fabric::Mesh(_) | Fabric::Pair { .. } => {
+                let cabled = self.partner();
                 let channel = |peer: u32| Channel {
                     peer,
-                    ports: match peer == rank {
-                        true => Vec::new(),
-                        false => (0..lanes).collect(),
+                    ports: match peer {
+                        p if p == rank => Vec::new(),
+                        p if Some(p) == cabled => (lanes..2 * lanes).collect(),
+                        _ => (0..lanes).collect(),
                     },
                     meets: rank as usize,
                 };

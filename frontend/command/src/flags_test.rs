@@ -26,7 +26,7 @@ fn remote_flags_classified() {
         cors_origin dense_overlay diarizer group head host join_timeout kernel_cache lora max_body mentat \
         mentat_shape no_warm overlay peer_port peers port port_file rank ranks recall_embed recall_lru_mb \
         recall_max_chars recall_store recall_tier recall_top_k ring script tclass \
-        trust_chat_template tts tune vad verbs warm_buckets"
+        trust_chat_template tts tune vad verbs verbs_pair warm_buckets"
         .split_whitespace()
         .collect();
     let allow: BTreeSet<&str> = REMOTE_ALLOW.iter().copied().collect();

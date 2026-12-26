@@ -121,7 +121,7 @@ pub(crate) fn fabric_rate_in(root: &Path, fabric: &Fabric) -> Option<f64> {
         Some(total)
     };
     match fabric {
-        Fabric::Mesh(ports) => sum(ports),
+        Fabric::Mesh(ports) | Fabric::Pair { mesh: ports, .. } => sum(ports),
         Fabric::Ring { prev, next } => Some(sum(prev)?.min(sum(next)?)),
     }
 }

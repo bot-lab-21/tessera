@@ -23,7 +23,8 @@ use tessera_frontend_settings::MentatEnv;
 
 /// The flags for `Ranks::flag`.
 pub const FLAGS: &str = "[--rank <n> --peers <ip:port>,... [--parts <a>,<b>,...] \
-[--verbs <dev>[:<gid>],... | --ring <prev>,.../<next>,...] [--sums auto|host|grid|arx|p2p|whole] \
+[--verbs <dev>[:<gid>],... [--verbs-pair <a>-<b>,...=<dev>,...] | --ring <prev>,.../<next>,...] \
+[--sums auto|host|grid|arx|p2p|whole] \
 [--sum-wire f32|bf16|f16|fp8] [--tclass <0-255>] [--moe ep|ep+<n>|tp|tp<n>] \
 [--mentat <addr> [--group <name>] [--ranks <n>] [--head <ip|host>] \
 [--mentat-shape mesh|ring] [--peer-port <port>] [--join-timeout <secs>]]]";
@@ -139,6 +140,10 @@ pub struct Ranks {
     parts: Vec<u32>,
     /// RDMA ports for the sums, after the ranks meet.
     fabric: Option<Fabric>,
+    /// Rank pairs that share a cable.
+    pairs: Vec<[u32; 2]>,
+    /// The cable's port specs, in lane order.
+    direct: String,
     /// The traffic class RDMA queue pairs send with.
     tclass: u8,
     /// How sums run across ranks.
@@ -195,6 +200,19 @@ impl Ranks {
                 };
             }
             "--verbs" => self.fabric = Some(Fabric::Mesh(ports(value).ok()?)),
+            "--verbs-pair" => {
+                let (pairs, direct) = value.split_once('=')?;
+                let pair = |p: &str| {
+                    let (a, b) = p.split_once('-')?;
+                    Some([a.parse::<u32>().ok()?, b.parse().ok()?])
+                };
+                let pairs: Vec<[u32; 2]> = pairs.split(',').map(pair).collect::<Option<_>>()?;
+                let mut all = pairs.concat();
+                all.sort_unstable();
+                let unique = all.windows(2).all(|w| w[0] != w[1]);
+                (unique && !direct.is_empty()).then_some(())?;
+                (self.pairs, self.direct) = (pairs, direct.into());
+            }
             "--tclass" => self.tclass = value.parse().ok()?,
             "--ring" => {
                 let (prev, next) = value.split_once('/')?;
@@ -244,6 +262,9 @@ impl Ranks {
 
     /// Checks mentat flag combinations without applying env defaults.
     pub(crate) fn validate_mentat(&self) -> Result<(), String> {
+        if self.mentat.enabled() && !self.pairs.is_empty() {
+            return Err("cannot combine --mentat with --verbs-pair".into());
+        }
         self.mentat.validate(!self.peers.is_empty(), self.rank_set)
     }
 
@@ -401,8 +422,30 @@ impl Ranks {
     pub fn fabric_kind(&self) -> Option<&'static str> {
         match self.fabric {
             Some(Fabric::Ring { .. }) => Some("ring"),
-            Some(Fabric::Mesh(_)) => Some("mesh"),
+            Some(Fabric::Mesh(_) | Fabric::Pair { .. }) => Some("mesh"),
             None => None,
+        }
+    }
+
+    /// The fabric, with any cable to this rank's partner.
+    pub(crate) fn cabled(&self) -> Result<Option<Fabric>, String> {
+        let partner = self.pairs.iter().find_map(|&[a, b]| match self.rank {
+            r if r == a => Some(b),
+            r if r == b => Some(a),
+            _ => None,
+        });
+        match (&self.fabric, partner) {
+            (fabric, None) => Ok(fabric.clone()),
+            (Some(Fabric::Mesh(mesh)), Some(partner)) => {
+                let direct = ports(&self.direct).map_err(|e| e.to_string())?;
+                let mesh = mesh.clone();
+                Ok(Some(Fabric::Pair {
+                    mesh,
+                    direct,
+                    partner,
+                }))
+            }
+            (_, Some(_)) => Err("--verbs-pair needs --verbs".into()),
         }
     }
 
@@ -537,7 +580,7 @@ impl Ranks {
         let mut met = self.met(wait)?;
         let fabric = match &self.session {
             Some(session) => session.agree_fabric(&mut *met, self.fabric.as_ref())?,
-            None => self.fabric.clone(),
+            None => self.cabled()?,
         };
         let fabric = fabric.map(|f| f.classed(self.tclass));
         let fabric = fabric.as_ref();

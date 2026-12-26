@@ -36,6 +36,20 @@ fn mesh_wiring() {
 }
 
 #[test]
+fn pair_wiring() {
+    let pair = |partner| Fabric::Pair {
+        mesh: ports(&["a", "b"]),
+        direct: ports(&["c", "d"]),
+        partner,
+    };
+    let w = pair(2).wiring(1, 3).unwrap();
+    assert_eq!(w.channels[0], channel(0, vec![0, 1], 1));
+    assert_eq!(w.channels[2], channel(2, vec![2, 3], 1));
+    assert_eq!((pair(2).ports().len(), pair(2).lanes()), (4, 2));
+    assert!(pair(1).wiring(1, 3).is_err() && pair(3).wiring(1, 3).is_err());
+}
+
+#[test]
 fn ring_wiring() {
     let fabric = Fabric::Ring {
         prev: ports(&["p0", "p1"]),

@@ -231,12 +231,13 @@ pub(crate) struct SharedEngine(Engine);
 unsafe impl Send for SharedEngine {}
 unsafe impl Sync for SharedEngine {}
 
-/// True when mesh lanes use distinct ports with peers.
+/// True when a mesh's lanes own disjoint ports.
 pub(crate) fn can_split_wiring(ranks: u32, lanes: usize, ports: usize, wiring: &Wiring) -> bool {
-    if lanes <= 1 || wiring.relay.is_some() || ranks as usize <= lanes || ports < lanes {
+    let mesh = wiring.relay.is_none() && wiring.channels.len() == ranks as usize;
+    if lanes <= 1 || !mesh || ranks as usize <= lanes || ports < lanes {
         return false;
     }
-    let mut lane_port: Vec<Option<usize>> = vec![None; lanes];
+    let mut owner: Vec<Option<usize>> = vec![None; ports];
     for &c in &wiring.sends {
         let Some(ch) = wiring.channels.get(c) else {
             return false;
@@ -245,32 +246,21 @@ pub(crate) fn can_split_wiring(ranks: u32, lanes: usize, ports: usize, wiring: &
             return false;
         }
         for (l, &p) in ch.ports.iter().enumerate() {
-            if p >= ports {
-                return false;
-            }
-            match lane_port[l] {
-                None => lane_port[l] = Some(p),
-                Some(prev) if prev == p => {}
-                Some(_) => return false,
+            match owner.get(p).copied() {
+                Some(None) => owner[p] = Some(l),
+                Some(Some(prev)) if prev == l => {}
+                _ => return false,
             }
         }
     }
-    let mut seen = vec![false; ports];
-    for p in lane_port {
-        let Some(p) = p else {
-            return false;
-        };
-        if std::mem::replace(&mut seen[p], true) {
-            return false;
-        }
-    }
-    true
+    (0..lanes).all(|l| owner.contains(&Some(l)))
 }
 
 /// Exclusive per-lane QPs and CQ with the shared engine core.
 pub(crate) struct LaneEngine {
     lane: usize,
-    port: usize,
+    /// Ports whose CQs this lane alone polls.
+    ports: Vec<usize>,
     links: Vec<Option<Link>>,
     shared: Arc<SharedEngine>,
 }
@@ -295,20 +285,23 @@ impl LaneEngine {
         let mut per_lane: Vec<Vec<Option<Link>>> = (0..lanes)
             .map(|_| (0..channels).map(|_| None).collect())
             .collect();
-        let mut lane_ports = vec![0usize; lanes];
+        let mut lane_ports = vec![Vec::new(); lanes];
         for (ch_i, ch_links) in all.into_iter().enumerate() {
             for (l, link) in ch_links.into_iter().enumerate() {
-                lane_ports[l] = link.port;
+                if !lane_ports[l].contains(&link.port) {
+                    lane_ports[l].push(link.port);
+                }
                 per_lane[l][ch_i] = Some(link);
             }
         }
         let shared = Arc::new(SharedEngine(engine));
         let workers = per_lane
             .into_iter()
+            .zip(lane_ports)
             .enumerate()
-            .map(|(lane, links)| Self {
+            .map(|(lane, (links, ports))| Self {
                 lane,
-                port: lane_ports[lane],
+                ports,
                 links,
                 shared: Arc::clone(&shared),
             })
@@ -452,16 +445,23 @@ impl LaneEngine {
         }
     }
 
-    /// Polls this lane's exclusive CQ, forwarding tagged IDs to `on_id`.
+    /// Polls this lane's exclusive CQs, forwarding tagged IDs to `on_id`.
     pub(crate) fn poll_with(&self, mut on_id: impl FnMut(u64)) -> Result<(), Error> {
         let e = &self.shared.0;
-        poll_cq_one(e.lib, e.opened[self.port].cq, true, &mut on_id)
+        let mut first = Ok(());
+        for &port in &self.ports {
+            let polled = poll_cq_one(e.lib, e.opened[port].cq, true, &mut on_id);
+            first = first.and(polled);
+        }
+        first
     }
 
-    /// Drains this lane's CQ during fault teardown.
+    /// Drains this lane's CQs during fault teardown.
     pub(crate) fn poll_drain(&self, mut on_id: impl FnMut(u64)) {
         let e = &self.shared.0;
-        let _ = poll_cq_one(e.lib, e.opened[self.port].cq, false, &mut on_id);
+        for &port in &self.ports {
+            let _ = poll_cq_one(e.lib, e.opened[port].cq, false, &mut on_id);
+        }
     }
 
     /// Resets or destroys this lane's QPs to stop RNIC DMA.

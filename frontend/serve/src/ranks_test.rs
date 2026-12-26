@@ -188,6 +188,22 @@ fn ranks_reload_together() {
     assert_eq!(follower.join().unwrap().as_deref(), Some(&b"{}"[..]));
 }
 #[test]
+fn pair_flags() {
+    use tessera_engine::comm::Fabric;
+    let (mut r, mut m) = (Ranks::default(), Ranks::default());
+    let mut set = |k, v| r.flag(k, v).is_some();
+    assert!(!set("--verbs-pair", "1-2,2-3=d:1") && !set("--verbs-pair", "1-1=d:1"));
+    assert!(set("--verbs-pair", "1-2,3-4=d:1,e:2") && set("--rank", "2"));
+    assert!(r.cabled().is_err() && r.flag("--verbs", "m:1,n:2").is_some());
+    assert!(matches!(
+        r.cabled(),
+        Ok(Some(Fabric::Pair { partner: 1, .. }))
+    ));
+    assert!(r.flag("--rank", "0").is_some() && matches!(r.cabled(), Ok(Some(Fabric::Mesh(_)))));
+    assert!(m.flag("--mentat", "localhost:6379").is_some() && m.validate_mentat().is_ok());
+    assert!(m.flag("--verbs-pair", "0-1=d:1").is_some() && m.validate_mentat().is_err());
+}
+#[test]
 fn mentat_flags() {
     use crate::start::Options;
     use tessera_frontend_settings::MentatEnv;
