@@ -78,6 +78,11 @@ pub fn parse_mix_form(name: &str) -> Option<u32> {
     }
 }
 
+/// Parses `trellis_rows_mul1` as its book.
+pub fn parse_rows(name: &str) -> Option<u32> {
+    (name == "trellis_rows_mul1").then_some(1)
+}
+
 /// Parses `trellis_mix[_{mul1,pmcgx,pmul1x_f16,pmul1x}]` as its book.
 pub fn parse_mix_half(name: &str) -> Option<u32> {
     match name {

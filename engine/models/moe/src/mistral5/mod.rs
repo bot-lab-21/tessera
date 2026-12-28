@@ -70,6 +70,8 @@ pub struct BlockSpec {
     pub mixer_sub: usize,
     pub routed_ffn: Option<u64>,
     pub ffn_sub: Option<usize>,
+    /// The routed down reads unrotated input rows.
+    pub rows: bool,
 }
 
 /// Parses `hybrid_layer_pattern` and optional `dsa.sharing` into fused blocks.
@@ -105,6 +107,7 @@ pub fn parse_pattern(pattern: &str, sharing: Option<&str>) -> Result<Vec<BlockSp
                     mixer_sub: idx,
                     ffn_sub: None,
                     routed_ffn: None,
+                    rows: false,
                 });
             }
             '-' | 'E' => {
@@ -417,7 +420,9 @@ impl Pass<'_> {
                 FfnBlock::Moe { conn, norm, moe } => {
                     let x_ffn = conn.read(&streams, &lead).rms_norm(norm, c.eps);
                     let short = x_short.as_ref().unwrap_or(&x_ffn);
-                    let [y_ffn] = m.composite(Composite::Moe, || [moe.apply(m, c, &x_ffn, short)]);
+                    let rows = c.blocks[l].rows;
+                    let [y_ffn] =
+                        m.composite(Composite::Moe, || [moe.apply(m, c, &x_ffn, short, rows)]);
                     conn.write(&streams, &y_ffn, &lead, c.max_forget)
                 }
             };

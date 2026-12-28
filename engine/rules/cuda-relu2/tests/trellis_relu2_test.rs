@@ -223,7 +223,13 @@ fn dec_k2_plain_handoff() {
 fn dec_flatten_symbols() {
     let src = include_str!("../src/trellis_relu2/decode.cu");
     let dispatch = include_str!("../src/trellis_relu2/dispatch.cuh");
-    let local = [RELU2_COMMON, ("dispatch.cuh", dispatch)];
+    let shared = include_str!("../src/trellis_relu2/shared.cuh");
+    let shared = ("shared.cuh", shared);
+    let rowset = (
+        "rowset.cuh",
+        include_str!("../src/trellis_relu2/rowset.cuh"),
+    );
+    let local = [RELU2_COMMON, ("dispatch.cuh", dispatch), shared, rowset];
     let dec = flatten_local(Backend::Cuda, "moe_relu2.kernel", src, &local);
     assert!(dec.contains("r2c_dec_dn_split_k3"));
     let fs = [

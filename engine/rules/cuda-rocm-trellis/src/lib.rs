@@ -38,6 +38,7 @@ pub use tessera_linear::trellis_form::{dense_pick, find_matmul};
 use tessera_linear::{Epi, match_trellis_site};
 pub use tessera_linear::{MixSite, match_mix};
 use tessera_lower::{Arg, Compute, Draft, Kernel, Launch, Load, Needs, Shape, Step, T, Tree};
+pub use tessera_mem::trellis::parse_rows;
 pub use tune::{DtrTune, any_knob_set, plan_target, pre_sk_splits};
 
 const TRELLIS: &str = include_str!("mma.cu");

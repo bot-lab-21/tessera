@@ -195,6 +195,22 @@ fn mock_exlr8(c: &Config, hf: bool) -> MemOffer {
         packed: HashMap::new(),
     }
 }
+/// Row-form downs mark their own layers.
+#[test]
+fn row_layers_found() {
+    let rows = Stored::Form(trellis::rows_for(Codebook::Mul1).unwrap());
+    let plain = Stored::Form(trellis::form_for_half(8, Codebook::Mul1).unwrap());
+    for prefix in ["model.layers.", "layers."] {
+        let name = |l: usize, p: &str| format!("{prefix}{l}.mlp.experts.{p}.weight");
+        let slices = [
+            sl(name(1, "down"), [2, 128, 128], plain),
+            sl(name(2, "down"), [2, 128, 128], rows),
+            sl(name(3, "up"), [2, 128, 128], rows),
+            sl(name(9, "down"), [2, 128, 128], rows),
+        ];
+        assert_eq!(super::row_layers(&slices, 4), [false, false, true, false]);
+    }
+}
 #[test]
 fn release_config_parses() {
     let json = r#"{"architectures":["ErgoForCausalLM"],"first_dense_intermediate_size":32768,"global_attention_every_n_layers":4,"global_attention_scale":null,"head_dim":128,"hidden_size":8192,"intermediate_size":4096,"local_attention_window":512,"model_type":"ergo","moe_expert_output_rms_norm":true,"moe_intermediate_size":4096,"moe_latent_size":0,"moe_load_balance_strategy":"deepseek","moe_routed_scaling_factor":2.8284271247461903,"moe_routing_method":"sigmoid_topk","num_attention_heads":64,"num_dense_blocks":1,"num_experts":256,"num_experts_per_tok":8,"num_hidden_layers":64,"num_key_value_heads":8,"rms_norm_eps":1e-12,"rope_theta":1000000.0,"shared_intermediate_size":8192,"tie_word_embeddings":false,"vocab_size":262144}"#;
@@ -202,6 +218,7 @@ fn release_config_parses() {
     assert_eq!((c.stack.layers, c.dense_layers, c.window), (64, 1, 512));
     assert_eq!(c.full_layers.iter().filter(|&&f| f).count(), 16);
     assert!(c.full_layers[3] && !c.full_layers[0] && c.full_layers[63]);
+    assert_eq!(c.row_layers, [false; 64]);
 }
 #[test]
 fn offer_resolves_transforms() {

@@ -126,6 +126,9 @@ fn forward_step_parity() {
     let nano = Config::mistral5_small();
     check_forward_step_parity::<Moe>(&nano);
     check_forward_step_parity::<RotatedMoe>(&nano);
+    let mut rows = Config::mistral5_small();
+    (rows.blocks.iter_mut()).for_each(|b| b.rows = b.ffn == FfnKind::Moe);
+    check_forward_step_parity::<RotatedMoe>(&rows);
 
     let mut flash = Config::mistral5_small();
     flash.bias_space = BiasSpace::Logit;

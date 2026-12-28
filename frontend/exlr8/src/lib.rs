@@ -16,6 +16,9 @@ mod paged;
 mod release;
 #[cfg(test)]
 mod release_test;
+mod rows;
+#[cfg(test)]
+mod rows_test;
 mod shard;
 #[cfg(test)]
 mod shard_test;

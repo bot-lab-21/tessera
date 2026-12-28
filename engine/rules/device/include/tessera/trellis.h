@@ -62,6 +62,11 @@ TESSERA_FN bool from_form_kind_k2(u32 form_kind, u32* k2_out, u32* book_out) {
         *book_out = offset / 3u;
         return true;
     }
+    if (form_kind == FORM_TRELLIS_K5_MUL1 || form_kind == FORM_TRELLIS_K6_MUL1) {
+        *k2_out = (form_kind == FORM_TRELLIS_K5_MUL1) ? 10u : 12u;
+        *book_out = BOOK_MUL1;
+        return true;
+    }
     if (form_kind >= FORM_TRELLIS_K2_PMUL1X_F16 && form_kind <= FORM_TRELLIS_K4_PMUL1X_F16) {
         *k2_out = 2u * (2u + (form_kind - FORM_TRELLIS_K2_PMUL1X_F16));
         *book_out = BOOK_PMUL1X_F16;
@@ -684,7 +689,7 @@ TESSERA_FN void decode_pair_words(u32 a, u32 b, u32 c, const word_map& wm, u32 f
 // Decodes the staged tile `tw` (`K2`) into four f16x2 pairs.
 template <u32 K2, u32 BOOK>
 TESSERA_FN void decode_tile_k2(const u32* tw, const word_map& wm, u32 frag[4]) {
-    if constexpr (K2 > 8u && BOOK == BOOK_MUL1_F16) {
+    if constexpr (K2 > 8u && (BOOK == BOOK_MUL1_F16 || BOOK == BOOK_MUL1)) {
         decode_tile_wide<K2, BOOK>(tw, wm, frag);
     } else if constexpr (e4m3_pair(BOOK) || BOOK == BOOK_PMUL1X_F16) {
         u32 c = (K2 == 9u) ? tw[(wm.i1 + 1u) % (4u * K2)] : 0u;

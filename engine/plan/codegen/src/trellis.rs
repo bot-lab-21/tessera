@@ -9,6 +9,7 @@ use tessera_mem::trellis::*;
 pub use tessera_mem::trellis::{INPUT_SIDE, alloc_mixed, packed};
 
 tessera_mem::trellis_fns!(kernel_fns);
+tessera_mem::trellis_row_fns!(kernel_fns);
 
 /// A codebook, typed for kernel text.
 pub trait LoadBook {
@@ -66,6 +67,17 @@ macro_rules! kernel_books {
                 $(Codebook::$book => [
                     mix_one_ir::<book::$book>(name, at[0], at[1], at[2]),
                     mix_four_ir::<book::$book>(name, at[0], at[1], at[2]),
+                ],)*
+            }
+        }
+
+        /// A row set's helpers. `at` names each width's form.
+        fn row_decoders(name: &'static str, codebook: Codebook) -> [Helper; 2] {
+            let at = [2, 3, 4, 5, 6].map(|k| form_for(k, codebook).expect("a width's form").name());
+            match codebook {
+                $(Codebook::$book => [
+                    rows_one_ir::<book::$book>(name, at[0], at[1], at[2], at[3], at[4]),
+                    rows_four_ir::<book::$book>(name, at[0], at[1], at[2], at[3], at[4]),
                 ],)*
             }
         }
@@ -247,6 +259,82 @@ mix_helpers! {
     "form_{name}_x4" fn mix_four(name) -> F32x4 = quad;
 }
 
+/// Element `i` of a row set at `p`, with residual.
+#[helper("form_{name}")]
+fn rows_one<B: LoadBook>(
+    #[build] name: &'static str,
+    #[build] k2: &'static str,
+    #[build] k3: &'static str,
+    #[build] k4: &'static str,
+    #[build] k5: &'static str,
+    #[build] k6: &'static str,
+    p: Buf<U8>,
+    i: u64,
+) -> f32 {
+    let inp = p.word(0);
+    let out = p.word(4);
+    let side = p.word(8);
+    let held = p.word(HEAD as u32);
+    let exact = p.word(HEAD as u32 + 4);
+    let elems = inp as u64 * out as u64;
+    let m = (i / elems) as u32;
+    let n = i - m as u64 * elems;
+    let c = (n / inp as u64) as u32;
+    let row = (n - c as u64 * inp as u64) as u32;
+    let entry = p + mix_row(name, m);
+    let base = (entry.word(0) as u64) | ((entry.word(4) as u64) << 32);
+    let ends = mix_row(name, held);
+    let pattern = p + (ends + 8 * row_entry::body(m, row) as u64);
+    let k = pattern.word(4);
+    let tile = row_tile::body(out, side, c);
+    let t = p + (base + row_byte::body(entry.word(8), pattern.word(0), k, row, tile));
+    let j = row_slot::body(side, c);
+    let mut v = if k == 2 {
+        code::<B, 8>(k2, t, j)
+    } else if k == 3 {
+        code::<B, 12>(k3, t, j)
+    } else if k == 4 {
+        code::<B, 16>(k4, t, j)
+    } else if k == 5 {
+        code::<B, 20>(k5, t, j)
+    } else {
+        code::<B, 24>(k6, t, j)
+    };
+    if exact != 0 {
+        let counts = ends + ROW_PATTERN as u64 * held as u64;
+        let ids = counts + 4 * (held as u64 + 1);
+        let residual = (ids + 4 * exact as u64 + 15) / 16 * 16;
+        let first = p + counts;
+        for x in first.word(4 * m)..first.word(4 * m + 4) {
+            if (p + ids).word(4 * x) == row {
+                let from = residual + 2 * (x as u64 * out as u64 + c as u64);
+                v += (p + from).half(0).f16(0);
+            }
+        }
+    }
+    v
+}
+
+/// Elements `i..i+4` of a row set at `p`.
+#[helper("form_{name}_x4")]
+fn rows_four<B: LoadBook>(
+    #[build] name: &'static str,
+    #[build] k2: &'static str,
+    #[build] k3: &'static str,
+    #[build] k4: &'static str,
+    #[build] k5: &'static str,
+    #[build] k6: &'static str,
+    p: Buf<U8>,
+    i: u64,
+) -> F32x4 {
+    F32x4::new(
+        rows_one::<B>(name, k2, k3, k4, k5, k6, p, i),
+        rows_one::<B>(name, k2, k3, k4, k5, k6, p, i + 1),
+        rows_one::<B>(name, k2, k3, k4, k5, k6, p, i + 2),
+        rows_one::<B>(name, k2, k3, k4, k5, k6, p, i + 3),
+    )
+}
+
 /// The `Load` methods every trellis form shares.
 macro_rules! coded_load {
     () => {
@@ -266,16 +354,24 @@ macro_rules! coded_load {
     };
 }
 
-impl Load for TrellisMix {
-    coded_load!();
-    fn decoder(&self, wide: bool) -> Option<Helper> {
-        let [one, four] = mix_decoders(self.name, self.codebook);
-        Some(if wide { four } else { one })
-    }
-    fn header(&self) -> Vec<Helper> {
-        mix_decoders(self.name, self.codebook).into()
-    }
+/// A set's `Load`: `$helpers` gives its two decoders.
+macro_rules! set_load {
+    ($set:ty, $helpers:ident) => {
+        impl Load for $set {
+            coded_load!();
+            fn decoder(&self, wide: bool) -> Option<Helper> {
+                let [one, four] = $helpers(self.name, self.codebook);
+                Some(if wide { four } else { one })
+            }
+            fn header(&self) -> Vec<Helper> {
+                $helpers(self.name, self.codebook).into()
+            }
+        }
+    };
 }
+
+set_load!(TrellisMix, mix_decoders);
+set_load!(TrellisRows, row_decoders);
 
 impl<const K4: u32> Load for Trellis<K4> {
     coded_load!();
@@ -324,3 +420,11 @@ macro_rules! register_mixes {
 }
 
 tessera_mem::trellis_mixes!(register_mixes);
+
+macro_rules! register_rowsets {
+    ($(($book:ident, $suffix:literal, $rows:ident, $kind:literal),)*) => {
+        $(form!(concat!("trellis_rows", $suffix) => tessera_mem::trellis::$rows);)*
+    };
+}
+
+tessera_mem::trellis_rowsets!(register_rowsets);

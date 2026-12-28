@@ -239,9 +239,13 @@ impl Coded {
         Some((site, [x, codes, ids]))
     }
 
-    fn rotated(tree: &Tree, at: T, block: usize) -> Option<(Self, Vec<T>)> {
+    fn rotated(tree: &Tree, at: T, block: usize, row_in: bool) -> Option<(Self, Vec<T>)> {
         bf16_flag(tree.node(at).form)?;
-        let r = tree.site::<Rotated>(at)?;
+        let r = if row_in {
+            Rotated::unturned(tree, at)?
+        } else {
+            tree.site::<Rotated>(at)?
+        };
         if r.block as usize != block {
             return None;
         }
@@ -272,22 +276,39 @@ impl Coded {
 
     /// The site at `at` and its reads, rotating `block` channels.
     pub fn find(tree: &Tree, at: T, block: usize) -> Option<(Self, Vec<T>)> {
-        Self::find_with(tree, at, block, false)
+        Self::find_with(tree, at, block, false, false)
     }
 
     /// Like `find`, also fusing softcap and clamp SwiGLU post-ops.
     pub fn find_capped(tree: &Tree, at: T, block: usize) -> Option<(Self, Vec<T>)> {
-        Self::find_with(tree, at, block, true)
+        Self::find_with(tree, at, block, true, false)
     }
 
-    fn find_with(tree: &Tree, at: T, block: usize, softcap: bool) -> Option<(Self, Vec<T>)> {
+    /// Like `find_capped`, where `x` meets the matrices unrotated.
+    pub fn find_rows(tree: &Tree, at: T, block: usize) -> Option<(Self, Vec<T>)> {
+        Self::find_with(tree, at, block, true, true)
+    }
+
+    fn find_with(
+        tree: &Tree,
+        at: T,
+        block: usize,
+        softcap: bool,
+        row_in: bool,
+    ) -> Option<(Self, Vec<T>)> {
         let y_bf16 = bf16_flag(tree.node(at).form)?;
-        let (mut site, reads) = Self::find_any(tree, at, block, softcap)?;
+        let (mut site, reads) = Self::find_any(tree, at, block, softcap, row_in)?;
         site.y_bf16 = y_bf16;
         Some((site, reads))
     }
 
-    fn find_any(tree: &Tree, at: T, block: usize, softcap: bool) -> Option<(Self, Vec<T>)> {
+    fn find_any(
+        tree: &Tree,
+        at: T,
+        block: usize,
+        softcap: bool,
+        row_in: bool,
+    ) -> Option<(Self, Vec<T>)> {
         let node = tree.node(at);
         if node.term == Term::Op(Op::Matmul) {
             let (site, [x, codes, ids]) =
@@ -299,7 +320,7 @@ impl Coded {
                 .map(|(i, c)| (i, c, 3))
                 .or_else(|| match_clamp(tree, at).map(|(i, c)| (i, c, 6)))
             && !tree.root(inner)
-            && let Some((mut site, reads)) = Self::rotated(tree, inner, block)
+            && let Some((mut site, reads)) = Self::rotated(tree, inner, block, row_in)
         {
             site.post = post;
             site.cap = cap;
@@ -308,7 +329,7 @@ impl Coded {
         if node.term != Term::Stage(Stage::Mul) {
             return None;
         }
-        if let Some(found) = Self::rotated(tree, at, block) {
+        if let Some(found) = Self::rotated(tree, at, block, row_in) {
             return Some(found);
         }
         let (a, b) = (node.args[0], *node.args.get(1)?);
@@ -319,13 +340,13 @@ impl Coded {
             && let &[inner] = tree.node(a).args.as_slice()
             && !tree.root(inner)
         {
-            if let Some((mut site, reads)) = Self::rotated(tree, inner, block) {
+            if let Some((mut site, reads)) = Self::rotated(tree, inner, block, row_in) {
                 site.post = 5;
                 return Some((site, reads));
             }
             if let Some((src, cap)) = Self::softcap(tree, inner)
                 && !tree.root(src)
-                && let Some((mut site, reads)) = Self::rotated(tree, src, block)
+                && let Some((mut site, reads)) = Self::rotated(tree, src, block, row_in)
             {
                 site.post = 8;
                 site.cap = cap;
@@ -361,7 +382,7 @@ impl Coded {
                 },
                 _ => (cand, 1, 0.0),
             };
-            let Some((mut site, mut reads)) = Self::rotated(tree, inner, block) else {
+            let Some((mut site, mut reads)) = Self::rotated(tree, inner, block, row_in) else {
                 continue;
             };
             let want = if matches!(post, 2 | 4 | 7) {

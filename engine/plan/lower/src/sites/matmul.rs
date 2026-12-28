@@ -263,8 +263,9 @@ pub struct PreRotated {
     pub block: u32,
 }
 
-impl Pattern for PreRotated {
-    fn find(tree: &Tree, at: T) -> Option<Self> {
+impl Rotated {
+    /// `PreRotated`'s chain at `at`, whatever its scales and matrix hold.
+    pub fn unturned(tree: &Tree, at: T) -> Option<Self> {
         let mul = Term::Stage(Stage::Mul);
         let node = tree.node(at);
         if node.term != mul {
@@ -285,13 +286,28 @@ impl Pattern for PreRotated {
         let &[x, suh] = tree.inner(scaled, &mul)? else {
             return None;
         };
-        if tree.node(suh).shape.len() != 1 || tree.node(svh).shape.len() != 1 {
-            return None;
-        }
-        if !matches!(tree.node(w).shape.as_slice(), &[n, k] if n > 0 && k > 0) {
-            return None;
-        }
         Some(Self {
+            x,
+            w,
+            suh,
+            svh,
+            block,
+        })
+    }
+}
+
+impl Pattern for PreRotated {
+    fn find(tree: &Tree, at: T) -> Option<Self> {
+        let Rotated {
+            x,
+            w,
+            suh,
+            svh,
+            block,
+        } = Rotated::unturned(tree, at)?;
+        let vector = |t: T| tree.node(t).shape.len() == 1;
+        let matrix = matches!(tree.node(w).shape.as_slice(), &[n, k] if n > 0 && k > 0);
+        (vector(suh) && vector(svh) && matrix).then_some(Self {
             x,
             w,
             suh,

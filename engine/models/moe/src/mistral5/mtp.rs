@@ -22,6 +22,7 @@ pub fn mtp_config(target: &Config) -> Config {
         mixer_sub: 0,
         ffn_sub: Some(0),
         routed_ffn: None,
+        rows: false,
     }];
     c
 }
@@ -145,7 +146,9 @@ fn mtp_stepper_of<R: Routed>(c: &Config, host_embed: bool) -> Graph {
             let res = x.add(&y_attn);
             let x_ffn = res.rms_norm(&w.ffn_norm, c.eps);
             let route_in = x_short.as_ref().unwrap_or(&x_ffn);
-            let [y_ffn] = m.composite(Composite::Moe, || [w.moe.apply(&m, c, &x_ffn, route_in)]);
+            let [y_ffn] = m.composite(Composite::Moe, || {
+                [w.moe.apply(&m, c, &x_ffn, route_in, false)]
+            });
             [res.add(&y_ffn)]
         });
         [x.rms_norm(&w.norm, c.eps)]

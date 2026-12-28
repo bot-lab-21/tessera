@@ -435,8 +435,11 @@ pub(crate) fn sizes(idx: &File, probe_k2: u32, shared_k2: u32) -> Option<Sizes> 
 /// A projection's codebook, from its codes file tensor names.
 pub(crate) fn codebook(codes: &File, shared: bool, proj: Proj) -> Result<Codebook, Error> {
     let head = if shared { "shared." } else { "" };
-    let stem = format!("{head}trellis.{}", proj.name());
-    Ok(coded(View::plain(codes), &stem)?.1)
+    let stem = |kind: &str| format!("{head}{kind}.{}", proj.name());
+    let found = coded(View::plain(codes), &stem("trellis"));
+    Ok(found
+        .or_else(|e| coded(View::plain(codes), &stem("rows")).map_err(|_| e))?
+        .1)
 }
 
 /// The layer's slices: codes as trellis sets, rotations as floats.
@@ -469,6 +472,7 @@ pub(crate) fn offered(
         };
         let name = p.name();
         let (su_stored, sv_stored) = match p {
+            Proj::Down if crate::rows::has_rows(idx) => (Stored::F16, Stored::F16),
             Proj::Down => (Stored::F16, Stored::B128_F16),
             _ => (Stored::B128_F16, Stored::F16),
         };
@@ -529,6 +533,7 @@ pub(crate) fn floats(idx: View<'_>, local: &str, k2: u32) -> Result<Vec<f32>, Er
             half(format!("{tag}.{p}.svh"))
         }
         "experts.down.su" => half(format!("{tag}.down.suh")),
+        "experts.down.sv" if crate::rows::has_rows(idx.file()) => half(format!("{tag}.down.sv")),
         "experts.down.sv" => Ok(repeated(&half(format!("{tag}.down.sv_block"))?)),
         "shared_experts.gate_proj.suh" | "shared_experts.up_proj.suh" => {
             let p = &local["shared_experts.".len()..local.len() - "_proj.suh".len()];
@@ -556,7 +561,11 @@ pub(crate) struct Cut {
 }
 
 /// Reads disjoint tensor slices across `codes`'s reader threads.
-fn read_slices(codes: &File, name: &str, jobs: &mut [(u64, &mut [u8])]) -> Result<(), Error> {
+pub(crate) fn read_slices(
+    codes: &File,
+    name: &str,
+    jobs: &mut [(u64, &mut [u8])],
+) -> Result<(), Error> {
     let threads = codes.max_readers().min(jobs.len());
     if threads <= 1 {
         for (at, dst) in jobs.iter_mut() {

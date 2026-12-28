@@ -38,6 +38,8 @@ pub struct Config {
     pub window: u64,
     /// True for global NoPE layers, false for sliding RoPE.
     pub full_layers: Vec<bool>,
+    /// True where the routed down reads unrotated input rows.
+    pub row_layers: Vec<bool>,
     /// Optional logit scale multiplier on global layers.
     pub global_scale: Option<f32>,
     pub rope_theta: f32,
@@ -141,6 +143,7 @@ impl Config {
             route_scale: k.read_or(&top, "moe_routed_scaling_factor", (top_k as f32).sqrt()),
             window: window.max(1),
             full_layers: read_full_layers(k, layers),
+            row_layers: vec![false; layers as usize],
             global_scale: k.read_or(&top, "global_attention_scale", None),
             rope_theta: k.read_or(&rope_where, ROPE_THETA, 1_000_000.0),
             eps: k.read_or(&top, EPS, 1e-12),
@@ -165,6 +168,7 @@ impl Config {
             route_scale: (top_k as f32).sqrt(),
             window,
             full_layers: (0..s[2]).map(|l| (l + 1).is_multiple_of(4)).collect(),
+            row_layers: vec![false; s[2] as usize],
             global_scale: None,
             rope_theta,
             eps,
@@ -251,6 +255,10 @@ pub struct DenseMlp {
 /// Routed 2-projection ReLU^2 expert set.
 pub trait ErgoExperts: Weights {
     fn apply(&self, m: &Model, h: &Tensor, ids: &Tensor) -> Tensor;
+    /// `apply`, the down reading unrotated input rows.
+    fn apply_rows(&self, m: &Model, h: &Tensor, ids: &Tensor) -> Tensor {
+        self.apply(m, h, ids)
+    }
 }
 
 /// Unrotated 2-projection Ergo routed experts.
@@ -290,23 +298,62 @@ pub struct CodedExperts {
     pub down_sv: Embed,
 }
 
+impl CodedExperts {
+    fn fields(&self) -> CodedFields<'_> {
+        CodedFields {
+            signs_in: &self.signs_in,
+            signs_out: &self.signs_out,
+            up: &self.up,
+            up_su: &self.up_su,
+            up_sv: &self.up_sv,
+            down: &self.down,
+            down_su: &self.down_su,
+            down_sv: &self.down_sv,
+        }
+    }
+}
+
+struct CodedFields<'a> {
+    signs_in: &'a Vector,
+    signs_out: &'a Vector,
+    up: &'a Linears,
+    up_su: &'a Embed,
+    up_sv: &'a Embed,
+    down: &'a Linears,
+    down_su: &'a Embed,
+    down_sv: &'a Embed,
+}
+
+fn apply_coded(
+    m: &Model,
+    h: &Tensor,
+    ids: &Tensor,
+    w: CodedFields<'_>,
+    rotate_down_input: bool,
+) -> Tensor {
+    let picks = h.ty().rank() as u32 - 1;
+    let lead = &h.ty().shape.0[..picks as usize];
+    let slots = h
+        .mul_vector(w.signs_in)
+        .reshape(cat(lead, [DimExpr::Const(1), Hidden.into()]))
+        .expand(picks, TopK);
+    let turn = |x: &Tensor, codes: &Linears, su: &Embed, sv: &Embed, rotate_in: bool| {
+        let x = x.mul(&m.embed(ids, su));
+        let x = if rotate_in { x.hadamard(ROTATION) } else { x };
+        x.matmul_rows(&m.pick(codes, ids))
+            .hadamard(ROTATION)
+            .mul(&m.embed(ids, sv))
+    };
+    let inner = relu2(turn(&slots, w.up, w.up_su, w.up_sv, true));
+    turn(&inner, w.down, w.down_su, w.down_sv, rotate_down_input).mul_vector(w.signs_out)
+}
+
 impl ErgoExperts for CodedExperts {
     fn apply(&self, m: &Model, h: &Tensor, ids: &Tensor) -> Tensor {
-        let picks = h.ty().rank() as u32 - 1;
-        let lead = &h.ty().shape.0[..picks as usize];
-        let slots = h
-            .mul_vector(&self.signs_in)
-            .reshape(cat(lead, [DimExpr::Const(1), Hidden.into()]))
-            .expand(picks, TopK);
-        let turn = |x: &Tensor, codes: &Linears, su: &Embed, sv: &Embed| {
-            x.mul(&m.embed(ids, su))
-                .hadamard(ROTATION)
-                .matmul_rows(&m.pick(codes, ids))
-                .hadamard(ROTATION)
-                .mul(&m.embed(ids, sv))
-        };
-        let inner = relu2(turn(&slots, &self.up, &self.up_su, &self.up_sv));
-        turn(&inner, &self.down, &self.down_su, &self.down_sv).mul_vector(&self.signs_out)
+        apply_coded(m, h, ids, self.fields(), true)
+    }
+    fn apply_rows(&self, m: &Model, h: &Tensor, ids: &Tensor) -> Tensor {
+        apply_coded(m, h, ids, self.fields(), false)
     }
 }
 
@@ -386,11 +433,15 @@ fn relu2(x: Tensor) -> Tensor {
 pub const RMS_GATHER_MIX: &str = "rms_gather_mix";
 
 impl<E: ErgoExperts> MoeOf<E> {
-    fn apply(&self, m: &Model, c: &Config, h: &Tensor) -> Tensor {
+    /// `rows`: the routed down reads unrotated input rows.
+    fn apply(&self, m: &Model, c: &Config, h: &Tensor, rows: bool) -> Tensor {
         let scores = h.matmul(&self.router).act(Act::Sigmoid);
         let ids = scores.add_vector(&self.router_bias).top_k(TopK);
         let gates = scores.take(&ids).unit_sum().scale(c.route_scale);
-        let picked = self.experts.apply(m, h, &ids);
+        let picked = match rows {
+            true => self.experts.apply_rows(m, h, &ids),
+            false => self.experts.apply(m, h, &ids),
+        };
         let ports = [
             ("x", &picked),
             ("table", self.expert_norm.stored()),
@@ -462,7 +513,9 @@ impl Pass<'_> {
                     None => m.composite(Composite::Mlp, || {
                         [relu2(h.matmul(&w.dense[l].up)).matmul(&w.dense[l].down)]
                     }),
-                    Some(i) => m.composite(Composite::Moe, || [w.moe[i].apply(m, c, &h)]),
+                    Some(i) => m.composite(Composite::Moe, || {
+                        [w.moe[i].apply(m, c, &h, c.row_layers[l])]
+                    }),
                 };
                 [residual_gate(&mlp.rms_norm(&f.post, c.eps), &x, &f.resid)]
             });

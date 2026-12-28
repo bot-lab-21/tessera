@@ -130,6 +130,8 @@ static __device__ void r2_dispatch(u32 k2, u32 book, A&&... a) {
         case (trellis::BOOK_MUL1 << 4u) | 4u: Run<4u, trellis::BOOK_MUL1>::run(static_cast<A&&>(a)...); break;
         case (trellis::BOOK_MUL1 << 4u) | 6u: Run<6u, trellis::BOOK_MUL1>::run(static_cast<A&&>(a)...); break;
         case (trellis::BOOK_MUL1 << 4u) | 8u: Run<8u, trellis::BOOK_MUL1>::run(static_cast<A&&>(a)...); break;
+        case (trellis::BOOK_MUL1 << 4u) | 10u: Run<10u, trellis::BOOK_MUL1>::run(static_cast<A&&>(a)...); break;
+        case (trellis::BOOK_MUL1 << 4u) | 12u: Run<12u, trellis::BOOK_MUL1>::run(static_cast<A&&>(a)...); break;
         case (trellis::BOOK_MCG << 4u) | 4u: Run<4u, trellis::BOOK_MCG>::run(static_cast<A&&>(a)...); break;
         case (trellis::BOOK_MCG << 4u) | 6u: Run<6u, trellis::BOOK_MCG>::run(static_cast<A&&>(a)...); break;
         case (trellis::BOOK_MCG << 4u) | 8u: Run<8u, trellis::BOOK_MCG>::run(static_cast<A&&>(a)...); break;

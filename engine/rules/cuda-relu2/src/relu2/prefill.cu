@@ -67,7 +67,7 @@ constexpr bool R2P_A8_STREAM = true; constexpr u32 R2P_A8_CHUNK = 4u;
 enum : u32 {
     R2_X_BF16 = 1u << 1u, R2_HAS_SIGNS_IN = 1u << 2u, R2_SIGNS_IN_BF16 = 1u << 3u, R2_X_ROUND_BF16 = 1u << 4u,
     R2_HAS_SIGNS_OUT = 1u << 1u, R2_SIGNS_OUT_BF16 = 1u << 2u, R2_OUT_BF16 = 1u << 3u, R2_SKIP_ZERO = 1u << 4u,
-    R2_DN_SPLIT_HALF = 1u << 5u, R2_MIX_W_BF16 = 1u << 6u, R2_ZERO_PHASE = 1u << 24u,
+    R2_DN_SPLIT_HALF = 1u << 5u, R2_MIX_W_BF16 = 1u << 6u, R2_ZERO_PHASE = 1u << 24u, R2_ROW_IN = 1u << 11u,
 };
 static __device__ __forceinline__ void r2p_store4(void* p, u64 off, bool bf16, float4 v) {
     if (bf16) {
@@ -333,7 +333,10 @@ static __device__ __forceinline__ void r2p_dispatch_b(u32 ek, A&&... a) {
 #endif
     if (ek == 4u) Run<4u, BOOK>::run(static_cast<A&&>(a)...);
     else if (ek == 6u) Run<6u, BOOK>::run(static_cast<A&&>(a)...);
-    else Run<8u, BOOK>::run(static_cast<A&&>(a)...);
+    else if (ek == 8u) Run<8u, BOOK>::run(static_cast<A&&>(a)...);
+    else if (ek == 10u) Run<10u, BOOK>::run(static_cast<A&&>(a)...);
+    else if (ek == 12u) Run<12u, BOOK>::run(static_cast<A&&>(a)...);
+    else __trap();
 }
 template <template <u32, u32> class Run, class... A>
 static __device__ void r2p_dispatch(u32 k2, u32 book, A&&... a) {
@@ -562,7 +565,7 @@ template <u32 K2, u32 BOOK, u32 WW, u32 NT> static __device__ __forceinline__ vo
                 trellis::wht128(uv, trellis::INV_SQRT128);
 #pragma unroll
                 for (u32 i = 0u; i < 4u; i++) a[i] = r2_act(uv[i] * usv[i], flags) * dsu[i];
-                trellis::wht128(a, trellis::INV_SQRT128);
+                if ((flags & R2_ROW_IN) == 0u) trellis::wht128(a, trellis::INV_SQRT128);
             }
 #if R2A_SM120
             float* sxp = &sm.ep.sxs[lr];
@@ -654,7 +657,7 @@ R2_PF_UP_GEN(R2_PF_FN(r2_pf_up_k2), 8u)
 #undef R2_PF_UP_GEN
 #endif
 
-#if !defined(R2_PF_KIND) || R2_PF_KIND == 3 || R2_PF_KIND == 4 || R2_PF_KIND == 6
+#if !defined(R2_PF_KIND) || R2_PF_KIND == 3 || R2_PF_KIND == 4 || R2_PF_KIND == 6 || R2_PF_KIND == 7
 template <u32 WW, u32 NT> union alignas(16) r2_pf_dn_smem {
     static constexpr u32 EP_TI = (R2_PF_SCALES != 0u && NT == 16u) ? 8u : 4u;
     r2p_k_smem<WW, NT> k;

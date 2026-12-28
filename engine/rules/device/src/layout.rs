@@ -192,8 +192,19 @@ macro_rules! mix_kinds {
     };
 }
 
+macro_rules! rowset_kinds {
+    ($(($book:ident, $suffix:literal, $rows:ident, $kind:literal),)*) => {
+        const ROWSET_KINDS: &[Kind] = &[$((
+            concat!("FORM_", stringify!($rows)),
+            &tessera_mem::trellis::$rows,
+            $kind,
+        )),*];
+    };
+}
+
 tessera_mem::block_forms!(block_kinds);
 tessera_mem::trellis_mixes!(mix_kinds);
+tessera_mem::trellis_rowsets!(rowset_kinds);
 tessera_mem::trellis_forms!(trellis_kinds);
 
 const KV_KINDS: &[Kind] = &[
@@ -234,6 +245,7 @@ fn kinds() -> impl Iterator<Item = &'static Kind> {
         .iter()
         .chain(TRELLIS_KINDS)
         .chain(MIX_KINDS)
+        .chain(ROWSET_KINDS)
         .chain(KV_KINDS)
         .chain(HEAD_KINDS)
         .chain(ROCMFPX_KINDS)

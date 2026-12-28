@@ -66,9 +66,10 @@ fn ple(ask: &Ask, _: &tessera_bundle_core::Weights) -> Result<Option<PleConfig>>
 }
 
 fn build(ask: &Ask, is_step: bool) -> Result<Built> {
-    let cfg = parse_config(ask.json, ask.sizes)?;
+    let mut cfg = parse_config(ask.json, ask.sizes)?;
     let offer = open(ask.dir, ask.manifest, &cfg)?;
     let slices = offer.slices();
+    cfg.row_layers = row_layers(&slices, cfg.stack.layers);
     let hf = uses_hf_names(&slices);
     let mlp_shared = mlp_shared_layers(&slices, hf);
     let make = |c: &Config, rotated: bool| rules_with(c, rotated, hf, &mlp_shared);
@@ -97,9 +98,10 @@ fn forward(_: &Arch, ask: &Ask) -> Result<Built> {
 }
 
 fn part(_: &Arch, cut: &Cut) -> Result<Part> {
-    let cfg = parse_config(cut.json, cut.sized(256))?;
+    let mut cfg = parse_config(cut.json, cut.sized(256))?;
     let layers = cfg.stack.layers;
     let slices = open(&cut.dir, cut.manifest, &cfg)?.slices();
+    cfg.row_layers = row_layers(&slices, layers);
     let hf = uses_hf_names(&slices);
     let mlp_shared = mlp_shared_layers(&slices, hf);
     let make = move |c: &Config, rotated: bool| rules_with(c, rotated, hf, &mlp_shared);
@@ -119,6 +121,20 @@ fn uses_hf_names(slices: &[Slice]) -> bool {
     slices
         .iter()
         .any(|s| s.name.starts_with("model.layers.") || s.name == "model.embed_tokens.weight")
+}
+
+/// Layers whose routed down is stored as input rows.
+fn row_layers(slices: &[Slice], layers: u64) -> Vec<bool> {
+    let mut rows = vec![false; layers as usize];
+    for s in slices {
+        let stem = s.name.strip_suffix(".mlp.experts.down.weight");
+        let layer = stem.and_then(|t| t.rsplit('.').next()?.parse::<usize>().ok());
+        let stored = matches!(s.stored, Stored::Form(f) if f.name().starts_with("trellis_rows"));
+        if let Some(l) = layer.filter(|l| stored && *l < rows.len()) {
+            rows[l] = true;
+        }
+    }
+    rows
 }
 
 /// Layers whose shared experts live under `mlp.shared_experts`.

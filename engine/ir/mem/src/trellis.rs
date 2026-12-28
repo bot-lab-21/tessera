@@ -174,7 +174,7 @@ pub mod int8;
 mod parse;
 pub use parse::{
     MUL1_F16_BOOK, Q7X_BOOK, parse_form, parse_form_any, parse_form_half, parse_mix_form,
-    parse_mix_half,
+    parse_mix_half, parse_rows,
 };
 
 macro_rules! define_codebook {
@@ -580,6 +580,18 @@ fn spread<T: Send>(data: &mut [T], size: usize, work: impl Fn(usize, &mut [T]) +
 /// The `Form` methods every trellis form shares.
 macro_rules! coded_form {
     () => {
+        coded_form!(base);
+        /// A set's whole matrices, or a matrix's whole entries.
+        fn shares(&self, shape: &[usize], axis: usize, count: usize) -> bool {
+            match shape.len() {
+                2 => count.is_multiple_of(ENTRY),
+                3 => axis == 0 || count.is_multiple_of(ENTRY),
+                _ => axis == 0,
+            }
+        }
+    };
+    // Every method but `shares`.
+    (base) => {
         fn name(&self) -> &'static str {
             self.name
         }
@@ -604,14 +616,6 @@ macro_rules! coded_form {
         }
         fn pack(&self, _: &[f32]) -> Vec<u8> {
             panic!("{} codes are read from a release, never packed", self.name)
-        }
-        /// A set's whole matrices, or a matrix's whole entries.
-        fn shares(&self, shape: &[usize], axis: usize, count: usize) -> bool {
-            match shape.len() {
-                2 => count.is_multiple_of(ENTRY),
-                3 => axis == 0 || count.is_multiple_of(ENTRY),
-                _ => axis == 0,
-            }
         }
     };
 }
@@ -779,6 +783,8 @@ macro_rules! trellis_forms {
             (Mul1, "_mul1", 8, "2", TRELLIS_K2_MUL1, TRELLIS_K2_MUL1_ROT, 11),
             (Mul1, "_mul1", 12, "3", TRELLIS_K3_MUL1, TRELLIS_K3_MUL1_ROT, 12),
             (Mul1, "_mul1", 16, "4", TRELLIS_K4_MUL1, TRELLIS_K4_MUL1_ROT, 13),
+            (Mul1, "_mul1", 20, "5", TRELLIS_K5_MUL1, TRELLIS_K5_MUL1_ROT, 73),
+            (Mul1, "_mul1", 24, "6", TRELLIS_K6_MUL1, TRELLIS_K6_MUL1_ROT, 74),
             (Pmcgx, "_pmcgx", 8, "2", TRELLIS_K2_PMCGX, TRELLIS_K2_PMCGX_ROT, 14),
             (Pmcgx, "_pmcgx", 12, "3", TRELLIS_K3_PMCGX, TRELLIS_K3_PMCGX_ROT, 15),
             (Pmcgx, "_pmcgx", 16, "4", TRELLIS_K4_PMCGX, TRELLIS_K4_PMCGX_ROT, 16),
@@ -906,6 +912,8 @@ crate::trellis_forms!(define_trellis);
 
 mod mix;
 pub use mix::*;
+mod rowset;
+pub use rowset::*;
 #[cfg(test)]
 mod mix_test;
 #[cfg(test)]

@@ -464,7 +464,7 @@ impl Release {
                     trellis::mixed_for(rbook)
                         .ok_or_else(|| format!("layer {layer}: mixed {rbook:?} unsupported"))?
                 }
-                None => trellis::form_for_quarter(kr, rbook).ok_or_else(|| {
+                None => self.plain_form(layer, p, kr, rbook).ok_or_else(|| {
                     let tag = experts::width_tag(kr);
                     format!("layer {layer}: {tag} {rbook:?} unsupported")
                 })?,
@@ -541,7 +541,7 @@ impl Release {
         let file = experts::codes_file(layer, width);
         let cut = if shared { experts::Cut::default() } else { cut };
         let read = |f: &File| experts::packed(f, local, sizes, width, cut);
-        let mut bytes = self.with(&file, read)?;
+        let mut bytes = self.with(&file, |f| self.row_set(layer, local, f, sizes, cut, read))?;
         // The shared expert is a rotated file: its rotations follow.
         if let Some(stem) = local.strip_suffix(".weight").filter(|_| shared) {
             let index = experts::index_file(layer);
@@ -893,10 +893,7 @@ impl Offer for Release {
     fn mixed_widths(&self, name: &str) -> Option<Vec<u32>> {
         let (layer, local) = self.expert(name)?;
         let (shared, proj) = experts::target(local)?;
-        (!shared && local.ends_with(".weight")).then(|| {
-            self.expert_mix(layer, proj)
-                .map(|w| w.iter().map(|k4| k4 / 4).collect())
-        })?
+        (!shared && local.ends_with(".weight")).then(|| self.routed_widths(layer, proj))?
     }
 
     fn slices(&self) -> Vec<Slice> {

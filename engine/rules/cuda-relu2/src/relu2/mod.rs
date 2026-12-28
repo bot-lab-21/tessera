@@ -16,6 +16,7 @@ use tessera_lower::{
 };
 
 mod group;
+mod rows;
 mod runs;
 mod scales;
 pub(crate) use group::group_draft;
@@ -75,6 +76,7 @@ tessera_lower::knob_table! {
     up8_k2_min_blocks, knob 1..=4, unset;
     up_min_blocks, knob 1..=3, unset;
     dn_min_blocks, knob 1..=3, unset;
+    row_skip_tiles = 4, knob 0..=16;
     mx8_f16 = 0, knob 0..=1;
     fuse_mix = 1, knob 0..=1;
     bm128_rows_per_expert = 64, chip "sm_121";
@@ -161,6 +163,7 @@ pub(crate) struct Relu2Chain {
     pub up_reads: Vec<T>,
     pub uk2: u32,
     pub ubook: u32,
+    pub row_in: bool,
     pub x_in: T,
     pub x_bf16: bool,
     pub signs_in: Option<(T, bool)>,
@@ -171,9 +174,8 @@ pub(crate) struct Relu2Chain {
 
 /// Matches a rotated trellis `up -> relu^2 -> down` MoE chain.
 pub(crate) fn match_relu2_chain(tree: &Tree, at: T, _prefill_only: bool) -> Option<Relu2Chain> {
-    let (down, down_reads) = Coded::find_capped(tree, at, BLOCK)?;
-    let ((dk2, dbook), inner_t, rows, count) =
-        (parse_trellis(&down)?, down_reads[0], down.rows, down.count);
+    let (down, down_reads, [dk2, dbook], row_in) = crate::trellis_relu2::down_site(tree, at)?;
+    let (inner_t, rows, count) = (down_reads[0], down.rows, down.count);
     // Leave room for the final u32 group scan stride.
     let lim = u32::MAX as usize - 1024;
     if [rows, count, down.n, down.k].contains(&0)
@@ -244,6 +246,7 @@ pub(crate) fn match_relu2_chain(tree: &Tree, at: T, _prefill_only: bool) -> Opti
         up_reads,
         uk2,
         ubook,
+        row_in,
         x_in,
         x_bf16,
         signs_in,
@@ -809,7 +812,7 @@ fn propose_relu2_prefill(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let mix = match_mix(tree, at);
     let m = match_relu2_chain(tree, mix.as_ref().map_or(at, |mx| mx.down_at), true)?;
     if let Some(mx) = &mix
-        && (m.down.n, m.down.rows) != (mx.out_dim, mx.rows * mx.k_top)
+        && (m.row_in || (m.down.n, m.down.rows) != (mx.out_dim, mx.rows * mx.k_top))
     {
         return None;
     }
@@ -826,7 +829,10 @@ fn propose_relu2_prefill(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let a8_ok = |k2, book, k| {
         tessera_cuda_trellis_a8::mode([1, 1], &tree.chip, [k2, book], [true, true], k) != 0
     };
-    let (act, sm) = (tree.act_dtypes.moe, sm_arch(&tree.chip));
+    let (act, sm) = (
+        rows::act(m.row_in, tree.act_dtypes.moe),
+        sm_arch(&tree.chip),
+    );
     let a8 =
         act == ActDtype::Int8 && a8_ok(m.uk2, m.ubook, m.up.k) && a8_ok(m.dk2, m.dbook, m.down.k);
     let mx8 = !a8
@@ -849,12 +855,14 @@ fn propose_relu2_prefill(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         });
     let mut prep_reads = vec![nr(m.x_in), dr(0), nr(m.up_reads[3])];
     prep_reads.extend(m.signs_in.map(|(v, _)| nr(v)));
+    let up_flags = m.act_flags | flag(m.row_in, rows::ROW_IN);
     let dual_ob = tune
         .dual_ob()
         .map_or(bm <= 64 && (!mx8 || tune.mx8_dual_ob() != 0), |v| v != 0);
     let rgm_mix = (mix.is_none() && tune.skip_zero().is_none_or(|v| v != 0))
         .then(|| sharded_rgm_consumer(tree, at, &m))
-        .flatten();
+        .flatten()
+        .filter(|_| !m.row_in);
     let split_half = bm == 128 && (dual_ob || tune.dn_split_half().is_some_and(|v| v != 0));
     let mut down_flags = flag(m.down.y_bf16, R2_OUT_BF16) | flag(split_half, R2_DN_SPLIT_HALF);
     let mut down_reads = vec![dr(2), dr(0), nr(m.down_reads[1]), nr(m.down_reads[4])];
@@ -910,7 +918,7 @@ fn propose_relu2_prefill(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         .flatten();
     let up = Relu2PfUp {
         d: up_dims,
-        m: mode(m.act_flags, us, tile_blocks(tune.up_min_blocks())),
+        m: mode(up_flags, us, tile_blocks(tune.up_min_blocks())),
         up_form: m.up.form,
         sv_first: m.up.sv_first,
         down_su_first: m.down.su_first,
@@ -937,7 +945,7 @@ fn propose_relu2_prefill(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let gd = [m.total_rows, m.down.count, m.down.first, bm];
     let (gb, gw) = (tune.group_min_blocks(), tune.group_warps());
     let grp = group_draft(gd, nr(d[2]), gb, gw, &tree.chip);
-    let mut dn_draft = Draft::new(down, down_reads, out_len);
+    let mut dn_draft = rows::draft(m.row_in, tune, down, down_reads, out_len);
     if let Some(mix_t) = rgm_mix {
         let skip_m = PfMode {
             flags: down_flags | R2_SKIP_ZERO,

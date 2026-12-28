@@ -22,6 +22,8 @@ pub struct R2Cfg {
     pub with_tail: bool,
     pub extra_relu_reader: bool,
     pub softcap: f32,
+    /// The down reads its input unrotated.
+    pub row_down: bool,
 }
 
 impl R2Cfg {
@@ -36,6 +38,7 @@ impl R2Cfg {
             with_tail: tail,
             extra_relu_reader: false,
             softcap: 0.0,
+            row_down: false,
         }
     }
     pub const fn ergo() -> Self {
@@ -108,28 +111,35 @@ pub fn ergo_moe_graph(c: R2Cfg) -> Graph {
     });
     let x_exp = push_node(&mut g, expand, vec![x_rsh], hid_ty.clone());
     let gather = Op::Select(Select::Gather);
-    let turn =
-        |g: &mut Graph, src: NodeId, names: [&[&str]; 3], out_d: &DimExpr, in_d: &DimExpr| {
-            let w = push_f32_weight(g, names[0], vec![ex.clone(), out_d.clone(), in_d.clone()]);
-            let su = push_f32_weight(g, names[1], vec![ex.clone(), in_d.clone()]);
-            let sv = push_f32_weight(g, names[2], vec![ex.clone(), out_d.clone()]);
-            let (in_ty, out_ty) = (f32t(&[&r, &tk, in_d]), f32t(&[&r, &tk, out_d]));
-            let wp = push_node(
-                g,
-                gather.clone(),
-                vec![w, ids],
-                f32t(&[&r, &tk, out_d, in_d]),
-            );
-            let sup = push_node(g, gather.clone(), vec![su, ids], in_ty.clone());
-            let svp = push_node(g, gather.clone(), vec![sv, ids], out_ty.clone());
-            let sc = add_row(g, Stage::Mul, vec![src, sup], in_ty.clone());
-            let ht = add_row(g, Stage::Hadamard { block: 128 }, vec![sc], in_ty);
-            let mm = push_node(g, Op::Matmul, vec![ht, wp], out_ty.clone());
-            g.nodes[mm.0 as usize].numerics = Some(Numerics::default());
-            let yh = add_row(g, Stage::Hadamard { block: 128 }, vec![mm], out_ty.clone());
-            add_row(g, Stage::Mul, vec![yh, svp], out_ty)
+    let turn = |g: &mut Graph,
+                src: NodeId,
+                names: [&[&str]; 3],
+                [out_d, in_d]: [&DimExpr; 2],
+                turn_in: bool| {
+        let w = push_f32_weight(g, names[0], vec![ex.clone(), out_d.clone(), in_d.clone()]);
+        let su = push_f32_weight(g, names[1], vec![ex.clone(), in_d.clone()]);
+        let sv = push_f32_weight(g, names[2], vec![ex.clone(), out_d.clone()]);
+        let (in_ty, out_ty) = (f32t(&[&r, &tk, in_d]), f32t(&[&r, &tk, out_d]));
+        let wp = push_node(
+            g,
+            gather.clone(),
+            vec![w, ids],
+            f32t(&[&r, &tk, out_d, in_d]),
+        );
+        let sup = push_node(g, gather.clone(), vec![su, ids], in_ty.clone());
+        let svp = push_node(g, gather.clone(), vec![sv, ids], out_ty.clone());
+        let sc = add_row(g, Stage::Mul, vec![src, sup], in_ty.clone());
+        let ht = if turn_in {
+            add_row(g, Stage::Hadamard { block: 128 }, vec![sc], in_ty)
+        } else {
+            sc
         };
-    let up_y = turn(&mut g, x_exp, [&["w"], &["su"], &["sv"]], &f, &h);
+        let mm = push_node(g, Op::Matmul, vec![ht, wp], out_ty.clone());
+        g.nodes[mm.0 as usize].numerics = Some(Numerics::default());
+        let yh = add_row(g, Stage::Hadamard { block: 128 }, vec![mm], out_ty.clone());
+        add_row(g, Stage::Mul, vec![yh, svp], out_ty)
+    };
+    let up_y = turn(&mut g, x_exp, [&["w"], &["su"], &["sv"]], [&f, &h], true);
     let up_y = if c.softcap > 0.0 {
         let (a, th) = (1.0 / c.softcap, Stage::Act(Act::Tanh));
         let sc = add_row(&mut g, Stage::Scale(a), vec![up_y], ffn_ty.clone());
@@ -141,7 +151,7 @@ pub fn ergo_moe_graph(c: R2Cfg) -> Graph {
     let relu = add_row(&mut g, Stage::Act(Act::Relu), vec![up_y], ffn_ty.clone());
     let sq = add_row(&mut g, Stage::Mul, vec![relu, relu], ffn_ty);
     let dn_names: [&[&str]; 3] = [&["w", "down"], &["su", "down"], &["sv", "down"]];
-    let mut cur = turn(&mut g, sq, dn_names, &h, &f);
+    let mut cur = turn(&mut g, sq, dn_names, [&h, &f], !c.row_down);
     if c.signs_out {
         let sg = push_f32_weight(&mut g, &["signs_out"], vec![h.clone()]);
         cur = add_row(&mut g, Stage::Mul, vec![cur, sg], hid_ty.clone());

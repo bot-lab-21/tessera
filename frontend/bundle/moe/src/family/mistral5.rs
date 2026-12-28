@@ -9,7 +9,7 @@ use tessera_bundle_core::arch::{Arch, Ask, Built, Spot, push_rules, streamed};
 use tessera_bundle_core::family::host_embed_named;
 use tessera_bundle_core::names::Rule;
 use tessera_bundle_core::parts::{Cut, Family, Part, from_streamed};
-use tessera_checkpoint::Slice;
+use tessera_checkpoint::{Slice, Stored};
 use tessera_engine::mistral5::{
     BiasSpace, Config, FfnKind, GdpConfig, IndexConfig, MixerKind, Moe, RotatedMoe, mtp_config,
     parse_pattern, program, stepper, stepper_host_embed,
@@ -66,6 +66,27 @@ const FAMILY: Family<Config> = Family {
     part_context: 256,
 };
 
+/// Marks MoE blocks whose down uses input rows.
+fn mark_row_blocks(c: &mut Config, slices: &[Slice]) {
+    let shortcut = c.shortcut_moe;
+    for spec in &mut c.blocks {
+        if spec.ffn != FfnKind::Moe {
+            continue;
+        }
+        let sub = if shortcut {
+            Some(spec.mixer_sub)
+        } else {
+            spec.ffn_sub
+        };
+        let Some(sub) = sub else { continue };
+        let name = format!("layers.{sub}.mlp.experts.down.weight");
+        spec.rows = slices.iter().any(|s| {
+            s.name == name
+                && matches!(s.stored, Stored::Form(f) if f.name().starts_with("trellis_rows"))
+        });
+    }
+}
+
 fn shared_mlp_sublayers(slices: &[Slice]) -> HashSet<usize> {
     let mut subs = HashSet::new();
     for s in slices {
@@ -109,6 +130,7 @@ fn step(_: &Arch, ask: &Ask) -> Result<Built> {
     }
     let offer = tessera_bundle_core::offer_for(ask.dir, ask.manifest, ask.overrides)?;
     let slices = offer.slices();
+    mark_row_blocks(&mut cfg, &slices);
     let make = (FAMILY.rules)(&slices);
     let hosted = !ask.overrides.uses_device_embed()
         && host_embed(ask.dir, ask.manifest, ask.user, &cfg)?.is_some();
@@ -132,6 +154,7 @@ fn part(_: &Arch, cut: &Cut) -> Result<Part> {
     if cut.overrides.uses_tree_verify() {
         cfg.tree_verify = true;
     }
+    mark_row_blocks(&mut cfg, &slices);
     let layers = cfg.stack.layers;
     from_streamed(
         cut,

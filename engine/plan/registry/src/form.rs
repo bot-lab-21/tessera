@@ -259,6 +259,11 @@ impl Pins {
             Some(s) => s.outer_axis.map_or(0, |[f, _, _]| f),
             None => 0,
         };
+        if widths.first() == Some(&tessera_mem::trellis::ROW_TABLE) {
+            let rows = share.filter(|s| s.axis == 2).map_or(0, |s| s.first);
+            let cut = ([first, count], [rows, inp]);
+            return tessera_mem::trellis::table_bytes(widths, cut.0, cut.1, out);
+        }
         let picked = widths.get(first..first + count)?;
         Some(tessera_mem::trellis::mixed_bytes(inp, out, picked))
     }

@@ -431,6 +431,7 @@ fn scale_meta(
     local: &str,
     s: crate::experts::Sizes,
     k2: u32,
+    rows: bool,
 ) -> Result<(String, usize, usize), Error> {
     let tag = crate::experts::width_tag(k2);
     match local {
@@ -443,6 +444,7 @@ fn scale_meta(
             Ok((format!("{tag}.{p}.svh"), s.ffn, 1))
         }
         "experts.down.su" => Ok((format!("{tag}.down.suh"), s.ffn, 1)),
+        "experts.down.sv" if rows => Ok((format!("{tag}.down.sv"), s.hidden, 1)),
         "experts.down.sv" => Ok((format!("{tag}.down.sv_block"), s.hidden, SCALE_BLOCK)),
         _ => Err(Error::Missing(local.into())),
     }
@@ -477,7 +479,8 @@ pub(crate) fn routed_scale(
             s.experts
         )));
     }
-    let (_, cols, block) = scale_meta(local, s, mix.map_or(k2, |w| w[0]))?;
+    let rows = crate::rows::has_rows(idx.file());
+    let (_, cols, block) = scale_meta(local, s, mix.map_or(k2, |w| w[0]), rows)?;
     let stored_cols = cols / block;
     let row_bytes = stored_cols * 2;
     let (e_first, e_count) = cut.experts.unwrap_or((0, s.experts));
@@ -493,7 +496,7 @@ pub(crate) fn routed_scale(
     }
     let take = c_count * 2;
     let Some(widths) = mix else {
-        let (key, _, _) = scale_meta(local, s, k2)?;
+        let (key, _, _) = scale_meta(local, s, k2, rows)?;
         let raw = read_f16_bytes(idx, &key)?;
         if raw.len() != s.experts * row_bytes {
             return Err(Error::Format(format!(
@@ -516,7 +519,7 @@ pub(crate) fn routed_scale(
     let mut out = vec![0u8; e_count * take];
     let kept = &widths[e_first..e_first + e_count];
     for k in crate::experts::distinct(kept) {
-        let (key, _, _) = scale_meta(local, s, k)?;
+        let (key, _, _) = scale_meta(local, s, k, rows)?;
         let raw = read_f16_bytes(idx, &key)?;
         if raw.len() != s.experts * row_bytes {
             return Err(Error::Format(format!(

@@ -133,6 +133,10 @@ impl SharedMlp {
 /// Routed 2-projection clamped squared-ReLU expert set.
 pub trait MistralExperts: Weights {
     fn apply(&self, m: &Model, h: &Tensor, route: [&Tensor; 2], clamp_scale: f32) -> Tensor;
+    /// `apply`, the down reading unrotated input rows.
+    fn apply_rows(&self, m: &Model, h: &Tensor, route: [&Tensor; 2], clamp_scale: f32) -> Tensor {
+        self.apply(m, h, route, clamp_scale)
+    }
 }
 
 /// Unrotated 2-projection routed experts in latent space.
@@ -174,27 +178,49 @@ pub struct CodedExperts {
     pub down_sv: Embed,
 }
 
-impl MistralExperts for CodedExperts {
-    fn apply(&self, m: &Model, h: &Tensor, [ids, gates]: [&Tensor; 2], clamp_scale: f32) -> Tensor {
+impl CodedExperts {
+    fn apply_coded(
+        &self,
+        m: &Model,
+        h: &Tensor,
+        [ids, gates]: [&Tensor; 2],
+        clamp_scale: f32,
+        rotate_down_input: bool,
+    ) -> Tensor {
         let picks = h.ty().rank() as u32 - 1;
         let lead = &h.ty().shape.0[..picks as usize];
         let slots = h
             .mul_vector(&self.signs_in)
             .reshape(cat(lead, [1u64.into(), ROUTED_HIDDEN.into()]))
             .expand(picks, TopK);
-        let turn = |x: &Tensor, codes: &Linears, su: &Embed, sv: &Embed| {
-            x.mul(&m.embed(ids, su))
-                .hadamard(ROTATION)
-                .matmul_rows(&m.pick(codes, ids))
+        let turn = |x: &Tensor, codes: &Linears, su: &Embed, sv: &Embed, rotate_in: bool| {
+            let x = x.mul(&m.embed(ids, su));
+            let x = if rotate_in { x.hadamard(ROTATION) } else { x };
+            x.matmul_rows(&m.pick(codes, ids))
                 .hadamard(ROTATION)
                 .mul(&m.embed(ids, sv))
         };
         let inner = clamped_relu2(
-            turn(&slots, &self.up, &self.up_su, &self.up_sv),
+            turn(&slots, &self.up, &self.up_su, &self.up_sv, true),
             clamp_scale,
         );
-        let out = turn(&inner, &self.down, &self.down_su, &self.down_sv);
+        let out = turn(
+            &inner,
+            &self.down,
+            &self.down_su,
+            &self.down_sv,
+            rotate_down_input,
+        );
         out.mul_vector(&self.signs_out).mix(picks, gates)
+    }
+}
+
+impl MistralExperts for CodedExperts {
+    fn apply(&self, m: &Model, h: &Tensor, route: [&Tensor; 2], clamp_scale: f32) -> Tensor {
+        self.apply_coded(m, h, route, clamp_scale, true)
+    }
+    fn apply_rows(&self, m: &Model, h: &Tensor, route: [&Tensor; 2], clamp_scale: f32) -> Tensor {
+        self.apply_coded(m, h, route, clamp_scale, false)
     }
 }
 
@@ -202,7 +228,14 @@ impl MistralExperts for CodedExperts {
 pub type LatentMoe<E> = crate::kimi_k31::MoeOf<E, SharedMlp>;
 
 impl<E: MistralExperts> LatentMoe<E> {
-    pub(super) fn apply(&self, m: &Model, c: &Config, x_ffn: &Tensor, route_in: &Tensor) -> Tensor {
+    pub(super) fn apply(
+        &self,
+        m: &Model,
+        c: &Config,
+        x_ffn: &Tensor,
+        route_in: &Tensor,
+        rows: bool,
+    ) -> Tensor {
         let logits = route_in.matmul(&self.router);
         let scores = logits.act(Act::Sigmoid);
         let keys = match c.bias_space {
@@ -212,9 +245,13 @@ impl<E: MistralExperts> LatentMoe<E> {
         let ids = keys.top_k(TopK);
         let gates = scores.take(&ids).unit_sum().scale(c.route_scale);
         let latent = route_in.matmul(&self.down_proj);
-        let routed = self
-            .experts
-            .apply(m, &latent, [&ids, &gates], c.clamp_scale)
+        let route = [&ids, &gates];
+        let routed = if rows {
+            self.experts.apply_rows(m, &latent, route, c.clamp_scale)
+        } else {
+            self.experts.apply(m, &latent, route, c.clamp_scale)
+        };
+        let routed = routed
             .rms_norm(&self.routed_norm, c.eps)
             .matmul(&self.up_proj);
         routed.add(&self.shared.apply(x_ffn, c.clamp_scale))
@@ -239,7 +276,7 @@ pub type RotatedMoe = MoeOf<CodedExperts>;
 pub trait Routed: Weights {
     type Experts: MistralExperts;
     fn read_shortcut(&self, streams: &Tensor, lead: &[DimExpr], eps: f32) -> Tensor;
-    fn apply(&self, m: &Model, c: &Config, x_ffn: &Tensor, x_short: &Tensor) -> Tensor;
+    fn apply(&self, m: &Model, c: &Config, x_ffn: &Tensor, x_short: &Tensor, rows: bool) -> Tensor;
 }
 
 impl<E: MistralExperts> Routed for MoeOf<E> {
@@ -251,9 +288,9 @@ impl<E: MistralExperts> Routed for MoeOf<E> {
             .rms_norm(&self.shortcut_norm, eps)
     }
 
-    fn apply(&self, m: &Model, c: &Config, x_ffn: &Tensor, x_short: &Tensor) -> Tensor {
+    fn apply(&self, m: &Model, c: &Config, x_ffn: &Tensor, x_short: &Tensor, rows: bool) -> Tensor {
         let route_in = if c.shortcut_moe { x_short } else { x_ffn };
-        self.core.apply(m, c, x_ffn, route_in)
+        self.core.apply(m, c, x_ffn, route_in, rows)
     }
 }
 

@@ -33,5 +33,5 @@ fn mul1_f16_format() {
         .flat_map(|i| t[i % 16 * 16 + i / 16].to_le_bytes())
         .collect();
     assert_eq!(&hex(&rows)[..16], "8194763e86479b2e");
-    assert!(form_for(6, Codebook::Mul1).is_none());
+    assert!(form_for(6, Codebook::Mul1).is_some());
 }
