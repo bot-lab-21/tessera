@@ -38,6 +38,7 @@ members = [
     "tools/publish",
     "tools/ranks",
     "tools/references",
+    "tools/rowpack",
     "tools/weightmap",
 ]
 # These directories hold crates and are not crates.

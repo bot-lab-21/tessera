@@ -401,6 +401,12 @@ impl Form for TrellisRows {
     }
 }
 
+/// The coded column at stream position `j` of `tile`.
+pub fn row_column(out: usize, side: u32, tile: usize, j: usize) -> usize {
+    let [out, tile, j] = [out, tile, j].map(|v| v as u32);
+    row_col(out, side, tile, j) as usize
+}
+
 /// A row set's buffer and where its parts start.
 // `widths`: 128 for each matrix. `exact`: each matrix's exact rows.
 pub fn alloc_rows(

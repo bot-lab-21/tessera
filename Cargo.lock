@@ -4547,6 +4547,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "tessera-rowpack"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+ "sha2",
+ "tessera-checkpoint",
+ "tessera-exlr8",
+ "tessera-mem",
+ "tessera-testkit",
+]
+
+[[package]]
 name = "tessera-rows"
 version = "0.1.0"
 dependencies = [

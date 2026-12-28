@@ -1,4 +1,4 @@
-use super::{row_col, row_slot, row_tile, rowset_bytes};
+use super::{row_column, row_slot, row_tile, rowset_bytes};
 use crate::block_test::same_part;
 use crate::form::Form;
 use crate::trellis::{
@@ -11,11 +11,6 @@ fn row_place(out: usize, side: u32, col: usize) -> (usize, usize) {
     let [out, col] = [out, col].map(|v| v as u32);
     let (tile, slot) = (row_tile(out, side, col), row_slot(side, col));
     (tile as usize, slot as usize)
-}
-
-fn row_column(out: usize, side: u32, tile: usize, j: usize) -> usize {
-    let [out, tile, j] = [out, tile, j].map(|v| v as u32);
-    row_col(out, side, tile, j) as usize
 }
 
 /// Residual `n` of exact row `x`: an exact f16.
