@@ -1,4 +1,4 @@
-use crate::check::Rows;
+use crate::check::{Rows, live_codes};
 use tessera_mem::trellis::{self, Codebook, ROW_MAP, ROW_SIDE};
 
 const OUT: usize = 2048;
@@ -58,4 +58,13 @@ fn decode_agrees() {
             "{flag}"
         );
     }
+}
+
+/// A coded shared tensor with no live byte is refused.
+#[test]
+fn zero_shared_refused() {
+    let name = "model.layers.3.mlp.shared_experts.down_proj.weight";
+    let why = live_codes(name, &[0, 0, 0]).unwrap_err();
+    assert!(why.contains("all zeros") && why.contains(name), "{why}");
+    assert!(live_codes(name, &[0, 1, 0]).is_ok());
 }

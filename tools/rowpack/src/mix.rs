@@ -2,7 +2,7 @@
 
 use crate::args::Flags;
 use crate::donor::layer_files;
-use crate::layer::REPORTS;
+use crate::layer::{REPORTS, donor_index, file_hash};
 use crate::{Res, WRITER, last_name, need, told};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -85,6 +85,20 @@ fn pick_manifest(donor: &Path, wanted: Option<&str>) -> Res<Value> {
     read_json(&dir.join(one))
 }
 
+/// Refuses a report whose shared expert is not from `donor`.
+pub(crate) fn same_donor(report: &Value, donor: &Path, layer: usize) -> Res<()> {
+    let why = || format!("its shared expert is not from {}", donor.display());
+    if let Some(claimed) = report.get("shared_donor") {
+        let Some(claimed) = claimed.as_str() else {
+            return Err(why());
+        };
+        let expected = file_hash(&donor_index(donor, layer))?;
+        return need(claimed == expected, why);
+    }
+    let from = report["shared_from"].as_str().map(fs::canonicalize);
+    need(matches!(from, Some(Ok(from)) if from == donor), why)
+}
+
 /// A staged layer's report, after its files pass.
 fn staged(stage: &Path, donor: &Path, layer: usize, experts: u64) -> Res<Value> {
     let (index, codes) = layer_files(layer);
@@ -120,10 +134,7 @@ fn staged(stage: &Path, donor: &Path, layer: usize, experts: u64) -> Res<Value> 
     need(ends.max() == Some(size), || {
         format!("{codes}: its length differs from its header")
     })?;
-    let from = report["shared_from"].as_str().map(fs::canonicalize);
-    need(matches!(from, Some(Ok(from)) if from == donor), || {
-        format!("its shared expert is not from {}", donor.display())
-    })?;
+    same_donor(&report, donor, layer)?;
     need(
         report["expert_map"].as_str().is_some_and(|m| !m.is_empty()),
         || "converted without an expert map".into(),

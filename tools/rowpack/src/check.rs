@@ -194,6 +194,13 @@ fn spread(pack: &[f32], cook: &[f32]) -> (f32, f32) {
     (worst, peak)
 }
 
+/// Coded tensor `name` must hold a live byte.
+pub(crate) fn live_codes(name: &str, bytes: &[u8]) -> Res<()> {
+    need(bytes.iter().any(|&b| b != 0), || {
+        format!("{name}: all zeros")
+    })
+}
+
 /// Compares the donor's shared expert with the pack's.
 fn shared_same(read: &Read<'_>, flags: &Flags) -> Res<usize> {
     let Some(donor) = flags.text("donor") else {
@@ -209,7 +216,11 @@ fn shared_same(read: &Read<'_>, flags: &Flags) -> Res<usize> {
     for s in read.slices.iter().filter(|s| s.name.contains(&part)) {
         // The weights are coded. The scales are floats.
         let equal = match s.name.ends_with(".weight") {
-            true => told(read.pack.packed(&s.name))? == told(donor.packed(&s.name))?,
+            true => {
+                let packed = told(read.pack.packed(&s.name))?;
+                live_codes(&s.name, &packed)?;
+                packed == told(donor.packed(&s.name))?
+            }
             false => told(read.pack.floats(&s.name))? == told(donor.floats(&s.name))?,
         };
         need(equal, || format!("{}: differs from the donor", s.name))?;

@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 use std::fs;
 use std::io::Read;
 use std::os::unix::fs::FileExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 pub(crate) const FLAGS: &[&str] = &[
@@ -48,6 +48,11 @@ pub(crate) fn file_hash(path: &Path) -> Res<String> {
         }
         hasher.update(&part[..held]);
     }
+}
+
+/// The donor's index file for `layer`.
+pub(crate) fn donor_index(donor: &Path, layer: usize) -> PathBuf {
+    donor.join("experts").join(layer_files(layer).0)
 }
 
 /// Each slot's cook expert, and whether a test subset.
@@ -307,13 +312,18 @@ fn copy_shared(shared: &mut Shared, codes: &Placed) -> Res<()> {
     let mut part = vec![0u8; COPY];
     for (name, low, high) in &shared.ranges {
         moved.push(codes.spot(name)?.0 as i64 - *low as i64);
+        let mut live = false;
         let mut at = *low;
         while at < *high {
             let take = COPY.min((high - at) as usize);
             from.read_exact_at(&mut part[..take], at).map_err(told)?;
+            live |= part[..take].iter().any(|&b| b != 0);
             codes.put(name, at - low, &part[..take])?;
             at += take as u64;
         }
+        need(live, || {
+            format!("{}: donor {name} is all zeros", shared.codes.display())
+        })?;
     }
     shared.shift(&moved)
 }
@@ -467,11 +477,8 @@ pub(crate) fn run(flags: &Flags) -> Res<String> {
     let mut formats: Vec<&str> = set.cooks.iter().map(|c| c.format.as_str()).collect();
     formats.sort_unstable();
     formats.dedup();
-    let donor = match flags.text("donor") {
-        Some(donor) => fs::canonicalize(donor)
-            .map_err(|e| format!("{donor}: {e}"))?
-            .display()
-            .to_string(),
+    let shared_donor = match flags.text("donor") {
+        Some(donor) => file_hash(&donor_index(Path::new(donor), layer))?,
         None => String::new(),
     };
     let up_bytes = count * set.units * set.stride;
@@ -487,7 +494,7 @@ pub(crate) fn run(flags: &Flags) -> Res<String> {
         "map_flag": u8::from(set.cooks[0].mapped),
         "exact_rows": set.exact,
         "row_order_ids": orders,
-        "shared_from": donor,
+        "shared_donor": shared_donor,
         "shared_file": shared.as_ref().and_then(|s| s.file.clone()).unwrap_or_default(),
         "cook_layer": cook_layer,
         "shared_own_signs": shared.as_ref().map_or(Vec::new(), |s| s.own_signs.clone()),

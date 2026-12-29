@@ -49,6 +49,27 @@ fn inside(pairs: &[i64], low: u64, high: u64) -> bool {
     pairs.as_chunks::<2>().0.iter().all(one)
 }
 
+/// Bytes read per zero scan.
+const SCAN: usize = 1 << 20;
+
+/// Whether any tensor of `file` holds a non-zero byte.
+pub(crate) fn any_live(file: &File) -> Res<bool> {
+    let mut buf = vec![0u8; SCAN];
+    for name in file.names() {
+        let len = told(file.byte_len(name))?;
+        let mut at = 0;
+        while at < len {
+            let take = SCAN.min((len - at) as usize);
+            told(file.read_into(name, at, &mut buf[..take]))?;
+            if buf[..take].iter().any(|&b| b != 0) {
+                return Ok(true);
+            }
+            at += take as u64;
+        }
+    }
+    Ok(false)
+}
+
 impl Shared {
     /// The shared expert of `layer` in pack `donor`.
     pub(crate) fn read(donor: &Path, layer: usize, signs: &Signs) -> Res<Self> {
@@ -169,6 +190,9 @@ impl Shared {
             .len();
         need(inside(pairs, low, high), || {
             format!("shared.{tag}.index entries leave {file}")
+        })?;
+        need(any_live(&own)?, || {
+            format!("{file}: shared expert is all zeros")
         })?;
         let signed = ["shared.signs.in", "shared.signs.out"];
         need(signed.iter().all(|s| names.contains(s)), || {

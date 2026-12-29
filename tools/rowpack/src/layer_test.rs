@@ -1,4 +1,5 @@
 use crate::cook::ints;
+use crate::layer::{donor_index, file_hash};
 use std::path::{Path, PathBuf};
 use tessera_checkpoint::File;
 use tessera_checkpoint::testing::{Tensor, write_meta};
@@ -16,7 +17,7 @@ fn scratch(tag: &str) -> PathBuf {
 }
 
 /// Bytes with no pattern a layout could hide.
-fn noise(len: usize, salt: usize) -> Vec<u8> {
+pub(crate) fn noise(len: usize, salt: usize) -> Vec<u8> {
     let byte = |i: usize| ((i * 31 + salt * 17 + i / 251) % 251) as u8;
     (0..len).map(byte).collect()
 }
@@ -105,14 +106,49 @@ fn cook(root: &Path, id: usize, sv: u16) -> [Vec<u8>; 4] {
     [k3, k5, up, residual]
 }
 
-/// Stages both experts of `dir` as layer 3.
-fn staged(dir: &Path) -> crate::Res<String> {
+/// Stages both experts of `dir`, with its donor when `donor`.
+fn staged(dir: &Path, donor: bool) -> crate::Res<String> {
     let text = |p: PathBuf| p.display().to_string();
     let mut args = vec!["layer".to_string(), "--no-hash".into()];
     args.extend(["--in".into(), text(dir.join("in"))]);
     args.extend(["--out".into(), text(dir.join("out"))]);
     args.extend(["--layer", "3", "--expert-ids", "0,1"].map(String::from));
+    if donor {
+        args.extend(["--donor".into(), text(dir.join("donor"))]);
+        args.extend(["--expert-map", "identity"].map(String::from));
+    }
     crate::run(&args)
+}
+
+/// Writes a donor with shared `up` and `down` codes.
+pub(crate) fn donor(dir: &Path, up: Vec<u8>, down: Vec<u8>) {
+    let experts = dir.join("donor/experts");
+    std::fs::create_dir_all(&experts).unwrap();
+    let codes = experts.join("exlr8-layer-003.k4.safetensors");
+    let names = ["shared.trellis.up.mul1", "shared.trellis.down.mul1"];
+    let tensors: Vec<Tensor> = vec![
+        (names[0], "U8", vec![up.len()], up),
+        (names[1], "U8", vec![down.len()], down),
+    ];
+    write_meta(&codes, &[], &tensors);
+    let held = File::open(&codes).unwrap();
+    // Each index entry is a start and a length.
+    let places = names.map(|name| {
+        let (low, high) = held.data_range(name).unwrap();
+        [low as i64, (high - low) as i64]
+    });
+    let flat = places.concat();
+    let index: Vec<u8> = flat.iter().flat_map(|v| v.to_le_bytes()).collect();
+    let sign = |minus: bool| if minus { 255u8 } else { 1 };
+    let inp: Vec<u8> = (0..HIDDEN).map(|c| sign(c >= 128)).collect();
+    let out: Vec<u8> = (0..HIDDEN).map(|c| sign(c.is_multiple_of(3))).collect();
+    let idx: Vec<Tensor> = vec![
+        ("signs.in", "I8", vec![HIDDEN], inp),
+        ("signs.out", "I8", vec![HIDDEN], out),
+        ("shared.k4.index", "I64", vec![1, 2, 1, 2], index),
+    ];
+    let at = experts.join("exlr8-layer-003.index.safetensors");
+    write_meta(&at, &[], &idx);
 }
 
 /// A staged layer holds the cook's rows, tiles and scales.
@@ -120,7 +156,7 @@ fn staged(dir: &Path) -> crate::Res<String> {
 fn layer_staged() {
     let dir = scratch("staged");
     let cooks = [0, 1].map(|id| cook(&dir.join("in"), id, 0xC000));
-    let line = staged(&dir).unwrap();
+    let line = staged(&dir, false).unwrap();
     assert!(line.starts_with("ROWPACK-LAYER-OK L3 2 experts"), "{line}");
     let at = dir.join("out/experts");
     let idx = File::open(&at.join("exlr8-layer-003.index.safetensors")).unwrap();
@@ -168,7 +204,47 @@ fn signs_refused() {
     let dir = scratch("refused");
     cook(&dir.join("in"), 0, 0xC000);
     cook(&dir.join("in"), 1, 0x4000);
-    let why = staged(&dir).unwrap_err();
+    let why = staged(&dir, false).unwrap_err();
     assert!(why.contains("signs.out"), "{why}");
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// A donor's codes are copied and its hash recorded.
+#[test]
+fn donor_copied() {
+    let dir = scratch("donor");
+    cook(&dir.join("in"), 0, 0xC000);
+    cook(&dir.join("in"), 1, 0xC000);
+    let (up, down) = (noise(4096, 11), noise(4096, 12));
+    donor(&dir, up.clone(), down.clone());
+    let line = staged(&dir, true).unwrap();
+    assert!(line.starts_with("ROWPACK-LAYER-OK L3 2 experts"), "{line}");
+    let held = File::open(&dir.join("out/experts/exlr8-layer-003.k4.safetensors")).unwrap();
+    assert_eq!(held.bytes("shared.trellis.up.mul1").unwrap(), up);
+    assert_eq!(held.bytes("shared.trellis.down.mul1").unwrap(), down);
+    let text = std::fs::read_to_string(dir.join("out/rowpack/L003.json")).unwrap();
+    let report: serde_json::Value = serde_json::from_str(&text).unwrap();
+    let hash = file_hash(&donor_index(&dir.join("donor"), 3)).unwrap();
+    assert_eq!(report["shared_donor"], hash);
+    assert!(report.get("shared_from").is_none(), "{text}");
+    assert!(!text.contains(&dir.display().to_string()), "{text}");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// A donor with all-zero codes fails, naming the tensor.
+#[test]
+fn zero_donor_refused() {
+    let (live, zero) = (|| noise(4096, 11), || vec![0; 4096]);
+    for (tag, up, name) in [
+        ("zero-donor", zero(), "shared.trellis.up.mul1"),
+        ("zero-down", live(), "shared.trellis.down.mul1"),
+    ] {
+        let dir = scratch(tag);
+        cook(&dir.join("in"), 0, 0xC000);
+        cook(&dir.join("in"), 1, 0xC000);
+        donor(&dir, up, zero());
+        let why = staged(&dir, true).unwrap_err();
+        assert!(why.contains("all zeros") && why.contains(name), "{why}");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 }

@@ -12,7 +12,11 @@ mod placed;
 mod router;
 
 #[cfg(test)]
+mod donor_test;
+#[cfg(test)]
 mod layer_test;
+#[cfg(test)]
+mod mix_test;
 
 use args::Flags;
 use std::path::Path;
