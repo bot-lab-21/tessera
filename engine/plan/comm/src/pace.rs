@@ -52,7 +52,7 @@ pub(crate) struct Waiting {
     /// Time waited before the first nap.
     pub awake: Duration,
     pub nap: Duration,
-    limit: Duration,
+    limit: Option<Duration>,
     spins: u32,
     since: Instant,
     begun: Option<Instant>,
@@ -61,7 +61,7 @@ pub(crate) struct Waiting {
 
 impl Waiting {
     /// A wait that gives a begun round `limit`.
-    pub(crate) fn new(limit: Duration) -> Self {
+    pub(crate) fn new(limit: Option<Duration>) -> Self {
         Self {
             every: 1024,
             awake: Duration::from_millis(200),
@@ -85,8 +85,11 @@ impl Waiting {
         if !self.quiet && !self.spins.is_multiple_of(self.every) {
             return Some(Step::Spin);
         }
-        if begun() && self.begun.get_or_insert_with(Instant::now).elapsed() > self.limit {
-            return None;
+        if begun() {
+            let since = self.begun.get_or_insert_with(Instant::now);
+            if self.limit.is_some_and(|limit| since.elapsed() > limit) {
+                return None;
+            }
         }
         self.quiet = self.since.elapsed() > self.awake;
         match self.quiet {

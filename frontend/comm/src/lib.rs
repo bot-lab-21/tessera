@@ -23,7 +23,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 use tessera_engine::arx;
-use tessera_engine::comm::{ArxLink, Error, Fabric, Shm, Sockets, Transport, Verbs, VerbsLink};
+use tessera_engine::comm::{
+    ArxLink, Error, Fabric, RoundLimit, Shm, Sockets, Transport, Verbs, VerbsLink,
+};
 use tessera_engine::kv::file_at::{FileExt, file_id};
 use tessera_engine::p2p;
 use tessera_engine::sums::{self, Sum};
@@ -74,15 +76,25 @@ impl Transport for Shared {
 
 /// The sums' transport, then control's. `fabric` sums over RDMA.
 pub fn join(
+    met: Box<dyn Transport>,
+    fabric: Option<&Fabric>,
+) -> Result<[Box<dyn Transport>; 2], Error> {
+    join_with_round(met, fabric, RoundLimit::default())
+}
+
+/// `join` with a verbs round limit.
+pub fn join_with_round(
     mut met: Box<dyn Transport>,
     fabric: Option<&Fabric>,
+    round: RoundLimit,
 ) -> Result<[Box<dyn Transport>; 2], Error> {
     let Some(fabric) = fabric else {
         let met = Rc::new(RefCell::new(met));
         return Ok([Box::new(Shared(met.clone())), Box::new(Shared(met))]);
     };
     let (rank, ranks) = (met.rank(), met.ranks());
-    let verbs = Verbs::connect(rank, ranks, fabric, CAPACITY, &mut *met)?;
+    let mut verbs = Verbs::connect(rank, ranks, fabric, CAPACITY, &mut *met)?;
+    verbs.set_round_limit(round);
     let lanes = fabric.lanes();
     eprintln!(
         "rank {rank}: sums over {lanes} RDMA lanes: {}",

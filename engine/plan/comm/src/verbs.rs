@@ -15,6 +15,40 @@ use std::time::Duration;
 
 /// How long a round may take once rank 0 posts.
 const ROUND: Duration = Duration::from_secs(300);
+
+/// A round limit. Zero waits forever.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RoundLimit(Option<Duration>);
+
+impl Default for RoundLimit {
+    fn default() -> Self {
+        Self(Some(ROUND))
+    }
+}
+
+impl RoundLimit {
+    /// `secs`, never under the default. Zero waits forever.
+    pub fn from_secs(secs: u64) -> Self {
+        Self((secs > 0).then(|| Duration::from_secs(secs).max(ROUND)))
+    }
+
+    /// The limit, or `None` when it waits forever.
+    pub fn get(self) -> Option<Duration> {
+        self.0
+    }
+
+    /// The error for `rank` missing `seq`.
+    pub(crate) fn late(self, rank: u32, seq: u64) -> Error {
+        let Some(limit) = self.0 else {
+            return Error::Link(format!("rank {rank} never reached round {seq}"));
+        };
+        Error::Link(format!(
+            "rank {rank} never reached round {seq} within {} s (--join-timeout)",
+            limit.as_secs()
+        ))
+    }
+}
+
 /// Queue pair retries: 4.096 us times 2 to this.
 const QP_TIMEOUT: u8 = 18;
 /// Completions per device per poll.
@@ -132,6 +166,8 @@ pub(crate) struct Engine {
     /// The last round the relay forwarded.
     relayed: u64,
     pub(crate) regions: Vec<Region>,
+    /// The round limit.
+    pub(crate) round: RoundLimit,
 }
 
 // Each rank owns its queue pairs and regions.
@@ -638,7 +674,7 @@ impl Engine {
 
     /// Waits for round `seq`, without limit until rank 0 posts.
     fn wait(&mut self, seq: u64) -> Result<(), Error> {
-        let mut waiting = Waiting::new(ROUND);
+        let mut waiting = Waiting::new(self.round.get());
         loop {
             if self.complete(seq) {
                 self.relay(seq)?;
@@ -668,10 +704,7 @@ impl Engine {
     /// Names a peer whose round `seq` is missing.
     fn late(&self, seq: u64) -> Error {
         let late = (0..self.ranks).find(|r| *r != self.rank && !self.arrived(*r, seq));
-        Error::Link(format!(
-            "rank {} never reached round {seq}",
-            late.unwrap_or(0)
-        ))
+        self.round.late(late.unwrap_or(0), seq)
     }
 
     /// The round's bytes from `source`, as the slot header says.
@@ -748,6 +781,7 @@ impl Engine {
             capacity,
             relayed: 0,
             regions,
+            round: RoundLimit::default(),
         };
         if let Err(err) = engine.open_ports(fabric) {
             match err {
@@ -849,6 +883,11 @@ impl Verbs {
             engine,
             generation: 0,
         })
+    }
+
+    /// Sets the round limit.
+    pub fn set_round_limit(&mut self, limit: RoundLimit) {
+        self.engine.round = limit;
     }
 }
 

@@ -224,6 +224,8 @@ fn mentat_flags() {
     ] {
         assert!(o.flag(k, v.into()).is_some(), "{k}");
     }
+    let round = |o: &Options| o.ranks.round_limit().get().map(|d| d.as_secs());
+    assert!(round(&o).is_none() && set(&mut o, "--join-timeout", "900") && round(&o) == Some(900));
     assert!(!o.ranks.alone() && o.ranks.count() == 4 && o.ranks.validate_mentat().is_ok());
     assert!(o.flag("--rank", "0".into()).is_some() && o.ranks.validate_mentat().is_err());
     let mut env_r = Ranks::default();

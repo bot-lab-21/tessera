@@ -27,11 +27,14 @@ fn spinning_naps_quiet() {
 
 #[test]
 fn waiting_limits_begun() {
-    let mut wait = Waiting::new(Duration::from_millis(50));
+    let mut wait = Waiting::new(Some(Duration::from_millis(50)));
     (wait.every, wait.awake) = (1, Duration::ZERO);
     std::thread::sleep(Duration::from_millis(60));
     assert_eq!(wait.idle(|| false), Some(Step::Nap(wait.nap)));
     assert_eq!(wait.idle(|| true), Some(Step::Nap(wait.nap)));
     std::thread::sleep(Duration::from_millis(60));
     assert_eq!(wait.idle(|| true), None, "a begun round is late");
+    let mut free = Waiting::new(None);
+    (free.every, free.awake) = (1, Duration::ZERO);
+    assert!(free.idle(|| true).is_some() && free.idle(|| true).is_some());
 }
