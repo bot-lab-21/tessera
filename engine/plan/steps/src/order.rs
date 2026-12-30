@@ -41,6 +41,23 @@ fn link(after: &mut [Vec<usize>], waiting: &mut [usize], from: usize, to: usize)
     }
 }
 
+/// Whether every op can be placed in dependency order.
+fn acyclic(after: &[Vec<usize>], waiting: &[usize]) -> bool {
+    let mut waiting = waiting.to_vec();
+    let mut ready: Vec<usize> = (0..after.len()).filter(|&i| waiting[i] == 0).collect();
+    let mut seen = 0;
+    while let Some(u) = ready.pop() {
+        seen += 1;
+        for &v in &after[u] {
+            waiting[v] -= 1;
+            if waiting[v] == 0 {
+                ready.push(v);
+            }
+        }
+    }
+    seen == after.len()
+}
+
 /// Marks directly joined, non-shrinking collectives eligible for priority.
 fn direct_joins(
     s: &Selected,
@@ -289,8 +306,7 @@ fn order(s: &Selected, waves: Option<CopyKernel>, heavy: u64) -> Vec<usize> {
     }
     let early = early_ops(s, &before, &is_comm);
     let mut allowed = direct_joins(s, &after, &before, &waiting, &is_comm, &depth, &comms);
-    let phased = crate::phase::phases(s, heavy).map(|ph| {
-        let (mut a, mut w) = (after.clone(), waiting.clone());
+    let phased = crate::phase::phases(s, heavy).and_then(|ph| {
         let mut grouped = comms.clone();
         grouped.sort_by_key(|&i| {
             (
@@ -300,10 +316,22 @@ fn order(s: &Selected, waves: Option<CopyKernel>, heavy: u64) -> Vec<usize> {
                 i,
             )
         });
-        for pair in grouped.windows(2) {
-            link(&mut a, &mut w, pair[0], pair[1]);
+        let build = |skip_back: bool| {
+            let (mut a, mut w) = (after.clone(), waiting.clone());
+            for pair in grouped.windows(2) {
+                if !skip_back || depth[pair[0]] <= depth[pair[1]] {
+                    link(&mut a, &mut w, pair[0], pair[1]);
+                }
+            }
+            (a, w)
+        };
+        let (a, w) = build(false);
+        if acyclic(&a, &w) {
+            return Some((a, w));
         }
-        (a, w)
+        // Grouping tracks temporary values. Drop links against depth.
+        let (a, w) = build(true);
+        acyclic(&a, &w).then_some((a, w))
     });
     for w in comms.windows(2) {
         link(&mut after, &mut waiting, w[0], w[1]);

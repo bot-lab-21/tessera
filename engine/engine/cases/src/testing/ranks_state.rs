@@ -366,3 +366,21 @@ pub fn ranks_ernie_warm_replay() {
     let ((), res) = ranks(|_, s, c| open(Some([s, c])), lead, |e| e.follow());
     res.unwrap();
 }
+
+/// Verifies the split GLM-5.4 plan orders phased sums.
+pub fn glm54_split_phased() {
+    use tessera_engine::Launch;
+    use tessera_models::mla;
+
+    let g = mla::stepper::<mla::Moe>(&mla::Config::glm54_small());
+    let mut r = Recipe::default();
+    r.shape.set("ranks:split_rows", 8).unwrap();
+    r.shape.set("ranks:phase_heavy", 2).unwrap();
+    let [[s0, _], [c0, _]] = loopback_links();
+    // Only rank 0's plan is lowered. No peer exchange.
+    let (hs, place) = (host_settings(), two_place(true));
+    let e = Engine::open_ranked(g, 16, (&r, &hs), place, s0, Box::new(c0)).unwrap();
+    let lowered = e.probe().explain(&r, Launch::Prefill(16)).unwrap();
+    assert_eq!(format!("{:?}", lowered.picked), "Split");
+    assert_eq!(lowered.plan.steps.len(), lowered.report.total_ops);
+}
