@@ -321,7 +321,18 @@ impl ResponseParser {
                 } else {
                     format!("{prefix}{name}")
                 };
-                let (caps, rest) = block.open.strip(&cand)?;
+                let (caps, rest) = match block.open.strip(&cand) {
+                    Some(hit) => hit,
+                    None => {
+                        let cont = block.open.lookahead_literal()?;
+                        let probe = format!("{cand}{cont}");
+                        let (caps, rest) = block.open.strip(&probe)?;
+                        if rest != cont.as_str() {
+                            return None;
+                        }
+                        (caps, "")
+                    }
+                };
                 if caps.get("name").map(String::as_str) != Some(name) || !rest.trim().is_empty() {
                     return None;
                 }

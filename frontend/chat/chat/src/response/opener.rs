@@ -1,7 +1,7 @@
 //! Compiled block openers: literal strings or regex patterns.
 
 use super::closer::{find_literals_for, tail_hold};
-use super::pattern::{opener_branches, split_opt_prefix};
+use super::pattern::{opener_branches, split_opt_prefix, trailing_lookahead_literal};
 use super::spec::Strings;
 use fancy_regex::Regex;
 use std::collections::BTreeMap;
@@ -163,6 +163,14 @@ impl Opener {
                 }
             }
             Opener::Pattern { .. } => floor,
+        }
+    }
+
+    /// Literal that satisfies the pattern's trailing lookahead.
+    pub(super) fn lookahead_literal(&self) -> Option<String> {
+        match self {
+            Opener::Pattern { regex, .. } => trailing_lookahead_literal(regex.as_str()),
+            _ => None,
         }
     }
 
