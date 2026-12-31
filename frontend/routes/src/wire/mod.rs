@@ -290,6 +290,7 @@ pub(crate) struct Common {
     pub(crate) seed: Option<i64>,
     pub(crate) logprobs: Option<Value>,
     pub(crate) top_logprobs: Option<i64>,
+    pub(crate) return_tokens_as_token_ids: Option<bool>,
     pub(crate) presence_penalty: Option<f32>,
     pub(crate) frequency_penalty: Option<f32>,
     pub(crate) repetition_penalty: Option<f32>,

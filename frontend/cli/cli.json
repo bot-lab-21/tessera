@@ -251,6 +251,10 @@
           "takes": true
         },
         {
+          "flag": "--return-tokens-as-token-ids",
+          "takes": false
+        },
+        {
           "flag": "--trust-chat-template",
           "takes": false
         },
@@ -735,6 +739,10 @@
         {
           "flag": "--sampling-defaults",
           "takes": true
+        },
+        {
+          "flag": "--return-tokens-as-token-ids",
+          "takes": false
         },
         {
           "flag": "--trust-chat-template",
@@ -1309,6 +1317,10 @@
           "takes": true
         },
         {
+          "flag": "--return-tokens-as-token-ids",
+          "takes": false
+        },
+        {
           "flag": "--trust-chat-template",
           "takes": false
         },
@@ -1769,6 +1781,10 @@
         {
           "flag": "--sampling-defaults",
           "takes": true
+        },
+        {
+          "flag": "--return-tokens-as-token-ids",
+          "takes": false
         },
         {
           "flag": "--trust-chat-template",
@@ -2333,6 +2349,10 @@
         {
           "flag": "--sampling-defaults",
           "takes": true
+        },
+        {
+          "flag": "--return-tokens-as-token-ids",
+          "takes": false
         },
         {
           "flag": "--trust-chat-template",
@@ -3127,6 +3147,10 @@
               "takes": true
             },
             {
+              "flag": "--return-tokens-as-token-ids",
+              "takes": false
+            },
+            {
               "flag": "--trust-chat-template",
               "takes": false
             },
@@ -3640,6 +3664,7 @@
       "reject_unknown_fields",
       "require_fast_path",
       "require_favored",
+      "return_tokens_as_token_ids",
       "reuse_prefix",
       "sampling_defaults",
       "served_model_name",

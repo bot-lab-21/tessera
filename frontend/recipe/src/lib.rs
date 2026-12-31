@@ -505,6 +505,7 @@ pub const REMOTE_ALLOW: &[&str] = &[
     "reject_unknown_fields",
     "require_fast_path",
     "require_favored",
+    "return_tokens_as_token_ids",
     "reuse_prefix",
     "sampling_defaults",
     "served_model_name",
