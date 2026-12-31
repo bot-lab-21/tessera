@@ -273,9 +273,27 @@ pub(crate) fn has_blocking_knobs(tree: &Tree, m: usize) -> bool {
         .iter()
         .any(|n| k.get("fast_gemv_mxfp8", n).is_some());
     }
-    ["splits", "min_blocks", "wide_rows", "target_groups"]
-        .iter()
-        .any(|n| k.get("fast_mm_mxfp8", n).is_some() || k.get("fast_mm_mxfp8_sk", n).is_some())
+    const MM: &[&str] = &[
+        "wide_rows",
+        "tall_rows",
+        "w8a16_rows",
+        "target_groups",
+        "tall_min_groups",
+        "tall_target_groups",
+        "min_blocks",
+        "wide_min_blocks",
+        "tall_min_blocks",
+    ];
+    const SK: &[&str] = &[
+        "splits",
+        "min_blocks",
+        "wide_min_blocks",
+        "tall_min_blocks",
+        "reduce_min_blocks",
+    ];
+    let t = plan_target(tree, m);
+    MM.iter().any(|n| k.at("fast_mm_mxfp8", n, &t).is_some())
+        || SK.iter().any(|n| k.at("fast_mm_mxfp8_sk", n, &t).is_some())
 }
 
 fn clamp_blk(v: Option<usize>, cap: usize, w: usize) -> Option<u32> {

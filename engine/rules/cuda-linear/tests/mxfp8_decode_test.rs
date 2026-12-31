@@ -110,6 +110,27 @@ fn mxfp8_decode_keeps_rules() {
     dk4.knobs.parse("fast_mm_mxfp8_sk:splits=4").unwrap();
     dn.knobs.parse("mxfp8_narrow:max_narrow_n=64").unwrap();
     assert!(no_d(&rf(&dk4, 4, 2048, 8192, Epi::Plain)));
+    let (mut dtr, mut dtb) = (dev.clone(), dev.clone());
+    dtr.knobs.parse("fast_mm_mxfp8:tall_rows=16").unwrap();
+    dtb.knobs.parse("fast_mm_mxfp8:tall_min_blocks=2").unwrap();
+    assert!(no_d(&rf(&dtr, 4, 2048, 8192, Epi::Plain)));
+    assert!(no_d(&rf(&dtb, 4, 2048, 8192, Epi::Plain)));
+    let mut dsk = dev.clone();
+    dsk.knobs
+        .parse("fast_mm_mxfp8_sk:reduce_min_blocks=2")
+        .unwrap();
+    assert!(no_d(&rf(&dsk, 4, 2048, 8192, Epi::Plain)));
+    let (mut dscope, mut dother) = (dev.clone(), dev.clone());
+    dscope
+        .knobs
+        .parse("fast_mm_mxfp8:tall_rows=16,rows=2..4")
+        .unwrap();
+    dother
+        .knobs
+        .parse("fast_mm_mxfp8:tall_rows=16,rows=1")
+        .unwrap();
+    assert!(no_d(&rf(&dscope, 4, 2048, 8192, Epi::Plain)));
+    assert_eq!(kname(&rf(&dother, 4, 2048, 8192, Epi::Plain)), DEC);
     // M=1 narrow opt-out uses decode and Add->Rms stays fused.
     assert_eq!(kname(&rf(&dn, 1, 256, 512, Epi::Plain)), DEC);
     let p_rms = rf(&dev, 1, 1024, 3584, Epi::AddRms);
