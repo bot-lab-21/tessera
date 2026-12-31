@@ -7,9 +7,78 @@ const NONE: u32 = u32::MAX;
 /// Linear transition cap before promoting edges to a `HashMap`.
 const SMALL_CAP: usize = 16;
 /// Max suffix-link ancestors refreshed on `extend` for O(1) append.
-const LINK_HOPS: u32 = 4;
+const LINK_HOPS: u32 = 8;
 /// Max same-length suffix-link hops scanned under `tie_cap`.
 const TIE_HOPS: u32 = 8;
+/// Max continuation tokens compared for template agreement.
+pub(super) const AGREE_PROBE: usize = 32;
+
+/// Matched SAM state with optional earlier occurrence agreement.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct SamMatch {
+    pub len: usize,
+    pub pos: usize,
+    pub alt_pos: Option<usize>,
+    pub occ: u32,
+    pub agree: usize,
+}
+
+/// Materializes `max_out` continuation tokens starting after `best_pos`.
+pub(super) fn take_cont(
+    history: &[u32],
+    extra: &[u32],
+    best_pos: usize,
+    max_out: usize,
+) -> Vec<u32> {
+    let nh = history.len();
+    let nt = nh + extra.len();
+    let mut out = Vec::with_capacity(max_out);
+    let mut idx = best_pos + 1;
+    while out.len() < max_out {
+        let tok = if idx < nh {
+            history[idx]
+        } else if idx < nt {
+            extra[idx - nh]
+        } else {
+            out[idx - nt]
+        };
+        out.push(tok);
+        idx += 1;
+    }
+    out
+}
+
+/// Counts agreeing continuation tokens after `pos` and `alt`.
+pub(super) fn agree_len(
+    history: &[u32],
+    extra: &[u32],
+    pos: usize,
+    alt: usize,
+    lim: usize,
+) -> usize {
+    let nh = history.len();
+    let nt = nh + extra.len();
+    let tok_at = |idx: usize| {
+        if idx < nh {
+            Some(history[idx])
+        } else if idx < nt {
+            Some(extra[idx - nh])
+        } else {
+            None
+        }
+    };
+    let mut n = 0usize;
+    while n < lim {
+        let (Some(a), Some(b)) = (tok_at(pos + 1 + n), tok_at(alt + 1 + n)) else {
+            break;
+        };
+        if a != b {
+            break;
+        }
+        n += 1;
+    }
+    n
+}
 
 /// Compact outgoing transition table per automaton state.
 #[derive(Clone, Copy, Debug, Default)]
@@ -29,6 +98,7 @@ struct SamNode {
     first_pos: u32,
     last_pos: u32,
     prev_pos: u32,
+    occ: u32,
     edges: Edges,
 }
 
@@ -40,6 +110,7 @@ impl SamNode {
             first_pos: NONE,
             last_pos: NONE,
             prev_pos: NONE,
+            occ: 0,
             edges: Edges::Empty,
         }
     }
@@ -163,6 +234,7 @@ impl SuffixSam {
             }
             n.prev_pos = n.last_pos;
             n.last_pos = pos;
+            n.occ = n.occ.saturating_add(1);
             v = n.link;
             hops += 1;
         }
@@ -183,6 +255,7 @@ impl SuffixSam {
             first_pos: qn.first_pos,
             last_pos: pos,
             prev_pos: prev,
+            occ: qn.occ.saturating_add(u32::from(qn.last_pos != pos)),
             edges,
         };
         self.nodes.push(clone);
@@ -219,6 +292,7 @@ impl SuffixSam {
             first_pos: pos,
             last_pos: pos,
             prev_pos: NONE,
+            occ: 1,
             edges: Edges::Empty,
         });
         while p != NONE && self.edge_get(p, tok).is_none() {
@@ -241,15 +315,16 @@ impl SuffixSam {
         self.last = cur;
     }
 
-    /// Finds longest, approximately most recent `(match_len, end_pos)` for `history + extra`.
+    /// Finds longest, approximately most recent match for `history + extra`.
     pub(super) fn find_match(
         &self,
-        history_len: usize,
+        history: &[u32],
         extra: &[u32],
         prompt_len: usize,
-        min_len: usize,
+        (min_len, self_gap): (usize, usize),
         tie_cap: Option<usize>,
-    ) -> Option<(usize, usize)> {
+    ) -> Option<SamMatch> {
+        let history_len = history.len();
         let nt = history_len + extra.len();
         if history_len == 0 || nt <= min_len || self.nodes.len() <= 1 {
             return None;
@@ -279,7 +354,7 @@ impl SuffixSam {
         } else {
             history_len
         };
-        let mut best: Option<(usize, usize)> = None;
+        let mut best: Option<SamMatch> = None;
         let mut tie_hops = 0u32;
         while v != 0 && v != NONE && cur_len >= min_len {
             let n = &self.nodes[v as usize];
@@ -292,22 +367,42 @@ impl SuffixSam {
             };
             let earliest = ((n.first_pos as usize) < max_pos).then_some(n.first_pos as usize);
             for pos in [recent, earliest].into_iter().flatten() {
-                let need = if pos < prompt_len {
+                let alt_pos = if n.prev_pos != NONE && (n.prev_pos as usize) + min_len <= pos {
+                    Some(n.prev_pos as usize)
+                } else if n.first_pos != NONE && (n.first_pos as usize) + min_len <= pos {
+                    Some(n.first_pos as usize)
+                } else {
+                    None
+                };
+                let agree = alt_pos.map_or(0, |a| agree_len(history, extra, pos, a, AGREE_PROBE));
+                let need = if pos < prompt_len || (alt_pos.is_some() && n.occ >= 2 && agree >= 2) {
                     min_len
                 } else {
-                    min_len + 2
+                    min_len + self_gap
                 };
                 let m = cur_len.min(pos + 1).min(nt - 1);
                 if m < need {
                     continue;
                 }
                 let eff = tie_cap.map_or(m, |cap| m.min(cap));
+                let cand = SamMatch {
+                    len: eff,
+                    pos,
+                    alt_pos,
+                    occ: n.occ,
+                    agree,
+                };
                 let better = match best {
                     None => true,
-                    Some((bl, bp)) => eff > bl || (eff == bl && pos > bp),
+                    Some(b) => {
+                        cand.len > b.len
+                            || (cand.len == b.len
+                                && (cand.agree > b.agree
+                                    || (cand.agree == b.agree && cand.pos > b.pos)))
+                    }
                 };
                 if better {
-                    best = Some((eff, pos));
+                    best = Some(cand);
                 }
             }
             let next_v = n.link;
@@ -315,12 +410,12 @@ impl SuffixSam {
                 break;
             }
             let next_len = self.nodes[next_v as usize].len as usize;
-            if let Some((bl, _)) = best {
+            if let Some(b) = best {
                 let next_eff = tie_cap.map_or(next_len, |cap| next_len.min(cap));
-                if next_eff < bl || (next_eff == bl && tie_cap.is_none()) {
+                if next_eff < b.len || (next_eff == b.len && tie_cap.is_none()) {
                     break;
                 }
-                if next_eff == bl {
+                if next_eff == b.len {
                     tie_hops += 1;
                     if tie_hops >= TIE_HOPS {
                         break;

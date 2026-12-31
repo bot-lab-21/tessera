@@ -312,6 +312,10 @@ pub trait Api: Sync + Sized + 'static {
     }
     fn copy_d2d(&self, dst: u64, src: u64, size: usize, stream: Handle) -> Result<(), Error>;
     fn zero(&self, ptr: u64, size: usize) -> Result<(), Error>;
+    /// Queues an async zero-fill on `stream`.
+    fn zero_async(&self, ptr: u64, size: usize, _stream: Handle) -> Result<(), Error> {
+        self.zero(ptr, size)
+    }
     /// A timing event, recorded on the default stream.
     fn event(&self) -> Result<Handle, Error>;
     /// A non-timing event for cross-stream sync.
@@ -326,13 +330,13 @@ pub trait Api: Sync + Sized + 'static {
     fn ticks(_ctx: &Context<Self>) -> f64 {
         1e9
     }
-    /// Image of `source`, and whether a pack supplied it.
+    /// Image of `source`, and whether it came from disk.
     fn compile_image(
         ctx: &Context<Self>,
         name: &str,
         source: &str,
         flags: &[&str],
-        allow_pack: bool,
+        rebuild: bool,
     ) -> Result<(Vec<u8>, bool), Error>;
     /// Whether `compile_image` would find its image on disk.
     fn cached(_ctx: &Context<Self>, _name: &str, _source: &str) -> bool {
@@ -673,11 +677,11 @@ impl<A: Api> Context<A> {
         entry: &str,
         flags: &[&str],
     ) -> Result<Kernel<A>, Error> {
-        let (image, from_pack) = A::compile_image(self, entry, source, flags, flags.is_empty())?;
+        let (image, from_disk) = A::compile_image(self, entry, source, flags, false)?;
         match self.load_module(&image).and_then(|m| m.function(entry)) {
             Ok(kernel) => Ok(kernel),
-            Err(_) if from_pack => {
-                let (image, _) = A::compile_image(self, entry, source, flags, false)?;
+            Err(_) if from_disk => {
+                let (image, _) = A::compile_image(self, entry, source, flags, true)?;
                 self.load_module(&image)?.function(entry)
             }
             Err(err) => Err(err),

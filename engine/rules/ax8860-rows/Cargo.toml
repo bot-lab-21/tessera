@@ -1,0 +1,18 @@
+[package]
+name = "tessera-ax8860-rows"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "AX8860P row norm, elementwise, gather and argmax rules"
+
+[dependencies]
+tessera-ax8860-axk = { workspace = true }
+tessera-graph = { workspace = true }
+tessera-lower = { workspace = true }
+
+[dev-dependencies]
+tessera-ax8860-axk = { workspace = true, features = ["testutil"] }
+tessera-interp = { workspace = true }
+tessera-testkit = { workspace = true }
+tessera-trace = { workspace = true }

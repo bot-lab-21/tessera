@@ -12,6 +12,7 @@ tessera-graph = { workspace = true }
 tessera-lower = { workspace = true }
 tessera-attention = { workspace = true }
 tessera-ax8860-linear = { workspace = true }
+tessera-ax8860-rows = { workspace = true }
 tessera-cpu = { workspace = true }
 tessera-cuda-attention = { workspace = true }
 tessera-cuda-conv = { workspace = true }
@@ -59,6 +60,7 @@ tessera-metal-linear = { workspace = true }
 tessera-metal-linear-tx = { workspace = true }
 tessera-metal-mhc = { workspace = true }
 tessera-metal-trellis = { workspace = true }
+tessera-metal-trellis-pg = { workspace = true }
 tessera-rocm-linear = { workspace = true }
 tessera-tree-attn = { workspace = true }
 tessera-tree-kda = { workspace = true }

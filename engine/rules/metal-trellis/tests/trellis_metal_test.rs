@@ -249,21 +249,23 @@ fn knobs_tx_deq() {
             .needs()
             .group_bytes
     };
-    // Explicit tx_deq_min_rows=0 keeps tm_densetx128 on g17d.
-    let d_off = plan_for(k4, 2048, 2304, 5120, &["trellis_metal:tx_deq_min_rows=0"]);
-    assert_eq!(
-        entries(&d_off, |r| r == RULE),
-        ["tm_turn_in_pf", "tm_densetx128_pmul1xf16_k4"]
-    );
-    assert_eq!(smem(&d_off, "tm_densetx128_pmul1xf16_k4"), 10_240);
-    // Pipelined 1x8 NAX and gated BM=128 cover fixed production books.
-    for (f, e128) in [
-        ("trellis_k5_mul1_f16", "tm_densetx128_mul1f16_k5"),
-        ("trellis_k6_mul1_f16", "tm_densetx128_mul1f16_k6"),
-        (k3, "tm_densetx128_pmul1xf16_k3"),
-        ("trellis_k4p5_pmul1x_f16", "tm_densetx128_pmul1xf16_k4p5"),
+    // Explicit tx_deq_min_rows=0 keeps tm_densetx128 on g17d (clears k3/k4_sg).
+    let off = &["trellis_metal:tx_deq_min_rows=0"][..];
+    let k3_off = &["trellis_metal:tx_deq_min_rows=0", "trellis_metal:k3_sg=0"][..];
+    for (f, m, e128, sp) in [
+        (k4, 2048, "tm_densetx128_pmul1xf16_k4", off),
+        (k3, 2048, "tm_densetx128_pmul1xf16_k3", off),
+        (k3, 512, "tm_densetx128_pmul1xf16_k3", k3_off),
+        ("trellis_k5_mul1_f16", 512, "tm_densetx128_mul1f16_k5", off),
+        ("trellis_k6_mul1_f16", 512, "tm_densetx128_mul1f16_k6", off),
+        (
+            "trellis_k4p5_pmul1x_f16",
+            512,
+            "tm_densetx128_pmul1xf16_k4p5",
+            off,
+        ),
     ] {
-        let pl = plan_for(f, 512, 2304, 5120, &["trellis_metal:tx_deq_min_rows=0"]);
+        let pl = plan_for(f, m, 2304, 5120, sp);
         assert_eq!(entries(&pl, |r| r == RULE), ["tm_turn_in_pf", e128]);
         assert_eq!(smem(&pl, e128), 10_240, "{e128} smem");
     }
@@ -634,6 +636,87 @@ fn knobs_tuned_parity() {
         let got = run_on(gplan, &settings, &wg, &ins);
         assert_cos(got.floats().unwrap(), want.floats().unwrap(), 0.999, tag);
     }
+    if Device::guess(&settings).platform.limits.tensor_ops {
+        #[derive(Weights)]
+        struct MlpW {
+            #[shape(Hidden, Hidden)]
+            wg: Linear,
+            #[shape(Hidden, Hidden)]
+            wu: Linear,
+            #[shape(Hidden, Hidden)]
+            wd: Linear,
+            #[shape(Hidden)]
+            s: Vector,
+        }
+        let m_k = 512usize;
+        let mm = Model::new(vec![Dim::bounded(Rows, 64), Dim::fixed(Hidden, m_k as u64)]);
+        let mw: MlpW = tessera_trace::declare(&mm);
+        let xty = logits(TensorType::new([Rows, Hidden], DType::F32));
+        let [mx] = mm.entry(EntryKind::Forward, [xty]);
+        let lin = |t: tessera_trace::Tensor, w: &Linear| {
+            t.mul_vector(&mw.s)
+                .hadamard(128)
+                .matmul(w)
+                .hadamard(128)
+                .mul_vector(&mw.s)
+        };
+        let out = lin(
+            lin(mx.clone(), &mw.wg).act(Act::Silu).mul(&lin(mx, &mw.wu)),
+            &mw.wd,
+        );
+        let mg = mm.finish([(Role::Logits, &out)]);
+        let f3 = named("trellis_k3_pmul1x_f16").unwrap();
+        let pack_sq =
+            |b, d: &mut Noise| packed(m_k, m_k, INPUT_SIDE, &codes(m_k * m_k * b / 16, d));
+        let (rg, ru, rd) = (
+            pack_sq(6, &mut draws),
+            pack_sq(6, &mut draws),
+            pack_sq(6, &mut draws),
+        );
+        let (ms, mx_t) = (draws.tensor(vec![m_k]), draws.tensor(vec![16, m_k]));
+        let sk_kn = [
+            "trellis_metal:k3_sg=1",
+            "trellis_metal:swiglu_gu_fuse=1",
+            "trellis_metal:tx_min_rows=4",
+            "trellis_metal:tx_split_goal=320",
+        ];
+        let base = Device::guess(&settings).favoring(RULE);
+        let mix = base
+            .clone()
+            .pinned(Pins::default().pin("wg", f3).pin("wu", p4).pin("wd", f3));
+        let mix_p = lower(&mg, 0, &[(Rows, 16)], &tuned(&mix, &sk_kn)).unwrap();
+        assert!(
+            !entries(&mix_p, |r| r == RULE)
+                .iter()
+                .any(|e| e.contains("_gu_sg_"))
+        );
+        let k3_dev = base.pinned(Pins::default().pin("wg", f3).pin("wu", f3).pin("wd", f3));
+        let k3_p = lower(&mg, 0, &[(Rows, 16)], &tuned(&k3_dev, &sk_kn)).unwrap();
+        let es = entries(&k3_p, |r| r == RULE);
+        assert!(es.contains(&"tm_densetx16_gu_sg_pmul1xf16_k3"), "{es:?}");
+        let wc = [
+            Tensor::f32(vec![m_k, m_k], f3.unpack_all(&rg)),
+            Tensor::f32(vec![m_k, m_k], f3.unpack_all(&ru)),
+            Tensor::f32(vec![m_k, m_k], f3.unpack_all(&rd)),
+            ms.clone(),
+        ];
+        let wg = [
+            Weight::Packed(f3, rg),
+            Weight::Packed(f3, ru),
+            Weight::Packed(f3, rd),
+            Weight::Floats(ms),
+        ];
+        let want = run(&mg, &wc, 0, std::slice::from_ref(&mx_t))
+            .unwrap()
+            .remove(0);
+        let got = run_on(k3_p, &settings, &wg, &[mx_t]);
+        assert_cos(
+            got.floats().unwrap(),
+            want.floats().unwrap(),
+            0.999,
+            "k3_gu_sg",
+        );
+    }
 }
 
 #[test]
@@ -734,6 +817,27 @@ fn low_m_tx_lowering() {
     assert_eq!(
         entries(&plan_for(&g17s, k4, 8, 10240, 5120, &[]), |r| r == RULE),
         ["tm_pmul1xf16_k4_d8_sk", "tm_reduce"]
+    );
+    // Default g17d enables 16KB single-simdgroup dense k3.
+    let k3 = "trellis_k3_pmul1x_f16";
+    assert_eq!(
+        entries(&plan_for(&g17d, k3, 8, 5120, 5120, &[]), |r| r == RULE),
+        ["tm_turn_in_pf", "tm_densetx8_sg_pmul1xf16_k3", "tm_reduce"]
+    );
+    assert_eq!(
+        entries(&plan_for(&g17d, k3, 48, 2304, 5120, &[]), |r| r == RULE),
+        ["tm_turn_in_pf", "tm_densetx48_sg_pmul1xf16_k3", "tm_reduce"]
+    );
+    assert_eq!(
+        entries(
+            &plan_for(&g17d, k3, 8, 5120, 5120, &["trellis_metal:k3_sg=0"]),
+            |r| r == RULE
+        ),
+        ["tm_turn_in_pf", "tm_densetx16_pmul1xf16_k3", "tm_reduce"]
+    );
+    assert_eq!(
+        entries(&plan_for(&g17s, k3, 8, 10240, 5120, &[]), |r| r == RULE),
+        ["tm_pmul1xf16_k3_d8", "tm_reduce"]
     );
     // Verify k4_sg=2..=6 lowering matches low_m_tx_parity expectations across modes/goals.
     let form = named(k4).unwrap();

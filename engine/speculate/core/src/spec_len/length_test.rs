@@ -58,6 +58,7 @@ fn high_m_suffix_timing() {
         min_len: 4,
         max_k: 128,
         bypass_min: 6,
+        ..SuffixCfg::default()
     };
     let mut st = SuffixState::new(cfg, &hist);
     hist.extend_from_slice(&[10, 11, 12, 13, 14, 15, 16, 17]);

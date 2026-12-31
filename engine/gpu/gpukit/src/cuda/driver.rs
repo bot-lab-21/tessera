@@ -58,7 +58,6 @@ pub(crate) union LaunchAttrValue {
     pub raw: [u64; 8],
     pub stream: StreamAttrValue,
 }
-
 /// `CUlaunchAttribute`: an id, then a 64-byte value.
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -67,7 +66,6 @@ pub(crate) struct LaunchAttribute {
     pub pad: u32,
     pub value: LaunchAttrValue,
 }
-
 /// `CUlaunchConfig`, in the driver's layout.
 #[repr(C)]
 pub(crate) struct LaunchConfig {
@@ -91,7 +89,6 @@ pub(crate) struct AccessPolicyWindow {
     pub miss_prop: c_int,
     pub pad: c_int,
 }
-
 /// `CUstreamAttrValue`, 64 bytes in the driver layout.
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -99,10 +96,8 @@ pub(crate) struct StreamAttrValue {
     pub window: AccessPolicyWindow,
     pub pad: [u64; 4],
 }
-
 /// Other threads may still synchronize while a capture is open.
 pub(crate) const CU_STREAM_CAPTURE_MODE_RELAXED: c_int = 2;
-
 type CuDeviceGet = unsafe extern "C" fn(*mut CUdevice, c_int) -> CUresult;
 type CuCtxCreate = unsafe extern "C" fn(*mut CUcontext, u32, CUdevice) -> CUresult;
 type CuCtxDestroy = unsafe extern "C" fn(CUcontext) -> CUresult;
@@ -121,6 +116,7 @@ type CuMemcpyDtoHAsync =
 type CuMemcpyDtoDAsync =
     unsafe extern "C" fn(CUdeviceptr, CUdeviceptr, usize, CUstream) -> CUresult;
 type CuMemsetD8 = unsafe extern "C" fn(CUdeviceptr, u8, usize) -> CUresult;
+type CuMemsetD8Async = unsafe extern "C" fn(CUdeviceptr, u8, usize, CUstream) -> CUresult;
 type CuFuncSetAttribute = unsafe extern "C" fn(CUfunction, c_int, c_int) -> CUresult;
 type CuLaunchKernelEx = unsafe extern "C" fn(
     *const LaunchConfig,
@@ -187,6 +183,7 @@ tessera_dl::library! {
         pub(crate) cu_memcpy_dtoh_async: CuMemcpyDtoHAsync = "cuMemcpyDtoHAsync_v2",
         pub(crate) cu_memcpy_dtod_async: CuMemcpyDtoDAsync = "cuMemcpyDtoDAsync_v2",
         pub(crate) cu_memset_d8: CuMemsetD8 = "cuMemsetD8_v2",
+        pub(crate) cu_memset_d8_async: CuMemsetD8Async = "cuMemsetD8Async",
         pub(crate) cu_launch_kernel: LaunchFn = "cuLaunchKernel",
         pub(crate) cu_launch_kernel_ex: CuLaunchKernelEx = "cuLaunchKernelEx",
         pub(crate) cu_stream_create: entry::Stream = "cuStreamCreate",
@@ -253,6 +250,13 @@ pub fn driver() -> Result<&'static Driver, Error> {
         || Driver::open(&[]),
         |msg| Error::Cuda(format!("CUDA driver unavailable: {msg}")),
     )
+}
+
+/// The process-wide driver, after `cuInit` succeeds.
+pub fn init() -> Result<&'static Driver, Error> {
+    let driver = driver()?;
+    driver.check(unsafe { (driver.cu_init)(0) }, "cuInit")?;
+    Ok(driver)
 }
 
 /// NVRTC ships with the CUDA toolkit.
@@ -855,7 +859,7 @@ pub(super) fn l2_stream_attr(w: L2Window) -> StreamAttrValue {
 
 /// Other processes on a CUDA device, from NVML.
 pub mod nvml {
-    use super::driver;
+    use super::init;
     use crate::api::Api;
     use std::ffi::{CStr, c_char, c_int, c_uint, c_void};
     use std::sync::OnceLock;
@@ -946,10 +950,7 @@ pub mod nvml {
 
     /// CUDA device `ordinal`'s PCI bus id, without a context.
     fn bus_id(ordinal: usize) -> Option<std::ffi::CString> {
-        let driver = driver().ok()?;
-        driver
-            .check(unsafe { (driver.cu_init)(0) }, "cuInit")
-            .ok()?;
+        let driver = init().ok()?;
         let get = |d: &mut c_int| unsafe { (driver.cu_device_get)(d, ordinal as c_int) };
         let device = driver.int("cuDeviceGet", get).ok()?;
         let get_bus = driver.cu_device_get_pci_bus_id;

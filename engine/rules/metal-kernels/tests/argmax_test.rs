@@ -361,6 +361,7 @@ fn batched_metal_matches_cpu() {
         let tunes = file.sweep();
         for (settings, tune) in runs()
             .iter()
+            .filter(|s| s.gpu().is_none() || s.gpu() == Some(Backend::Metal))
             .flat_map(|s| tunes.iter().map(move |t| (s, t)))
         {
             let mut dev = Device::guess(settings);

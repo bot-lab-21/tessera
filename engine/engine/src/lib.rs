@@ -843,8 +843,13 @@ impl Engine {
         (rows, filled, prev, own): (&[Row], usize, u64, Option<(usize, usize)>),
     ) -> Result<(std::time::Duration, Instant), Error> {
         let inv = s.order.as_ref().map(|(_, i)| i.as_slice());
-        let (pf, bf) = (&s.ple_feeds, &s.bias_feeds);
-        let dt = self.feed_with_ple(pf, bf, prev, rows, filled, own, inv, &mut s.feeds)?;
+        let a = (
+            &s.ple_feeds[..],
+            &s.bias_feeds[..],
+            &s.vis_zero_feeds[..],
+            prev,
+        );
+        let dt = self.feed_with_ple(a, (rows, filled, own, inv), &mut s.feeds)?;
         Ok((dt, Instant::now()))
     }
 

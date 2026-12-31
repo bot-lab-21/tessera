@@ -1,5 +1,50 @@
 [
   {
+    "name": "dense_g17d_k3_nosg_16",
+    "graph": {"turned_linear": {"k": 7168, "n": 5632, "max_rows": 128, "post": "signs"}},
+    "sizes": {"Rows": 16},
+    "platform": {"mock": {"backend": "metal", "arch": "applegpu_g17d", "name": "Apple M5 Ultra", "units": 80, "bandwidth": 1228000000000.0, "tensor_ops": true}},
+    "pins": {"weights": "f32", "activations": null, "outputs": "f32", "kept": "f32", "named": [["w", "trellis_k3_pmul1x_f16"]]},
+    "knobs": ["trellis_metal:k3_sg=0"],
+    "favor": "trellis_metal",
+    "gain": {"inputs": 0.5, "weights": 0.5},
+    "want": {"all": [{"pick": {"kernel": "trellis_turn_in", "entry": "tm_turn_in_pf"}}, {"pick": {"kernel": "trellis_metal_tx_trellis_k3_pmul1x_f16", "entry": "tm_densetx16_pmul1xf16_k3"}}, {"pick": {"kernel": "trellis_reduce", "entry": "tm_reduce"}}]},
+    "tol": {"abs": 0.001, "peak": 0.05}
+  },
+  {
+    "name": "dense_g17d_k3_sg_48",
+    "graph": {"turned_linear": {"k": 2048, "n": 1024, "max_rows": 128, "post": "signs"}},
+    "sizes": {"Rows": 48},
+    "platform": {"mock": {"backend": "metal", "arch": "applegpu_g17d", "name": "Apple M5 Ultra", "units": 80, "bandwidth": 1228000000000.0, "tensor_ops": true}},
+    "pins": {"weights": "f32", "activations": null, "outputs": "f32", "kept": "f32", "named": [["w", "trellis_k3_pmul1x_f16"]]},
+    "favor": "trellis_metal",
+    "gain": {"inputs": 0.5, "weights": 0.5},
+    "want": {"all": [{"pick": {"kernel": "trellis_turn_in", "entry": "tm_turn_in_pf"}}, {"pick": {"kernel": "trellis_metal_tx_trellis_k3_pmul1x_f16", "entry": "tm_densetx48_sg_pmul1xf16_k3"}}, {"pick": {"kernel": "trellis_reduce", "entry": "tm_reduce"}}]},
+    "tol": {"abs": 0.001, "peak": 0.05}
+  },
+  {
+    "name": "dense_g17d_k3_sg_64",
+    "graph": {"turned_linear": {"k": 4096, "n": 5120, "max_rows": 128, "post": "signs"}},
+    "sizes": {"Rows": 64},
+    "platform": {"mock": {"backend": "metal", "arch": "applegpu_g17d", "name": "Apple M5 Ultra", "units": 80, "bandwidth": 1228000000000.0, "tensor_ops": true}},
+    "pins": {"weights": "f32", "activations": null, "outputs": "f32", "kept": "f32", "named": [["w", "trellis_k3_pmul1x_f16"]]},
+    "favor": "trellis_metal",
+    "gain": {"inputs": 0.5, "weights": 0.5},
+    "want": {"all": [{"pick": {"kernel": "trellis_turn_in", "entry": "tm_turn_in_pf"}}, {"pick": {"kernel": "trellis_metal_tx_trellis_k3_pmul1x_f16", "entry": "tm_densetx64_sg_pmul1xf16_k3"}}, {"pick": {"kernel": "trellis_reduce", "entry": "tm_reduce"}}]},
+    "tol": {"abs": 0.001, "peak": 0.05}
+  },
+  {
+    "name": "dense_g17d_k3_sg_8",
+    "graph": {"turned_linear": {"k": 7168, "n": 5632, "max_rows": 128, "post": "signs"}},
+    "sizes": {"Rows": 8},
+    "platform": {"mock": {"backend": "metal", "arch": "applegpu_g17d", "name": "Apple M5 Ultra", "units": 80, "bandwidth": 1228000000000.0, "tensor_ops": true}},
+    "pins": {"weights": "f32", "activations": null, "outputs": "f32", "kept": "f32", "named": [["w", "trellis_k3_pmul1x_f16"]]},
+    "favor": "trellis_metal",
+    "gain": {"inputs": 0.5, "weights": 0.5},
+    "want": {"all": [{"pick": {"kernel": "trellis_turn_in", "entry": "tm_turn_in_pf"}}, {"pick": {"kernel": "trellis_metal_tx_trellis_k3_pmul1x_f16", "entry": "tm_densetx8_sg_pmul1xf16_k3"}}, {"pick": {"kernel": "trellis_reduce", "entry": "tm_reduce"}}]},
+    "tol": {"abs": 0.001, "peak": 0.05}
+  },
+  {
     "name": "dense_g17d_k6_12",
     "graph": {"turned_linear": {"k": 7168, "n": 5632, "max_rows": 128, "post": "signs"}},
     "sizes": {"Rows": 12},
@@ -88,7 +133,7 @@
     "pins": {"weights": "f32", "activations": null, "outputs": "f32", "kept": "f32", "named": [["w", "trellis_k3_pmul1x_f16"]]},
     "favor": "trellis_metal",
     "gain": {"inputs": 0.5, "weights": 0.5},
-    "want": {"all": [{"pick": {"kernel": "trellis_turn_in", "entry": "tm_turn_in_pf"}}, {"pick": {"kernel": "trellis_metal_tx_trellis_k3_pmul1x_f16", "entry": "tm_densetx16_pmul1xf16_k3"}}, {"pick": {"kernel": "trellis_reduce", "entry": "tm_reduce"}}]},
+    "want": {"all": [{"pick": {"kernel": "trellis_turn_in", "entry": "tm_turn_in_pf"}}, {"pick": {"kernel": "trellis_metal_tx_trellis_k3_pmul1x_f16", "entry": "tm_densetx16_sg_pmul1xf16_k3"}}, {"pick": {"kernel": "trellis_reduce", "entry": "tm_reduce"}}]},
     "tol": {"abs": 0.001, "peak": 0.05}
   },
   {

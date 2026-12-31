@@ -365,9 +365,11 @@ impl Engine {
             let data: Vec<u32> = (0..filled).map(|i| of(&row_at(i))).collect();
             Tensor::u32(vec![filled], data)
         };
-        let feeds_res = (|| -> Result<(Vec<Tensor>, Vec<usize>), Error> {
+        let feeds_res = (|| -> Result<(Vec<Tensor>, [Vec<usize>; 2]), Error> {
             let mut feeds = Vec::new();
             let mut ple_feeds = Vec::new();
+            let mut vis_zero_feeds = Vec::new();
+            let has_vis = visual::has_visual_rows(&self.slot_visual, rows);
             for port in &self.graph.entries[entry].inputs {
                 let feed = match port.role {
                     Role::Steer => self.control_feed(rows, filled, None)?,
@@ -408,6 +410,13 @@ impl Engine {
                             None,
                         )
                     }
+                    Role::Visual if !has_vis => {
+                        vis_zero_feeds.push(feeds.len());
+                        Tensor::f32(vec![], Vec::new())
+                    }
+                    Role::VisualMask if !has_vis => {
+                        Tensor::f32(vec![filled, 1], vec![1.0f32; filled])
+                    }
                     Role::Visual | Role::VisualMask => {
                         visual::fill_port(&self.graph, port, &self.slot_visual, rows, filled, None)
                     }
@@ -415,9 +424,9 @@ impl Engine {
                 };
                 feeds.push(feed);
             }
-            Ok((feeds, ple_feeds))
+            Ok((feeds, [ple_feeds, vis_zero_feeds]))
         })();
-        let (mut feeds, ple_feeds) = self.agree_prep(feeds_res)?;
+        let (mut feeds, [ple_feeds, vis_zero_feeds]) = self.agree_prep(feeds_res)?;
         let wants = Wants::roles(&self.graph, entry, roles);
         let start = Instant::now();
         let planned_res = self
@@ -445,7 +454,8 @@ impl Engine {
             }
             self.upload_tables(tables)?;
             self.runner.bind_all(&bound);
-            let _ = self.feed_with_ple(&ple_feeds, &[], 0, rows, filled, None, None, &mut feeds)?;
+            let a = (&ple_feeds[..], &[][..], &vis_zero_feeds[..], 0);
+            let _ = self.feed_with_ple(a, (rows, filled, None, None), &mut feeds)?;
             Ok(())
         })();
         self.agree_prep(prep)?;

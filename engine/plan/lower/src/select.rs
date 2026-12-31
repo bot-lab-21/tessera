@@ -115,18 +115,26 @@ pub(crate) fn select_with(
             tree.labels = labels.clone();
         }
     }
-    let whole: Vec<&Rule> = rules
+    let zone_count = cover::zones(device).len();
+    let has_gpu =
+        cover::zones(device).any(|z| device.cluster.kind(z as usize) == tessera_sim::ZoneKind::Gpu);
+    let has = |r: &&'static Rule| backend.is_none_or(|b| !r.propose.lacks().contains(&b));
+    let gpu_rules: Vec<&'static Rule> = rules.iter().copied().filter(has).collect();
+    let cpu_rules: Vec<&'static Rule> = rules
+        .iter()
+        .copied()
+        .filter(|r| r.propose.lacks().is_empty())
+        .collect();
+    let active_rules = if has_gpu { &gpu_rules } else { &cpu_rules };
+    let whole: Vec<&Rule> = active_rules
         .iter()
         .copied()
         .filter(|r| r.propose.regions())
         .collect();
     tree.end_regions(&whole);
     let nodes = (0..tree.len() as u32).map(T);
-    let zone_count = cover::zones(device).len();
-    let has = |r: &&'static Rule| backend.is_none_or(|b| !r.propose.lacks().contains(&b));
-    let gpu_rules: Vec<&'static Rule> = rules.iter().copied().filter(has).collect();
-    let (all_buckets, gpu_buckets) = (
-        RuleBuckets::build(&rules, &rules),
+    let (cpu_buckets, gpu_buckets) = (
+        RuleBuckets::build(&cpu_rules, &rules),
         RuleBuckets::build(&gpu_rules, &rules),
     );
     let favorite = rules.iter().copied().find(|r| device.favors(r.name));
@@ -150,7 +158,8 @@ pub(crate) fn select_with(
         favorite,
         rules,
         gpu_rules,
-        all_buckets,
+        cpu_rules,
+        cpu_buckets,
         gpu_buckets,
         zone_count,
         best: (0..tree.len() * zone_count).map(|_| None).collect(),

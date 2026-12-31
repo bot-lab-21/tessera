@@ -2,7 +2,7 @@
 
 use super::{Run, Sink, Task, Usage};
 use crate::Error;
-use crate::api::{Model, fresh};
+use crate::api::{EditRef, EditRequest, Image as Picture, Model, fresh};
 use std::path::PathBuf;
 
 /// Make PNG pictures from a prompt.
@@ -24,9 +24,37 @@ pub struct Image {
     /// Flags the image pipelines own, passed to the load.
     #[arg(extra)]
     pub pipeline: Vec<String>,
+    /// Reference image `path` or `path:strength` in `[0, 1]`.
+    #[arg(flag = "--ref", value = "<path[:strength]>", cli_only)]
+    pub refs: Vec<String>,
+    /// Noise fraction in `[0, 1]` for img2img priming.
+    #[arg(flag = "--noise-strength", value = "<f>", cli_only)]
+    pub noise_strength: Option<f64>,
+    /// Sigma schedule truncation start in `[0, 1]`.
+    #[arg(flag = "--schedule-trunc", value = "<f>", cli_only)]
+    pub schedule_trunc: Option<f64>,
     /// The PNG path. More pictures add a number to it.
     #[arg(flag = "-o", value = "<path>", cli_only)]
     pub out: Option<PathBuf>,
+}
+
+fn parse_ref(spec: &str) -> Result<EditRef, Error> {
+    let (path, strength) = match spec.rsplit_once(':') {
+        Some((p, s)) if !p.is_empty() => match s.parse::<f32>() {
+            Ok(v) if (0.0..=1.0).contains(&v) => (p, v),
+            _ => (spec, 1.0),
+        },
+        _ => (spec, 1.0),
+    };
+    let bytes = std::fs::read(path).map_err(|e| format!("{path}: {e}"))?;
+    let image = Picture::from_bytes(&bytes).map_err(|e| format!("{path}: {e}"))?;
+    Ok(EditRef {
+        image,
+        strength,
+        origin: [0, 0],
+        crop: None,
+        stride: [1, 1],
+    })
 }
 
 /// Where picture `i` of `n` goes.
@@ -57,7 +85,33 @@ impl Run<&Model> for Image {
         let sizes = image.sizes();
         let size = sizes.square(self.size.unwrap_or(sizes.default))?;
         let seed = self.seed.unwrap_or_else(fresh);
-        let pictures = image.generate(prompt, n, seed, [size, size])?;
+        let pictures = if self.refs.is_empty() {
+            image.generate(prompt, n, seed, [size, size])?
+        } else {
+            let noise_strength = self.noise_strength.unwrap_or(1.0) as f32;
+            if !(0.0..=1.0).contains(&noise_strength) {
+                return Err(Usage("--noise-strength must be in [0, 1]".into()).into());
+            }
+            let schedule_truncation = self.schedule_trunc.map(|t| t as f32);
+            if let Some(t) = schedule_truncation
+                && !(0.0..=1.0).contains(&t)
+            {
+                return Err(Usage("--schedule-trunc must be in [0, 1]".into()).into());
+            }
+            let mut refs = Vec::with_capacity(self.refs.len());
+            for spec in &self.refs {
+                refs.push(parse_ref(spec)?);
+            }
+            image.edit(EditRequest {
+                prompt: prompt.to_string(),
+                refs,
+                n,
+                seed,
+                size: [size, size],
+                noise_strength,
+                schedule_truncation,
+            })?
+        };
         for (i, picture) in pictures.iter().enumerate() {
             let to = path(&self.out, seed, i, n);
             let wrote = std::fs::write(&to, picture.png()?);

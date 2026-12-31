@@ -55,6 +55,13 @@ pub trait RankRun: Run {
     ) -> Result<(), Error> {
         self.write_at(slot, offset, bytes)
     }
+    fn zero_slot_with(
+        &mut self,
+        slot: tessera_lower::Slot,
+        _sum: Option<&mut (dyn Sum + 'static)>,
+    ) -> Result<bool, Error> {
+        self.zero_slot(slot)
+    }
     fn read_with(
         &self,
         slot: tessera_lower::Slot,

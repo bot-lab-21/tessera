@@ -317,6 +317,10 @@ pub trait Device: Clone + Send + Sync + 'static {
     fn queue_download(&self, ptr: u64, pinned: &mut [u8]) -> Result<(), Error> {
         self.download(ptr, pinned)
     }
+    /// Queues an async zero-fill on the active lane.
+    fn queue_zero(&self, ptr: u64, size: usize) -> Result<(), Error> {
+        self.zero(ptr, size)
+    }
     /// Whether this thread is recording a device graph now.
     fn capturing(&self) -> bool {
         false

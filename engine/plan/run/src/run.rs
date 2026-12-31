@@ -862,11 +862,9 @@ pub trait Run {
         self.check_ready()?;
         let loaded = loaded_of(&self.plan().weights, weight);
         for l in &loaded {
+            let form = l.slot.form.name();
             if !fits_slot(l.slot.form, l.slot, bytes) || bytes.len() > l.bytes() {
-                return Err(Error::WeightSize {
-                    weight,
-                    form: l.slot.form.name(),
-                });
+                return Err(Error::WeightSize { weight, form });
             }
         }
         for l in loaded {
@@ -897,6 +895,10 @@ pub trait Run {
     fn write_at(&mut self, slot: Slot, offset: usize, bytes: &[u8]) -> Result<(), Error> {
         self.check_ready()?;
         self.held_mut().upload_at(slot, offset, bytes)
+    }
+    /// Zeroes a plain numeric input `slot` directly on device.
+    fn zero_slot(&mut self, _slot: Slot) -> Result<bool, Error> {
+        Ok(false)
     }
     /// The slot's values on the host, as one row.
     fn read(&self, slot: Slot) -> Result<Tensor, Error> {

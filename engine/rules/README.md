@@ -4,7 +4,9 @@
 <table>
 <tr><th>Folder</th><th>Crate</th><th>Description</th></tr>
 <tr><td><a href="attention">attention/</a></td><td>tessera-attention</td><td>Attention kernels for the CPU and the GPU, registered as lowering rules</td></tr>
+<tr><td><a href="ax8860-axk">ax8860-axk/</a></td><td>tessera-ax8860-axk</td><td>Builds AX8860P kernels from .axk files for lowering rules</td></tr>
 <tr><td><a href="ax8860-linear">ax8860-linear/</a></td><td>tessera-ax8860-linear</td><td>AX8860P Neutron v7 linear matmul lowering rules</td></tr>
+<tr><td><a href="ax8860-rows">ax8860-rows/</a></td><td>tessera-ax8860-rows</td><td>AX8860P row norm, elementwise, gather and argmax rules</td></tr>
 <tr><td><a href="cases">cases/</a></td><td>tessera-rule-cases</td><td>Runs JSON lowering cases: pick checks and GPU parity</td></tr>
 <tr><td><a href="composites">composites/</a></td><td>tessera-composites</td><td>Named composites: the ports and values a rule reads, checked against traces</td></tr>
 <tr><td><a href="cpu">cpu/</a></td><td>tessera-cpu</td><td>CPU kernels for matmuls: short bodies over a dot primitive</td></tr>
@@ -59,6 +61,7 @@
 <tr><td><a href="metal-mhc">metal-mhc/</a></td><td>tessera-metal-mhc</td><td>Metal HyperConn, mHC, norm-gate and wide-residual kernels, registered as lowering rules</td></tr>
 <tr><td><a href="metal-trellis">metal-trellis/</a></td><td>tessera-metal-trellis</td><td>Metal dense and picked trellis matmuls, registered as lowering rules</td></tr>
 <tr><td><a href="metal-trellis-a8">metal-trellis-a8/</a></td><td>tessera-metal-trellis-a8</td><td>Metal int8 activation prefill for rotated pmul1x-f16 trellis on tensor ops</td></tr>
+<tr><td><a href="metal-trellis-pg">metal-trellis-pg/</a></td><td>tessera-metal-trellis-pg</td><td>Metal 4 picked-group trellis tensor-op and split-NR lowering rules</td></tr>
 <tr><td><a href="p2p-ce">p2p-ce/</a></td><td>tessera-p2p-ce</td><td>Copy-Engine DMA collectives, pluggable wire codecs and grid sums</td></tr>
 <tr><td><a href="resident">resident/</a></td><td>tessera-resident</td><td>Runs one persistent kernel per rank, with its host proxy</td></tr>
 <tr><td><a href="rocm-dflash">rocm-dflash/</a></td><td>tessera-rocm-dflash</td><td>ROCm fused DFlash bridge and refine kernels</td></tr>

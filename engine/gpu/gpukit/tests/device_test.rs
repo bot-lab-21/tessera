@@ -103,7 +103,7 @@ fn pinned_capture_scope() {
     capture_scope("metal", &metal, &metal.0, false);
 }
 
-/// Live GPU lower platform agrees with its preset.
+/// The picked GPU opens and agrees with its preset.
 #[test]
 fn live_preset_agrees() {
     struct Check;
@@ -111,10 +111,7 @@ fn live_preset_agrees() {
         type Out = ();
 
         fn on<D: Device + tessera_gpukit::launch::Launch<Kernel = <D as Device>::Kernel>>(self) {
-            let Ok(ctx) = D::open() else {
-                return;
-            };
-            let live = ctx.platform().lower();
+            let live = D::open().expect("the picked GPU opens").platform().lower();
             let Some(preset) = Platform::preset(&live.backend, &live.arch) else {
                 return;
             };

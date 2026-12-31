@@ -1,6 +1,6 @@
 //! The GPU backend a test box must use.
 
-use crate::backend::{Backend, picked, ready};
+use crate::backend::{Backend, missing, picked, ready};
 use std::sync::LazyLock;
 
 /// The backend `TESSERA_REQUIRE_GPU` names. GPU boxes set the variable.
@@ -35,9 +35,9 @@ pub fn require_gpu() {
     } else {
         picked()
     };
-    assert_eq!(
-        got,
-        Some(want),
-        "TESSERA_REQUIRE_GPU={want}, but this build picks {got:?}: build with --features tessera-run/{want}"
+    assert!(
+        got == Some(want),
+        "TESSERA_REQUIRE_GPU={want}, but this build picks {got:?} ({:?}): build with --features tessera-run/{want}",
+        missing()
     );
 }

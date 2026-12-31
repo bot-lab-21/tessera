@@ -1,49 +1,10 @@
-use ax_sim::exec::{ADDRESS_UNIT, Chip, Kernel, Memory};
 use ax_sim::timing::{Costs, simulate};
-use ax_tinyc::asm::{parse, write_axmodel};
+use ax_tinyc::asm::write_axmodel;
 use ax_tinyc::compile::{Format, MatMul};
+use tessera_ax8860_axk::testutil::{Parity, bf16_pins};
 use tessera_ax8860_linear::{monokernel::*, pack::*, tiling::*};
-use tessera_gpukit::{backend::Backend, platform::Asked, platform::Platform};
 use tessera_graph::{Dim, DimName::Rows};
-use tessera_lower::{Device, Limits, Pins, Source, form, lower};
 use tessera_testkit::graphs::chain;
-
-fn ax8860() -> Device {
-    let mut limits = Limits::assumed();
-    (limits.lanes, limits.group_threads) = (16, 1);
-    Device::default().on(Platform::new(Asked {
-        backend: "ax8860",
-        arch: "neutron-v7".into(),
-        name: "AX8860P".into(),
-        driver: String::new(),
-        limits,
-        units: 4,
-        bandwidth: 215e9,
-        integrated: true,
-        memory: 88 << 30,
-    }))
-}
-
-/// Runs `asm` on `inputs` and returns its output.
-fn run(asm: &str, inputs: &[Vec<u8>]) -> Vec<u8> {
-    let kernel = Kernel::from_axmodel(&write_axmodel(&parse(asm).unwrap()).unwrap()).unwrap();
-    let (mut memory, mut args, mut inputs) = (Memory::new(), Vec::new(), inputs.iter());
-    for region in kernel.inputs().iter().chain(kernel.outputs()) {
-        let (at, _) = memory.alloc(region.bytes, ADDRESS_UNIT, false).unwrap();
-        // The runtime gives byte offsets of 0.
-        if !region.name.ends_with("_offset")
-            && let Some(bytes) = inputs.next()
-        {
-            assert_eq!(bytes.len() as u64, region.bytes);
-            memory.write(at, bytes).unwrap();
-        }
-        args.push(at);
-    }
-    Chip::default().run(&kernel, &args, &mut memory).unwrap();
-    let mut out = vec![0; kernel.outputs()[0].bytes as usize];
-    memory.read(args[kernel.inputs().len()], &mut out).unwrap();
-    out
-}
 
 fn noise(n: usize, mut seed: u32) -> Vec<f32> {
     let mut out = Vec::with_capacity(n);
@@ -54,41 +15,15 @@ fn noise(n: usize, mut seed: u32) -> Vec<f32> {
     out
 }
 
-fn matmul(x: &[f32], w: &[f32], k: usize) -> Vec<f32> {
-    let mut out = Vec::new();
-    for a in x.chunks(k) {
-        for b in w.chunks(k) {
-            out.push(a.iter().zip(b).map(|(a, b)| a * b).sum());
-        }
-    }
-    out
-}
-
 #[test]
 fn lowered_kernels_multiply() {
-    let bf16 = form::named("bf16").unwrap();
-    // Rows between the products are bf16.
-    let dev = ax8860().pinned(Pins {
-        activations: bf16,
-        ..Pins::all(bf16)
-    });
     // The second product goes back to `k` outputs.
     for (m, k, n) in [(1, 2048, 1024), (5, 528, 400), (48, 8192, 144)] {
-        let g = chain(&[Dim::bounded(Rows, 64)], k as u64, n as u64, 1);
-        let plan = lower(&g, 0, &[(Rows, m as u64)], &dev).unwrap();
-        let mut want = noise(m * k, 1);
-        let mut bytes = plan.steps[0].reads[0].form.pack(&want);
-        for (step, inputs) in plan.steps.iter().zip([k, n]) {
-            assert_eq!(step.rule, "ax8860_matmul");
-            let Source::Fixed { text, .. } = step.kernel.source() else {
-                panic!("the kernel has no text")
-            };
-            let w = noise(n * k, inputs as u32);
-            bytes = run(text[Backend::Ax8860], &[bytes, step.reads[1].form.pack(&w)]);
-            want = matmul(&want, &w, inputs);
-        }
-        let out = plan.steps[1].write.form.unpack_all(&bytes);
-        assert!(sqnr_db(&want, &out) > 48.0, "{m}x{k}x{n}");
+        let g = chain(&[Dim::bounded(Rows, 64)], k, n, 1);
+        let mut parity = Parity::new(&g, bf16_pins());
+        let x = parity.inputs(&[(Rows, m)]);
+        let error = parity.step(&[(Rows, m)], &x, &["ax8860_matmul"; 2]);
+        assert!(error < 4e-3, "{m}x{k}x{n}: {error}");
     }
 }
 

@@ -114,7 +114,10 @@ fn attn_res_matches() {
         ];
         let qv = rounded(form, &noise.tensor(vec![queries, width]));
         let want = run(&g, std::slice::from_ref(&qv), 0, &inputs).unwrap();
-        let Some(settings) = runs().into_iter().find(|s| s.gpu().is_some()) else {
+        let Some(settings) = runs()
+            .into_iter()
+            .find(|s| s.gpu() == Some(tessera_lower::Backend::Metal))
+        else {
             continue;
         };
         for tune in &tunes {

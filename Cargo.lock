@@ -2630,16 +2630,42 @@ dependencies = [
 ]
 
 [[package]]
+name = "tessera-ax8860-axk"
+version = "0.1.0"
+dependencies = [
+ "open-ax8860-sim",
+ "open-ax8860-tinyc",
+ "tessera-ax8860-axk",
+ "tessera-gpukit",
+ "tessera-graph",
+ "tessera-interp",
+ "tessera-lower",
+ "tessera-testkit",
+]
+
+[[package]]
 name = "tessera-ax8860-linear"
 version = "0.1.0"
 dependencies = [
  "open-ax8860-sim",
  "open-ax8860-tinyc",
  "tessera-ax8860",
- "tessera-gpukit",
+ "tessera-ax8860-axk",
  "tessera-graph",
  "tessera-lower",
  "tessera-testkit",
+]
+
+[[package]]
+name = "tessera-ax8860-rows"
+version = "0.1.0"
+dependencies = [
+ "tessera-ax8860-axk",
+ "tessera-graph",
+ "tessera-interp",
+ "tessera-lower",
+ "tessera-testkit",
+ "tessera-trace",
 ]
 
 [[package]]
@@ -4393,6 +4419,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "tessera-metal-trellis-pg"
+version = "0.1.0"
+dependencies = [
+ "tessera-codegen",
+ "tessera-graph",
+ "tessera-interp",
+ "tessera-kernels",
+ "tessera-linear",
+ "tessera-lower",
+ "tessera-mem",
+ "tessera-metal-trellis",
+ "tessera-rule-cases",
+ "tessera-run-device",
+ "tessera-testkit",
+]
+
+[[package]]
 name = "tessera-models"
 version = "0.1.0"
 dependencies = [
@@ -4911,6 +4954,7 @@ version = "0.1.0"
 dependencies = [
  "tessera-attention",
  "tessera-ax8860-linear",
+ "tessera-ax8860-rows",
  "tessera-cpu",
  "tessera-cuda-attention",
  "tessera-cuda-conv",
@@ -4962,6 +5006,7 @@ dependencies = [
  "tessera-metal-linear-tx",
  "tessera-metal-mhc",
  "tessera-metal-trellis",
+ "tessera-metal-trellis-pg",
  "tessera-rocm-dflash",
  "tessera-rocm-kernels",
  "tessera-rocm-linear",

@@ -75,5 +75,25 @@
     ],
     "tools": [{"type": "function", "function": {"name": "f"}}, {"type": "function", "function": {"name": "g", "description": "G", "parameters": {"type": "object"}}}],
     "want": {"text": "<s>[AVAILABLE_TOOLS][{\"type\": \"function\", \"function\": {\"name\": \"f\", \"description\": \"\", \"parameters\": {}}}, {\"type\": \"function\", \"function\": {\"name\": \"g\", \"description\": \"G\", \"parameters\": {\"type\": \"object\"}}}][/AVAILABLE_TOOLS][MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST]A[/INST]", "images": []}
+  },
+  "own: think false maps to low effort": {
+    "messages": [{"role": "user", "content": "A"}],
+    "think": false,
+    "want": {"text": "<s>[MODEL_SETTINGS]{\"reasoning_effort\": \"low\"}[/MODEL_SETTINGS][INST]A[/INST]", "images": []}
+  },
+  "own: effort none maps to low effort": {
+    "messages": [{"role": "user", "content": "A"}],
+    "effort": "none",
+    "want": {"text": "<s>[MODEL_SETTINGS]{\"reasoning_effort\": \"low\"}[/MODEL_SETTINGS][INST]A[/INST]", "images": []}
+  },
+  "own: think true keeps default high effort": {
+    "messages": [{"role": "user", "content": "A"}],
+    "think": true,
+    "want": {"text": "<s>[MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST]A[/INST]", "images": []}
+  },
+  "own: explicit max effort preserved": {
+    "messages": [{"role": "user", "content": "A"}],
+    "effort": "max",
+    "want": {"text": "<s>[MODEL_SETTINGS]{\"reasoning_effort\": \"max\"}[/MODEL_SETTINGS][INST]A[/INST]", "images": []}
   }
 }

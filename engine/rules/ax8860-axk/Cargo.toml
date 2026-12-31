@@ -1,0 +1,27 @@
+[package]
+name = "tessera-ax8860-axk"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Builds AX8860P kernels from .axk files for lowering rules"
+
+[features]
+testutil = [
+    "dep:ax_sim",
+    "dep:tessera-gpukit",
+    "dep:tessera-interp",
+    "dep:tessera-testkit",
+]
+
+[dependencies]
+ax_sim = { package = "open-ax8860-sim", version = "0.7.0", optional = true }
+ax_tinyc = { package = "open-ax8860-tinyc", version = "0.7.0" }
+tessera-gpukit = { workspace = true, optional = true }
+tessera-graph = { workspace = true }
+tessera-interp = { workspace = true, optional = true }
+tessera-lower = { workspace = true }
+tessera-testkit = { workspace = true, optional = true }
+
+[dev-dependencies]
+tessera-ax8860-axk = { path = ".", features = ["testutil"] }

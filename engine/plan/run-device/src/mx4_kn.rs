@@ -10,8 +10,8 @@ use tessera_gpukit::launch::{KernelArgs, Launch, launch_grid};
 use tessera_lower::{Plan, Slot};
 use tessera_run::Error;
 use tessera_steps::mx4_kn::{
-    CS_COUNT_ENTRY, CS_PACK_ENTRY, CS_SRC, CS_THREADS, Mx4Kind, Mx4KnReq, REPACK_ENTRY, REPACK_SRC,
-    REPACK_THREADS, cs_plan, cs_req, plan_reqs, req_of, spans_overlap,
+    CS_COUNT_ENTRY, CS_PACK_ENTRY, CS_SRC, CS_THREADS, CS_TILE_ROWS, Mx4Kind, Mx4KnReq,
+    REPACK_ENTRY, REPACK_SRC, REPACK_THREADS, cs_plan, cs_req, plan_reqs, req_of, spans_overlap,
 };
 
 type Key = (Mx4Kind, u64, usize, u32, u32, u32);
@@ -21,14 +21,13 @@ pub(crate) struct Mx4KnCache<D: Device> {
     pub(crate) kernel: Option<D::Kernel>,
     cs_count_k: Option<D::Kernel>,
     cs_pack_k: Option<D::Kernel>,
-    cs_scratch: Option<DeviceBuffer<D>>,
     pub(crate) entries: HashMap<Key, Option<DeviceBuffer<D>>>,
     reqs: Vec<Mx4KnReq>,
     pub(crate) mx4_gen: u64,
 }
 
 crate::device_default!(
-    Mx4KnCache, kernel, cs_count_k, cs_pack_k, cs_scratch, entries, reqs, mx4_gen
+    Mx4KnCache, kernel, cs_count_k, cs_pack_k, entries, reqs, mx4_gen
 );
 
 impl<D: Device> Mx4KnCache<D> {
@@ -48,14 +47,11 @@ impl<D: Device> Mx4KnCache<D> {
         .map_or(0, DeviceBuffer::device_ptr)
     }
     pub(crate) fn bytes(&self) -> u64 {
-        let entries: u64 = self
-            .entries
+        self.entries
             .values()
             .flatten()
             .map(|b| b.size() as u64)
-            .sum();
-        let scratch = self.cs_scratch.as_ref().map_or(0, |b| b.size() as u64);
-        entries.saturating_add(scratch)
+            .sum()
     }
     fn keys(&self, ptr: impl Fn(Slot) -> u64) -> HashSet<Key> {
         self.reqs
@@ -64,15 +60,10 @@ impl<D: Device> Mx4KnCache<D> {
             .collect()
     }
     pub(crate) fn take_overlapping(&mut self, base: u64, len: usize) -> Vec<DeviceBuffer<D>> {
-        let out = self
-            .entries
+        self.entries
             .extract_if(|&(_, s, b, ..), _| spans_overlap(s, b, base, len))
             .filter_map(|(_, v)| v)
-            .collect();
-        if self.entries.is_empty() {
-            self.cs_scratch = None;
-        }
-        out
+            .collect()
     }
 }
 
@@ -88,13 +79,19 @@ fn compiled<'a, D: Device>(
     Ok(slot.as_ref().expect("compiled above"))
 }
 
-fn decode_counts(raw: [u8; 16]) -> [u32; 4] {
-    [
-        u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]),
-        u32::from_le_bytes([raw[4], raw[5], raw[6], raw[7]]),
-        u32::from_le_bytes([raw[8], raw[9], raw[10], raw[11]]),
-        u32::from_le_bytes([raw[12], raw[13], raw[14], raw[15]]),
-    ]
+fn decode_counts(raw: &[u8]) -> [u32; 4] {
+    let (c, _) = raw.as_chunks::<4>();
+    std::array::from_fn(|i| u32::from_le_bytes(c[i]))
+}
+
+fn prefix_sum_tiles(tile_bytes: &mut [u8]) -> u32 {
+    let mut cur = 0u32;
+    for chunk in tile_bytes.as_chunks_mut::<4>().0 {
+        let n = u32::from_le_bytes(*chunk);
+        *chunk = cur.to_le_bytes();
+        cur = cur.saturating_add(n);
+    }
+    cur
 }
 
 impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Mx4KnCache<D> {
@@ -104,9 +101,10 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Mx4KnCache<D> {
         ptr_of: impl Fn(Slot) -> u64,
         span_of: impl Fn(Slot) -> usize,
         mut on_repack: impl FnMut() -> Result<(), Error>,
-        mut allow_cs: impl FnMut(u64) -> bool,
+        mut allow_cs: impl FnMut((u64, u64)) -> bool,
     ) -> Result<bool, Error> {
         let mut ran = false;
+        let mut cs_scratch: Option<DeviceBuffer<D>> = None;
         let reqs = self.reqs.clone();
         for r in reqs {
             if span_of(r.slot) < r.bytes {
@@ -128,7 +126,10 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Mx4KnCache<D> {
             }
             match r.kind {
                 Mx4Kind::Kn => self.pack_kn(ctx, src, key, r)?,
-                Mx4Kind::Cs => self.pack_cs(ctx, src, key, r, &mut allow_cs)?,
+                Mx4Kind::Cs => {
+                    let dst = self.pack_cs(ctx, src, r, &mut cs_scratch, &mut allow_cs)?;
+                    self.entries.insert(key, dst);
+                }
             }
             ran = true;
         }
@@ -156,59 +157,67 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Mx4KnCache<D> {
         &mut self,
         ctx: &D,
         src: u64,
-        key: Key,
         r: Mx4KnReq,
-        allow_cs: &mut impl FnMut(u64) -> bool,
-    ) -> Result<(), Error> {
-        let scratch_ptr = match &self.cs_scratch {
-            Some(b) => b.device_ptr(),
-            None => {
-                let Ok(b) = DeviceBuffer::<D>::alloc(ctx, 16) else {
-                    self.entries.insert(key, None);
-                    return Ok(());
-                };
-                self.cs_scratch.insert(b).device_ptr()
-            }
+        cs_scratch: &mut Option<DeviceBuffer<D>>,
+        allow_cs: &mut impl FnMut((u64, u64)) -> bool,
+    ) -> Result<Option<DeviceBuffer<D>>, Error> {
+        let tiles_per_exp = (r.n as usize).div_ceil(CS_TILE_ROWS as usize);
+        let Some((num_tiles, need_scratch)) = (r.count as usize)
+            .checked_mul(tiles_per_exp)
+            .and_then(|t| t.checked_add(4)?.checked_mul(4).map(|b| (t, b)))
+        else {
+            return Ok(None);
         };
+        if cs_scratch.as_ref().is_none_or(|b| b.size() < need_scratch) {
+            *cs_scratch = None;
+            if !allow_cs((0, need_scratch as u64)) {
+                return Ok(None);
+            }
+            *cs_scratch = DeviceBuffer::<D>::alloc(ctx, need_scratch).ok();
+        }
+        let Some(b) = cs_scratch.as_ref() else {
+            return Ok(None);
+        };
+        let (scratch_ptr, scratch_sz) = (b.device_ptr(), b.size() as u64);
         ctx.upload(scratch_ptr, &[0u8; 16])?;
         let count_k = compiled::<D>(&mut self.cs_count_k, CS_SRC, CS_COUNT_ENTRY)?;
-        let total_rows = (r.count as usize) * (r.n as usize);
-        let blocks = total_rows.div_ceil(4);
         let mut a = KernelArgs::new();
         a.device_ptr(src)
             .device_ptr(scratch_ptr)
             .u32(r.count)
             .u32(r.n)
             .u32(r.k);
-        launch_grid(ctx, count_k, blocks, 1, CS_THREADS, 0, &mut a)?;
+        launch_grid(ctx, count_k, num_tiles, 1, CS_THREADS, 0, &mut a)?;
         ctx.finish()?;
-        let mut raw = [0u8; 16];
+        let mut raw = vec![0u8; need_scratch];
         ctx.download(scratch_ptr, &mut raw)?;
-        let Some((alloc, ovf_cap)) = cs_plan(r.count, r.n, r.k, decode_counts(raw)) else {
-            self.entries.insert(key, None);
-            return Ok(());
+        let counts = decode_counts(&raw[..16]);
+        let total_ovf = prefix_sum_tiles(&mut raw[16..]);
+        let Some((alloc, ovf_cap)) = (total_ovf == counts[2])
+            .then(|| cs_plan(r.count, r.n, r.k, counts))
+            .flatten()
+        else {
+            return Ok(None);
         };
-        if !allow_cs(alloc as u64) {
-            self.entries.insert(key, None);
-            return Ok(());
-        }
-        let Ok(dst) = DeviceBuffer::<D>::alloc(ctx, alloc) else {
-            self.entries.insert(key, None);
-            return Ok(());
+        let Some(dst) = allow_cs((alloc as u64, scratch_sz))
+            .then(|| DeviceBuffer::<D>::alloc(ctx, alloc).ok())
+            .flatten()
+        else {
+            return Ok(None);
         };
-        ctx.upload(scratch_ptr, &[0u8; 4])?;
+        ctx.upload(scratch_ptr + 16, &raw[16..])?;
         let pack_k = compiled::<D>(&mut self.cs_pack_k, CS_SRC, CS_PACK_ENTRY)?;
         let mut pa = KernelArgs::new();
         pa.device_ptr(src)
             .device_ptr(dst.device_ptr())
-            .device_ptr(scratch_ptr)
+            .device_ptr(scratch_ptr + 16)
             .u32(r.count)
             .u32(r.n)
             .u32(r.k)
             .u32(ovf_cap);
-        launch_grid(ctx, pack_k, blocks, 1, CS_THREADS, 0, &mut pa)?;
-        self.entries.insert(key, Some(dst));
-        Ok(())
+        launch_grid(ctx, pack_k, num_tiles, 1, CS_THREADS, 0, &mut pa)?;
+        ctx.finish()?;
+        Ok(Some(dst))
     }
 }
 
@@ -250,7 +259,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
             .saturating_add(self.base.stage)
             .saturating_add(self.extra_bytes())
             .saturating_add(delta_kn);
-        let mut cs_spent = u64::from(self.mx4_kn.cs_scratch.is_none()) * 16;
+        let mut cs_spent = 0u64;
         let base = &self.base;
         let h = &self.base.held;
         let res = self.mx4_kn.ensure_with(
@@ -258,14 +267,15 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
             |s| device_buf::<D>(h.get(s)).device_ptr() + s.start() as u64,
             |s| h.get(s).bytes().saturating_sub(s.start()),
             || pause_grid(&mut sum),
-            |need| {
-                let next = cs_spent.saturating_add(need);
-                if base.try_reserve(base_used.saturating_add(next)).is_ok() {
+            |(perm, temp)| {
+                let next = cs_spent.saturating_add(perm);
+                let ok = base
+                    .try_reserve(base_used.saturating_add(next).saturating_add(temp))
+                    .is_ok();
+                if ok {
                     cs_spent = next;
-                    true
-                } else {
-                    false
                 }
+                ok
             },
         );
         self.sync_ledger();
@@ -314,9 +324,6 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
             self.clear_graphs()?;
             self.finish_ctx()?;
             self.mx4_kn.entries.retain(|k, _| !remove(k));
-            if self.mx4_kn.entries.is_empty() {
-                self.mx4_kn.cs_scratch = None;
-            }
             self.sync_ledger();
         }
         Ok(())

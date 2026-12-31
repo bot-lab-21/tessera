@@ -8,4 +8,5 @@ fn only_fills_one_backend() {
             assert_eq!(text[other] == "text", other == backend);
         }
     }
+    assert_eq!(Backend::of("ring.axk"), &[Backend::Ax8860]);
 }

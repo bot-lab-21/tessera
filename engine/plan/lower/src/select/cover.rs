@@ -114,8 +114,10 @@ pub(crate) struct Cover<'a> {
     pub(crate) rules: Vec<&'static Rule>,
     /// Rules that target the device's GPU backend.
     pub(crate) gpu_rules: Vec<&'static Rule>,
-    /// Pre-bucketed rules by node category for all zones.
-    pub(crate) all_buckets: RuleBuckets,
+    /// Rules without GPU backend limits, for CPU zones.
+    pub(crate) cpu_rules: Vec<&'static Rule>,
+    /// Pre-bucketed rules by node category for CPU zones.
+    pub(crate) cpu_buckets: RuleBuckets,
     /// Pre-bucketed rules by node category for GPU zones.
     pub(crate) gpu_buckets: RuleBuckets,
     /// The rule the device favors, if it names one.
@@ -740,7 +742,15 @@ impl<'a> Cover<'a> {
                 stack.push(r);
                 deeper = true;
             }
-            for rule in &self.rules {
+            let has_gpu = self
+                .zones()
+                .any(|z| self.device.cluster.kind(z as usize) == ZoneKind::Gpu);
+            let rules = if has_gpu {
+                &self.gpu_rules
+            } else {
+                &self.cpu_rules
+            };
+            for rule in rules {
                 if rule.propose.regions() && self.tree.regions_at(t).is_empty() {
                     continue;
                 }
@@ -767,14 +777,14 @@ impl<'a> Cover<'a> {
     pub(crate) fn rules_in(&self, kind: ZoneKind) -> &[&'static Rule] {
         match kind {
             ZoneKind::Gpu => &self.gpu_rules,
-            _ => &self.rules,
+            _ => &self.cpu_rules,
         }
     }
 
     fn bucket(&self, kind: ZoneKind, term: usize, has_region: bool) -> &[(usize, &'static Rule)] {
         match kind {
             ZoneKind::Gpu => self.gpu_buckets.get(term, has_region),
-            _ => self.all_buckets.get(term, has_region),
+            _ => self.cpu_buckets.get(term, has_region),
         }
     }
 

@@ -1,0 +1,375 @@
+# Steps on rows, then an optional RMS norm with gains
+kernel rows
+
+param n_cores = 4 in [1, 4]
+param rows = 64
+param width = 4096
+# Rows of one segment on a core.
+param tile = 64
+# Rows of one job. A sum has 8 rows or fewer.
+param group = 8 in 1..=8
+# TENG units with temporaries.
+param units = 4 in 1..=4
+# Groups with inputs in OCM.
+param ahead = 8 in 1..=1024
+# Groups between a job and its store.
+param lag = 12 in 0..=1024
+
+# Digits of 8: bf16, + 2 for one row, + 4 for one value.
+param inputs = 1
+param shapes = 0
+param fp32_results = 0 in [0, 1]
+# Stores the summed rows: 1 as bf16, 2 as fp32.
+param saves = 0 in [0, 1, 2]
+# 1 divides by the RMS. 2 also uses the last input. 3 is softmax.
+param norm = 0 in [0, 1, 2, 3]
+# The register that the norm reads.
+param summed = 0
+# FP32 registers for each unit. They come after the inputs.
+param temps = 1
+
+# Tables: 1 for exp2, + 2 for silu.
+param tables = 0 in 0..=3
+# 4 bits of operation, then 5 bits each: target, 3 operands.
+
+# 12 is a bf16 register, 13 is `sum`, 14 is `y`.
+# 16 is the first constant.
+param steps = 0
+param p0 = 0
+param p1 = 0
+param p2 = 0
+param p3 = 0
+param p4 = 0
+param p5 = 0
+param p6 = 0
+param p7 = 0
+param p8 = 0
+param p9 = 0
+param p10 = 0
+param p11 = 0
+# FP32 bits of the constants, if there are any.
+param constants = 1 in [0, 1]
+param k0 = 0
+param k1 = 0
+param k2 = 0
+param k3 = 0
+param k4 = 0
+param k5 = 0
+param k6 = 0
+param k7 = 0
+param k8 = 0
+param k9 = 0
+param k10 = 0
+param k11 = 0
+param k12 = 0
+param k13 = 0
+param k14 = 0
+param k15 = 0
+
+cores n_cores
+assert rows >= cores, "each core must have a row"
+assert norm == 0 || norm == 3 || width % 16 == 0, "a norm needs full beats"
+
+# Rows in OCM start at full beats.
+let pad = div_ceil(width, 16) * 16
+let half = 1 << 16
+
+for i in 0..inputs {
+    let shape = shapes / (1 << 3 * i) % 8
+    let r = max(1, rows * (shape < 2))
+    let c = max(1, width * (shape < 4))
+    if shape % 2 == 1 {
+        input a[i] bf16[r, c]
+    } else {
+        input a[i] fp32[r, c]
+    }
+}
+if fp32_results == 1 {
+    output y fp32[rows, width]
+} else {
+    output y bf16[rows, width]
+}
+if saves == 1 {
+    output sum bf16[rows, width]
+}
+if saves == 2 {
+    output sum fp32[rows, width]
+}
+
+const exp2_table = teng.exp2_table()
+const silu_table = teng.silu_table()
+# Halves of the constants. A word cannot have all bits.
+const halves = sdma.words(
+    k0 % half, k0 / half,
+    k1 % half, k1 / half,
+    k2 % half, k2 / half,
+    k3 % half, k3 / half,
+    k4 % half, k4 / half,
+    k5 % half, k5 / half,
+    k6 % half, k6 / half,
+    k7 % half, k7 / half,
+    k8 % half, k8 / half,
+    k9 % half, k9 / half,
+    k10 % half, k10 / half,
+    k11 % half, k11 / half,
+    k12 % half, k12 / half,
+    k13 % half, k13 / half,
+    k14 % half, k14 / half,
+    k15 % half, k15 / half)
+
+def emit(op, d, a, b, c, exp2, silu, unit) {
+    if op == 0 {
+        d[:] = teng.mul(a, b) on teng[unit]
+    }
+    if op == 1 {
+        d[:] = teng.add(a, b) on teng[unit]
+    }
+    if op == 2 {
+        d[:] = teng.mul_add(a, b, c) on teng[unit]
+    }
+    if op == 3 {
+        d[:] = teng.min(a, b) on teng[unit]
+    }
+    if op == 4 {
+        d[:] = teng.max(a, b) on teng[unit]
+    }
+    if op == 5 {
+        d[:] = teng.mul_min(a, b, c) on teng[unit]
+    }
+    if op == 6 {
+        d[:] = teng.div(a, b) on teng[unit]
+    }
+    if op == 7 {
+        d[:] = teng.reciprocal(a) on teng[unit]
+    }
+    if op == 8 {
+        d[:] = teng.sqrt(a) on teng[unit]
+    }
+    if op == 9 {
+        d[:] = teng.exp2(exp2, a, b) on teng[unit]
+    }
+    if op == 10 {
+        d[:] = teng.silu(silu, a) on teng[unit]
+    }
+}
+
+# Each call finds one operand. The last one adds the job.
+def step(left, op, d, qa, qb, qc, a, b, c, r, slot, unit, n, exp2, silu) {
+    if left == 0 {
+        emit(op, d, a, b, c, exp2, silu, unit)
+    } else {
+        let shape = shapes / (1 << 3 * min(qa, 20)) % 8
+        let own = ahead * inputs + unit * (temps + 1)
+        let is_input = qa < inputs
+        let is_constant = qa >= 16
+        let is_narrow = qa == 12
+        let in_ring = slot * (shape < 2) * inputs + qa
+        let in_temps = own + (qa - inputs) * (is_narrow == 0) + temps * is_narrow
+        let last = ahead * inputs + units * (temps + 1)
+        let at = is_input * in_ring + (is_input == 0 && is_constant == 0) * in_temps + is_constant * last
+        let m = max(1, n * (shape < 2 && is_constant == 0))
+        let w = max(1, pad * (shape < 4 && is_constant == 0))
+        let from = max(0, qa - 16)
+        if is_narrow || is_input * shape % 2 == 1 {
+            step(left - 1, op, d, qb, qc, qa, b, c, (bf16[2 * group, pad] of r[at])[..m, ..w], r, slot, unit, n, exp2, silu)
+        } else {
+            step(left - 1, op, d, qb, qc, qa, b, c, r[at][..m, from..+w], r, slot, unit, n, exp2, silu)
+        }
+    }
+}
+
+# rate = 1 / sqrt(mean(h^2) + eps) for each row
+def rate_of(rate, h, mean, eps, n, unit) {
+    if n > 1 {
+        rate[:] = teng.sum_squares(h) on teng[unit]
+    } else {
+        # A sum needs two rows.
+        buffer parts fp32[2, 1]
+        parts[:] = teng.sum_squares(fp32[2, pad / 2] of h) on teng[unit]
+        rate[:] = teng.add(parts[..1, :], parts[1.., :]) on teng[unit]
+    }
+    rate[:] = teng.mul_add(rate, mean, eps) on teng[unit]
+    rate[:] = teng.sqrt(rate) on teng[unit]
+    rate[:] = teng.reciprocal(rate) on teng[unit]
+}
+
+def weigh(y, p, h, top, total, exp2, log2_e, n, unit) {
+    if n > 1 {
+        top[:] = teng.row_max(h) on teng[unit]
+    } else {
+        # A maximum needs two rows.
+        buffer tops fp32[2, 1]
+        tops[:] = teng.row_max(fp32[2, pad / 2] of h) on teng[unit]
+        top[:] = teng.max(tops[..1, :], tops[1.., :]) on teng[unit]
+    }
+    p[:] = teng.sub(h, top) on teng[unit]
+    p[:] = teng.exp2(exp2, p, log2_e) on teng[unit]
+    if n > 1 {
+        total[:] = teng.sum(p) on teng[unit]
+    } else {
+        buffer parts fp32[2, 1]
+        parts[:] = teng.sum(fp32[2, pad / 2] of p) on teng[unit]
+        total[:] = teng.add(parts[..1, :], parts[1.., :]) on teng[unit]
+    }
+    total[:] = teng.reciprocal(total) on teng[unit]
+    y[:] = teng.mul(p, total) on teng[unit]
+}
+
+# y = exp(h) / sum(exp(h)) for each row
+def softmax(y, p, h, exp2, log2_e, lowest, n, unit) {
+    buffer top fp32[n, 1]
+    buffer total fp32[n, 1]
+    if pad > width {
+        # Values after the row get a weight of 0.
+        p[:, pad - 16..] = teng.min(h[:, pad - 16..], lowest) on teng[unit]
+        p[:, ..width] = teng.max(h[:, ..width], lowest) on teng[unit]
+    }
+    if pad > width {
+        weigh(y, p, p, top, total, exp2, log2_e, n, unit)
+    } else {
+        weigh(y, p, h, top, total, exp2, log2_e, n, unit)
+    }
+}
+
+def store_group(g, start, count, outs, sums) {
+    let n = min(group, count - group * g)
+    let at = start + group * g..+n
+    y[at, :] = store outs[g][..n, ..width] on sdma[g % 2]
+    if saves > 0 {
+        sum[at, :] = store sums[g][..n, ..width] on sdma[(g + 1) % 2]
+    }
+}
+
+# A store reads `outs` and `sums`, so each group has its own.
+def run_groups(start, count, r, outs, sums, exp2, silu) {
+    let last = r[ahead * inputs + units * (temps + 1)]
+    let values = fp32[group * pad, 1] of last
+    if constants == 1 {
+        bits = load halves
+        let packed = (bf16[2 * group * pad] of last)[..32]
+        packed[:] = dau.pack((bf16[32, 2] of bits)[:, ..1])
+    }
+    let groups = div_ceil(count, group)
+    for g in 0..groups {
+        let slot = g % ahead
+        let unit = g % units
+        let n = min(group, count - group * g)
+        for i in 0..inputs {
+            let shape = shapes / (1 << 3 * i) % 8
+            if shape < 2 || g == 0 {
+                let to = r[slot * (shape < 2) * inputs + i]
+                let m = max(1, n * (shape < 2))
+                let w = max(1, width * (shape < 4))
+                let from = (start + group * g) * (shape < 2)
+                if shape % 2 == 1 {
+                    let narrow = (bf16[2 * group, pad] of to)[..m, ..w]
+                    narrow[:] = load a[i][from..+m, :] on sdma[(g + i) % 2]
+                } else {
+                    to[..m, ..w] = load a[i][from..+m, :] on sdma[(g + i) % 2]
+                }
+            }
+        }
+        let own = r[ahead * inputs + unit * (temps + 1)]
+        for i in 0..steps {
+            let k = i / 2
+            let word = p0 * (k == 0) + p1 * (k == 1) + p2 * (k == 2) + p3 * (k == 3) + p4 * (k == 4) + p5 * (k == 5) + p6 * (k == 6) + p7 * (k == 7) + p8 * (k == 8) + p9 * (k == 9) + p10 * (k == 10) + p11 * (k == 11)
+            let s = word / (1 << 24 * (i % 2))
+            let q = s / 16 % 32
+            let op = s % 16
+            let qa = s / (1 << 9) % 32
+            let qb = s / (1 << 14) % 32
+            let qc = s / (1 << 19) % 32
+            if q < 12 {
+                step(3, op, r[ahead * inputs + unit * (temps + 1) + q - inputs][..n, :], qa, qb, qc, own, own, own, r, slot, unit, n, exp2, silu)
+            }
+            if q == 12 {
+                step(3, op, (bf16[2 * group, pad] of r[ahead * inputs + unit * (temps + 1) + temps])[..n, :], qa, qb, qc, own, own, own, r, slot, unit, n, exp2, silu)
+            }
+            if q == 13 {
+                step(3, op, sums[g][..n, :], qa, qb, qc, own, own, own, r, slot, unit, n, exp2, silu)
+            }
+            if q == 14 {
+                step(3, op, outs[g][..n, :], qa, qb, qc, own, own, own, r, slot, unit, n, exp2, silu)
+            }
+        }
+        if norm > 0 {
+            let is_input = summed < inputs
+            let h = r[is_input * (slot * inputs + summed) + (is_input == 0) * (ahead * inputs + unit * (temps + 1) + summed - inputs)][..n, :]
+            if norm == 3 {
+                let p = r[ahead * inputs + unit * (temps + 1) + 1][..n, :]
+                softmax(outs[g][..n, :], p, h, exp2, values[14..+1, :], values[15..+1, :], n, unit)
+            } else {
+                buffer rate fp32[n, 1]
+                rate_of(rate, h, values[14..+1, :], values[15..+1, :], n, unit)
+                if norm == 1 {
+                    outs[g][..n, :] = teng.mul(h, rate) on teng[unit]
+                } else {
+                    own[..n, :] = teng.mul(h, rate) on teng[unit]
+                    if shapes / (1 << 3 * (inputs - 1)) % 2 == 1 {
+                        outs[g][..n, :] = teng.mul(own[..n, :], (bf16[2 * group, pad] of r[inputs - 1])[..1, :]) on teng[unit]
+                    } else {
+                        outs[g][..n, :] = teng.mul(own[..n, :], r[inputs - 1][..1, :]) on teng[unit]
+                    }
+                }
+            }
+        }
+        if g >= lag {
+            store_group(g - lag, start, count, outs, sums)
+        }
+    }
+    for g in max(0, groups - lag)..groups {
+        store_group(g, start, count, outs, sums)
+    }
+}
+
+def with_tables(start, count, r, outs, sums) {
+    if tables == 0 {
+        run_groups(start, count, r, outs, sums, r, r)
+    }
+    if tables == 1 {
+        exp2 = load exp2_table
+        run_groups(start, count, r, outs, sums, exp2, exp2)
+    }
+    if tables == 2 {
+        silu = load silu_table
+        run_groups(start, count, r, outs, sums, silu, silu)
+    }
+    if tables == 3 {
+        exp2 = load exp2_table
+        silu = load silu_table
+        run_groups(start, count, r, outs, sums, exp2, silu)
+    }
+}
+
+def with_sums(start, count, r, outs, groups) {
+    if saves == 0 {
+        with_tables(start, count, r, outs, outs)
+    }
+    if saves == 1 {
+        buffer sums[groups] bf16[group, pad]
+        with_tables(start, count, r, outs, sums)
+    }
+    if saves == 2 {
+        buffer sums[groups] fp32[group, pad]
+        with_tables(start, count, r, outs, sums)
+    }
+}
+
+let first = core * rows / cores
+let own_rows = (core + 1) * rows / cores - first
+
+for block in 0..div_ceil(own_rows, tile) {
+    segment {
+        let start = first + block * tile
+        let count = min(tile, own_rows - block * tile)
+        let groups = div_ceil(count, group)
+        buffer r[ahead * inputs + units * (temps + 1) + 1] fp32[group, pad]
+        if fp32_results == 1 {
+            buffer outs[groups] fp32[group, pad]
+            with_sums(start, count, r, outs, groups)
+        } else {
+            buffer outs[groups] bf16[group, pad]
+            with_sums(start, count, r, outs, groups)
+        }
+    }
+}

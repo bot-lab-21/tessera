@@ -624,6 +624,7 @@ fn write_staged_fence() {
     ctx.state().mapped = true;
     assert!(rank.write_at(sl, 64, &p2).is_ok() && !ctx.state().grid_running && snap().2 == 5);
     assert!(rank.read(sl).unwrap().bytes()[64..576] == [p2, p1].concat() && snap().2 == 5);
+    assert!(rank.zero_slot(sl).unwrap() && rank.read(sl).unwrap().bytes()[64..576] == [0u8; 512]);
 }
 
 #[test]

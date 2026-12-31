@@ -21,6 +21,7 @@ pub(crate) struct SlicedFeeds {
     pub(crate) feeds: Vec<Tensor>,
     pub(crate) ple_feeds: Vec<usize>,
     pub(crate) bias_feeds: Vec<usize>,
+    pub(crate) vis_zero_feeds: Vec<usize>,
     pub(crate) order: Option<(Vec<usize>, Vec<u32>)>,
 }
 
@@ -753,7 +754,9 @@ impl Engine {
             Head::Sparse(ids, k) => (None, Some((ids, k)), None),
             Head::Edited(masks, packed, k) => (Some(masks), None, Some((packed, k))),
         };
-        let (mut feeds, mut ple_feeds, mut bias_feeds) = (Vec::new(), Vec::new(), Vec::new());
+        let (mut feeds, mut ple_feeds, mut bias_feeds, mut vis_zero_feeds) =
+            (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        let has_vis = visual::has_visual_rows(&self.slot_visual, rows);
         let perm = order.as_ref().map(|(p, _)| p.as_slice());
         for port in &self.graph.entries[entry].inputs {
             let feed = match port.role {
@@ -810,6 +813,11 @@ impl Engine {
                     ple_feeds.push(feeds.len());
                     Tensor::f32(vec![], Vec::new())
                 }
+                Role::Visual if !has_vis => {
+                    vis_zero_feeds.push(feeds.len());
+                    Tensor::f32(vec![], Vec::new())
+                }
+                Role::VisualMask if !has_vis => Tensor::f32(vec![filled, 1], vec![1.0f32; filled]),
                 Role::Mrope | Role::Visual | Role::VisualMask => {
                     if port.role == Role::Mrope
                         && let Some(t) = self.bounded_mrope(rows.len(), filled, perm)?
@@ -844,6 +852,7 @@ impl Engine {
                 feeds,
                 ple_feeds,
                 bias_feeds,
+                vis_zero_feeds,
                 order,
             },
             filled,

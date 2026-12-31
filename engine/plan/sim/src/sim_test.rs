@@ -1,4 +1,4 @@
-use crate::known::{arc_b70, generic, known, m3_pro, m4, strix_halo};
+use crate::known::{arc_b70, ax8860p, generic, known, m3_pro, m4, strix_halo};
 use crate::nvidia::{gb10, scaled};
 use crate::{Chip, Const, Fit, Limit, Pool, Tag};
 use tessera_work::{Load, Ops};
@@ -147,6 +147,7 @@ fn known_chips_stream() {
         (m3_pro(), 1.28e11),
         (strix_halo(), 2.23e11),
         (arc_b70(), 4.2846e11),
+        (ax8860p(), 2.04e11),
     ] {
         let wide = chip.estimate(&stream(512e6, 1 << 16));
         assert_eq!(wide.limit, Limit::Read, "{}", chip.name);
@@ -170,6 +171,15 @@ fn known_chips_stream() {
     let b70 = "intel Intel(R) Arc(TM) Pro B70 Graphics";
     assert_eq!(known(b70).unwrap().name(), arc_b70().name);
     assert!(known("intel Intel(R) Arc(TM) A770 Graphics").is_none());
+    let ax = known("ax8860 AX8860P").unwrap();
+    let ax2 = generic("ax8860", "neutron-v7", "ax8860 Dual", 8, 480e9, 0).unwrap();
+    let val = |c: &dyn Chip, k| constant(c, k).value;
+    assert_eq!(ax.name(), ax8860p().name);
+    assert_eq!(
+        (val(&*ax, "cache"), val(&*ax, "tile"), val(&*ax, "floor")),
+        (1.92e6, 40.0e12, 4.5e-6)
+    );
+    assert_eq!((val(&*ax2, "read"), val(&*ax2, "tile")), (408e9, 80e12));
     let m4_pro = generic("metal", "apple9", "metal Apple M4 Pro", 20, 2.73e11, 32768).unwrap();
     assert_eq!(constant(&*m4_pro, "tensor").value, 0.0);
     // Family 17 runs tensor ops well past its 16-bit tiles.

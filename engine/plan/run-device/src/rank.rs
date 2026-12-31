@@ -33,6 +33,10 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> RankRun for crate::devi
         self.write_at_staged(slot, offset, bytes, sum)
     }
 
+    fn zero_slot_with(&mut self, slot: Slot, sum: crate::Grid<'_>) -> Result<bool, Error> {
+        self.zero_slot_staged(slot, sum)
+    }
+
     fn read_with(&self, slot: Slot, sum: crate::Grid<'_>) -> Result<Tensor, Error> {
         self.read_staged(slot, sum)
     }

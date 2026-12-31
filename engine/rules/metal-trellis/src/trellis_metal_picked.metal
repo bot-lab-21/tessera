@@ -351,14 +351,19 @@ kernel void tm_picked_gen(TM_PICKED_ARGS) {
 constant uint TM_PF_WST_STRIDE = 20u;
 constant uint TM_PF_XS_STRIDE = 136u;
 
-// Rotates each tile's rows once into half, zeros past `nr`.
-kernel void tm_pick_turn_x(
-    device const float *x [[buffer(0)]], device const uint *ids [[buffer(1)]],
-    device const float *su [[buffer(2)]], device half *xh [[buffer(3)]],
-    constant uint &rows [[buffer(4)]], constant uint &k [[buffer(5)]],
-    constant uint &count [[buffer(6)]], constant uint &repeat [[buffer(7)]],
-    constant uint &bm [[buffer(8)]], constant uint &su_mode [[buffer(9)]],
-    uint3 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
+#define TM_PICK_TURN_ARGS                                                                        \
+    device const float *x [[buffer(0)]], device const uint *ids [[buffer(1)]],                   \
+    device const float *su [[buffer(2)]], device half *xh [[buffer(3)]],                         \
+    constant uint &rows [[buffer(4)]], constant uint &k [[buffer(5)]],                           \
+    constant uint &count [[buffer(6)]], constant uint &repeat [[buffer(7)]],                     \
+    constant uint &bm [[buffer(8)]], constant uint &su_mode [[buffer(9)]],                       \
+    uint3 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]
+
+// Rotates each tile's rows once into prefill or compact `xh`.
+template <bool COMPACT>
+static inline void tm_pick_turn_body(
+    device const float *x, device const uint *ids, device const float *su, device half *xh,
+    uint rows, uint k, uint count, uint repeat, uint bm, uint su_mode, uint3 tg, uint tid) {
     uint blk = tg.x, t = tg.y;
     if (t >= ids[0] || blk >= (k >> 7u)) return;
     uint b = ids[1u + 3u * t], start = ids[2u + 3u * t], nr = ids[3u + 3u * t];
@@ -367,16 +372,39 @@ kernel void tm_pick_turn_x(
     device const uint *order = ids + 1u + 3u * max_tiles;
     uint simd = tid >> 5u, lane = tid & 31u;
     uint col = (blk << 7u) + (lane << 2u);
-    float4 sc = tm_load_scale4(su, ulong(b) * k + col, su_mode);
-    uint h = min((nr + 15u) & ~15u, bm);
-    for (uint r = simd; r < h; r += 8u) {
+    float4 sc = tm_load_scale4(su, ulong(b) * k + col, su_mode & 3u);
+    device half *xt = xh + (COMPACT ? ulong(start) * 2ull : ulong(t) * bm) * ulong(k);
+    if constexpr (COMPACT) {
+        if (nr < ((su_mode & 4u) ? 5u : 4u)) {
+            if (simd < nr) {
+                uint sw = tm_swiz_off(lane);
+                uint xr = order[start + simd] / repeat;
+                float4 v = tm_turn_in(*(device const float4 *)(x + ulong(xr) * k + col), sc, lane);
+                ((device half4 *)xt)[ulong(blk * nr + simd) * 32ull + sw] = tm_swiz_half4(v, lane);
+            }
+            return;
+        }
+    }
+    uint h = COMPACT
+        ? ((nr <= 8u) ? 8u : ((nr <= 16u) ? 16u : ((nr <= 32u) ? 32u : ((nr <= 48u) ? 48u : 64u))))
+        : min((nr + 15u) & ~15u, bm);
+    constexpr uint STEP = COMPACT ? 4u : 8u;
+    for (uint r = simd; r < h; r += STEP) {
         float4 v = float4(0.0f);
         if (r < nr) {
             uint xr = order[start + r] / repeat;
             v = tm_turn_in(*(device const float4 *)(x + ulong(xr) * k + col), sc, lane);
         }
-        *(device half4 *)(xh + (ulong(t) * bm + r) * k + col) = half4(v);
+        *(device half4 *)(xt + ulong(r) * k + col) = half4(v);
     }
+}
+
+kernel void tm_pick_turn_x(TM_PICK_TURN_ARGS) {
+    tm_pick_turn_body<false>(x, ids, su, xh, rows, k, count, repeat, bm, su_mode, tg, tid);
+}
+
+kernel void tm_pick_turn_pg(TM_PICK_TURN_ARGS) {
+    tm_pick_turn_body<true>(x, ids, su, xh, rows, k, count, repeat, bm, su_mode, tg, tid);
 }
 
 // Hoisted rotated picked tile with 256-thread half MMA.
@@ -506,6 +534,67 @@ static inline void tm_pick_pf_body(
 
 #define TM_PICK_TILE_START(BM_ROWS) TM_PICK_TILE_START_EX(BM_ROWS, false)
 
+// Reduces and stores grouped scalar decode accumulators.
+template <uint BOOK, uint M, bool TURNED, bool SPLIT, bool OVERLAY, bool ROT_OUT = false, typename RowPtr>
+static inline void tm_pick_grp_emit(
+    thread float acc0[M], thread float acc1[M], device const float *sv,
+    device const float *extra, device float *out, uint n, uint post, float cap,
+    uint sv_mode, uint e, uint ob, uint nr, uint simd, uint lane,
+    threadgroup float *os, RowPtr row_ids, uint rows, uint p,
+    device const float *down_su = nullptr, uint down_su_mode = 0u, uint tile_start = 0u) {
+    (void)OVERLAY;
+    uint cc = lane >> 2u, rr = lane & 3u, lcol = (simd << 4u) + cc;
+    #pragma unroll
+    for (uint r = 0u; r < M; r++) {
+        acc0[r] += simd_shuffle_xor(acc0[r], ushort(1u)); acc0[r] += simd_shuffle_xor(acc0[r], ushort(2u));
+        acc1[r] += simd_shuffle_xor(acc1[r], ushort(1u)); acc1[r] += simd_shuffle_xor(acc1[r], ushort(2u));
+        acc0[r] *= tm_book_scale<BOOK>(); acc1[r] *= tm_book_scale<BOOK>();
+    }
+    if constexpr (SPLIT) {
+        if (rr == 0u) {
+            uint ob0 = ob << 7u;
+            ulong p_off = ulong(p) * rows;
+            #pragma unroll
+            for (uint r = 0u; r < M; r++) if (r < nr) {
+                device float *dst = out + (p_off + row_ids[r]) * n + ob0;
+                dst[lcol] = acc0[r]; dst[lcol + 8u] = acc1[r];
+            }
+        }
+    } else if constexpr (!TURNED) {
+        if (rr == 0u) {
+            uint ob0 = ob << 7u;
+            #pragma unroll
+            for (uint r = 0u; r < M; r++) if (r < nr) {
+                device float *row = out + ulong(row_ids[r]) * n + ob0;
+                row[lcol] = acc0[r]; row[lcol + 8u] = acc1[r];
+            }
+        }
+    } else {
+        if (rr == 0u) {
+            #pragma unroll
+            for (uint r = 0u; r < M; r++) if (r < nr) {
+                os[r * 128u + lcol] = acc0[r]; os[r * 128u + lcol + 8u] = acc1[r];
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (simd < nr) {
+            uint base = (ob << 7u) + (lane << 2u);
+            float4 sc = tm_load_scale4(sv, ulong(e) * n + base, sv_mode);
+            ulong off = ulong(row_ids[simd]) * n + base;
+            float4 y = tm_turn_out(tm_get4(os + simd * 128u + (lane << 2u)), sc, lane);
+            y = tm_pick_post_cap(y, post, cap, extra, base, off);
+            if constexpr (ROT_OUT) {
+                float4 dsu = tm_load_scale4(down_su, ulong(e) * n + base, down_su_mode);
+                device half *xt = (device half *)out + ulong(tile_start) * 2ull * ulong(n);
+                ((device half4 *)xt)[ulong(ob * nr + simd) * 32ull + tm_swiz_off(lane)] =
+                    tm_swiz_half4(tm_turn_in(y, dsu, lane), lane);
+            } else {
+                *(device float4 *)(out + off) = y;
+            }
+        }
+    }
+}
+
 // Grouped multi-row decode with multi-block parallel input staging.
 template <uint K2, uint BOOK, uint M, uint KB, bool TURNED, bool SPLIT = false>
 static inline void tm_pick_grp_body(
@@ -576,48 +665,8 @@ static inline void tm_pick_grp_body(
         }
     }
 
-    #pragma unroll
-    for (uint r = 0u; r < M; r++) {
-        acc0[r] += simd_shuffle_xor(acc0[r], ushort(1u)); acc0[r] += simd_shuffle_xor(acc0[r], ushort(2u));
-        acc1[r] += simd_shuffle_xor(acc1[r], ushort(1u)); acc1[r] += simd_shuffle_xor(acc1[r], ushort(2u));
-        acc0[r] *= tm_book_scale<BOOK>(); acc1[r] *= tm_book_scale<BOOK>();
-    }
-    uint lcol = (simd << 4u) + cc;
-    if constexpr (SPLIT) {
-        if (rr == 0u) {
-            uint ob0 = ob << 7u;
-            ulong p_off = ulong(p) * rows;
-            #pragma unroll
-            for (uint r = 0u; r < M; r++) if (r < nr) {
-                device float *dst = out + (p_off + row_ids[r]) * n + ob0;
-                dst[lcol] = acc0[r]; dst[lcol + 8u] = acc1[r];
-            }
-        }
-    } else if constexpr (!TURNED) {
-        if (rr == 0u) {
-            uint ob0 = ob << 7u;
-            #pragma unroll
-            for (uint r = 0u; r < M; r++) if (r < nr) {
-                device float *row = out + ulong(row_ids[r]) * n + ob0;
-                row[lcol] = acc0[r]; row[lcol + 8u] = acc1[r];
-            }
-        }
-    } else {
-        if (rr == 0u) {
-            #pragma unroll
-            for (uint r = 0u; r < M; r++) if (r < nr) {
-                os[r * 128u + lcol] = acc0[r]; os[r * 128u + lcol + 8u] = acc1[r];
-            }
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (simd < nr) {
-            uint base = (ob << 7u) + (lane << 2u);
-            float4 sc = tm_load_scale4(sv, ulong(e) * n + base, sv_mode);
-            ulong off = ulong(row_ids[simd]) * n + base;
-            float4 y = tm_turn_out(tm_get4(os + simd * 128u + (lane << 2u)), sc, lane);
-            *(device float4 *)(out + off) = tm_pick_post_cap(y, post, cap, extra, base, off);
-        }
-    }
+    tm_pick_grp_emit<BOOK, M, TURNED, SPLIT, false>(
+        acc0, acc1, sv, extra, out, n, post, cap, sv_mode, e, ob, nr, simd, lane, os, row_ids, rows, p);
 }
 
 #define TM_PICK_GRP_CALL(K2, BOOK, M, KB, TURNED, POST, CAP, LUT) \

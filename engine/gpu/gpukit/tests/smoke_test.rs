@@ -14,9 +14,18 @@ macro_rules! smoke {
                 let Ok(ctx) = Context::new(ContextConfig::default()) else {
                     return;
                 };
-                let kernel = ctx
-                    .compile_kernel(super::SMOKE_CU, "saxpy")
-                    .expect("compile");
+                let dir = tessera_testkit::Scratch::new("gpukit-smoke");
+                tessera_gpukit::configure(tessera_gpukit::Config {
+                    cache: Some(dir.to_path_buf()),
+                    ..Default::default()
+                });
+                let compile = || ctx.compile_kernel(super::SMOKE_CU, "saxpy");
+                compile().expect("compile");
+                for file in std::fs::read_dir(&*dir).unwrap().flatten() {
+                    let size = file.metadata().unwrap().len() as usize;
+                    std::fs::write(file.path(), vec![0u8; size]).unwrap();
+                }
+                let kernel = compile().expect("rebuild");
                 let (n, mut pool) = (1024usize, BufferPool::new());
                 let x: Vec<f32> = (0..n).map(|i| i as f32 * 0.5).collect();
                 let (dx, dy) = (

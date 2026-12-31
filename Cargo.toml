@@ -88,7 +88,9 @@ tessera-frontend-registry = { path = "frontend/registry" }
 tessera-frontend-settings = { path = "frontend/settings" }
 tessera-dl = { path = "engine/gpu/dl" }
 tessera-ax8860 = { path = "engine/gpu/ax8860" }
+tessera-ax8860-axk = { path = "engine/rules/ax8860-axk" }
 tessera-ax8860-linear = { path = "engine/rules/ax8860-linear" }
+tessera-ax8860-rows = { path = "engine/rules/ax8860-rows" }
 tessera-gpukit = { path = "engine/gpu/gpukit" }
 tessera-bundle = { path = "frontend/bundle/bundle" }
 tessera-bundle-core = { path = "frontend/bundle/core" }
@@ -161,6 +163,7 @@ tessera-metal-linear-tx = { path = "engine/rules/metal-linear-tx" }
 tessera-metal-mhc = { path = "engine/rules/metal-mhc" }
 tessera-metal-trellis = { path = "engine/rules/metal-trellis" }
 tessera-metal-trellis-a8 = { path = "engine/rules/metal-trellis-a8" }
+tessera-metal-trellis-pg = { path = "engine/rules/metal-trellis-pg" }
 tessera-overlay = { path = "frontend/overlay" }
 tessera-p2p-ce = { path = "engine/rules/p2p-ce" }
 tessera-rocm-dflash = { path = "engine/rules/rocm-dflash" }

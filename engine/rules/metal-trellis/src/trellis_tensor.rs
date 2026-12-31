@@ -1,7 +1,7 @@
 //! Picked trellis prefill on Metal 4 tensor ops (`matmul2d`).
 
 use crate::dense::{MetalTurnIn, TrellisTune};
-use crate::fast_tx::{k4_sg_entry, k4_sg_mode, k4_sg_smem, k4_sg_threads};
+use crate::fast_tx::{sg_entry, sg_mode, sg_smem, sg_threads};
 use crate::trellis_metal::{
     GUESS, ScaleForm, book_slot, fixed, group_draft, grouped_accepts, grouped_load, lut_smem,
     picked_scale_args,
@@ -148,7 +148,7 @@ pub(crate) fn dense_tx_bm(
     if deq {
         return 128;
     }
-    let sg = k4_sg_mode(m, book, bits, tune, a8, deq);
+    let sg = sg_mode(m, book, bits, tune, a8, deq);
     if sg != 0 {
         let sub_bm = (2..=4).contains(&sg);
         return if m <= 8 {
@@ -227,9 +227,9 @@ pub(crate) fn dense_fast_active(book: u32, bits: u32, a8: u32, tx_mode: usize) -
     a8 == 0 && (1..=6).contains(&tx_mode) && book == MUL1_F16_BOOK && bits == 12
 }
 
-pub(crate) fn dense_tx_threads(book: u32, bits: u32, a8: u32, tx_mode: usize, k4_sg: u8) -> usize {
-    if k4_sg >= 2 && book == 3 && bits == 8 {
-        k4_sg_threads(k4_sg)
+pub(crate) fn dense_tx_threads(book: u32, bits: u32, a8: u32, tx_mode: usize, tx_sg: u8) -> usize {
+    if tx_sg >= 2 && book == 3 && bits == 8 {
+        sg_threads(tx_sg)
     } else if dense_fast_active(book, bits, a8, tx_mode) && matches!(tx_mode, 1 | 4 | 5) {
         128
     } else {
@@ -243,7 +243,7 @@ pub(crate) fn dense_source(
     bm: usize,
     a8: u32,
     deq: bool,
-    k4_sg: u8,
+    tx_sg: u8,
     tx_mode: usize,
 ) -> Source {
     const SET: [[&str; 6]; 3] = [
@@ -292,8 +292,8 @@ pub(crate) fn dense_source(
     if deq {
         return source("tm_densetx_deq128");
     }
-    if k4_sg != 0 && book == 3 && bits == 8 {
-        return source(k4_sg_entry(k4_sg, bm, false));
+    if tx_sg != 0 && book == 3 && matches!(bits, 6 | 8) {
+        return source(sg_entry(bits, tx_sg, bm, false));
     }
     let row = match bm {
         16 => 0,
@@ -450,15 +450,15 @@ pub(crate) fn tx_smem(
     a8: u32,
     bm: usize,
     deq: bool,
-    k4_sg: u8,
+    tx_sg: u8,
     tx_mode: usize,
 ) -> usize {
     if a8 != 0 {
         tessera_metal_trellis_a8::dense_smem(bm, a8)
     } else if deq {
         DEQ_TX_SMEM
-    } else if k4_sg != 0 && book == 3 && bits == 8 {
-        k4_sg_smem(k4_sg, bm)
+    } else if tx_sg != 0 && book == 3 && matches!(bits, 6 | 8) {
+        sg_smem(tx_sg, bm)
     } else if dense_fast_active(book, bits, a8, tx_mode) {
         match tx_mode {
             5 => 2 * 128 * 32 * 2,

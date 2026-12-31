@@ -39,10 +39,10 @@ pub(crate) fn book_slot(book: u32) -> usize {
 }
 /// Expert buckets that fit in threadgroup memory, as `TM_GROUP_BUCKETS`.
 const GROUP_BUCKETS: usize = 1025;
-const GROUP_SMEM: usize = (2 * GROUP_BUCKETS + 18) * 4;
+pub const GROUP_SMEM: usize = (2 * GROUP_BUCKETS + 144) * 4;
 const GRP_BM: usize = 4;
 const GRP_SMEM: usize = 8 * BLOCK * 2 + GRP_BM * BLOCK * 4 + GRP_BM * 4;
-pub(crate) const GUESS: f64 = 2.0e-11;
+pub const GUESS: f64 = 2.0e-11;
 pub(crate) const EPI_BIAS: u32 = 1;
 pub(crate) const EPI_GELU: u32 = 2;
 pub(crate) const EPI_GELU_TANH: u32 = 4;
@@ -61,23 +61,24 @@ tessera_lower::knob_table! {
     dec_split_goal, knob 1..=1024, dynamic;
     dec_split_min_k = 1024, knob 256..=8192;
     dec_split_cap = 8, knob 1..=16;
-    grp_splits = 1, knob 1..=8;
+    grp_splits, knob 1..=8, unset;
     grp_split_min_k = 4096, knob 256..=16384;
     grp_split_max_n = 2048, knob 128..=16384;
+    grp_split_max_n = 2304, chip "applegpu_g17d";
     a8_scale = 0, knob 0..=1;
 }
 
 /// Storage form of routed Hadamard scales.
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
 #[repr(u32)]
-pub(crate) enum ScaleForm {
+pub enum ScaleForm {
     F32 = 0,
     F16 = 1,
     B128F16 = 2,
 }
 
 impl ScaleForm {
-    pub(crate) fn of(form: &dyn Stored) -> Self {
+    pub fn of(form: &dyn Stored) -> Self {
         match form.name() {
             "f16" => Self::F16,
             "b128_f16" => Self::B128F16,
@@ -85,7 +86,7 @@ impl ScaleForm {
         }
     }
 
-    pub(crate) fn name(self) -> &'static str {
+    pub fn name(self) -> &'static str {
         match self {
             Self::F32 => "f32",
             Self::F16 => "f16",
@@ -93,11 +94,11 @@ impl ScaleForm {
         }
     }
 
-    pub(crate) fn matches(self, form: &dyn Stored) -> bool {
+    pub fn matches(self, form: &dyn Stored) -> bool {
         form.name() == self.name()
     }
 
-    pub(crate) fn bytes(self, elements: usize) -> f64 {
+    pub fn bytes(self, elements: usize) -> f64 {
         let per = match self {
             Self::F32 => 4.0,
             Self::F16 => 2.0,
@@ -106,7 +107,7 @@ impl ScaleForm {
         per * elements as f64
     }
 
-    pub(crate) fn code(self) -> u32 {
+    pub fn code(self) -> u32 {
         self as u32
     }
 }
@@ -124,7 +125,7 @@ pub(crate) fn picked_accepts(
     }
 }
 
-pub(crate) fn picked_scale_args(
+pub fn picked_scale_args(
     site: &Coded,
     scales: [ScaleForm; 2],
     step: &Step,
@@ -207,7 +208,7 @@ fn picked_grouped_name(p: &PickedTrellisPfMetal) -> &'static str {
 }
 
 /// Grouped picked inputs: ids and `turned_at` rows are f32.
-pub(crate) fn grouped_accepts(
+pub fn grouped_accepts(
     site: &Coded,
     scales: [ScaleForm; 2],
     turned_at: Option<usize>,
@@ -272,7 +273,7 @@ fn picked_pf_needs(p: &PickedTrellisPfMetal) -> Needs {
 }
 
 /// Grouped picked load over tiles of `bm` rows, without flops.
-pub(crate) fn grouped_load(s: &Coded, scales: [ScaleForm; 2], bm: usize, turned_x: bool) -> Load {
+pub fn grouped_load(s: &Coded, scales: [ScaleForm; 2], bm: usize, turned_x: bool) -> Load {
     let tiles = max_tiles(s.rows, s.count, bm);
     let active = if bm == GRP_BM {
         let c = s.count.max(1) as f64;
@@ -352,6 +353,31 @@ fn picked_pf_launches(p: &PickedTrellisPfMetal, step: &Step) -> Vec<Launch> {
     vec![Launch { args, shape }]
 }
 
+fn has_pg_rule() -> bool {
+    static HAS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *HAS.get_or_init(|| {
+        tessera_lower::rules()
+            .iter()
+            .any(|r| r.name == "picked_trellis_pg")
+    })
+}
+
+fn pg_claims(tree: &Tree, site: Coded, bits: u32, book: u32, prefill: bool) -> bool {
+    if prefill || !tree.tensor_ops || !site.turned || book != 3 || !matches!(bits, 6 | 8) {
+        return false;
+    }
+    let tgt = tessera_lower::plan_target(tree, site.rows);
+    let raw = tree
+        .knobs
+        .at("picked_trellis_metal", "pg_tx_bm", &tgt)
+        .unwrap_or(if site.rows >= 16 || tree.chip == "applegpu_g17d" {
+            32
+        } else {
+            0
+        });
+    matches!(raw, 8 | 16 | 32 | 64)
+}
+
 /// Matches rotated or plain picked trellis matmuls of either kind.
 fn propose_picked(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let (site, reads) = Coded::find_capped(tree, at, BLOCK)?;
@@ -375,6 +401,9 @@ fn propose_picked(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let prefill = site.rows >= tune.pf_min_rows()
         && site.rows >= site.count.saturating_mul(tune.pf_density());
     let grouped = site.rows >= tune.group_min_rows();
+    if grouped && has_pg_rule() && pg_claims(tree, site, bits, book, prefill) {
+        return None;
+    }
     if grouped {
         if !prefill && site.turned {
             let splits = split_k_grouped(tune, site.n, site.k);

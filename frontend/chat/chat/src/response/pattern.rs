@@ -166,6 +166,23 @@ pub(super) fn parse_literal_closers(pat: &str) -> Option<Vec<Closer>> {
     (!out.is_empty()).then_some(out)
 }
 
+/// First literal alternative of a lookahead ending `pat`.
+pub(super) fn trailing_lookahead_literal(pat: &str) -> Option<String> {
+    let start = pat.rfind("(?=")?;
+    let end = matching_paren(pat, start)?;
+    if end + 1 != pat.len() {
+        return None;
+    }
+    for alt in split_alt(strip_group(&pat[start + 3..end])) {
+        if let Some(lit) = unescape_lit(strip_group(alt))
+            && !lit.is_empty()
+        {
+            return Some(lit);
+        }
+    }
+    None
+}
+
 /// Splits optional leading `\s*` and `(?:...)?` prefix from `pat`.
 pub(super) fn split_opt_prefix(pat: &str) -> (Option<String>, String, bool) {
     if has_top_level_alt(pat) {

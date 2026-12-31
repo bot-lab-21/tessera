@@ -4,9 +4,7 @@ use crate::dense::{
     TrellisMetal, TrellisTune, dense_tx_split_goal, split_k, split_k_goal, tx_split_k_scaled,
     uses_inline,
 };
-use crate::fast_tx::{
-    MetalTurnIn2, TrellisMetalGuSc, TrellisMetalGuSg, k4_sg_mode, k4_sg_mult, sc_bn,
-};
+use crate::fast_tx::{MetalTurnIn2, TrellisMetalGuSc, TrellisMetalGuSg, sc_bn, sg_mode, sg_mult};
 use crate::site::{GatedAct, MetalSite, find_gated, find_site, io};
 use crate::trellis_metal::{EPI_BIAS, GUESS, fixed};
 use crate::trellis_tensor::{dense_tx_bm, use_tx_deq};
@@ -437,16 +435,16 @@ pub(crate) fn try_swiglu_sk(tree: &Tree, down: MetalSite) -> Option<Vec<Draft>> 
         return None;
     }
     let h_k = g_s.shape[2];
-    let g_k4_sg = k4_sg_mode(m, g_s.book, g_s.bits, tune, 0, false);
-    let u_k4_sg = k4_sg_mode(m, u_s.book, u_s.bits, tune, 0, false);
-    let d_k4_sg = k4_sg_mode(m, down.book, down.bits, tune, 0, false);
+    let g_sg = sg_mode(m, g_s.book, g_s.bits, tune, 0, false);
+    let u_sg = sg_mode(m, u_s.book, u_s.bits, tune, 0, false);
+    let d_sg = sg_mode(m, down.book, down.bits, tune, 0, false);
     let g_bm = dense_tx_bm(m, k, g_s.book, g_s.bits, tune, 0);
     let u_bm = dense_tx_bm(m, k, u_s.book, u_s.bits, tune, 0);
     let d_bm = dense_tx_bm(m, n, down.book, down.bits, tune, 0);
     let tx_goal = dense_tx_split_goal(tune, tree);
-    let g_tx_ks = tx_split_k_scaled(tune, tx_goal, m, k, h_k, g_bm, k4_sg_mult(g_k4_sg));
-    let u_tx_ks = tx_split_k_scaled(tune, tx_goal, m, k, h_k, u_bm, k4_sg_mult(u_k4_sg));
-    let d_tx_ks = tx_split_k_scaled(tune, tx_goal, m, n, k, d_bm, k4_sg_mult(d_k4_sg));
+    let g_tx_ks = tx_split_k_scaled(tune, tx_goal, m, k, h_k, g_bm, sg_mult(g_sg));
+    let u_tx_ks = tx_split_k_scaled(tune, tx_goal, m, k, h_k, u_bm, sg_mult(u_sg));
+    let d_tx_ks = tx_split_k_scaled(tune, tx_goal, m, n, k, d_bm, sg_mult(d_sg));
     let g_sk = split_k(tune, tree, m, k, h_k);
     let u_sk = split_k(tune, tree, m, k, h_k);
     let d_sk = split_k(tune, tree, m, n, k);
@@ -715,7 +713,7 @@ pub(crate) fn try_swiglu_sk(tree: &Tree, down: MetalSite) -> Option<Vec<Draft>> 
                 d_k_sc,
                 down,
                 [d_bm, d_tx_ks, tx_goal],
-                d_k4_sg,
+                d_sg,
                 ri,
                 &d_tail,
             );
@@ -725,8 +723,7 @@ pub(crate) fn try_swiglu_sk(tree: &Tree, down: MetalSite) -> Option<Vec<Draft>> 
     }
 
     // Tensor-op gate+up split-K path.
-    let sub_sg =
-        g_k4_sg >= 2 && u_k4_sg >= 2 && g_k4_sg == u_k4_sg && m <= tune.tx_split_max_rows();
+    let sub_sg = g_sg >= 2 && u_sg >= 2 && g_sg == u_sg && m <= tune.tx_split_max_rows();
     if !fuse_sc
         && g_bm > 0
         && u_bm > 0
@@ -737,20 +734,23 @@ pub(crate) fn try_swiglu_sk(tree: &Tree, down: MetalSite) -> Option<Vec<Draft>> 
         && i32::try_from(d_bm * k).is_ok()
     {
         let fuse_gu = tune.swiglu_gu_fuse() != 0
-            && g_k4_sg != 0
-            && g_k4_sg == u_k4_sg
+            && g_sg != 0
+            && g_sg == u_sg
             && g_bm == u_bm
+            && g_s.bits == u_s.bits
+            && g_s.form.name() == u_s.form.name()
             && g_s.turn[0].is_some() == u_s.turn[0].is_some();
         if fuse_gu {
             let mut way = Vec::new();
-            let gu_ks = tx_split_k_scaled(tune, tx_goal, m, k, h_k, g_bm, 2 * k4_sg_mult(g_k4_sg));
+            let gu_ks = tx_split_k_scaled(tune, tx_goal, m, k, h_k, g_bm, 2 * sg_mult(g_sg));
             let u_xh_off = push_dual_turn(&mut way, g_s, u_s, g_k_sc, false, g_bm);
             let gu_mm = TrellisMetalGuSg {
                 shape: [m, k, h_k],
                 splits: gu_ks,
                 bm: g_bm,
                 u_xh_off,
-                sg_mode: g_k4_sg,
+                bits: g_s.bits,
+                sg_mode: g_sg,
                 form: g_s.form,
             };
             let gui = way.len();
@@ -769,7 +769,7 @@ pub(crate) fn try_swiglu_sk(tree: &Tree, down: MetalSite) -> Option<Vec<Draft>> 
                 d_k_sc,
                 down,
                 [d_bm, d_tx_ks, tx_goal],
-                d_k4_sg,
+                d_sg,
                 ri,
                 &d_tail,
             );
@@ -781,7 +781,7 @@ pub(crate) fn try_swiglu_sk(tree: &Tree, down: MetalSite) -> Option<Vec<Draft>> 
                 tx: g_bm,
                 splits: g_tx_ks,
                 tx_split: true,
-                k4_sg: g_k4_sg,
+                tx_sg: g_sg,
                 partial_out: true,
                 ..g_k_sc.partial(true)
             };
@@ -789,7 +789,7 @@ pub(crate) fn try_swiglu_sk(tree: &Tree, down: MetalSite) -> Option<Vec<Draft>> 
                 tx: u_bm,
                 splits: u_tx_ks,
                 tx_split: true,
-                k4_sg: u_k4_sg,
+                tx_sg: u_sg,
                 partial_out: true,
                 ..u_k_sc.partial(true)
             };
@@ -815,7 +815,7 @@ pub(crate) fn try_swiglu_sk(tree: &Tree, down: MetalSite) -> Option<Vec<Draft>> 
                 d_k_sc,
                 down,
                 [d_bm, d_tx_ks, tx_goal],
-                d_k4_sg,
+                d_sg,
                 ri,
                 &d_tail,
             );
@@ -870,19 +870,19 @@ fn emit_tx_down(
     d_k: TrellisMetal,
     down: MetalSite,
     [d_bm, d_tx_ks, goal]: [usize; 3],
-    k4_sg: u8,
+    tx_sg: u8,
     ri: usize,
     d_tail: &[Read],
 ) {
     let [m, n, _] = down.shape;
     let need_red = d_tx_ks > 1
-        || (k4_sg >= 2 && (d_k.turned_out || d_k.scale_out || d_k.epi != 0 || d_k.y_bf16));
+        || (tx_sg >= 2 && (d_k.turned_out || d_k.scale_out || d_k.epi != 0 || d_k.y_bf16));
     if need_red {
         let tx_mm = TrellisMetal {
             tx: d_bm,
             splits: d_tx_ks,
             tx_split: true,
-            k4_sg,
+            tx_sg,
             partial_out: true,
             ..d_k.partial(true)
         };
@@ -907,7 +907,7 @@ fn emit_tx_down(
             tx: d_bm,
             splits: 1,
             tx_split: false,
-            k4_sg,
+            tx_sg,
             ..d_k.after_turn(true)
         };
         let dr: Vec<Read> = [Read::Draft(ri), Read::Node(down.xw[1])]

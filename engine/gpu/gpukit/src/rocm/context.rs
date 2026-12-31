@@ -329,16 +329,19 @@ impl Api for Runtime {
         name: &str,
         source: &str,
         flags: &[&str],
-        allow_pack: bool,
+        rebuild: bool,
     ) -> Result<(Vec<u8>, bool), Error> {
         let local = with_key(ctx, name, source, flags, |key, _| {
+            if rebuild {
+                cache::current().remove(key, "hsaco");
+            }
             cache::current().load_local(key, "hsaco")
         });
         if let Some(bytes) = local {
-            return Ok((bytes, false));
+            return Ok((bytes, true));
         }
         let arch = ctx.arch();
-        if allow_pack
+        if !rebuild
             && flags.is_empty()
             && let Some(bytes) =
                 cache::current().load_pack("rocm", &arch, &ROCM_FLAGS, source, "hsaco")

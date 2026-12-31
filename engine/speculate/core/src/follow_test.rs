@@ -87,6 +87,7 @@ fn grow_and_request_codec() {
             min_len: 5,
             max_k: 12,
             bypass_min: 7,
+            ..SuffixCfg::default()
         },
         gumbel: false,
         residual: false,

@@ -679,6 +679,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Run for Runner<D> {
             marks(step: usize) -> Result<Option<Marks>, Error> { self.marks_impl(step) };
             write(slot: Slot, src: View) -> Result<(), Error> { self.write_staged(slot, src, None) };
             write_at(slot: Slot, offset: usize, bytes: &[u8]) -> Result<(), Error> { self.write_at_staged(slot, offset, bytes, None) };
+            zero_slot(slot: Slot) -> Result<bool, Error> { self.zero_slot_staged(slot, None) };
             launching(launching: Launching) -> () { self.launching = launching; self.drop_graphs(); };
             take_profile() -> Option<tessera_run::Profile> { let _ = self.flush_stamps(); self.base.profile.as_mut().map(std::mem::take) };
             copy_from(d: Slot, off: usize, src: u64, n: usize) -> Result<(), Error> { self.copy_from_impl(d, off, src, n, None) };

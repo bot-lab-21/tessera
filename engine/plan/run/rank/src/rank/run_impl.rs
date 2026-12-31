@@ -351,6 +351,12 @@ impl<T: Transport> Run for Rank<T> {
             Inner::Plain(r) => r.kv_bulk(op),
         }
     }
+    fn zero_slot(&mut self, slot: tessera_lower::Slot) -> Result<bool, Error> {
+        match &mut self.runner {
+            Inner::Device(dev) => dev.zero_slot_with(slot, grid_mut(&mut self.grid)),
+            Inner::Plain(r) => r.zero_slot(slot),
+        }
+    }
     fn trim_caches(&mut self) -> Result<(), Error> {
         match &mut self.runner {
             Inner::Device(dev) => {

@@ -37,9 +37,13 @@ pub(crate) struct TemplateChat {
 impl TemplateChat {
     pub fn new(source: &str, own: Option<ResponseParser>) -> Self {
         let template = Some(Template::new(source.into()).unwrap());
-        let chat = tessera_chat::Chat::with_parser(template, own).unwrap();
-        let (template, response) = (chat.template.unwrap(), chat.response.unwrap());
-        Self { template, response }
+        Self::from_chat(tessera_chat::Chat::with_parser(template, own).unwrap())
+    }
+    pub fn from_chat(chat: tessera_chat::Chat) -> Self {
+        Self {
+            template: chat.template.unwrap(),
+            response: chat.response.unwrap(),
+        }
     }
     pub fn glm53() -> Self {
         Self::new(GLM53_TEMPLATE, None)

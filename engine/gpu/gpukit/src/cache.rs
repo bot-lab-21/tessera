@@ -217,6 +217,14 @@ impl DiskCache {
         (!bytes.is_empty()).then_some(bytes)
     }
 
+    /// Deletes the Tier-1 local image, if any.
+    #[cfg_attr(not(any(feature = "cuda", feature = "rocm")), allow(dead_code))]
+    pub(crate) fn remove(&self, input: CacheKey<'_>, ext: &str) {
+        if let Some(at) = self.path(input, ext) {
+            let _ = std::fs::remove_file(at);
+        }
+    }
+
     /// Reads a Tier-2 prebuilt pack image if present.
     #[cfg_attr(not(any(feature = "cuda", feature = "rocm")), allow(dead_code))]
     pub(crate) fn load_pack(

@@ -60,8 +60,7 @@ unsafe impl Sync for Own {}
 impl Context {
     /// Initialize the driver and open a context on one device.
     pub fn new(config: ContextConfig) -> Result<Self, Error> {
-        let driver = driver::driver()?;
-        driver.check(unsafe { (driver.cu_init)(0) }, "cuInit")?;
+        let driver = driver::init()?;
         let (count, ordinal) = (driver.cu_device_get_count, config.device_ordinal);
         driver.visible(count, "cuDeviceGetCount", ordinal, "CUDA")?;
         let device_count = driver.int("cuDeviceGetCount", |n| unsafe { (count)(n) })?;
@@ -669,25 +668,20 @@ impl Api for Driver {
             (self.cu_graph_instantiate)(e, graph, 0)
         })
     }
-
     fn begin_track(&self, spans: &[(u64, u64)], l2_ptr: u64) {
         super::begin_track(spans, l2_ptr);
     }
-
     fn end_track(&'static self, graph: Handle) -> Option<api::GraphMeta> {
         super::finish_track(self, graph).map(|r| Box::new(r) as api::GraphMeta)
     }
-
     fn can_rebind(&self, meta: &api::MetaRef, spans: &[(u64, u64)]) -> bool {
         meta.downcast_ref::<super::GraphRebind>()
             .is_some_and(|r| r.covers(spans))
     }
-
     fn rebind_exec(&self, exec: Handle, meta: &mut api::MetaRef, r: &[api::Remap]) -> bool {
         meta.downcast_mut::<super::GraphRebind>()
             .is_some_and(|g| g.apply(exec, r))
     }
-
     fn launch(&self, call: &Call) -> Result<(), Error> {
         LAUNCH_L2.with(|w| w.set((0, 0, 0, false)));
         if PROGRAMMATIC.with(|p| p.replace(false)) {
@@ -760,41 +754,39 @@ impl Api for Driver {
         };
         self.check(code, "cuFuncSetAttribute")
     }
-
     fn upload(&self, ptr: u64, bytes: &[u8]) -> Result<(), Error> {
         let code = unsafe { (self.cu_memcpy_htod)(ptr, bytes.as_ptr().cast(), bytes.len()) };
         self.check(code, "cuMemcpyHtoD")
     }
-
     fn download(&self, ptr: u64, bytes: &mut [u8]) -> Result<(), Error> {
         let code = unsafe { (self.cu_memcpy_dtoh)(bytes.as_mut_ptr().cast(), ptr, bytes.len()) };
         self.check(code, "cuMemcpyDtoH")
     }
-
     fn upload_async(&self, ptr: u64, bytes: &[u8], stream: Handle) -> Result<(), Error> {
         let code =
             unsafe { (self.cu_memcpy_htod_async)(ptr, bytes.as_ptr().cast(), bytes.len(), stream) };
         self.check(code, "cuMemcpyHtoDAsync")
     }
-
     fn download_async(&self, ptr: u64, bytes: &mut [u8], stream: Handle) -> Result<(), Error> {
         let code = unsafe {
             (self.cu_memcpy_dtoh_async)(bytes.as_mut_ptr().cast(), ptr, bytes.len(), stream)
         };
         self.check(code, "cuMemcpyDtoHAsync")
     }
-
     fn copy_d2d(&self, dst: u64, src: u64, size: usize, stream: Handle) -> Result<(), Error> {
         let code = unsafe { (self.cu_memcpy_dtod_async)(dst, src, size, stream) };
         self.check(code, "cuMemcpyDtoDAsync")
     }
-
+    fn zero_async(&self, ptr: u64, size: usize, stream: Handle) -> Result<(), Error> {
+        let code = unsafe { (self.cu_memset_d8_async)(ptr, 0, size, stream) };
+        self.check(code, "cuMemsetD8Async")
+    }
     fn compile_image(
         ctx: &Context,
         name: &str,
         source: &str,
         flags: &[&str],
-        allow_pack: bool,
+        rebuild: bool,
     ) -> Result<(Vec<u8>, bool), Error> {
         let (major, minor) = ctx.compute_capability();
         let target = format!("sm_{major}{minor}");
@@ -804,12 +796,15 @@ impl Api for Driver {
             false => (compute_arch(&target)?, "ptx"),
         };
         let local = with_key(&arch, name, source, flags, |key, _| {
+            if rebuild {
+                cache::current().remove(key, ext);
+            }
             cache::current().load_local(key, ext)
         });
         if let Some(bytes) = local {
-            return Ok((bytes, false));
+            return Ok((bytes, true));
         }
-        if allow_pack
+        if !rebuild
             && flags.is_empty()
             && let Ok(Some(bytes)) = with_pack_args(&target, |a, base| {
                 cache::current().load_pack("cuda", a, base, source, "cubin")

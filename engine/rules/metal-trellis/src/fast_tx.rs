@@ -1,4 +1,4 @@
-//! Fast dense k4 single-simdgroup and SwiGLU helpers.
+//! Fast dense k3/k4 single-simdgroup and SwiGLU helpers.
 
 use crate::dense::TrellisTune;
 use crate::dense_aux::{turn_in_cost, turn_in_threads};
@@ -10,8 +10,8 @@ use tessera_linear::io::{BLOCK, THREADS};
 use tessera_lower::form::Load as Stored;
 use tessera_lower::{Arg, Kernel, Launch, Load, Needs, Shape, Step, names};
 
-/// Active single-simdgroup dense k4 mode (`0` off, `1..=4` BN128..BN16).
-pub(crate) fn k4_sg_mode(
+/// Active single-simdgroup dense k3/k4 mode (`0` off, `1..=6` on).
+pub(crate) fn sg_mode(
     m: usize,
     book: u32,
     bits: u32,
@@ -19,26 +19,29 @@ pub(crate) fn k4_sg_mode(
     a8: u32,
     deq: bool,
 ) -> u8 {
-    let raw = tune.k4_sg();
+    let raw = match bits {
+        6 => tune.k3_sg(),
+        8 => tune.k4_sg(),
+        _ => 0,
+    };
     if a8 != 0
         || deq
         || book != 3
-        || bits != 8
         || raw == 0
         || m < tune.tx_min_rows()
         || (tune.tx_bm128() != 0 && m >= 1024)
     {
         return 0;
     }
-    if raw >= 2 && m <= tune.tx_split_max_rows() {
+    if bits == 8 && raw >= 2 && m <= tune.tx_split_max_rows() {
         raw as u8
     } else {
         1
     }
 }
 
-/// Output tile columns per threadgroup for `k4_sg` mode.
-pub(crate) fn k4_sg_bn(mode: u8) -> usize {
+/// Output tile columns per threadgroup for `sg_mode`.
+pub(crate) fn sg_bn(mode: u8) -> usize {
     match mode {
         2 => 64,
         3 | 5 => 32,
@@ -47,8 +50,8 @@ pub(crate) fn k4_sg_bn(mode: u8) -> usize {
     }
 }
 
-/// Threads per threadgroup for `k4_sg` mode.
-pub(crate) fn k4_sg_threads(mode: u8) -> usize {
+/// Threads per threadgroup for `sg_mode`.
+pub(crate) fn sg_threads(mode: u8) -> usize {
     match mode {
         2 | 5 => 128,
         3 | 6 => 64,
@@ -57,8 +60,8 @@ pub(crate) fn k4_sg_threads(mode: u8) -> usize {
     }
 }
 
-/// Threadgroup memory bytes for `k4_sg` mode.
-pub(crate) fn k4_sg_smem(mode: u8, bm: usize) -> usize {
+/// Threadgroup memory bytes for `sg_mode`.
+pub(crate) fn sg_smem(mode: u8, bm: usize) -> usize {
     match mode {
         2 => 10_240,
         3 => 5_120,
@@ -81,9 +84,9 @@ pub(crate) fn k4_sg_smem(mode: u8, bm: usize) -> usize {
     }
 }
 
-/// Grid-X multiplier relative to `BLOCK` for `k4_sg` mode.
-pub(crate) fn k4_sg_mult(mode: u8) -> usize {
-    BLOCK / k4_sg_bn(mode)
+/// Grid-X multiplier relative to `BLOCK` for `sg_mode`.
+pub(crate) fn sg_mult(mode: u8) -> usize {
+    BLOCK / sg_bn(mode)
 }
 
 /// Output tile columns per threadgroup for `swiglu_sc_bn` mode.
@@ -106,23 +109,34 @@ pub(crate) fn sc_threads(mode: usize) -> usize {
     }
 }
 
-/// Entry name for single-simdgroup dense k4 (`k4_sg = 1..=6`).
-pub(crate) fn k4_sg_entry(mode: u8, bm: usize, gu: bool) -> &'static str {
+/// Entry name for single-simdgroup dense k3/k4 (`k3_sg = 1`, `k4_sg = 1..=6`).
+pub(crate) fn sg_entry(bits: u32, mode: u8, bm: usize, gu: bool) -> &'static str {
     if mode <= 1 {
-        return match (bm, gu) {
-            (8, false) => "tm_densetx8_sg_pmul1xf16_k4",
-            (16, false) => "tm_densetx16_sg_pmul1xf16_k4",
-            (32, false) => "tm_densetx32_sg_pmul1xf16_k4",
-            (48, false) => "tm_densetx48_sg_pmul1xf16_k4",
-            (64, false) => "tm_densetx64_sg_pmul1xf16_k4",
-            (8, true) => "tm_densetx8_gu_sg_pmul1xf16_k4",
-            (16, true) => "tm_densetx16_gu_sg_pmul1xf16_k4",
-            (32, true) => "tm_densetx32_gu_sg_pmul1xf16_k4",
-            (48, true) => "tm_densetx48_gu_sg_pmul1xf16_k4",
-            (64, true) => "tm_densetx64_gu_sg_pmul1xf16_k4",
-            _ => panic!("unsupported k4_sg bm {bm}"),
+        return match (bits, bm, gu) {
+            (6, 8, false) => "tm_densetx8_sg_pmul1xf16_k3",
+            (6, 16, false) => "tm_densetx16_sg_pmul1xf16_k3",
+            (6, 32, false) => "tm_densetx32_sg_pmul1xf16_k3",
+            (6, 48, false) => "tm_densetx48_sg_pmul1xf16_k3",
+            (6, 64, false) => "tm_densetx64_sg_pmul1xf16_k3",
+            (6, 8, true) => "tm_densetx8_gu_sg_pmul1xf16_k3",
+            (6, 16, true) => "tm_densetx16_gu_sg_pmul1xf16_k3",
+            (6, 32, true) => "tm_densetx32_gu_sg_pmul1xf16_k3",
+            (6, 48, true) => "tm_densetx48_gu_sg_pmul1xf16_k3",
+            (6, 64, true) => "tm_densetx64_gu_sg_pmul1xf16_k3",
+            (8, 8, false) => "tm_densetx8_sg_pmul1xf16_k4",
+            (8, 16, false) => "tm_densetx16_sg_pmul1xf16_k4",
+            (8, 32, false) => "tm_densetx32_sg_pmul1xf16_k4",
+            (8, 48, false) => "tm_densetx48_sg_pmul1xf16_k4",
+            (8, 64, false) => "tm_densetx64_sg_pmul1xf16_k4",
+            (8, 8, true) => "tm_densetx8_gu_sg_pmul1xf16_k4",
+            (8, 16, true) => "tm_densetx16_gu_sg_pmul1xf16_k4",
+            (8, 32, true) => "tm_densetx32_gu_sg_pmul1xf16_k4",
+            (8, 48, true) => "tm_densetx48_gu_sg_pmul1xf16_k4",
+            (8, 64, true) => "tm_densetx64_gu_sg_pmul1xf16_k4",
+            _ => panic!("unsupported sg bits {bits} bm {bm}"),
         };
     }
+    assert_eq!(bits, 8, "unsupported sub/coop sg bits {bits} mode {mode}");
     if mode >= 5 {
         macro_rules! coop_row {
             ($tag:literal) => {
@@ -357,7 +371,7 @@ fn gu_sg_name(sg_mode: u8) -> &'static str {
     }
 }
 
-/// Fused dual gate+up single-simdgroup dense k4 partial matmul.
+/// Fused dual gate+up single-simdgroup dense k3/k4 partial matmul.
 #[derive(Clone, Copy, Debug, Kernel)]
 #[launch(
     name = self.form.suffixed(gu_sg_name(self.sg_mode)),
@@ -368,10 +382,10 @@ fn gu_sg_name(sg_mode: u8) -> &'static str {
     emits = tessera_linear::f32_only,
     needs = Needs {
         tensor_ops: true,
-        ..Needs::metal(k4_sg_threads(self.sg_mode), k4_sg_smem(self.sg_mode, self.bm))
+        ..Needs::metal(sg_threads(self.sg_mode), sg_smem(self.sg_mode, self.bm))
     },
     order = Order::PerConfig,
-    source = tx_source(k4_sg_entry(self.sg_mode, self.bm, true)),
+    source = tx_source(sg_entry(self.bits, self.sg_mode, self.bm, true)),
     launches = gu_sg_launches,
     load = gu_sg_load,
     load_key = tessera_lower::load_key((
@@ -379,6 +393,7 @@ fn gu_sg_name(sg_mode: u8) -> &'static str {
         self.splits,
         self.bm,
         self.u_xh_off,
+        self.bits,
         self.sg_mode,
         self.form.name(),
     )),
@@ -388,6 +403,7 @@ pub(crate) struct TrellisMetalGuSg {
     pub(crate) splits: usize,
     pub(crate) bm: usize,
     pub(crate) u_xh_off: usize,
+    pub(crate) bits: u32,
     pub(crate) sg_mode: u8,
     pub(crate) form: &'static dyn Stored,
 }
@@ -395,8 +411,8 @@ pub(crate) struct TrellisMetalGuSg {
 fn gu_sg_load(t: &TrellisMetalGuSg, _: usize) -> Option<Load> {
     let [m, n, k] = t.shape;
     let down = m.div_ceil(t.bm);
-    let bn = k4_sg_bn(t.sg_mode);
-    let th = k4_sg_threads(t.sg_mode);
+    let bn = sg_bn(t.sg_mode);
+    let th = sg_threads(t.sg_mode);
     let groups = 2 * (n / bn) * t.splits * down;
     let w_bytes = t.form.bytes(n * k) as f64;
     let x_bytes = (2 * (1 + usize::from(t.u_xh_off > 0)) * down * t.bm * k) as f64;
@@ -416,8 +432,8 @@ fn gu_sg_load(t: &TrellisMetalGuSg, _: usize) -> Option<Load> {
 
 fn gu_sg_launches(t: &TrellisMetalGuSg, step: &Step) -> Vec<Launch> {
     let [m, n, k] = t.shape;
-    let bn = k4_sg_bn(t.sg_mode);
-    let th = k4_sg_threads(t.sg_mode);
+    let bn = sg_bn(t.sg_mode);
+    let th = sg_threads(t.sg_mode);
     let shape = Shape::grid((2 * (n / bn) * t.splits, m.div_ceil(t.bm)), th);
     let mut args = vec![step.read(0), step.read(1), step.read(2), step.out()];
     args.extend([m, n, k, t.splits, t.u_xh_off].map(Arg::count));

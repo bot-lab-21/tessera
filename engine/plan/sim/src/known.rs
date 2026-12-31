@@ -16,6 +16,9 @@ const RADEON_8060S_GFX: &str = "rocm Radeon 8060S Graphics";
 /// Intel Arc Pro B70 name, reported by the oneAPI driver.
 const ARC_B70: &str = "intel Intel(R) Arc(TM) Pro B70 Graphics";
 
+/// AX8860P name reported by the AXCL runtime.
+const AX8860P: &str = "ax8860 AX8860P";
+
 /// An Apple M3 Pro, through Metal. Its step varies twofold.
 pub fn m3_pro() -> Pool {
     m3_pro_fit().pool(M3_PRO)
@@ -34,6 +37,11 @@ pub(crate) fn strix_halo() -> Pool {
 /// An Intel Arc Pro B70 (`0xe223`), through the oneAPI driver.
 pub(crate) fn arc_b70() -> Pool {
     arc_b70_fit().pool(ARC_B70)
+}
+
+/// An AX8860P (4 Neutron v7 cores), through AXCL.
+pub(crate) fn ax8860p() -> Pool {
+    ax8860p_fit().pool(AX8860P)
 }
 
 /// Registers and group memory share one store per core.
@@ -106,6 +114,18 @@ fn arc_b70_fit() -> Fit {
     f
 }
 
+/// AX8860P constants from MaixBlade hardware measurements.
+fn ax8860p_fit() -> Fit {
+    let mut f = tuned_fit(
+        [4.5e-6, 1.0e-11, 1.0e-8, 2.4e-8],
+        [2.0e12, 5.0e-8, 4.3e-8, 5.0e11],
+        [204.0e9, 144.0e9, 180.0e9, 40.0e12, 4.0],
+        [2.5e-8, 4.0e-10],
+    );
+    f.cache = 1.92e6;
+    f
+}
+
 /// The table's constants for a pool device, if any.
 pub(crate) fn fit(device: &str) -> Option<Fit> {
     match device {
@@ -113,6 +133,7 @@ pub(crate) fn fit(device: &str) -> Option<Fit> {
         M4 => Some(m4_fit()),
         RADEON_8060S | RADEON_8060S_GFX => Some(strix_halo_fit()),
         ARC_B70 => Some(arc_b70_fit()),
+        AX8860P => Some(ax8860p_fit()),
         _ => None,
     }
 }
@@ -122,12 +143,13 @@ pub fn known(device: &str) -> Option<Box<dyn Chip>> {
     if device == RADEON_8060S_GFX {
         return Some(Box::new(strix_halo_fit().pool(device)));
     }
-    let chips: [Box<dyn Chip>; 5] = [
+    let chips: [Box<dyn Chip>; 6] = [
         Box::new(gb10()),
         Box::new(m3_pro()),
         Box::new(m4()),
         Box::new(strix_halo()),
         Box::new(arc_b70()),
+        Box::new(ax8860p()),
     ];
     chips.into_iter().find(|c| c.name() == device)
 }
@@ -173,9 +195,10 @@ pub fn generic(
             };
             Some(Box::new(model))
         }
-        "metal" | "rocm" | "intel" => {
+        "metal" | "rocm" | "intel" | "ax8860" => {
             let (mut fit, [r, s, w]) = match backend {
                 "metal" => (m4_fit(), [0.85, 0.60, 0.75]),
+                "ax8860" => (ax8860p_fit(), [0.85, 0.60, 0.75]),
                 _ => (strix_halo_fit(), [0.87, 0.46, 0.80]),
             };
             let scale = units as f64 / fit.cores;

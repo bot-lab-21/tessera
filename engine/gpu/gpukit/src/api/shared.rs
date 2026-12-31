@@ -374,6 +374,7 @@ impl<A: Api> Device for Context<A> {
             graphs() -> bool { true };
             lanes() -> Option<&dyn Lanes> { Some(self) };
             queue_upload(ptr: u64, bytes: &[u8]) -> Result<(), Error> { self.locked(|a| { a.on_write(&self.0.own, ptr, bytes.len()); a.upload_async(ptr, bytes, self.stream_of(a, self.active_lane())?) }) };
+            queue_zero(ptr: u64, size: usize) -> Result<(), Error> { if size == 0 { return Ok(()); } self.locked(|a| { a.on_write(&self.0.own, ptr, size); a.zero_async(ptr, size, self.stream_of(a, self.active_lane())?) }) };
             queue_download(ptr: u64, bytes: &mut [u8]) -> Result<(), Error> { self.locked(|a| a.download_async(ptr, bytes, self.stream_of(a, self.active_lane())?)) };
             capturing() -> bool { !A::capturing().with(Cell::get).is_null() };
             can_rebind_graph(graph: &Graph<A>, spans: &[(u64, u64)]) -> bool { Context::can_rebind_graph(self, graph, spans) };

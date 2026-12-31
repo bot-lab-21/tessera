@@ -2404,6 +2404,18 @@
               "takes": true
             },
             {
+              "flag": "--ref",
+              "takes": true
+            },
+            {
+              "flag": "--noise-strength",
+              "takes": true
+            },
+            {
+              "flag": "--schedule-trunc",
+              "takes": true
+            },
+            {
               "flag": "-o",
               "takes": true
             }

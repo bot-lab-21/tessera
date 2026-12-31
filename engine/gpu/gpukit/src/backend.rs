@@ -112,7 +112,7 @@ pub fn missing() -> Option<String> {
     #[allow(unused_mut)]
     let mut why: Vec<String> = Vec::new();
     #[cfg(feature = "cuda")]
-    if let Err(e) = crate::cuda::driver::driver() {
+    if let Err(e) = crate::cuda::driver::init() {
         why.push(e.to_string());
     }
     #[cfg(feature = "rocm")]
@@ -136,10 +136,10 @@ pub fn pressure(gpu: Option<Backend>, ordinal: usize) -> Snapshot {
     }
 }
 
-/// Whether a CUDA driver loads on this host.
+/// Whether a CUDA driver loads and `cuInit` succeeds.
 fn cuda_ready() -> bool {
     #[cfg(feature = "cuda")]
-    return crate::cuda::driver::driver().is_ok();
+    return crate::cuda::driver::init().is_ok();
     #[cfg(not(feature = "cuda"))]
     false
 }

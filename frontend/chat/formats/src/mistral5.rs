@@ -79,14 +79,15 @@ fn bad(msg: impl Into<String>) -> Error {
 }
 
 fn resolve_effort(options: &RenderOptions<'_>) -> Result<&'static str, Error> {
+    // Mistral 5 only accepts low, high, or max effort.
     if options.think == Some(false) {
-        return Ok("none");
+        return Ok("low");
     }
     match options.reasoning_effort {
         None | Some("high") | Some("medium") => Ok("high"),
-        Some("low") => Ok("low"),
+        Some("low") | Some("none") | Some("off") | Some("minimal") | Some("no_think")
+        | Some("0") => Ok("low"),
         Some("max") | Some("xhigh") => Ok("max"),
-        Some("none") | Some("off") | Some("minimal") | Some("no_think") | Some("0") => Ok("none"),
         Some(other) => Err(bad(format!(
             "unsupported reasoning_effort {other:?}; expected low, high, max, or none"
         ))),

@@ -9,4 +9,6 @@ fn chips_match_tiers() {
     let intel = |arch: &str| chip("intel", arch, "").map(|c| c.bandwidth);
     assert_eq!(intel("0xe22f"), Some(608e9));
     assert_eq!(intel("0xe210"), None);
+    let ax = chip("ax8860", "neutron-v7", "AX8860P").map(|c| (c.units, c.bandwidth));
+    assert_eq!(ax, Some((Some(4), 240e9)));
 }

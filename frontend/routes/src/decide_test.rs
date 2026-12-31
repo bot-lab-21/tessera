@@ -129,3 +129,51 @@ fn joint_answers() {
         assert_eq!(status, 422, "{bad_id:?}");
     }
 }
+/// Mistral 5 thinking-off appends the closed think block.
+#[test]
+fn mistral5_thinking_off() {
+    let dir = tessera_testkit::Scratch::new("routes-m5");
+    let t = r#"{"config":{"version":"v15"},"special_tokens":[{"token_str":"[INST]"},{"token_str":"[/INST]"},{"token_str":"[THINK]"},{"token_str":"[MODEL_SETTINGS]"}]}"#;
+    std::fs::write(dir.join("tekken.json"), t).unwrap();
+    let c = tessera_chat::Chat::from_config(&dir, "{}").unwrap();
+    let chat = Arc::new(crate::fixtures::TemplateChat::from_chat(c));
+    let mock = Arc::new(MockGenerator::saying(&["Yes.</s>"]));
+    let slot = Arc::new(crate::mocks::on_chat(chat, mock.clone()).into());
+    let ask = |body| {
+        let (st, got) = crate::mocks::call(&slot, "/v1/chat/completions", Some(body));
+        assert_eq!(st, 200, "{got}");
+        (MockTokens.decode(&mock.prompt.lock().unwrap()), got)
+    };
+    let head = |e| {
+        format!(
+            "<s>[MODEL_SETTINGS]{{\"reasoning_effort\": \"{e}\"}}[/MODEL_SETTINGS][INST]hi[/INST]"
+        )
+    };
+    let m = json!([{"role": "user", "content": "hi"}]);
+    let (off, on) = (
+        json!({"enable_thinking": false}),
+        json!({"enable_thinking": true}),
+    );
+    let closed = format!("{}[THINK][/THINK]", head("low"));
+    let (p, got) = ask(json!({"messages": m, "chat_template_kwargs": off}));
+    assert!(
+        p == closed && got.contains(r#""content":"Yes.""#) && !got.contains("reasoning_content")
+    );
+    let tools = json!([{"type": "function", "function": {"name": "ping"}}]);
+    let (p, _) = ask(json!({"messages": m, "tools": tools, "chat_template_kwargs": off}));
+    assert!(p.contains("\"low\"") && p.ends_with("[INST]hi[/INST][THINK][/THINK]"));
+    assert_eq!(
+        ask(json!({"messages": m, "reasoning_effort": "none"})).0,
+        closed
+    );
+    assert_eq!(
+        ask(json!({"messages": m, "chat_template_kwargs": on})).0,
+        head("high")
+    );
+    for e in ["low", "high", "max"] {
+        assert_eq!(
+            ask(json!({"messages": m, "reasoning_effort": e})).0,
+            head(e)
+        );
+    }
+}

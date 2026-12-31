@@ -9,7 +9,7 @@ use tessera_rule_cases::testing::{cases_dir, check_dir, gpu_runs, visible};
 
 #[test]
 fn cases_match() {
-    // check_dir runs live parity whenever the driver loads.
+    // check_dir runs live parity whenever CUDA is picked.
     if gpu_runs(Backend::Cuda).is_some_and(|s| !visible(&s)) {
         return;
     }

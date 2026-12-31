@@ -5,6 +5,10 @@
   "stop": [
     "</s>"
   ],
+  "thinking_off": [
+    "[THINK][/THINK]",
+    "[THINK][/THINK]"
+  ],
   "fields": {
     "thinking": {
       "open": "[THINK]",

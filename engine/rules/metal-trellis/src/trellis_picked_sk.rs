@@ -100,7 +100,7 @@ pub(crate) fn split_k_picked(
 
 /// Chooses the K-split factor for grouped picked expert decode.
 pub(crate) fn split_k_grouped(tune: PickedTune<'_>, n: usize, k: usize) -> usize {
-    let s = tune.grp_splits();
+    let s = tune.grp_splits().unwrap_or(1);
     let ibs = k / BLOCK;
     if s <= 1 || ibs <= 1 || k < tune.grp_split_min_k() || n > tune.grp_split_max_n() {
         return 1;
@@ -343,6 +343,12 @@ fn red_launches(r: &MetalPickReduce, step: &Step) -> Vec<Launch> {
     vec![Launch { args, shape }]
 }
 
+/// Builds a rotated split-K reduction draft for picked experts.
+pub fn pick_reduce_draft(site: Coded, splits: usize, sv: ScaleForm, reads: Vec<Read>) -> Draft {
+    let red = MetalPickReduce { site, splits, sv };
+    Draft::new(red, reads, site.rows * site.n)
+}
+
 /// Split-K picked decode drafts: partial matmul followed by rotated reduction.
 pub(crate) fn split_way(
     site: Coded,
@@ -364,14 +370,9 @@ pub(crate) fn split_way(
     if site.has_extra() {
         red_reads.push(Read::Node(reads[5]));
     }
-    let red = MetalPickReduce {
-        site,
-        splits,
-        sv: scales[1],
-    };
     vec![
         Draft::new(sk, sk_reads, splits * site.rows * site.n),
-        Draft::new(red, red_reads, site.rows * site.n),
+        pick_reduce_draft(site, splits, scales[1], red_reads),
     ]
 }
 
@@ -402,14 +403,9 @@ pub(crate) fn grp_split_way(
     if site.has_extra() {
         red_reads.push(Read::Node(reads[5]));
     }
-    let red = MetalPickReduce {
-        site,
-        splits,
-        sv: scales[1],
-    };
     vec![
         group,
         Draft::new(sk, sk_reads, splits * site.rows * site.n),
-        Draft::new(red, red_reads, site.rows * site.n),
+        pick_reduce_draft(site, splits, scales[1], red_reads),
     ]
 }

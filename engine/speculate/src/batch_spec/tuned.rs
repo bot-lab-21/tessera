@@ -25,6 +25,8 @@ tessera_lower::knob_table! {
     suffix_min = SuffixCfg::DEFAULT_MIN, knob 0..=64;
     suffix_max = SuffixCfg::DEFAULT_MAX, knob 0..=u64::MAX;
     suffix_bypass = SuffixCfg::DEFAULT_BYPASS, knob 0..=64;
+    suffix_self_gap = SuffixCfg::DEFAULT_SELF_GAP, knob 0..=8;
+    suffix_prog = SuffixCfg::DEFAULT_PROG as usize, knob 0..=1;
     prefill_slices = DEFAULT_SLICES, knob 1..=64;
     gumbel_coupled = 0, knob 0..=1;
     // 1 draws sampled verify rows and prompt picks as plain.

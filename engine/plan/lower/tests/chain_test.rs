@@ -305,6 +305,13 @@ fn gpu_skips_lacked_rules() {
         .adding(&RULE);
     let _ = select(&g, 0, &[(Rows, 8)], &metal);
     assert!(PROBES.load(Ordering::Relaxed) > 0);
+    // CPU zones skip GPU-backend-restricted rules.
+    PROBES.store(0, Ordering::Relaxed);
+    let cpu = Device::default()
+        .zoned(tessera_sim::Cluster::cpu("cpu"))
+        .adding(&RULE);
+    assert!(select(&g, 0, &[(Rows, 8)], &cpu).is_ok());
+    assert_eq!(PROBES.load(Ordering::Relaxed), 0);
 }
 
 #[test]

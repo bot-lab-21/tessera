@@ -237,7 +237,7 @@ fn bias_sync_guards() {
     let bi = ins.iter().position(|p| p.role == Role::SlotBias).unwrap();
     let (pid, orig) = (eng.runner.plan().id, eng.runner.plan().inputs[bi]);
     // Non-SlotBias feed invalidates cache. Generation bump forces full upload.
-    let _ = eng.feed_with_ple(&[], &[], pid, &[], 0, None, None, &mut []);
+    let _ = eng.feed_with_ple((&[], &[], &[], pid), (&[], 0, None, None), &mut []);
     let upload = |e: &Engine| {
         e.bounded
             .as_ref()

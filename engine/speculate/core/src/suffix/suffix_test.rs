@@ -227,9 +227,8 @@ fn sam_long_recovery() {
     long_h.extend(600..612u32);
     long_h.extend_from_slice(&shared);
     let cfg64 = SuffixCfg {
-        min_len: 4,
         max_k: 64,
-        bypass_min: 6,
+        ..SuffixCfg::default()
     };
     let mut st64 = SuffixState::new(cfg64, &long_h);
     let r = st64.peek_bypass(&long_h, &[], &flat, 64).expect("48>36");
@@ -266,8 +265,7 @@ fn sam_long_min_len() {
     // Cold `suffix_min >= 17` match in default `max_k <= 15` mode.
     let cfg = SuffixCfg {
         min_len: 18,
-        max_k: SuffixCfg::DEFAULT_MAX,
-        bypass_min: 6,
+        ..SuffixCfg::default()
     };
     let mut h: Vec<u32> = (100..140).collect();
     let mut st = SuffixState::new(cfg, &h);

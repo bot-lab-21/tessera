@@ -93,6 +93,8 @@ const LIVE_SPEC: &[&str] = &[
     "suffix_min",
     "suffix_max",
     "suffix_bypass",
+    "suffix_self_gap",
+    "suffix_prog",
     "prefill_slices",
     "gumbel_coupled",
     "exact_sampled",

@@ -10,8 +10,14 @@ param fp32_inputs = 0 in [0, 1]
 param fp32_results = 0 in [0, 1]
 # Rows of one segment. Each segment loads the weights again.
 param rows = 64 in 1..=1024
+# Products of one core in one segment. Their microcode must fit OCM.
+param each = 8
 # Weight tensors in OCM.
-param buffers = 8
+param buffers = 3
+# Inputs with one load, in units of 384. Loads of full rows use all DRAM channels.
+param joined = 1
+# Loads that start before the products of the weights before them.
+param ahead = 2
 
 cores n_cores
 
@@ -21,6 +27,8 @@ let products = div_ceil(outputs, 128)
 let parts = div_ceil(inputs, most)
 assert inputs % 16 == 0 && outputs % 16 == 0, "the sizes must be multiples of 16"
 assert products >= cores, "each core must have a product"
+assert ahead < buffers, "the loads ahead need buffers"
+let loads = div_ceil(parts, joined)
 
 if fp32_inputs == 1 {
     input a fp32[batch, inputs]
@@ -37,54 +45,74 @@ if fp32_results == 1 {
 const unity = conv.scale(1.0)
 const unity32 = teng.fp32(1.0)
 
+# Products of this core. Core 0 has the most.
+let own = div_ceil(products - core, cores)
 for block in 0..div_ceil(batch, rows) {
-    segment {
-        let first = block * rows
-        let count = min(rows, batch - first)
-        buffer x bf16[count, inputs]
-        if fp32_inputs == 1 {
-            wide = load a[first..+count, :]
-            one32 = load unity32
-            for j in 0..parts {
-                let of = most * j..+min(most, inputs - most * j)
-                x[:, of] = teng.mul(wide[:, of], one32) on teng[j % 4]
+    for turn in 0..div_ceil(own, each) {
+        segment {
+            let first = block * rows
+            let count = min(rows, batch - first)
+            buffer x bf16[count, inputs]
+            if fp32_inputs == 1 {
+                wide = load a[first..+count, :]
+                one32 = load unity32
+                for j in 0..parts {
+                    let of = most * j..+min(most, inputs - most * j)
+                    x[:, of] = teng.mul(wide[:, of], one32) on teng[j % 4]
+                }
+            } else {
+                x[:] = load a[first..+count, :]
             }
-        } else {
-            x[:] = load a[first..+count, :]
-        }
-        one = load unity
-        buffer weights[buffers] bf16[128, min(most, inputs)]
-        for i in 0..div_ceil(products - core, cores) {
-            let p = i * cores + core
-            let width = min(128, outputs - 128 * p)
-            buffer sum fp32[count, 128]
-            buffer rounded bf16[count, 128]
-            for j in 0..parts {
-                let at = (i * parts + j) % buffers
-                let size = min(most, inputs - most * j)
-                weights[at][..width, ..size] = load w[128 * p..+width, most * j..+size] on sdma[(i * parts + j) % 2]
-                let unit = (i * parts + j) % 4
-                let keep = fp32_results == 1 || j < parts - 1
-                if j == 0 && keep {
-                    sum[:] = conv.bf16(x[:, ..size], weights[at][:, ..size], one) on conv[unit]
+            one = load unity
+            buffer sum[each] fp32[count, 128]
+            buffer rounded[each] bf16[count, 128]
+            buffer weights[buffers] bf16[128, min(most * joined, inputs)]
+            let from = turn * each * loads
+            let to = min(own, (turn + 1) * each) * loads
+            for step in from..to + ahead {
+                if step < to {
+                    let of = most * joined * (step % loads)
+                    let line = min(most * joined, inputs - of)
+                    let row = 128 * (step / loads * cores + core)
+                    let width = min(128, outputs - row)
+                    weights[step % buffers][..width, ..line] = load w[row..+width, of..+line] on sdma[step % 2]
                 }
-                if j == 0 && keep == 0 {
-                    rounded[:] = conv.bf16(x, weights[at][:, ..size], one) on conv[unit]
-                }
-                if j > 0 {
-                    buffer part fp32[count, 128]
-                    part[:] = conv.bf16(x[:, most * j..+size], weights[at][:, ..size], one) on conv[unit]
-                    if keep {
-                        sum[:] = teng.add(sum, part) on teng[i % 4]
-                    } else {
-                        rounded[:] = teng.add(sum, part) on teng[i % 4]
+                if step >= from + ahead {
+                    let now = step - ahead
+                    let i = now / loads
+                    let row = 128 * (i * cores + core)
+                    let width = min(128, outputs - row)
+                    let part_from = now % loads * joined
+                    for j in part_from..min(parts, part_from + joined) {
+                        let size = min(most, inputs - most * j)
+                        let xs = x[:, most * j..+size]
+                        let of = weights[now % buffers][:, most * (j - part_from)..+size]
+                        let unit = (i * parts + j) % 4
+                        let keep = fp32_results == 1 || j < parts - 1
+                        if j == 0 {
+                            if keep {
+                                sum[i % each][:] = conv.bf16(xs, of, one) on conv[unit]
+                            } else {
+                                rounded[i % each][:] = conv.bf16(xs, of, one) on conv[unit]
+                            }
+                        } else {
+                            buffer part fp32[count, 128]
+                            part[:] = conv.bf16(xs, of, one) on conv[unit]
+                            if keep {
+                                sum[i % each][:] = teng.add(sum[i % each], part) on teng[i % 4]
+                            } else {
+                                rounded[i % each][:] = teng.add(sum[i % each], part) on teng[i % 4]
+                            }
+                        }
+                    }
+                    if now % loads == loads - 1 {
+                        if fp32_results == 1 {
+                            out[first..+count, row..+width] = store sum[i % each][:, ..width] on sdma[i % 2]
+                        } else {
+                            out[first..+count, row..+width] = store rounded[i % each][:, ..width] on sdma[i % 2]
+                        }
                     }
                 }
-            }
-            if fp32_results == 1 {
-                out[first..+count, 128 * p..+width] = store sum[:, ..width] on sdma[(i + 1) % 2]
-            } else {
-                out[first..+count, 128 * p..+width] = store rounded[:, ..width] on sdma[(i + 1) % 2]
             }
         }
     }
