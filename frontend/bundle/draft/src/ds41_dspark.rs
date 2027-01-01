@@ -18,7 +18,7 @@ use tessera_bundle_core::{Overrides, Weights, load_tapped, offer_for};
 use tessera_checkpoint::{Offer, RawSpan, Slice, Stored};
 use tessera_engine::ds41::dspark::{Config, DEFAULT_SHORTLIST, stepper, stepper_host_embed};
 use tessera_engine::ds41::{Moe, RotatedMoe};
-use tessera_engine::{Filed, Graph, Knobs, PathSeg, PleConfig, PleRowFormat, Stack, Steps};
+use tessera_engine::{Filed, Graph, Knobs, PathSeg, Pins, PleConfig, PleRowFormat, Stack, Steps};
 
 type Result<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
 type Read<T> = std::result::Result<T, tessera_checkpoint::Error>;
@@ -621,6 +621,31 @@ fn deepseek(
     })
 }
 
+pub(crate) fn dspark_pins(
+    graph: &Graph,
+    offer: &dyn Offer,
+    layers: u64,
+    rules: &[Rule],
+    draft_head: Option<&str>,
+    ling: bool,
+) -> Result<Pins> {
+    let head_repack = [Repack::int4_g32(), Repack::mxfp8()];
+    let markov = match draft_head {
+        None | Some("native") => None,
+        Some(form) => Some(repack::head_repack(form)?),
+    };
+    crate::head_pins(graph, offer, layers, &[rules], draft_head, |p, d| match p {
+        _ if ling => None,
+        [PathSeg::Field(f)] if f == "head" => Repack::first_fit(&head_repack, d),
+        [.., PathSeg::Field(f)] if f == "markov_w2" => match draft_head {
+            None => Repack::first_fit(&head_repack[..1], d),
+            Some(_) => markov,
+        },
+        _ => None,
+    })
+    .map(|p| p.kept(tessera_engine::form::BF16_FORM))
+}
+
 /// Loads a tapped target and DSpark drafter.
 pub fn load(
     [target_dir, draft_dir]: [&Path; 2],
@@ -639,21 +664,14 @@ pub fn load(
         deepseek(&json, dirs, size, user, overrides, manifest)?
     };
     draft.rules.extend_from_slice(user);
-    let head_repack = [Repack::int4_g32(), Repack::mxfp8()];
-    let pins = crate::head_pins(
+    let pins = dspark_pins(
         &draft.graph,
         &draft.offer,
         draft.layers,
-        &[&draft.rules],
+        &draft.rules,
         overrides.draft_head(),
-        |p, d| match p {
-            _ if ling => None,
-            [PathSeg::Field(f)] if f == "head" => Repack::first_fit(&head_repack, d),
-            [.., PathSeg::Field(f)] if f == "markov_w2" => Repack::first_fit(&head_repack[..1], d),
-            _ => None,
-        },
+        ling,
     )
-    .map(|p| p.kept(tessera_engine::form::BF16_FORM))
     .map_err(|e| tessera_bundle_core::names::context(e, "DSpark drafter", None))?;
     let target = load_tapped(
         target_dir,

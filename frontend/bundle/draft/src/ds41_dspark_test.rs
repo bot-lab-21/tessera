@@ -1,16 +1,15 @@
-use crate::ds41_dspark::{DsparkOffer, is_dspark, parse_config, rules};
+use crate::ds41_dspark::{DsparkOffer, dspark_pins, is_dspark, parse_config, rules};
 use std::collections::HashMap;
 use std::sync::mpsc;
 use tessera_bundle_core::Overrides;
 use tessera_bundle_core::names::resolve;
-use tessera_bundle_core::repack::{self, Repack};
 use tessera_bundle_core::testing::{FloatOffer, ScaledOffer as SO, St, slice as slf};
 use tessera_checkpoint::{Offer, Slice, Stored};
 use tessera_engine::ds41::dspark::{Config, stepper, stepper_host_embed};
 use tessera_engine::ds41::{
     Config as TargetCfg, Moe, RotatedMoe, rope_tables, stepper as ds41_stp,
 };
-use tessera_engine::form::{BF16_FORM, named};
+use tessera_engine::form::named;
 use tessera_engine::testing::{collect_ids, gen_ids, host_settings, open_target, req};
 use tessera_engine::{BatchDFlash, CostModel, Drafter, Graph, PathSeg, Recipe, SpecLen, Speculate};
 use tessera_engine::{Tensor, Weight};
@@ -140,18 +139,22 @@ fn release_rules_and_offer() {
     let (g, r) = (stepper_host_embed::<Moe>(&cfg), rules(&cfg, false, true));
     let claims = resolve(&g, &o.slices(), &[&r]).unwrap();
     assert_eq!(claims.len(), g.weights.len());
-    let hr = [Repack::int4_g32(), Repack::mxfp8()];
-    let pins = repack::pins(&g, &o, cfg.stack.layers, &[&r], |p, d| {
-        matches!(p, [PathSeg::Field(f)] if f == "head")
-            .then(|| Repack::first_fit(&hr, d))
-            .flatten()
-    })
-    .unwrap()
-    .kept(BF16_FORM);
     let fld = |s: &str| PathSeg::Field(s.into());
-    assert_eq!(pins.form(&[fld("head")]).name(), "int4_g32");
-    let mk = [fld("markov_head"), fld("markov_w2")];
-    assert_eq!((pins.form(&mk).name(), pins.kept.name()), ("bf16", "bf16"));
+    let (hd, mk) = ([fld("head")], [fld("markov_head"), fld("markov_w2")]);
+    for (opt, ling, want_h, want_m) in [
+        (None, false, "int4_g32", "int4_g32"),
+        (Some("native"), false, "bf16", "bf16"),
+        (Some("mxfp8p"), false, "mxfp8p", "mxfp8p"),
+        (Some("nvfp4p"), false, "nvfp4p", "nvfp4p"),
+        (Some("w4a8p"), false, "w4a8p", "w4a8p"),
+        (None, true, "bf16", "bf16"),
+    ] {
+        let p = dspark_pins(&g, &o, cfg.stack.layers, &r, opt, ling).unwrap();
+        assert_eq!(
+            (p.form(&hd).name(), p.form(&mk).name(), p.kept.name()),
+            (want_h, want_m, "bf16")
+        );
+    }
 }
 
 #[test]
