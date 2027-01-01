@@ -11,6 +11,14 @@ trap 'rm -rf "$tmp"' EXIT
 meta="$tmp/meta.json"
 cargo metadata --no-deps --format-version 1 >"$meta"
 
+# Fixed guard lists, so code that moves between crates does not change a result.
+guards="$tmp/guards"
+mkdir "$guards"
+printf 'frontend/http/src/lib.rs\nfrontend/pagecache/src/lib.rs\n' >"$guards/aarch64"
+printf 'frontend/pagecache/src/lib.rs\n' >"$guards/macos"
+printf 'engine/rules/device-linear/src/lib.rs\nengine/gpu/gpukit/src/lib.rs\n' >"$guards/cuda"
+printf 'engine/rules/rocm-linear/src/lib.rs\nengine/gpu/gpukit/src/lib.rs\n' >"$guards/rocm"
+
 pass=0
 fail=0
 out_file="$tmp/out"
@@ -25,7 +33,7 @@ run_case() {
     printf '%s' "$diff_content" >"$tmp/diff"
     local args=(--files "$tmp/files" --diff "$tmp/diff")
     if [ "$use_cache" = yes ]; then
-        args+=(--metadata "$meta")
+        args+=(--metadata "$meta" --guards "$guards")
     fi
     EVENT="$event" PR_LABELS="$labels" "$planner" "${args[@]}" >"$out_file"
 }
@@ -71,7 +79,7 @@ assert_not_contains() {
 
 excl='not test(/_kernels_compile$/)'
 
-# 1. Docs and metadata only (live uncached cargo metadata check).
+# 1. Docs and metadata only (live cargo metadata and source scan).
 run_case "$(printf 'README.md\nmaps/add-model.toml\nAGENTS.md\n')" "" pull_request "" no
 assert_eq docs scope none
 assert_eq docs reason 'metadata only'
@@ -215,7 +223,7 @@ assert_contains metal-only test_crates '-p tessera-models-moe'
 assert_contains metal-only test_filter 'inkling2_test'
 assert_not_contains metal-only test_crates 'tessera-parity'
 
-# 7a. Frontend-only (non-aarch64 crate).
+# 7a. Frontend-only (crate with an aarch64 guard).
 run_case "$(printf 'frontend/http/src/lib.rs\n')"
 assert_eq frontend-http scope scoped
 assert_contains frontend-http clippy_crates '-p tessera-http'
@@ -224,17 +232,17 @@ assert_not_contains frontend-http test_crates 'tessera-engine'
 assert_eq frontend-http test_filter "$excl"
 assert_eq frontend-http platforms false
 assert_eq frontend-http features false
-assert_eq frontend-http arm64 false
+assert_eq frontend-http arm64 true
+assert_contains frontend-http arm64_crates '-p tessera-http'
+assert_not_contains frontend-http arm64_crates '--workspace'
+assert_eq frontend-http arm64_filter "$excl"
 assert_eq frontend-http macos false
 assert_eq frontend-http grammar_test false
 
-# 7b. Frontend-only (aarch64 crate tessera-serve).
+# 7b. Frontend-only (crate with no guard).
 run_case "$(printf 'frontend/serve/src/images.rs\n')"
 assert_eq frontend-serve scope scoped
-assert_eq frontend-serve arm64 true
-assert_contains frontend-serve arm64_crates '-p tessera-serve'
-assert_not_contains frontend-serve arm64_crates '--workspace'
-assert_eq frontend-serve arm64_filter "$excl"
+assert_eq frontend-serve arm64 false
 assert_eq frontend-serve platforms false
 assert_eq frontend-serve features false
 
@@ -364,6 +372,9 @@ assert_eq dyn-macos macos true
 assert_eq dyn-macos macos_crates '-p tessera-inspect'
 assert_eq dyn-macos macos_features false
 assert_eq dyn-macos arm64 false
+
+run_case "$(printf 'tools/inspect/src/main.rs\n')" '+    let s = "#[cfg(target_os = \"macos\")]";'
+assert_eq guard-in-string macos false
 
 run_case "$(printf 'tools/inspect/src/main.rs\n')" "$(printf '+    #[cfg(feature = "cuda")]\n')"
 assert_eq dyn-cuda features true

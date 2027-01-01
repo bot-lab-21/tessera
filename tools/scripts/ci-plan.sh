@@ -4,7 +4,8 @@
 # The rules live in ci-plan.jq. Prints key=value lines for GITHUB_OUTPUT.
 # Env: BASE, HEAD (default HEAD), EVENT (default GITHUB_EVENT_NAME or
 # pull_request), PR_LABELS (JSON array or comma/newline list).
-# Test flags: --files <path> --diff <path> --metadata <path>.
+# Test flags: --files <path> --diff <path> --metadata <path> --guards <dir>.
+# The guards directory holds one path list per guard: aarch64, macos, cuda, rocm.
 set -euo pipefail
 
 BASE=${BASE:-}
@@ -15,6 +16,7 @@ PR_LABELS=${PR_LABELS:-}
 files_arg=""
 diff_arg=""
 meta_arg=""
+guards_arg=""
 
 need_path() {
     [ $# -ge 2 ] || { echo "ci-plan: $1 requires a path" >&2; exit 2; }
@@ -25,6 +27,7 @@ while [ $# -gt 0 ]; do
     --files) need_path "$@"; files_arg=$2 ;;
     --diff) need_path "$@"; diff_arg=$2 ;;
     --metadata) need_path "$@"; meta_arg=$2 ;;
+    --guards) need_path "$@"; guards_arg=$2 ;;
     *) echo "ci-plan: unknown argument: $1" >&2; exit 2 ;;
     esac
     shift 2
@@ -98,7 +101,7 @@ fi
 # cfg guards that tie a crate to a platform job.
 feature='feature[[:space:]]*=[[:space:]]*'
 re_aarch64='target_arch|std::arch::aarch64|is_aarch64_feature_detected'
-re_macos='target_os'
+re_macos='target_os[[:space:]]*=[[:space:]]*"'
 re_cuda="$feature\"cuda\""
 re_rocm="$feature\"rocm\""
 re_intel="$feature\"intel\""
@@ -107,6 +110,10 @@ re_grammar="$feature\"(llguidance|guided)\""
 
 # Lists the Rust sources that hold a guard. No match is not an error.
 scan_sources() {
+    if [ -n "$guards_arg" ]; then
+        cp "$guards_arg/$1" "$tmp/src_$1"
+        return
+    fi
     git -C "$repo_root" grep -lE "$2" -- '*.rs' >"$tmp/src_$1" || [ $? -eq 1 ]
 }
 scan_sources aarch64 "$re_aarch64"
