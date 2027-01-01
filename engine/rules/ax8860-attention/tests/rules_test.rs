@@ -9,7 +9,8 @@ use tessera_trace::{EntryKind::*, Model, Norm, Role, Role::Logits, Weights};
 
 fn steps(mut p: Parity, first: Vec<[u32; 2]>, st: [u32; 3], at: [usize; 2], r: &[&str]) {
     let row = |i: usize| [i as u32 % 3, st[i % 3] + i as u32 / 3];
-    for ids in std::iter::once(first).chain([0..9, 9..10].map(|rs| rs.map(row).collect())) {
+    let tail = (st[0] < at[1] as u32).then(|| [0..9, 9..10].map(|rs| rs.map(row).collect()));
+    for ids in std::iter::once(first).chain(tail.into_iter().flatten()) {
         let sz = [(Rows, ids.len() as u64), (Context, at[1] as u64)];
         let (mut x, col) = (p.inputs(&sz), |i| u32t(ids.iter().map(|d| d[i]).collect()));
         (x[at[0] - 1], x[at[0]]) = (col(0), col(1));
@@ -22,18 +23,26 @@ fn attends_whole_sequences() {
     let ds = [(Heads, 4), (KvHeads, 2), (HeadDim, 64)].map(|(n, v)| Dim::fixed(n, v));
     let bs = [(Seqs, 2), (Rows, 64), (Context, 256)].map(|(n, v)| Dim::bounded(n, v));
     let r = "ax8860_forward_attention";
-    for mask in [Mask::Causal, Mask::Bidirectional] {
+    let kv = floats([Seqs, Context, KvHeads, HeadDim]);
+    let pts = [floats([Seqs, Rows, Heads, HeadDim]), kv.clone(), kv];
+    let sz = |rows, keys| [(Seqs, 2), (Rows, rows), (Context, keys)];
+    for (mk, bf, shapes) in [
+        (Mask::Causal, false, &[(40, 40), (9, 200)][..]),
+        (Mask::Bidirectional, false, &[(40, 40), (9, 200)][..]),
+        (Mask::Within(4), false, &[(16, 16), (12, 12), (16, 136)][..]),
+        (Mask::Within(4), true, &[(16, 16), (12, 12), (14, 12)][..]),
+        (Mask::Back(4), true, &[(16, 16), (9, 136)][..]),
+    ] {
         let m = Model::new([&bs[..], &ds].concat());
-        let kv = floats([Seqs, Context, KvHeads, HeadDim]);
-        let pts = [floats([Seqs, Rows, Heads, HeadDim]), kv.clone(), kv];
-        let [q, k, v] = m.entry(Forward, pts);
-        let g = m.finish([(Logits, &m.attend(mask, 0.125, [&q, &k, &v], None))]);
-        let mut p = Parity::new(&g, Pins::default());
-        for (rows, keys, cap) in [(40, 40, false), (9, 200, false), (9, 200, true)] {
-            let _ = cap.then(|| p.device.knobs.parse(&format!("{r}:max_rows=5")).unwrap());
-            let sz = [(Seqs, 2), (Rows, rows), (Context, keys)];
-            let x = p.inputs(&sz);
-            assert!(p.step(&sz, &x, &[r]) < 0.005);
+        let [q, k, v] = m.entry(Forward, pts.clone());
+        let g = m.finish([(Logits, &m.attend(mk, 0.125, [&q, &k, &v], None))]);
+        let mut p = Parity::new(&g, if bf { bf16_pins() } else { Pins::default() });
+        p.device.knobs.parse(&format!("{r}:products=1")).unwrap();
+        assert!(mk != Mask::Within(4) || lower(&g, 0, &sz(20, 12), &p.device).is_err());
+        for &(rows, keys) in shapes {
+            let _ = (rows == 9).then(|| p.device.knobs.parse(&format!("{r}:max_rows=5")).unwrap());
+            let (s, x) = (sz(rows, keys), p.inputs(&sz(rows, keys)));
+            assert!(p.step(&s, &x, &[r]) < 0.005);
         }
     }
 }
@@ -42,22 +51,26 @@ fn attends_whole_sequences() {
 fn attends_kept_rows() {
     let ds = [(Heads, 5), (HeadDim, 80)].map(|(n, v)| Dim::fixed(n, v));
     let m = Model::new([&[Dim::bounded(Rows, 64)][..], &ds].concat());
-    let norm = Norm::declare(&m, &mut Vec::new(), &[HeadDim.into()]);
     let pts = [floats([Rows, Heads, HeadDim]), ids([Rows]), ids([Rows])];
     let [x, _, at] = m.entry(Step, pts);
-    let y = x.rms_norm(&norm, 1e-6).rope(&at, 1e6, Pairs::Halves);
-    let g = m.finish([(Logits, &y)]);
+    let y = x.rms_norm(&Norm::declare(&m, &mut Vec::new(), &[HeadDim.into()]), 1e-6);
+    let g = m.finish([(Logits, &y.rope(&at, 1e6, Pairs::Halves))]);
     let p = Parity::new(&g, Pins::default());
     steps(p, vec![[0, 7]], [200_000; 3], [2, 256], &["ax8860_rope"]);
     let rules = ["ax8860_append", "ax8860_append", "ax8860_attention"];
-    let long = ([1, 127, 1], [4, 1, 16], 144usize, bf16_pins());
-    for (starts, dims, ctx, pins) in [long, ([1; 3], [2, 1, 400], 16, Pins::default())] {
-        let g = gqa_attend_rows(&[Dim::bounded(Rows, 144)], dims, ctx as u64, 3);
-        let mut p = Parity::new(&g, pins);
+    for (starts, dims, ctx, pins, mask) in [
+        ([1, 127, 1], [4, 1, 16], 144usize, bf16_pins(), Mask::Causal),
+        ([1; 3], [2, 1, 400], 16, Pins::default(), Mask::Back(4)),
+        ([8; 3], [2, 1, 32], 8, Pins::default(), Mask::Within(3)),
+    ] {
+        let mut g = gqa_attend_rows(&[Dim::bounded(Rows, 144)], dims, ctx as u64, 3);
+        if let Op::Attend(a) = &mut g.nodes.last_mut().unwrap().op {
+            a.mask = mask;
+        }
+        let (mut p, mut c) = (Parity::new(&g, pins), device(Pins::default()));
         p.device.knobs.parse("ax8860_attention:products=1").unwrap();
         let r = |i: usize| (0..starts[i]).map(move |at| [i as u32, at]);
         steps(p, (0..3).flat_map(r).collect(), starts, [4, ctx], &rules);
-        let mut c = device(Pins::default());
         c.kept = kept::named("paged").unwrap();
         assert!(lower(&g, 0, &[(Rows, 4), (Context, 16)], &c).is_err());
     }

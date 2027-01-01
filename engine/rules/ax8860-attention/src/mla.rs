@@ -79,8 +79,7 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let (_, kept, context) = tree.kept_layout(*ki)?;
     let (_, vk, vc) = tree.kept_layout(*vi)?;
     let ring_kv = kept.name() == "ring";
-    let extended =
-        k_width != v_width || sliced_out > 0 || a.sinks || a.picked || window > 0 || ring_kv;
+    let extended = k_width != v_width || sliced_out > 0 || a.sinks || a.picked || ring_kv;
     if !extended
         || kw != k_width
         || seqs == 0

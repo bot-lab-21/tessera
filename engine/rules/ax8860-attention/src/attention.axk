@@ -29,6 +29,10 @@ param rows = 64
 param products = 8
 # 1: a core computes all heads of its rows. 0: it computes its heads of all rows.
 param by_row = 0 in [0, 1]
+# 1: keys before position - back are masked out.
+param has_back = 0 in [0, 1]
+param back = 0
+param ahead = 0
 
 cores n_cores
 
@@ -81,6 +85,13 @@ include "ids.axk"
 include "constants"
 include "attend_common.axk"
 const next_span = teng.fp32(span)
+if has_back == 1 {
+    const span_win = teng.fp32(back + ahead)
+}
+if ahead > 0 {
+    const ahead_f = teng.fp32(ahead)
+    const keys_m1_f = teng.fp32(keys - 1)
+}
 
 # Rows of keys or values, with zeros after the last row of the slot.
 def fetch_rows(to, from, first, count, s, is_fp32, unit) {
@@ -113,6 +124,9 @@ for pass in 0..div_ceil(own_rows, rows) {
         keep buffer best fp32[lines, 1]
         keep buffer weight fp32[lines, 1]
         keep buffer values fp32[lines, width]
+        if ahead > 0 {
+            keep buffer rem_keys fp32[1, 8]
+        }
         for h in 0..own {
             fetch(queries[h, ..count, :], q[from_row..+count, start + h, :], fp32_queries, h % 2)
             for r in count..n {
@@ -163,12 +177,35 @@ for pass in 0..div_ceil(own_rows, rows) {
                         for i in 0..2 {
                             left[i..+1, :] = teng.add(fp32[1, all] of at_row[all.., :], far[s..+1, :]) on teng[3]
                         }
+                        if ahead > 0 {
+                            ah = load ahead_f
+                            left[:] = teng.add(left, ah) on teng[3]
+                            km1 = load keys_m1_f
+                            clear(rem_keys, km1)
+                        }
                     } else {
                         left[:] = teng.sub(left, step) on teng[3]
+                        if ahead > 0 {
+                            rem_keys[:] = teng.sub(rem_keys, step) on teng[3]
+                        }
                     }
                     buffer seen fp32[n, some]
-                    seen[:] = teng.sub(fp32[n, 1] of left[0, ..n], number[:, ..some]) on teng[3]
+                    if ahead > 0 {
+                        buffer hi_lim fp32[n, 1]
+                        hi_lim[:] = teng.min(fp32[n, 1] of left[0, ..n], rem_keys[:, ..1]) on teng[3]
+                        seen[:] = teng.sub(hi_lim, number[:, ..some]) on teng[3]
+                    } else {
+                        seen[:] = teng.sub(fp32[n, 1] of left[0, ..n], number[:, ..some]) on teng[3]
+                    }
                     seen[:] = teng.min(seen, zero) on teng[3]
+                    if has_back == 1 {
+                        win = load span_win
+                        buffer lo_d fp32[n, some]
+                        lo_d[:] = teng.sub(number[:, ..some], fp32[n, 1] of left[0, ..n]) on teng[3]
+                        lo_d[:] = teng.add(lo_d, win) on teng[3]
+                        lo_d[:] = teng.min(lo_d, zero) on teng[3]
+                        seen[:] = teng.min(seen, lo_d) on teng[3]
+                    }
                     seen[:] = teng.mul(seen, slope) on teng[3]
                     let flat = bf16[lines, width] of queries
                     buffer raw[q_parts] fp32[lines, some]

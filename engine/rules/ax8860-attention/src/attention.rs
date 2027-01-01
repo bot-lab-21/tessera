@@ -49,14 +49,40 @@ enum Places {
     Whole { first: usize, step: usize },
 }
 
+/// Window parameters `[has_back, back, ahead]` for a causal back window.
+fn back_window(w: u64, last: usize) -> [usize; 3] {
+    let w = usize::try_from(w).unwrap_or(usize::MAX);
+    if w >= last { [0, 0, 0] } else { [1, w, 0] }
+}
+
+/// Window parameters `[has_back, back, ahead]` for kept-row masks.
+fn kept_window(mask: Mask, keys: usize) -> Option<[usize; 3]> {
+    let last = keys.saturating_sub(1);
+    let win = match mask {
+        Mask::Causal => [0, 0, 0],
+        Mask::Back(w) => back_window(w, last),
+        Mask::Within(w) => {
+            let w = usize::try_from(w).unwrap_or(usize::MAX);
+            if w >= last { [0, 0, last] } else { [1, w, w] }
+        }
+        _ => return None,
+    };
+    if (win[0] > 0 || win[2] > 0) && keys > MAX_ID {
+        return None;
+    }
+    Some(win)
+}
+
 fn kept(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let site: Attend = tree.site(at)?;
     let rows = site.rows?;
     let a = &site.sizes;
     // The kernel calculates the row from the slot and position.
-    if a.mask != Mask::Causal || a.kept.name() != "dense" {
+    if a.kept.name() != "dense" {
         return None;
     }
+    let keys = a.keys.most().min(a.context);
+    let win = kept_window(a.mask, keys)?;
     if rows.iter().any(|&t| tree.node(t).form.name() != "u32") {
         return None;
     }
@@ -68,7 +94,61 @@ fn kept(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         max_rows: tune.max_rows(),
         by_row,
     };
-    propose(tree, at, &site, Places::Listed(rows), &knobs)
+    propose(tree, at, &site, Places::Listed(rows), win, &knobs)
+}
+
+/// Placement and window parameters `[has_back, back, ahead]` for whole-sequence masks.
+fn whole_window(mask: Mask, queries: usize, keys: usize) -> Option<(Places, [usize; 3])> {
+    let last = keys.saturating_sub(1);
+    match mask {
+        Mask::Causal => Some((
+            Places::Whole {
+                first: keys.checked_sub(queries)?,
+                step: 1,
+            },
+            [0, 0, 0],
+        )),
+        Mask::Bidirectional => Some((
+            Places::Whole {
+                first: keys.checked_sub(1)?,
+                step: 0,
+            },
+            [0, 0, 0],
+        )),
+        Mask::Back(w) => Some((
+            Places::Whole {
+                first: keys.checked_sub(queries)?,
+                step: 1,
+            },
+            back_window(w, last),
+        )),
+        Mask::Within(w) => {
+            let w = usize::try_from(w).unwrap_or(usize::MAX);
+            let past = keys.saturating_sub(queries);
+            let max_pos = past.checked_add(queries - 1)?;
+            if max_pos > MAX_ID || max_pos.saturating_sub(w) >= keys {
+                return None;
+            }
+            if w >= max_pos.max(last) {
+                Some((
+                    Places::Whole {
+                        first: keys.checked_sub(1)?,
+                        step: 0,
+                    },
+                    [0, 0, 0],
+                ))
+            } else {
+                Some((
+                    Places::Whole {
+                        first: past,
+                        step: 1,
+                    },
+                    [1, w, w],
+                ))
+            }
+        }
+        _ => None,
+    }
 }
 
 fn whole(tree: &Tree, at: T) -> Option<Vec<Draft>> {
@@ -81,18 +161,8 @@ fn whole(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     if a.seqs == 0 || a.queries == 0 || a.seqs > MAX_ID || keys > MAX_ID {
         return None;
     }
-    // Causal ends align. Other rows see each key.
-    let places = match a.mask {
-        Mask::Causal => Places::Whole {
-            first: keys.checked_sub(a.queries)?,
-            step: 1,
-        },
-        Mask::Bidirectional => Places::Whole {
-            first: keys.checked_sub(1)?,
-            step: 0,
-        },
-        _ => return None,
-    };
+    // Causal ends align. Other rows see keys within their window.
+    let (places, win) = whole_window(a.mask, a.queries, keys)?;
     let tune = ForwardAttentionTune::at(&tree.knobs, plan_target(tree, a.queries));
     let knobs = Knobs {
         products: tune.products(),
@@ -100,7 +170,7 @@ fn whole(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         max_rows: tune.max_rows(),
         by_row: false,
     };
-    propose(tree, at, &site, places, &knobs)
+    propose(tree, at, &site, places, win, &knobs)
 }
 
 /// Slot and position words for each pass of `rows`.
@@ -129,6 +199,7 @@ fn propose(
     at: T,
     site: &Attend,
     places_at: Places,
+    win: [usize; 3],
     knobs: &Knobs,
 ) -> Option<Vec<Draft>> {
     let a = &site.sizes;
@@ -164,6 +235,9 @@ fn propose(
         ("fp32_values", fp32(reads[2])?),
         ("fp32_results", fp32(form)?),
         ("listed", listed),
+        ("has_back", win[0]),
+        ("back", win[1]),
+        ("ahead", win[2]),
     ];
     let products = keys.div_ceil(PRODUCT_KEYS).min(knobs.products);
     let own_rows = if by_row { batch.div_ceil(cores) } else { batch };
