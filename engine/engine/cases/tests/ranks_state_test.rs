@@ -327,3 +327,8 @@ fn ranks_coalesce_and_snaps() {
         assert_eq!(res.0, [want, want, true]);
     }
 }
+
+#[test]
+fn ranks_vote_snaps() {
+    tessera_engine_cases::testing::ranks_state::ranks_vote_snaps();
+}

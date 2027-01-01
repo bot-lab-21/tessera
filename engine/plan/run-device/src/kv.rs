@@ -53,7 +53,7 @@ struct KeptTensor {
 fn kept_tensors<D: Device>(held: &Held, plan: &Plan, page: usize) -> (Vec<KeptTensor>, usize) {
     let (mut out, mut page_off) = (Vec::new(), 0usize);
     for (&(_, slot), info) in plan.kept.iter().zip(&plan.kept_info) {
-        if info.context <= 1 || info.page_rows as usize != page {
+        if !info.paged(page) {
             continue;
         }
         let elems = page * info.width as usize;
@@ -406,7 +406,7 @@ fn save_host_snap<D: Device>(
 
 pub(crate) fn save_dev_state<D: Device>(
     ctx: &D,
-    plan: &tessera_lower::Plan,
+    base: &tessera_run::Base,
     slot: u32,
     snap: u32,
     snaps: &mut StateSnaps<D>,
@@ -416,7 +416,7 @@ pub(crate) fn save_dev_state<D: Device>(
     if snap == u32::MAX {
         return Ok(false);
     }
-    let (slices, total) = tessera_run::run::recurrent_slices(plan, slot);
+    let (slices, total) = base.state_slices(slot);
     if total == 0 {
         return Ok(true);
     }
@@ -474,7 +474,14 @@ pub(crate) fn save_dev_state<D: Device>(
                 Err(e) => return Err(e.into()),
             }
         } else {
-            snaps.device[idx][s_idx] = Some(DeviceBuffer::alloc(ctx, total)?);
+            match DeviceBuffer::alloc(ctx, total) {
+                Ok(buf) => snaps.device[idx][s_idx] = Some(buf),
+                // With a store, ranks vote and skip this snapshot.
+                Err(e) if base.ring_state && crate::tap_stage::is_alloc_oom(&e) => {
+                    return Ok(false);
+                }
+                Err(e) => return Err(e.into()),
+            }
         }
     } else {
         snaps.host.remove(&(slot, snap));
@@ -489,7 +496,7 @@ pub(crate) fn save_dev_state<D: Device>(
 
 pub(crate) fn restore_dev_state<D: Device>(
     ctx: &D,
-    plan: &tessera_lower::Plan,
+    base: &tessera_run::Base,
     dst: u32,
     src: u32,
     snap: u32,
@@ -499,7 +506,7 @@ pub(crate) fn restore_dev_state<D: Device>(
     if snap == u32::MAX {
         return Ok(false);
     }
-    let (slices, total) = tessera_run::run::recurrent_slices(plan, dst);
+    let (slices, total) = base.state_slices(dst);
     if total == 0 {
         return Ok(true);
     }
@@ -537,13 +544,13 @@ pub(crate) fn clear_dev_snaps<D: Device>(
 }
 
 pub(crate) fn has_dev_snap<D: Device>(
-    plan: &tessera_lower::Plan,
+    base: &tessera_run::Base,
     dst: u32,
     src: u32,
     snap: u32,
     snaps: &StateSnaps<D>,
 ) -> bool {
-    let total = tessera_run::run::recurrent_slices(plan, dst).1;
+    let total = base.state_slices(dst).1;
     if snap == u32::MAX || total == 0 {
         return snap != u32::MAX;
     }
@@ -552,14 +559,14 @@ pub(crate) fn has_dev_snap<D: Device>(
 
 pub(crate) fn download_dev_state<D: Device>(
     ctx: &D,
-    plan: &tessera_lower::Plan,
+    base: &tessera_run::Base,
     slot: u32,
     snap: Option<u32>,
     dst: &mut [u8],
     snaps: &StateSnaps<D>,
     buf_of: impl Fn(tessera_lower::Slot) -> u64,
 ) -> Result<bool, Error> {
-    let (slices, total) = tessera_run::run::recurrent_slices(plan, slot);
+    let (slices, total) = base.state_slices(slot);
     if total == 0 || dst.len() != total {
         return Ok(false);
     }
@@ -583,13 +590,13 @@ pub(crate) fn download_dev_state<D: Device>(
 
 pub(crate) fn upload_dev_state<D: Device>(
     ctx: &D,
-    plan: &tessera_lower::Plan,
+    base: &tessera_run::Base,
     slot: u32,
     src: &[u8],
     snaps: &StateSnaps<D>,
     buf_of: impl Fn(tessera_lower::Slot) -> u64,
 ) -> Result<bool, Error> {
-    let (slices, total) = tessera_run::run::recurrent_slices(plan, slot);
+    let (slices, total) = base.state_slices(slot);
     if total == 0 || src.len() != total {
         return Ok(false);
     }
@@ -632,7 +639,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
             base.try_reserve(local.saturating_add(need as u64)).is_ok()
         };
         let ptr = |s| device_buf::<D>(base.held.get(s)).device_ptr();
-        let res = save_dev_state(ctx, &base.plan, slot, snap, &mut self.snaps, ptr, allow);
+        let res = save_dev_state(ctx, base, slot, snap, &mut self.snaps, ptr, allow);
         self.sync_ledger();
         res
     }

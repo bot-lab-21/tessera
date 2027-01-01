@@ -1,8 +1,10 @@
 //! Ranked recurrent state and PLE replay parity tests.
 
 use super::ranks;
+use super::tp_host_kv::{Fault, SharedState, SpyRun};
 use std::sync::{Arc, Mutex};
 use tessera_engine::comm::{Error as CommError, Sockets, Transport};
+use tessera_engine::kv::KvConfig;
 use tessera_engine::testing::{
     batch_events, collect_ids, float_weights, host_settings, kept_k, loopback_links, ple_table,
     row, two_place,
@@ -16,6 +18,7 @@ use tessera_lower::{Recipe, Settings, Wants, kept};
 use tessera_models::decoder::{Config, stepper};
 use tessera_models::shared::Swiglu;
 use tessera_models::{inkling2 as ik, qwen4_exp as q4};
+use tessera_testkit::Scratch;
 use tessera_trace::Norm;
 
 /// A recipe with no free memory floor for snapshots.
@@ -541,4 +544,47 @@ pub fn largest_weight_copy() {
         sizer::largest_full_weight(&g, &empty, &plan(BF16_FORM, Some(0)), 4),
         8192
     );
+}
+
+/// Verifies every rank skips a snapshot that one rank lacks.
+pub fn ranks_vote_snaps() {
+    let rec = Recipe {
+        kept: Engine::paged_layout(),
+        ..Recipe::default()
+    };
+    let (g, s) = (ink(), host_settings());
+    let dir = Scratch::new("vote-snaps");
+    for deny in [0, 1] {
+        let open = |rank: u32, sm: Sockets, ct: Sockets| {
+            let at = (&rec, &s);
+            let ct = Box::new(ct);
+            let mut e = Engine::open_ranked(g.clone(), 16, at, two_place(false), sm, ct).unwrap();
+            e.load(&float_weights(&g, 3)).unwrap();
+            let fault = [Fault::None, Fault::DenySaves(0b11)][usize::from(rank == deny)];
+            SpyRun::wrap(&mut e, rank, 0, fault, false, SharedState::new());
+            let spec = format!("ssd:{}/{deny}-{rank},size=4M", dir.display());
+            e.set_kv_store(&KvConfig::parse(&spec).unwrap()).unwrap();
+            e
+        };
+        // Each rank saves snapshot 1 for itself.
+        let local = |e: &mut Engine| [(); 2].map(|()| e.copy_state_local(0, 1, true).unwrap());
+        let lead = |e: &mut Engine| {
+            e.step(&[row(0, 2, 0)]).unwrap();
+            let told = [(); 2].map(|()| e.copy_state(0, 0, true).unwrap());
+            let want = e.step(&[row(0, 8, 1)]).unwrap();
+            assert!(e.restore_state(0, 0, 0).unwrap());
+            assert_eq!(e.step(&[row(0, 8, 1)]).unwrap(), want);
+            e.dismiss().unwrap();
+            (told, local(e))
+        };
+        let follow = |e: &mut Engine| {
+            e.follow().unwrap();
+            local(e)
+        };
+        let (got, theirs) = ranks(open, lead, follow);
+        assert_eq!(
+            (got, theirs),
+            (([false, true], [false, true]), [false, true])
+        );
+    }
 }

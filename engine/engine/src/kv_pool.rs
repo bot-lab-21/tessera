@@ -25,7 +25,7 @@ impl Engine {
     /// True if every host-tiered kept tensor is replicated across ranks.
     pub(crate) fn host_pool_replicated(&self, page: usize) -> bool {
         let plan = self.kept_source();
-        let paged = |i: &tessera_lower::KeptInfo| i.context > 1 && i.page_rows as usize == page;
+        let paged = |i: &tessera_lower::KeptInfo| i.paged(page);
         let has_sparse = plan.kept_info.iter().any(|i| i.sparse && paged(i));
         let mut any = false;
         for (&(index, slot), info) in plan.kept.iter().zip(&plan.kept_info) {

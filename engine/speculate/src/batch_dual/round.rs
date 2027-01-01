@@ -13,7 +13,7 @@ use std::time::Instant;
 use tessera_engine_hooks::sample::Sampler;
 use tessera_engine_hooks::{
     Error, Hooks, Request, Row, Sink, TapsBuf, TokenLogprob, VerifyOut, prefill_len, split_len,
-    yoco_tail_split,
+    store_cut, yoco_tail_split,
 };
 use tessera_speculate_core::adaptive::{ModeTokens, SlotRates};
 use tessera_speculate_core::dflash_ttt::TttState;
@@ -479,32 +479,27 @@ impl<'a, D: RoundDraft<'a>> Round<'a, D> {
     pub fn prefill_round(&mut self) -> Result<usize, Error> {
         let tail = D::tail_split(self);
         let period = self.core.target.state_period();
-        let mut yocos = vec![0usize; self.draft.slots()];
+        let mut tails = vec![(0usize, None); self.draft.slots()];
         for s in &self.prefilling {
-            let y = D::yoco_tail(self, s);
-            yocos[s.slot as usize] = if y > 0 && period > 1 {
+            let y = self.full_tail(s);
+            let yoco = if y > 0 && period > 1 {
                 y + period - 1
             } else {
                 y
             };
+            let cut = store_cut(self.core.target, s.request.tokens.len());
+            tails[s.slot as usize] = (yoco, cut);
         }
         let chunk = self.core.prefill_cap(!self.active.is_empty());
         let target = &*self.core.target;
-        let kv_page = (target.stateful() && target.has_kv_store())
-            .then(|| target.lanes().map(|l| l.page))
-            .flatten()
-            .unwrap_or(0);
         let split_for = |slot: u32, n: usize, start_pos: usize, pos: usize| {
-            let cfg = (chunk, yocos[slot as usize], tail);
+            let (yoco, stored) = tails[slot as usize];
+            let cfg = (chunk, yoco, tail);
             let base = yoco_tail_split(n, start_pos, pos, cfg);
-            if kv_page > 0 && n > kv_page {
-                let last_page = (n.saturating_sub(1) / kv_page) * kv_page;
-                let aligned = n - last_page;
-                if pos < last_page && (base == 0 || aligned < base) {
-                    return aligned;
-                }
+            match stored {
+                Some(cut) if pos < cut && (base == 0 || n - cut < base) => n - cut,
+                _ => base,
             }
-            base
         };
         let order = self.cfg.prefill_order;
         let (rows, packed) = pack_prefill_ordered(

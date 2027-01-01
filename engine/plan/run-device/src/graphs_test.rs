@@ -374,6 +374,14 @@ fn unified_state_snaps() {
     r.clear_state_snaps(0, &[]);
     assert!(!r.has_state_snap(0, 0, 5));
     assert!(ctx.state().frees == f0 + 2 && !r.restore_state(0, 0, 5).unwrap());
+    // Out of memory fails alone, and skips with a store.
+    for store in [false, true] {
+        r.base_mut().ring_state = store;
+        ctx.state().fail_alloc = true;
+        assert_eq!(r.copy_state(0, 1, true).ok(), store.then_some(false));
+        assert!(!r.has_state_snap(0, 0, 1) && r.has_state_snap(0, 0, 0));
+    }
+    assert!(r.copy_state(0, 1, true).unwrap() && r.has_state_snap(0, 0, 1));
 }
 #[test]
 fn discrete_state_snaps() {

@@ -334,7 +334,7 @@ impl Held {
             plan.kept
                 .iter()
                 .zip(&plan.kept_info)
-                .filter(|(_, i)| i.context > 1 && i.page_rows as usize == page)
+                .filter(|(_, i)| i.paged(page))
                 .map(|(&(id, s), i)| {
                     (
                         id,
@@ -347,28 +347,6 @@ impl Held {
         )
     }
 
-    /// Recurrent kept metadata when every kept slot is copyable.
-    pub fn kept_state_meta(
-        plan: &Plan,
-        page: usize,
-    ) -> Option<Vec<(u32, u32, usize, &'static str)>> {
-        plan.table?;
-        let mut out = Vec::new();
-        for (&(id, s), i) in plan.kept.iter().zip(&plan.kept_info) {
-            if i.context > 1 && i.page_rows as usize == page {
-                continue;
-            }
-            if i.context != 1 {
-                return None;
-            }
-            let bytes = s.form.bytes(i.width as usize);
-            if bytes > 0 {
-                out.push((id, i.width, bytes, s.form.name()));
-            }
-        }
-        Some(out)
-    }
-
     fn page_spans(
         &self,
         plan: &Plan,
@@ -377,7 +355,7 @@ impl Held {
     ) -> Option<Vec<(Slot, usize, usize, usize)>> {
         let (mut out, mut at) = (Vec::new(), 0usize);
         for (&(_, slot), info) in plan.kept.iter().zip(&plan.kept_info) {
-            if info.context <= 1 || info.page_rows as usize != page {
+            if !info.paged(page) {
                 continue;
             }
             let elems = page * info.width as usize;
@@ -973,28 +951,4 @@ pub(crate) fn kept_spans(items: &mut [(u32, usize)], total: usize) -> Vec<(u32, 
             (index, offset, end - offset)
         })
         .collect()
-}
-
-/// Fixed per-slot recurrent state snapshot capacity (`0..STATE_SNAPS`).
-pub const STATE_SNAPS: usize = 4;
-
-/// Bytes of one slot's recurrent state, staged for host snapshots.
-pub fn stage_bytes(plan: &Plan) -> usize {
-    recurrent_slices(plan, 0).1
-}
-
-/// Byte slices of `slot`'s recurrent kept buffers and total bytes.
-pub fn recurrent_slices(plan: &Plan, slot: u32) -> (Vec<(Slot, usize, usize)>, usize) {
-    let (mut slices, mut total) = (Vec::new(), 0usize);
-    for (&(_, s), info) in plan.kept.iter().zip(&plan.kept_info) {
-        if info.context == 1 && slot < info.slots {
-            let off = s.form.offset(slot as usize * info.width as usize);
-            let len = s.form.bytes(info.width as usize);
-            if len > 0 {
-                slices.push((s, off, len));
-                total += len;
-            }
-        }
-    }
-    (slices, total)
 }

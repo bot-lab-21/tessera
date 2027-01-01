@@ -1,9 +1,10 @@
 //! Decoupled sliding-window ring parity, reuse, rewind, and retune tests.
 
+use tessera_engine::kv::KvConfig;
 use tessera_engine::testing::{
-    batch_events, collect_ids, host_settings, kept_k, open_engine, row, step_feeds,
+    answer, batch_events, collect_ids, host_settings, kept_k, open_engine, req, row, step_feeds,
 };
-use tessera_engine::{Batch, Engine, Fair, Recipe};
+use tessera_engine::{Batch, Engine, Event, Fair, Recipe, Request};
 use tessera_engine_hooks::Hooks;
 use tessera_graph::DimName::{Context, HeadDim, Heads, KvHeads, Rows, Seqs};
 use tessera_graph::Role::{Logits, Positions, Slots, Tokens};
@@ -18,7 +19,7 @@ use tessera_models::{decoder, inkling2, shared::Swiglu};
 use tessera_rules as _;
 use tessera_run::{Run, open};
 use tessera_run_device::testing::runs;
-use tessera_testkit::{Noise, max_abs_diff, weights};
+use tessera_testkit::{Noise, Scratch, max_abs_diff, weights};
 use tessera_trace::{EntryKind, Model, Norm, Port};
 
 fn ds41_graph(ctx: u64, win: u64, slim: bool) -> (Config, Graph, Vec<Tensor>) {
@@ -236,4 +237,51 @@ fn swa_rewind_retune() {
     let mut wider = compact.clone();
     wider.shape.set("kv:ring_slack", 512).unwrap();
     assert!(!eng.retune(&wider).unwrap() && !eng.retune(&def).unwrap());
+}
+
+/// Kept rows, ids and logprobs of one answer.
+fn ask(b: &mut Batch, toks: &[u32], n: usize) -> (Option<usize>, Vec<u32>, Vec<f32>) {
+    let logprobs = Some(0);
+    let ev = answer(
+        b,
+        Request {
+            logprobs,
+            ..req(toks, n)
+        },
+    );
+    let lp = ev.iter().filter_map(|e| match e {
+        Event::Logprob(l) => Some(l.logprob),
+        _ => None,
+    });
+    (kept_k(&ev), collect_ids(&ev), lp.collect())
+}
+
+#[test]
+fn ring_store_restore() {
+    let (_, g, w) = ds41_graph(1024, 64, true);
+    let mut rec = rec_for(24_576, Some(64));
+    rec.kept = tessera_lower::kept::named("paged").unwrap();
+    for (k, v) in [("batch:rows", 256), ("batch:tail_fold", 0)] {
+        rec.shape.set(k, v).unwrap();
+    }
+    for s in runs() {
+        let dir = Scratch::new("ring-store");
+        let spec = format!("ssd:{},size=64M,persist=on,keep=all", dir.display());
+        let store = KvConfig::parse(&spec).unwrap();
+        // Answers of 80 outlast the 64 spare ring rows.
+        for (n, held) in [(150, 128), (640, 576)] {
+            let prompt: Vec<u32> = (0..n).map(|i| (i * 5 + held) % 50 + 1).collect();
+            let run = || {
+                let mut e = open_engine(&g, &w, 1024, &rec, &s);
+                e.set_kv_store(&store).unwrap();
+                let mut b = Batch::new(&mut e, Box::new(Fair));
+                b.reuse();
+                ask(&mut b, &prompt, 80)
+            };
+            let (cold, warm) = (run(), run());
+            assert_eq!((cold.0, warm.0), (None, Some(held as usize)), "{n}");
+            assert_eq!(warm.1, cold.1, "{n}");
+            assert!(max_abs_diff(&warm.2, &cold.2) < 1e-3, "{n}");
+        }
+    }
 }

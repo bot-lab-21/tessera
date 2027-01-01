@@ -513,7 +513,7 @@ impl Kept {
                     .expect("matched exact slot");
                 (e.run, e.tail.len().saturating_sub(drop), e.yoco_floor)
             };
-            // Sliding rings are slot-addressed and not copied by restore_state.
+            // Without a KV store, restore_state copies no slot-addressed rings.
             if skip > 0
                 && skip < src_len
                 && self.ring_slack == usize::MAX

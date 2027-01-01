@@ -329,6 +329,15 @@ pub struct KeptInfo {
     pub interleaved: bool,
     pub sparse: bool,
     pub replicated: bool,
+    /// Holds a wrapped window of `context` rows per slot.
+    pub ring: bool,
+}
+
+impl KeptInfo {
+    /// Whether rows live in shared pages of `page` rows.
+    pub fn paged(&self, page: usize) -> bool {
+        !self.ring && self.context > 1 && self.page_rows as usize == page
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]

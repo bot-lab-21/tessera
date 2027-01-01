@@ -82,6 +82,7 @@ pub(super) fn fixture(
         page_rows: page_rows as u32,
         sparse: false,
         replicated: false,
+        ring: false,
     };
     let (mut plan, mut bplan, mut k) =
         (Plan::default(), BoundedKvPlan::empty(small_cfg(mode)), 0u32);

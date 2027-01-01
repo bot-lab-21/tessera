@@ -1,6 +1,25 @@
 //! YOCO prefill tail-split bucket heuristics.
 
-use crate::{prompt_tail_split, row_bucket};
+use crate::{Hooks, prompt_tail_split, row_bucket};
+
+/// Last page boundary before `n` that a stateful store checkpoints.
+pub fn store_cut(target: &dyn Hooks, n: usize) -> Option<usize> {
+    if !target.stateful() || !target.has_kv_store() {
+        return None;
+    }
+    let page = target.lanes()?.page;
+    let cut = n.saturating_sub(1).checked_div(page)? * page;
+    (cut > 0).then_some(cut)
+}
+
+/// Grows full-depth tail `need` so `store_cut` sees whole rings.
+pub fn store_yoco_tail(target: &dyn Hooks, n: usize, need: usize) -> usize {
+    let tail = target.yoco_tail();
+    match store_cut(target, n) {
+        Some(cut) if need > 0 && tail > 1 => need.max(tail + n - cut),
+        _ => need,
+    }
+}
 
 /// Largest `row_bucket` at or below `x`, or `0` below `256`.
 fn prev_row_bucket(x: usize) -> usize {

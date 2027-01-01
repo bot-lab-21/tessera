@@ -2,7 +2,7 @@ use super::interleave::{Cooldown, Interleave};
 use crate::batch_spec::{ActiveSeq, Admitted, BatchCore};
 use crate::dual::DualSelector;
 use crate::spec_len::{CostModel, SpecLen};
-use tessera_engine_hooks::{Error, Hooks, Kept, Lanes, Row, TapsBuf};
+use tessera_engine_hooks::{Error, Hooks, Kept, Lanes, Row, TapsBuf, store_yoco_tail};
 use tessera_lower::Writer;
 use tessera_speculate_core::adaptive::{BatchAdaptive, SlotRates};
 pub(crate) use tessera_speculate_core::adaptive::{alloc_batch_drafts, init_adaptive, taps_slice};
@@ -681,6 +681,12 @@ impl<'a, D: super::round::SlotDraft<'a>> super::round::Round<'a, D> {
 }
 
 impl<'a, D: super::round::RoundDraft<'a>> super::round::Round<'a, D> {
+    /// Rows before `s`'s prompt end that run at full depth.
+    pub(super) fn full_tail(&self, s: &super::round::Prefill<D::Pre>) -> usize {
+        let need = D::yoco_tail(self, s);
+        store_yoco_tail(self.core.target, s.request.tokens.len(), need)
+    }
+
     /// Runs tap-free prefill if every slice skips taps.
     pub fn fill_if_no_taps(
         &mut self,
@@ -696,7 +702,7 @@ impl<'a, D: super::round::RoundDraft<'a>> super::round::Round<'a, D> {
         }
         let early = self.core.target.yoco_tail() > 0
             && packed.iter().all(|s| {
-                let need = D::yoco_tail(self, &s.seq);
+                let need = self.full_tail(&s.seq);
                 need > 0 && s.seq.request.tokens.len().saturating_sub(s.pos0 + s.len) >= need
             });
         let plain = D::plain_fill(self);

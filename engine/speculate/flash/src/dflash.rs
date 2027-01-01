@@ -838,6 +838,8 @@ impl<'a> RoundDraft<'a> for DFlash<'a> {
         };
         if skip > adopt_skip {
             r.core.target.seed_ple_local(slot, &tokens[..skip]);
+            // Before a stored checkpoint, rings may lack skipped layers' rows.
+            r.draft.slot_floor[slot as usize] = usize::from(exact) * skip;
         }
         if skip == 0 {
             r.core.target.reset_bounded(slot);

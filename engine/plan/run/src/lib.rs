@@ -23,6 +23,7 @@ mod sizer_test;
 pub mod slice;
 #[cfg(test)]
 mod slice_test;
+pub mod state;
 pub mod tap_stage;
 pub mod testing;
 mod weights;

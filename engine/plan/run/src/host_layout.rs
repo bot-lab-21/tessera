@@ -18,7 +18,7 @@ pub fn host_layout(
     if pages == 0 || page_rows == 0 {
         return None;
     }
-    let paged = |i: &KeptInfo| i.context > 1 && i.page_rows as usize == page_rows;
+    let paged = |i: &KeptInfo| i.paged(page_rows);
     let has_sparse = plan.kept_info.iter().any(|i| i.sparse && paged(i));
     let (mut by_index, mut total, mut shareable) = (HashMap::new(), 0usize, true);
     for (&(index, slot), info) in plan.kept.iter().zip(&plan.kept_info) {

@@ -64,12 +64,14 @@ pub struct Base {
     pub state_snaps: Vec<[Vec<u8>; STATE_SNAPS]>,
     /// Sparse host-backed landmark snapshots keyed by `(slot, snap_id)`.
     pub host_snaps: HashMap<(u32, u32), Vec<u8>>,
+    /// Snapshots hold sliding rings too, for a KV store.
+    pub ring_state: bool,
     /// Count of cold lower, alloc, compile, and capture events.
     pub cold_events: u64,
     /// Shared live reservation slot, absent on passive sizers.
     lease: Option<Lease>,
 }
-pub use crate::held::{STATE_SNAPS, recurrent_slices, stage_bytes};
+pub use crate::state::{STATE_SNAPS, stage_bytes, state_slices};
 impl Base {
     /// Budget bytes in use: the plan and the expert cache.
     pub fn planned(&self) -> u64 {
@@ -300,7 +302,7 @@ pub trait Run {
     }
     /// Recurrent kept-slot metadata when all kept slots are copyable.
     fn kept_state_meta(&self, page: usize) -> Option<Vec<(u32, u32, usize, &'static str)>> {
-        Held::kept_state_meta(self.plan(), page)
+        crate::state::state_meta(self.plan(), page, self.base().ring_state)
     }
     /// Downloads `p` physical KV pages packed into `dst`.
     fn download_kept_pages(&mut self, p: &[u32], g: usize, dst: &mut [u8]) -> Result<bool, Error> {
@@ -442,7 +444,7 @@ pub trait Run {
             return Ok(false);
         }
         self.check_ready()?;
-        let (slices, total) = recurrent_slices(self.plan(), slot);
+        let (slices, total) = self.base().state_slices(slot);
         if total == 0 {
             return Ok(true);
         }
@@ -467,7 +469,7 @@ pub trait Run {
             return Ok(false);
         }
         self.check_ready()?;
-        let (slices, total) = recurrent_slices(self.plan(), dst_slot);
+        let (slices, total) = self.base().state_slices(dst_slot);
         if total == 0 {
             return Ok(true);
         }
@@ -484,10 +486,7 @@ pub trait Run {
     }
     /// Whether `src`'s `snap` snapshot matches `dst`'s active state.
     fn has_state_snap(&self, dst: u32, src: u32, snap: u32) -> bool {
-        let (buf, total) = (
-            self.base().snap(src, snap),
-            recurrent_slices(self.plan(), dst).1,
-        );
+        let (buf, total) = (self.base().snap(src, snap), self.base().state_slices(dst).1);
         snap != u32::MAX && (total == 0 || buf.is_some_and(|v| v.len() == total))
     }
     /// Drops `slot`'s host-backed landmark snapshots but `keep`.
@@ -503,7 +502,7 @@ pub trait Run {
         dst: &mut [u8],
     ) -> Result<bool, Error> {
         self.check_ready()?;
-        let (slices, total) = recurrent_slices(self.plan(), slot);
+        let (slices, total) = self.base().state_slices(slot);
         if total == 0 || dst.len() != total {
             return Ok(false);
         }
@@ -524,7 +523,7 @@ pub trait Run {
     /// Uploads recurrent state `src` into `slot`'s kept buffers.
     fn upload_state(&mut self, slot: u32, src: &[u8]) -> Result<bool, Error> {
         self.check_ready()?;
-        let (slices, total) = recurrent_slices(self.plan(), slot);
+        let (slices, total) = self.base().state_slices(slot);
         if total == 0 || src.len() != total {
             return Ok(false);
         }

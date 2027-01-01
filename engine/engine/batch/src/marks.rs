@@ -153,9 +153,11 @@ impl<H: Host> Batch<'_, H> {
             let n = rows.iter().filter(|r| r.slot == seq.slot).count();
             let end = seq.fed + n;
             let hits = |bs: &[usize]| bs.iter().any(|&b| b >= end && b < end + tail);
+            let stored = tessera_engine_hooks::store_cut(&*self.engine, seq.prompt_len);
             seq.pending().saturating_sub(n) >= tail
                 && !band.is_some_and(|b| b >= end && b < end + tail)
                 && (tail == 1 || !hits(&seq.marks))
+                && (tail == 1 || !hits(stored.as_slice()))
                 && (tail == 1 || !hits(&self.coalesce_cuts[seq.slot as usize]))
         })
     }

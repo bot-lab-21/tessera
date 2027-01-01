@@ -1,10 +1,11 @@
 //! Host state snapshots: save, restore and the host memory floor.
 
 use super::runtime::KvKnobs;
+use crate::ranks::SAVE_STATE;
 use crate::{Engine, Error};
 use std::sync::atomic::{AtomicBool, Ordering};
 use tessera_engine_hooks::{StateOp, snap_need};
-use tessera_run::run::stage_bytes;
+use tessera_run::run::state_slices;
 use tessera_run::sizer;
 
 static WARNED_SNAP_SKIP: AtomicBool = AtomicBool::new(false);
@@ -21,7 +22,12 @@ impl Engine {
         self.ensure_kept_plan()?;
         let need = snap_need(id, self.slots);
         let ranked = self.control.as_ref().is_some_and(|c| c.ranks() > 1);
-        if !q && ranked {
+        // With a store, one rank may run out of memory.
+        let vote = ranked && self.runner.base().ring_state;
+        if q && vote {
+            self.tell_save(s, id)?;
+        }
+        if ranked && (vote || !q) {
             // Local saves agree across ranks on host snaps.
             if need > 0 {
                 let fit = self.host_snap_fits(need);
@@ -36,14 +42,13 @@ impl Engine {
                     return Ok(false);
                 }
             }
-            let ok = self.runner.copy_state(s, id, true)?;
-            if need > 0 {
-                return Ok(self
-                    .exchange(&[u8::from(ok)])?
-                    .iter()
-                    .all(|m| m.first() == Some(&1)));
+            let saved = self.runner.copy_state(s, id, true);
+            if need > 0 || vote {
+                // A failed rank votes too, so peers never wait.
+                let all = self.all_ok(matches!(saved, Ok(true)))?;
+                return Ok(saved.map(|_| all)?);
             }
-            return Ok(ok);
+            return Ok(saved?);
         }
         if need > 0 && !self.host_snap_fits(need) {
             self.warn_snap_skip(need);
@@ -54,16 +59,37 @@ impl Engine {
         Ok(ok)
     }
 
+    /// Rank 0 tells each other rank to save now.
+    fn tell_save(&mut self, slot: u32, snap: u32) -> Result<(), Error> {
+        self.flush_state_ops()?;
+        let words = [SAVE_STATE, slot, snap].map(u32::to_le_bytes);
+        self.round(words.as_flattened()).map(drop)
+    }
+
+    /// Runs the save that rank 0 told, with its votes.
+    pub(crate) fn heed_save(&mut self, rest: &[u8]) -> Result<(), Error> {
+        let (&[slot, snap], []) = rest.as_chunks::<4>() else {
+            return Err(Error::Wire);
+        };
+        let [slot, snap] = [slot, snap].map(u32::from_le_bytes);
+        self.state_copy(slot, snap, true, false).map(drop)
+    }
+
     /// Saves (`save`) or restores `slot`'s `snap` recurrent kept state.
     pub fn copy_state(&mut self, slot: u32, snap: u32, save: bool) -> Result<bool, Error> {
         self.state_copy(slot, snap, save, true)
+    }
+
+    /// Bytes of one slot's state snapshot on this rank.
+    pub(super) fn snap_bytes(&self) -> u64 {
+        state_slices(self.kept_source(), 0, self.runner.base().ring_state).1 as u64
     }
 
     fn warn_snap_skip(&self, n: usize) {
         if WARNED_SNAP_SKIP.swap(true, Ordering::Relaxed) {
             return;
         }
-        let snap = stage_bytes(self.kept_source()) as u64;
+        let snap = self.snap_bytes();
         let per_snap = snap.saturating_mul(self.device.ranks().max(1) as u64);
         let [total, free] = sizer::host();
         let quarter = || (8 << 30).min(total / 4) as usize >> 20;
@@ -76,7 +102,7 @@ impl Engine {
     }
 
     pub(super) fn host_snap_fits(&self, n: usize) -> bool {
-        let snap = stage_bytes(self.kept_source()) as u64;
+        let snap = self.snap_bytes();
         if snap == 0 {
             return true;
         }

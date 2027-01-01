@@ -79,6 +79,7 @@ pub fn kept_info(slots: u32, context: u32, width: u32, page_rows: u32) -> KeptIn
         interleaved: false,
         sparse: false,
         replicated: false,
+        ring: false,
     }
 }
 

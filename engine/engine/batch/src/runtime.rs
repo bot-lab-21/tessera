@@ -5,7 +5,7 @@ use tessera_engine_hooks::kept::{Kept, SnapTrack};
 use tessera_engine_hooks::sample::{PromptLpPlan, Target as SampleTarget, prompt_lp_chunk};
 use tessera_engine_hooks::{
     EXACT_SPLIT_MIN_PROMPT, Error, Event, Reason, Row, TokenLogprob, exact_tail_split, pad_cut,
-    yoco_tail_split,
+    store_cut, store_yoco_tail, yoco_tail_split,
 };
 
 impl<H: Host> Batch<'_, H> {
@@ -179,7 +179,7 @@ impl<H: Host> Batch<'_, H> {
         }
         let bounded = self.engine.bounded_plan().is_some();
         let yoco = if self.decoding() == 0 {
-            self.engine.yoco_tail()
+            store_yoco_tail(&*self.engine, seq.prompt_len, self.engine.yoco_tail())
         } else {
             0
         };
@@ -208,17 +208,7 @@ impl<H: Host> Batch<'_, H> {
             1
         };
         let target = seq.prompt_len.saturating_sub(off);
-        let page_cut = if !bounded
-            && self.engine.stateful()
-            && self.engine.has_kv_store()
-            && let Some(p) = self.engine.lanes().map(|l| l.page)
-            && p > 0
-        {
-            let aligned = (seq.prompt_len.saturating_sub(1) / p) * p;
-            (fed < aligned).then_some(aligned)
-        } else {
-            None
-        };
+        let page_cut = store_cut(&*self.engine, seq.prompt_len).filter(|&c| !bounded && fed < c);
         match ((fed < target).then_some(target), page_cut) {
             (Some(a), Some(b)) => Some(a.min(b)),
             (a, b) => a.or(b),

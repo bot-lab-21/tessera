@@ -74,7 +74,7 @@ pub use taps::{
 };
 pub use tessera_ple::{PleConfig, PleRowFormat, PleShard, PleStore, PleTable, Row, TrellisScales};
 pub use visual::{VisualPrompt, VisualSpan, match_key};
-pub use yoco::yoco_tail_split;
+pub use yoco::{store_cut, store_yoco_tail, yoco_tail_split};
 
 /// Shared flag set when the caller cancels an answer.
 #[derive(Clone, Debug, Default)]

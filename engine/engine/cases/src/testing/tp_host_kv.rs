@@ -33,14 +33,16 @@ enum Trace {
 }
 
 #[derive(Clone, Copy)]
-enum Fault {
+pub(super) enum Fault {
     None,
     Deny(Move),
     DenyOnce(Move),
     Err(Move),
+    /// Denies the first save into each listed snapshot bit.
+    DenySaves(u32),
 }
 
-struct SharedState {
+pub(super) struct SharedState {
     trace: Mutex<Vec<Trace>>,
     opened: Mutex<Vec<(u32, bool, String)>>,
     done: AtomicUsize,
@@ -48,7 +50,7 @@ struct SharedState {
 }
 
 impl SharedState {
-    fn new() -> Arc<Self> {
+    pub(super) fn new() -> Arc<Self> {
         Arc::new(Self {
             trace: Mutex::new(Vec::new()),
             opened: Mutex::new(Vec::new()),
@@ -58,7 +60,7 @@ impl SharedState {
     }
 }
 
-struct SpyRun {
+pub(super) struct SpyRun {
     inner: Box<dyn Run>,
     rank: u32,
     vram_pages: u32,
@@ -70,7 +72,7 @@ struct SpyRun {
 }
 
 impl SpyRun {
-    fn wrap(
+    pub(super) fn wrap(
         eng: &mut Engine,
         rank: u32,
         vram: u32,
@@ -116,7 +118,6 @@ impl Run for SpyRun {
     fwd_spy!(mut upload_held_weight(w: u32, p: Option<u8>, s: tessera_lower::Slot, n: usize, b: &[u8]) -> Result<(), RunError>);
     fwd_spy!(mut download_kept_pages(p: &[u32], g: usize, dst: &mut [u8]) -> Result<bool, RunError>);
     fwd_spy!(mut upload_kept_pages(p: &[u32], g: usize, src: &[u8]) -> Result<bool, RunError>);
-    fwd_spy!(mut copy_state(slot: u32, snap: u32, save: bool) -> Result<bool, RunError>);
     fwd_spy!(mut restore_state(dst_slot: u32, src_slot: u32, snap: u32) -> Result<bool, RunError>);
     fwd_spy!(mut clear_state_snaps(slot: u32, keep: &[u32]) -> ());
     fwd_spy!(mut trim_caches() -> Result<(), RunError>);
@@ -146,6 +147,16 @@ impl Run for SpyRun {
     fwd_spy!(ref precision() -> Precision);
     fwd_spy!(mut take_host_kv() -> Option<SavedKv>);
     fwd_spy!(mut stash_host_kv(pool: Option<SavedKv>) -> ());
+
+    fn copy_state(&mut self, slot: u32, snap: u32, save: bool) -> Result<bool, RunError> {
+        if let (true, Fault::DenySaves(bits)) = (save, self.fault)
+            && bits >> snap & 1 == 1
+        {
+            self.fault = Fault::DenySaves(bits & !(1 << snap));
+            return Ok(false);
+        }
+        self.inner.copy_state(slot, snap, save)
+    }
 
     fn open_host_kv(
         &mut self,

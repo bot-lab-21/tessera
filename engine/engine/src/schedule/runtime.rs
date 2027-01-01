@@ -5,7 +5,6 @@ use crate::{Engine, Error, Row};
 use tessera_engine_hooks::{StateOp, state_ops_fit};
 use tessera_lower::module::Target;
 use tessera_lower::{Device, Knobs};
-use tessera_run::run::stage_bytes;
 
 tessera_lower::knob_table! {
     kernel "batch" as BatchKnobs;
@@ -211,8 +210,8 @@ impl Engine {
             self.ensure_kept_plan()?;
         }
         let check = |d, s, id| self.runner.has_state_snap(d, s, id);
-        let has = (snap && stage_bytes(self.runner.plan()) > 0)
-            .then_some(&check as &dyn Fn(u32, u32, u32) -> bool);
+        let has =
+            (snap && self.snap_bytes() > 0).then_some(&check as &dyn Fn(u32, u32, u32) -> bool);
         let in_ctx = ops.iter().all(|o| match o {
             StateOp::HintPle(_, p, t) => (*p as usize)
                 .checked_add(t.len())

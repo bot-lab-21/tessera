@@ -351,6 +351,7 @@ impl<'a> Emit<'a> {
                     interleaved,
                     sparse,
                     replicated: tree.kept_replicated(lookup),
+                    ring: layout.name() == "ring",
                 };
                 (len, room, info, kept_form, pack_shape(&all, len), max_pg)
             }
@@ -367,6 +368,7 @@ impl<'a> Emit<'a> {
                     interleaved: false,
                     sparse: false,
                     replicated: tree.kept_replicated(index),
+                    ring: false,
                 };
                 (len, len, info, form::F32_FORM, pack_shape(&all, len), 0)
             }

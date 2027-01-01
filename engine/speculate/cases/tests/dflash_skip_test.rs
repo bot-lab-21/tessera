@@ -203,6 +203,8 @@ check_tests! {
     mistral5_tree_verify => run_mistral5_tree;
     bailing_tree_verify => run_bailing_tree;
     bailing_tree_reuse => tree_reuse::bailing_tree_reuse;
+    ring_store_restore => tree_reuse::ring_store_restore;
+    ring_store_ranks => tree_reuse::ring_store_ranks;
     mla_tree_shards => mla_tree_shards;
     mla_tree_parity => mla_tree_parity;
     stateful_tree_verify => stateful_tree_verify;

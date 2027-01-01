@@ -668,7 +668,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Run for Runner<D> {
             platform() -> tessera_gpukit::Platform { self.ctx.platform() };
             precision() -> tessera_lower::Precision { tessera_lower::Precision::of(D::BACKEND) };
             can_sample_rows() -> bool { self.can_sample_draws() };
-            has_state_snap(dst: u32, src: u32, snap: u32) -> bool { crate::kv::has_dev_snap(&self.base.plan, dst, src, snap, &self.snaps) };
+            has_state_snap(dst: u32, src: u32, snap: u32) -> bool { crate::kv::has_dev_snap(&self.base, dst, src, snap, &self.snaps) };
             supports_overlap() -> bool { self.ctx.lanes().is_some() };
         }
         mut(self) {
@@ -806,19 +806,19 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Run for Runner<D> {
     fn restore_state(&mut self, dst: u32, src: u32, snap: u32) -> Result<bool, Error> {
         self.check_ready()?;
         let p = |s| self.buffer(s).device_ptr();
-        crate::kv::restore_dev_state(self.ctx, &self.base.plan, dst, src, snap, &self.snaps, p)
+        crate::kv::restore_dev_state(self.ctx, &self.base, dst, src, snap, &self.snaps, p)
     }
 
     fn download_state(&mut self, s: u32, snap: Option<u32>, dst: &mut [u8]) -> Result<bool, Error> {
         self.check_ready()?;
         let p = |sl| self.buffer(sl).device_ptr();
-        crate::kv::download_dev_state(self.ctx, &self.base.plan, s, snap, dst, &self.snaps, p)
+        crate::kv::download_dev_state(self.ctx, &self.base, s, snap, dst, &self.snaps, p)
     }
 
     fn upload_state(&mut self, slot: u32, src: &[u8]) -> Result<bool, Error> {
         self.check_ready()?;
         let p = |s| self.buffer(s).device_ptr();
-        crate::kv::upload_dev_state(self.ctx, &self.base.plan, slot, src, &self.snaps, p)
+        crate::kv::upload_dev_state(self.ctx, &self.base, slot, src, &self.snaps, p)
     }
 
     fn trim_scratch(&mut self) -> Result<(), Error> {

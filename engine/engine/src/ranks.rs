@@ -182,7 +182,7 @@ impl Engine {
     }
 
     /// Replays queued state ops before a control transition.
-    fn flush_state_ops(&mut self) -> Result<(), Error> {
+    pub(crate) fn flush_state_ops(&mut self) -> Result<(), Error> {
         if !self.is_lead() {
             return Ok(());
         }
@@ -325,6 +325,7 @@ impl Engine {
                 STATE_OPS => {
                     self.replay_state_ops(&hooks::decode_state_frame(rest).ok_or(Error::Wire)?)?
                 }
+                SAVE_STATE => self.heed_save(rest)?,
                 tag @ (PROFILE_ON | PROFILE_OFF) => self.profile_ranked(tag == PROFILE_ON, rest),
                 _ => return Err(Error::Wire),
             }
@@ -743,7 +744,7 @@ impl Engine {
             .kept
             .iter()
             .zip(&plan.kept_info)
-            .filter(|(_, i)| (!split || i.sparse) && i.context > 1 && i.page_rows as usize == page)
+            .filter(|(_, i)| (!split || i.sparse) && i.paged(page))
             .map(|((_, slot), info)| slot.form.bytes(page * info.width as usize))
             .sum();
         let max_host = bytes.checked_div(page_bytes as u64).unwrap_or(0) as usize;
@@ -760,11 +761,9 @@ impl Engine {
     pub fn set_kv_store(&mut self, cfg: &KvConfig) -> Result<(), Error> {
         if cfg.disabled || cfg.tiers.is_empty() {
             self.runner.stash_host_kv(None);
+            self.runner.base_mut().ring_state = false;
             self.kv_store = None;
             return Ok(());
-        }
-        if self.stateful && self.ring_chunk > 0 {
-            return Err(Error::Stateful);
         }
         let page = self.lanes.as_ref().map(|l| l.page).ok_or(Error::RowPlace)?;
         self.ensure_kept_plan()?;
@@ -785,13 +784,23 @@ impl Engine {
             return Ok(());
         }
         self.runner.stash_host_kv(None);
+        let was = std::mem::replace(&mut self.runner.base_mut().ring_state, self.stateful);
+        let opened = self.open_kv_store(cfg, page);
+        if opened.is_err() {
+            self.runner.base_mut().ring_state = was;
+        }
+        self.kv_store = Some(opened?);
+        Ok(())
+    }
+
+    /// Opens the store of `cfg` for this rank's kept rows.
+    fn open_kv_store(&self, cfg: &KvConfig, page: usize) -> Result<KvStore, Error> {
         let (r, n) = (self.runner.plan().rank, self.runner.plan().ranks);
         let meta = self.runner.kept_page_meta(page).ok_or(Error::RowPlace)?;
         let d = if self.stateful {
-            let smeta = self.runner.kept_state_meta(page).ok_or(Error::Stateful)?;
-            if smeta.is_empty() {
-                return Err(Error::Stateful);
-            }
+            // Later rows overwrite rings, so checkpoints copy them.
+            let smeta = self.runner.kept_state_meta(page);
+            let smeta = smeta.filter(|m| !m.is_empty()).ok_or(Error::Stateful)?;
             KvStore::open_stateful(cfg, r, n, page, &meta, &smeta).ok_or(Error::RowPlace)?
         } else {
             KvStore::open_config(cfg, r, n, page, &meta).ok_or(Error::RowPlace)?
@@ -801,8 +810,7 @@ impl Engine {
         recipe.sums = self.sums.clone();
         use tessera_engine_forward::recipe_key::recipe_words;
         d.reseed(recipe_words(&recipe, &self.graph).as_deref());
-        self.kv_store = Some(d);
-        Ok(())
+        Ok(d)
     }
 
     /// KV store stats, if a store is attached.
@@ -972,6 +980,7 @@ pub(crate) const RESIZE_KV: u32 = 5;
 const STATE_OPS: u32 = 6;
 pub(crate) const BOUNDED_OPS: u32 = 7;
 pub(crate) const KV_MOVES: u32 = 8;
+pub(crate) const SAVE_STATE: u32 = 10;
 
 /// One word from rank 0 to another rank.
 enum Heard {
