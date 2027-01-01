@@ -247,8 +247,8 @@ pub(super) struct TagHit {
 pub(super) fn pick_tag_hit(
     val_hit: Option<(usize, usize)>,
     blk_hit: Option<(usize, usize)>,
+    hold: bool,
     safe_end: usize,
-    val_safe: usize,
     eof: bool,
 ) -> Option<TagHit> {
     if let Some((at, len)) = val_hit {
@@ -262,10 +262,11 @@ pub(super) fn pick_tag_hit(
             });
         }
     }
-    let (b_at, b_len) = blk_hit?;
-    if !eof && val_hit.is_none() && val_safe <= b_at {
+    // A held block closer ends the value only at EOF.
+    if hold && !eof {
         return None;
     }
+    let (b_at, b_len) = blk_hit?;
     let (at, trim) = match val_hit {
         Some((v_at, _)) if v_at <= b_at => (v_at, true),
         _ => (b_at, false),

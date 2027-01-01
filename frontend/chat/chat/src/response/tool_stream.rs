@@ -3,8 +3,9 @@
 use super::ResponseEvent;
 use super::call::{json_wrapper_keys, parse_tool_in, transform_meta};
 use super::closer::{
-    Closers, cap_tag_emit, find_closers, find_closers_for, pick_tag_hit, safe_value_emit, tail_hold,
+    Closers, cap_tag_emit, find_closers, pick_tag_hit, safe_value_emit, tail_hold,
 };
+use super::held::Settled;
 use super::json::{
     HeaderScan, ObjScan, PrefixScan, RelaxedState, finish_relaxed, is_json_start,
     json_escape_inner, json_str, scan_json_header, step_relaxed,
@@ -79,8 +80,9 @@ pub(super) enum TagPhase {
         held: String,
         scan: ObjScan,
         prefix: PrefixScan,
+        settled: Settled,
     },
-    StreamString,
+    StreamString(Settled),
 }
 
 /// Progress result of one tool-call streaming step.
@@ -124,10 +126,15 @@ impl ToolState {
                 phase: TagPhase::ReadKey { scans, .. },
                 ..
             }) if spec.xtml_attrs() => find_attr_closer(&mut scans[slot], closers, buf, eof),
+            // Slot 1, the block closer, follows the value rules.
             Self::Tags(TagState {
-                phase: TagPhase::DetectVal { meta, scan, .. },
+                phase: TagPhase::DetectVal { scan, settled, .. },
                 ..
-            }) if meta.tag_type.is_structured() => scan.find_closer(closers, buf, eof),
+            }) => settled.closer(spec, Some(&*scan), closers, slot, buf, eof),
+            Self::Tags(TagState {
+                phase: TagPhase::StreamString(settled),
+                ..
+            }) => settled.closer(spec, None, closers, slot, buf, eof),
             _ => closers.find_for(buf, eof),
         }
     }
@@ -583,6 +590,7 @@ impl ToolState {
                 if buf.starts_with('\n') {
                     buf.drain(..1);
                 }
+                let settled = Settled::new(meta.tag_type.is_structured());
                 let meta = TagVal {
                     first: meta.first,
                     key: std::mem::take(&mut meta.key),
@@ -593,6 +601,7 @@ impl ToolState {
                     held: String::new(),
                     scan: ObjScan::default(),
                     prefix: PrefixScan::default(),
+                    settled,
                 };
                 StepOutcome::Continue
             }
@@ -601,34 +610,24 @@ impl ToolState {
                 held,
                 scan,
                 prefix,
+                settled,
             } => {
                 let (first, key, tag_type) = (meta.first, &meta.key, meta.tag_type);
                 let hint = arg_type(arg_types, tool, key);
                 let structured = tag_type.is_structured();
                 let val_needles = delims.val_needles();
-                let (mut val_hit, mut blk_hit) = if structured {
-                    (
-                        scan.find_closers(&delims.val_close, buf, eof),
-                        scan.find_closer(&spec.close, buf, eof),
-                    )
-                } else {
-                    (
-                        find_closers_for(buf, &delims.val_close, eof),
-                        spec.close.find_for(buf, eof),
-                    )
-                };
-                if eof && structured && val_hit.is_none() && blk_hit.is_none() {
+                let mut hits = settled.hits(spec, Some(&*scan), buf, eof);
+                if eof && structured && hits.0.is_none() && hits.1.is_none() {
                     let mut probe = scan.clone();
                     probe.feed(trim_partial_tag(buf, delims, spec, true));
                     if !probe.done() {
                         held.push_str(buf);
                         *buf = std::mem::take(held);
-                        val_hit = find_closers_for(buf, &delims.val_close, true);
-                        blk_hit = spec.close.find_for(buf, true);
+                        hits = Settled::default().hits(spec, None, buf, true);
                     }
                 }
-                let val_safe = buf.len() - usize::from(!eof) * tail_hold(buf, &val_needles);
-                if let Some(hit) = pick_tag_hit(val_hit, blk_hit, safe_end, val_safe, eof) {
+                let (val_hit, blk_hit, hold) = hits;
+                if let Some(hit) = pick_tag_hit(val_hit, blk_hit, hold.is_some(), safe_end, eof) {
                     held.push_str(&buf[..hit.at]);
                     buf.drain(..hit.drain);
                     if hit.trim && delims.trim_trail_nl && held.ends_with('\n') {
@@ -658,6 +657,7 @@ impl ToolState {
                     held.push_str(&buf[..emit]);
                     buf.drain(..emit);
                 }
+                settled.update(hits, buf, emit, Some(&*scan));
                 if !held.is_empty()
                     && (tag_type == TagType::String
                         || (!structured && hint == Some(ArgType::String))
@@ -669,17 +669,16 @@ impl ToolState {
                         "{prefix}{}:\"{body}",
                         json_str(key)
                     )));
-                    *phase = TagPhase::StreamString;
+                    *phase = TagPhase::StreamString(Settled::default());
                     return StepOutcome::Continue;
                 }
                 StepOutcome::Wait
             }
-            TagPhase::StreamString => {
+            TagPhase::StreamString(settled) => {
                 let val_needles = delims.val_needles();
-                let val_hit = find_closers_for(buf, &delims.val_close, eof);
-                let blk_hit = spec.close.find_for(buf, eof);
-                let val_safe = buf.len() - usize::from(!eof) * tail_hold(buf, &val_needles);
-                if let Some(hit) = pick_tag_hit(val_hit, blk_hit, safe_end, val_safe, eof) {
+                let hits = settled.hits(spec, None, buf, eof);
+                let (val_hit, blk_hit, hold) = hits;
+                if let Some(hit) = pick_tag_hit(val_hit, blk_hit, hold.is_some(), safe_end, eof) {
                     let mut chunk = &buf[..hit.at];
                     if hit.trim && delims.trim_trail_nl {
                         chunk = chunk.strip_suffix('\n').unwrap_or(chunk);
@@ -702,6 +701,7 @@ impl ToolState {
                     buf.drain(..emit);
                     out.push(ResponseEvent::ToolCallArgs(escaped));
                 }
+                settled.update(hits, buf, emit, None);
                 StepOutcome::Wait
             }
         }
@@ -921,7 +921,7 @@ fn finish_tags(
         return;
     };
     match &mut tags.phase {
-        TagPhase::StreamString => {
+        TagPhase::StreamString(_) => {
             let mut chunk = rest;
             if let Some((at, _)) = find_closers(chunk, &delims.val_close) {
                 chunk = &chunk[..at];
@@ -979,6 +979,7 @@ fn next_after_val_open(
             held: String::new(),
             scan: ObjScan::default(),
             prefix: PrefixScan::default(),
+            settled: Settled::new(tag_type.is_structured()),
         }
     }
 }

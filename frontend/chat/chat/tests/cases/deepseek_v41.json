@@ -68,6 +68,26 @@
     },
     {
       "kind": "parse",
+      "name": "ds41_parse_closer_in_value",
+      "parser": {
+        "format": "deepseek_v41"
+      },
+      "raw": "<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"write_file\">\n<｜DSML｜ parameter name=\"content\" string=\"true\">End the block with </｜DSML｜ invoke> and wait.</｜DSML｜ parameter>\n<｜DSML｜ parameter name=\"note\" string=\"false\">see </｜DSML｜ invoke> here</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls>",
+      "splits": "all_and_chars",
+      "want": {
+        "tool_calls": [
+          {
+            "name": "write_file",
+            "arguments": {
+              "content": "End the block with </｜DSML｜ invoke> and wait.",
+              "note": "see </｜DSML｜ invoke> here"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "kind": "parse",
       "name": "ds41_parse_in_thinking_single_call",
       "parser": {
         "format": "deepseek_v41"

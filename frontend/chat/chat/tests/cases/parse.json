@@ -699,6 +699,56 @@
     },
     {
       "kind": "parse",
+      "name": "glm53_closer_in_value",
+      "parser": {
+        "format": "glm53"
+      },
+      "raw": "<tool_call>write_file<arg_key>content</arg_key><arg_value>End the block with </tool_call> and wait.</arg_value><arg_key>meta</arg_key><arg_value>{\"end\": \"</tool_call>\"}</arg_value></tool_call>",
+      "splits": "all_and_chars",
+      "want": {
+        "tool_calls": [
+          {
+            "name": "write_file",
+            "arguments": {
+              "content": "End the block with </tool_call> and wait.",
+              "meta": {
+                "end": "</tool_call>"
+              }
+            }
+          }
+        ]
+      }
+    },
+    {
+      "kind": "parse",
+      "name": "glm53_prose_after_unclosed_value",
+      "parser": {
+        "format": "glm53"
+      },
+      "raw": "<tool_call>write_file<arg_key>path</arg_key><arg_value>a.md</arg_value><arg_key>content</arg_key><arg_value>first</tool_call>\nNow the second file.\n<tool_call>write_file<arg_key>path</arg_key><arg_value>b.md</arg_value><arg_key>content</arg_key><arg_value>second</arg_value></tool_call>",
+      "splits": "all_and_chars",
+      "want": {
+        "content": "\nNow the second file.\n",
+        "tool_calls": [
+          {
+            "name": "write_file",
+            "arguments": {
+              "path": "a.md",
+              "content": "first"
+            }
+          },
+          {
+            "name": "write_file",
+            "arguments": {
+              "path": "b.md",
+              "content": "second"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "kind": "parse",
       "name": "glm53_prose_tag",
       "parser": {
         "format": "glm53"
@@ -777,6 +827,40 @@
     },
     {
       "kind": "parse",
+      "name": "hy4_closer_in_value",
+      "parser": {
+        "format": "hy4"
+      },
+      "tools": [
+        {
+          "type": "function",
+          "function": {
+            "name": "write_file",
+            "parameters": {
+              "properties": {
+                "content": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        }
+      ],
+      "raw": "<tool_calls:opensource><tool_call:opensource>write_file<arg_key:opensource>content</arg_key:opensource><arg_value:opensource>End the block with </tool_call:opensource> and wait.</arg_value:opensource></tool_call:opensource></tool_calls:opensource>",
+      "splits": "all_and_chars",
+      "want": {
+        "tool_calls": [
+          {
+            "name": "write_file",
+            "arguments": {
+              "content": "End the block with </tool_call:opensource> and wait."
+            }
+          }
+        ]
+      }
+    },
+    {
+      "kind": "parse",
       "name": "hy4_parse_finished",
       "parser": {
         "format": "hy4"
@@ -799,6 +883,33 @@
     },
     {
       "kind": "parse",
+      "name": "hy4_prose_after_unclosed_value",
+      "parser": {
+        "format": "hy4"
+      },
+      "raw": "<tool_calls:opensource><tool_call:opensource>write_file<arg_key:opensource>path</arg_key:opensource><arg_value:opensource>a.md</arg_value:opensource><arg_key:opensource>content</arg_key:opensource><arg_value:opensource>first</tool_call:opensource>\nNow the second file.\n<tool_call:opensource>write_file<arg_key:opensource>path</arg_key:opensource><arg_value:opensource>b.md</arg_value:opensource><arg_key:opensource>content</arg_key:opensource><arg_value:opensource>second</arg_value:opensource></tool_call:opensource></tool_calls:opensource>",
+      "splits": "all_and_chars",
+      "want": {
+        "tool_calls": [
+          {
+            "name": "write_file",
+            "arguments": {
+              "path": "a.md",
+              "content": "first"
+            }
+          },
+          {
+            "name": "write_file",
+            "arguments": {
+              "path": "b.md",
+              "content": "second"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "kind": "parse",
       "name": "hy4_prose_tag",
       "parser": {
         "format": "hy4"
@@ -807,6 +918,33 @@
       "splits": "all_and_chars",
       "want": {
         "content": "HY4 wraps each call in <tool_call:opensource> tags."
+      }
+    },
+    {
+      "kind": "parse",
+      "name": "hy4_unclosed_value_then_call",
+      "parser": {
+        "format": "hy4"
+      },
+      "raw": "<tool_calls:opensource><tool_call:opensource>write_file<arg_key:opensource>path</arg_key:opensource><arg_value:opensource>a.md</arg_value:opensource><arg_key:opensource>content</arg_key:opensource><arg_value:opensource>first</tool_call:opensource><tool_call:opensource>write_file<arg_key:opensource>path</arg_key:opensource><arg_value:opensource>b.md</arg_value:opensource><arg_key:opensource>content</arg_key:opensource><arg_value:opensource>second</arg_value:opensource></tool_call:opensource></tool_calls:opensource>",
+      "splits": "all_and_chars",
+      "want": {
+        "tool_calls": [
+          {
+            "name": "write_file",
+            "arguments": {
+              "path": "a.md",
+              "content": "first"
+            }
+          },
+          {
+            "name": "write_file",
+            "arguments": {
+              "path": "b.md",
+              "content": "second"
+            }
+          }
+        ]
       }
     },
     {
@@ -1637,6 +1775,88 @@
     },
     {
       "kind": "parse",
+      "name": "qwen35_closer_ends_open_value",
+      "parser": {
+        "format": "qwen35"
+      },
+      "raw": "<tool_call>\n<function=f>\n<parameter=x>\nsome text\n</tool_call>\nDone.",
+      "splits": "all_and_chars",
+      "want": {
+        "content": "\nDone.",
+        "tool_calls": [
+          {
+            "name": "f",
+            "arguments": {
+              "x": "some text\n"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "kind": "parse",
+      "name": "qwen35_closer_in_value",
+      "parser": {
+        "format": "qwen35"
+      },
+      "tools": [
+        {
+          "type": "function",
+          "function": {
+            "name": "write_file",
+            "parameters": {
+              "properties": {
+                "path": {
+                  "type": "string"
+                },
+                "content": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        }
+      ],
+      "raw": "<tool_call>\n<function=write_file>\n<parameter=path>\nnotes.md\n</parameter>\n<parameter=content>\nEnd the block with </tool_call> and wait.\n</parameter>\n</function>\n</tool_call>",
+      "splits": "all_and_chars",
+      "want": {
+        "tool_calls": [
+          {
+            "name": "write_file",
+            "arguments": {
+              "path": "notes.md",
+              "content": "End the block with </tool_call> and wait."
+            }
+          }
+        ]
+      }
+    },
+    {
+      "kind": "parse",
+      "name": "qwen35_closer_then_call_in_value",
+      "parser": {
+        "format": "qwen35"
+      },
+      "raw": "<tool_call>\n<function=write_file>\n<parameter=content>\nEnd with </tool_call> and open <tool_call>\n<function=ping> next.\n</parameter>\n</function>\n</tool_call>",
+      "splits": "all_and_chars",
+      "want": {
+        "content": " and open ",
+        "tool_calls": [
+          {
+            "name": "write_file",
+            "arguments": {
+              "content": "End with "
+            }
+          },
+          {
+            "name": "ping",
+            "arguments": {}
+          }
+        ]
+      }
+    },
+    {
+      "kind": "parse",
       "name": "qwen35_nullable_string_args",
       "parser": {
         "format": "qwen35"
@@ -1696,6 +1916,34 @@
               "zip": "12345",
               "level": "2",
               "count": 7
+            }
+          }
+        ]
+      }
+    },
+    {
+      "kind": "parse",
+      "name": "qwen35_prose_after_unclosed_value",
+      "parser": {
+        "format": "qwen35"
+      },
+      "raw": "<tool_call>\n<function=write_file>\n<parameter=path>\na.md\n</parameter>\n<parameter=content>\nfirst\n</tool_call>\nNow the second file.\n<tool_call>\n<function=write_file>\n<parameter=path>\nb.md\n</parameter>\n<parameter=content>\nsecond\n</parameter>\n</function>\n</tool_call>",
+      "splits": "all_and_chars",
+      "want": {
+        "content": "\nNow the second file.\n",
+        "tool_calls": [
+          {
+            "name": "write_file",
+            "arguments": {
+              "path": "a.md",
+              "content": "first\n"
+            }
+          },
+          {
+            "name": "write_file",
+            "arguments": {
+              "path": "b.md",
+              "content": "second"
             }
           }
         ]
@@ -1779,6 +2027,33 @@
     },
     {
       "kind": "parse",
+      "name": "qwen35_stop_after_closer_in_value",
+      "parser": {
+        "format_patch": {
+          "format": "qwen35",
+          "set": {
+            "stop": [
+              "<|im_end|>"
+            ]
+          }
+        }
+      },
+      "raw": "<tool_call>\n<function=f>\n<parameter=x>\na </tool_call> b<|im_end|> c\n</parameter>\n</function>\n</tool_call>",
+      "splits": "all_and_chars",
+      "want": {
+        "content": " b",
+        "tool_calls": [
+          {
+            "name": "f",
+            "arguments": {
+              "x": "a "
+            }
+          }
+        ]
+      }
+    },
+    {
+      "kind": "parse",
       "name": "qwen35_tagged_parameter_calls",
       "parser": {
         "format": "qwen35"
@@ -1793,6 +2068,34 @@
               "city": "New York",
               "days": 3,
               "note": "line one\nline two"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "kind": "parse",
+      "name": "qwen35_unclosed_value_then_call",
+      "parser": {
+        "format": "qwen35"
+      },
+      "raw": "<tool_call>\n<function=write_file>\n<parameter=path>\na.md\n</parameter>\n<parameter=content>\nfirst\n</tool_call>\n<tool_call>\n<function=write_file>\n<parameter=path>\nb.md\n</parameter>\n<parameter=content>\nsecond\n</parameter>\n</function>\n</tool_call>",
+      "splits": "all_and_chars",
+      "want": {
+        "content": "\n",
+        "tool_calls": [
+          {
+            "name": "write_file",
+            "arguments": {
+              "path": "a.md",
+              "content": "first\n"
+            }
+          },
+          {
+            "name": "write_file",
+            "arguments": {
+              "path": "b.md",
+              "content": "second"
             }
           }
         ]

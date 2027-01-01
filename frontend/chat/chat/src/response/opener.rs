@@ -240,6 +240,21 @@ impl Opener {
         self.find_for(text, eof).map(|(at, _)| at)
     }
 
+    /// Literals that start every call, `None` if unknown.
+    pub(super) fn heads(&self) -> Option<&[String]> {
+        let heads = match self {
+            Opener::Literal(opens) => opens.as_slice(),
+            Opener::Pattern { prefix, .. } if !prefix.is_empty() => std::slice::from_ref(prefix),
+            Opener::Pattern {
+                opt_prefix: None,
+                alt_needles,
+                ..
+            } => alt_needles.as_slice(),
+            Opener::Pattern { .. } => &[],
+        };
+        (!heads.is_empty()).then_some(heads)
+    }
+
     /// Prefix hits as `(start, at)`, start before leading whitespace.
     fn hits<'a>(&'a self, text: &'a str) -> impl Iterator<Item = (usize, usize)> + 'a {
         let (prefix, lead_ws) = match self {
