@@ -34,6 +34,7 @@ pub(crate) struct Forms {
     pub(crate) y_bf16: bool,
     pub(crate) gate_bf16: bool,
     pub(crate) mid_bf16: bool,
+    pub(crate) relu_bf16: bool,
     pub(crate) relu2: bool,
     /// Bits of the soft clamp in front of the square.
     pub(crate) clamp: Option<u32>,
@@ -54,12 +55,13 @@ impl Site {
     pub(crate) fn up(tree: &Tree, at: T) -> Option<Self> {
         let squared = squared(tree, at);
         let relu2 = squared.is_some();
-        let (mat, mid_bf16, clamp) = squared.unwrap_or((at, false, None));
+        let (mat, mid_bf16, relu_bf16, clamp) = squared.unwrap_or((at, false, false, None));
         let forms = Forms {
             x_bf16: false,
             y_bf16: form_bf16(tree.node(at).form)?,
             gate_bf16: false,
             mid_bf16,
+            relu_bf16,
             relu2,
             clamp,
         };
@@ -74,6 +76,7 @@ impl Site {
             y_bf16: mix.out_bf16,
             gate_bf16: mix.w_bf16,
             mid_bf16: form_bf16(tree.node(mix.down_at).form)?,
+            relu_bf16: false,
             relu2: false,
             clamp: None,
         };
@@ -114,7 +117,7 @@ impl Site {
 }
 
 /// The product under a squared ReLU, its rounding and clamp.
-fn squared(tree: &Tree, at: T) -> Option<(T, bool, Option<u32>)> {
+fn squared(tree: &Tree, at: T) -> Option<(T, bool, bool, Option<u32>)> {
     let node = tree.node(at);
     let &[relu, other] = node.args.as_slice() else {
         return None;
@@ -133,7 +136,7 @@ fn squared(tree: &Tree, at: T) -> Option<(T, bool, Option<u32>)> {
         None => (src, None),
     };
     let product = tree.node(mat);
-    let mid_bf16 = form_bf16(product.form)? || relu_bf16;
+    let mid_bf16 = form_bf16(product.form)?;
     let alone = !tree.root(mat) && product.term == Term::Op(Op::Matmul);
-    alone.then_some((mat, mid_bf16, clamp))
+    alone.then_some((mat, mid_bf16, relu_bf16, clamp))
 }

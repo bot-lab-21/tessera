@@ -11,8 +11,43 @@ use tessera_lower::{
 };
 
 use crate::site::{Experts, Forms, Site};
+use crate::{Leaked, leak_cached};
 
 const TEXT: &str = include_str!("lanes.kernel");
+
+fn bf16_text(relu_bf16: bool) -> &'static str {
+    static CACHE: Leaked<bool, str> = Leaked::new();
+    leak_cached(&CACHE, relu_bf16, || {
+        let old = concat!(
+            "    uint b = as_uint(v);\n",
+            "    return (ushort)((b + 0x7fffu + ((b >> 16u) & 1u)) >> 16u);"
+        );
+        let new = concat!(
+            "    uint b = as_uint(v);\n",
+            "    if ((b & 0x7fffffffu) > 0x7f800000u) {\n",
+            "        return (ushort)((b >> 16u) | 0x0040u);\n",
+            "    }\n",
+            "    return (ushort)((b + 0x7fffu + ((b >> 16u) & 1u)) >> 16u);"
+        );
+        let text = TEXT.replacen(old, new, 1);
+        assert_ne!(text, TEXT, "missing BF16 converter");
+        if !relu_bf16 {
+            return text;
+        }
+        let old = concat!("    v = fmax(v, 0.0f);\n", "    v *= v;");
+        let new = concat!(
+            "    v = fmax(v, 0.0f);\n",
+            "#ifdef RELU_BF16\n",
+            "    v = from_bf16(to_bf16(v));\n",
+            "#endif\n",
+            "    v *= v;"
+        );
+        let rounded = text.replacen(old, new, 1);
+        assert_ne!(rounded, text, "missing relu2 epilogue");
+        rounded
+    })
+}
+
 const LACKS: &[Backend] = Backend::Intel.others();
 /// Beats the generic kernels where the model ties.
 const GUESS: f64 = 1.0e-12;
@@ -58,6 +93,7 @@ impl Experts {
         // Slots start at 256 bytes, eight weight rows at 64.
         let starts = self.stride.is_multiple_of(8) && self.offset.is_multiple_of(8);
         starts
+            && self.repeat != 0
             && self.k.is_multiple_of(PART)
             && self.n.is_multiple_of(2 * LANES)
             && self.n <= MAX_SURFACE
@@ -82,12 +118,18 @@ impl Experts {
             ("Y_BF16", on(forms.y_bf16)),
             ("GATE_BF16", on(forms.gate_bf16)),
             ("MID_BF16", on(forms.mid_bf16)),
+            ("RELU_BF16", on(forms.relu_bf16)),
             ("RELU2", on(forms.relu2)),
             ("CLAMP_BITS", clamp),
         ];
         let set = defs.map(|(name, value)| value.map(|v| (name, format!("{v}u"))));
         let set = set.iter().flatten().map(|(name, v)| (*name, v.as_str()));
-        prefixed(&define_prefix(set).expect("valid defines"), TEXT)
+        let base = if forms.y_bf16 || forms.mid_bf16 || forms.relu_bf16 {
+            bf16_text(forms.relu_bf16)
+        } else {
+            TEXT
+        };
+        prefixed(&define_prefix(set).expect("valid defines"), base)
     }
 }
 

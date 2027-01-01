@@ -4,6 +4,9 @@ use std::fmt::Write;
 use std::path::Path;
 use std::process::Command;
 
+use tessera_graph::{Bf16, DimName, Graph};
+use tessera_lower::form::named;
+use tessera_lower::{Compute, Device, Pins, Platform, lower};
 use tessera_testkit::Scratch;
 
 use super::{Data, LAUNCHES, Product, TOP, four_cards, same_bits};
@@ -185,6 +188,12 @@ fn has(program: &str) -> bool {
         println!("no {program}: skipped");
     }
     found
+}
+
+fn cc_path() -> Option<&'static str> {
+    ["clang", "cc", "gcc"]
+        .into_iter()
+        .find(|c| Command::new(c).arg("--version").output().is_ok())
 }
 
 fn stored(vals: &[f32], bf16: bool) -> Vec<u8> {
@@ -384,4 +393,173 @@ pub fn compile_gate() {
             assert!(!info.contains("scratch"), "{p:?}");
         }
     }
+}
+
+const BF16_NAN_HEAD: &str = r#"
+#include <stdint.h>
+#include <string.h>
+typedef uint32_t uint;
+typedef uint16_t ushort;
+static inline uint as_uint(float f) { uint u; memcpy(&u, &f, 4); return u; }
+static inline float as_float(uint u) { float f; memcpy(&f, &u, 4); return f; }
+"#;
+
+const BF16_NAN_MAIN: &str = r#"
+int main(void) {
+    uint bits[8] = {
+        0x7f800001u, 0xff800001u, 0xffffffffu, 0x3f800000u,
+        0x3f808000u, 0x3f818000u, 0x7f800000u, 0xff800000u,
+    };
+    ushort want[8] = {
+        0x7fc0u, 0xffc0u, 0xffffu, 0x3f80u,
+        0x3f80u, 0x3f82u, 0x7f80u, 0xff80u,
+    };
+    for (uint i = 0u; i < 8u; ++i) {
+        if (to_bf16(as_float(bits[i])) != want[i]) return 1;
+    }
+    return 0;
+}
+"#;
+
+const BF16_RELU_HEAD: &str = r#"
+#include <math.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+typedef uint32_t uint;
+typedef uint16_t ushort;
+static inline uint as_uint(float f) { uint u; memcpy(&u, &f, 4); return u; }
+static inline float as_float(uint u) { float f; memcpy(&f, &u, 4); return f; }
+#define RELU2 1
+#define RELU_BF16 1
+#define Y_BF16 1
+#define Y_OF(v) to_bf16(v)
+"#;
+
+const BF16_RELU_MAIN: &str = r#"
+int main(void) {
+    uint bits = as_uint(from_bf16(Y_OF(finish(1.01f))));
+    return fwrite(&bits, sizeof bits, 1, stdout) == 1 ? 0 : 1;
+}
+"#;
+
+fn bf16_source() -> &'static str {
+    let [up, _] = four_cards(512, true);
+    let plan = up.plan(1, None);
+    up.text_in(&plan).expect("BF16 lanes source")
+}
+
+/// Rejects shapes whose pick repeat rounds down to zero.
+pub fn zero_repeat_rejected() {
+    let mx4 = named("mxfp4").expect("mxfp4");
+    let f32_form = named("f32").expect("f32 form");
+    let chip = Platform::preset("intel", "0xe223").expect("a preset");
+    let mut dev = Device::default()
+        .on(chip)
+        .pinned(Pins::all(mx4).activations(f32_form).outputs(f32_form))
+        .with_compute(Compute::Exact)
+        .favoring("intel_mxfp4_up")
+        .requiring_favored(true);
+    dev.knobs.parse("intel_picked_mxfp4:on=1").expect("a knob");
+    let launch = [(DimName::Rows, 1)];
+    let valid: Graph = super::repeat_graph(1);
+    let control = lower(&valid, 0, &launch, &dev);
+    assert!(
+        control.is_ok(),
+        "original shape must lower: {:?}",
+        control.err()
+    );
+    let g: Graph = super::repeat_graph(2);
+    let result = lower(&g, 0, &launch, &dev);
+    assert!(result.is_err(), "zero repeat must be rejected");
+}
+
+/// Verifies `to_bf16` preserves signaling NaNs on the host.
+pub fn bf16_snan_preserved() {
+    let Some(cc) = cc_path() else {
+        return;
+    };
+    let text = bf16_source();
+    let start = text
+        .find("static inline ushort to_bf16(float v)")
+        .expect("BF16 converter");
+    let rest = &text[start..];
+    let end = rest.find("// Rounds a product").expect("converter end");
+    let convert = &rest[..end];
+    let dir = Scratch::new("lanes-bf16");
+    let source = dir.join("main.c");
+    let binary = dir.join("main");
+    std::fs::write(&source, format!("{BF16_NAN_HEAD}{convert}{BF16_NAN_MAIN}")).unwrap();
+    let out = Command::new(cc)
+        .args(["-std=c11", "-O2", "-ffp-contract=off"])
+        .arg(&source)
+        .arg("-o")
+        .arg(&binary)
+        .output()
+        .unwrap();
+    let out = if out.status.success() {
+        Command::new(&binary).output().unwrap()
+    } else {
+        out
+    };
+    assert!(
+        out.status.success(),
+        "BF16 host test failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+/// Verifies `finish(1.01f)` rounds to BF16 before squaring.
+pub fn bf16_relu_square() {
+    let Some(cc) = cc_path() else {
+        return;
+    };
+    let text = bf16_source();
+    let start = text
+        .find("static inline float from_bf16(ushort v)")
+        .expect("BF16 helpers");
+    let rest = &text[start..];
+    let end = rest.find("// Reads one part").expect("finish end");
+    let functions = &rest[..end];
+    let round = |v: f32| f32::from(Bf16::from(v));
+    let value = 1.01f32;
+    let expected = round(round(value) * round(value));
+    let unrounded = round(value * value);
+    assert_ne!(
+        expected.to_bits(),
+        unrounded.to_bits(),
+        "fixture must distinguish rounding order"
+    );
+    let dir = Scratch::new("lanes-bf16-finish");
+    let source = dir.join("main.c");
+    let binary = dir.join("main");
+    std::fs::write(
+        &source,
+        format!("{BF16_RELU_HEAD}{functions}{BF16_RELU_MAIN}"),
+    )
+    .unwrap();
+    let out = Command::new(cc)
+        .args(["-std=c11", "-O2", "-ffp-contract=off"])
+        .arg(&source)
+        .arg("-o")
+        .arg(&binary)
+        .arg("-lm")
+        .output()
+        .unwrap();
+    let out = if out.status.success() {
+        Command::new(&binary).output().unwrap()
+    } else {
+        out
+    };
+    assert!(
+        out.status.success(),
+        "BF16 finish host test failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let got = u32::from_ne_bytes(out.stdout.as_slice().try_into().expect("finish output"));
+    assert_eq!(
+        got,
+        expected.to_bits(),
+        "finish(1.01f) must round before squaring"
+    );
 }

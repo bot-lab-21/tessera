@@ -34,6 +34,13 @@ fn chip_takes_both() {
 }
 
 #[test]
+fn repeat_and_bf16() {
+    host::zero_repeat_rejected();
+    host::bf16_snan_preserved();
+    host::bf16_relu_square();
+}
+
+#[test]
 fn rows_agree() {
     host::rows_agree();
 }

@@ -88,6 +88,7 @@ impl Product {
             y_bf16: self.bf16,
             gate_bf16: self.bf16 && self.mix,
             mid_bf16: self.bf16,
+            relu_bf16: self.bf16 && !self.mix,
             relu2: !self.mix,
             clamp: self.clamp.then_some(CAP.to_bits()),
         }
@@ -191,7 +192,8 @@ impl Product {
                         true => CAP * (round(v) * (1.0 / CAP)).clamp(-8.0, 8.0).tanh(),
                         false => round(v),
                     };
-                    v.max(0.0) * v.max(0.0)
+                    let v = round(v.max(0.0));
+                    v * v
                 }),
             };
             f64::from(round(done))
@@ -310,6 +312,50 @@ impl Product {
             Source::Made(_) => None,
         }
     }
+}
+
+/// One picked expert row with `repeat` inputs.
+pub(crate) fn repeat_graph(repeat: u64) -> Graph {
+    let dims = vec![
+        Dim::bounded(Rows, 4096),
+        Dim::fixed(Sets, 4),
+        Dim::fixed(TopK, 1),
+        Dim::fixed(Hidden, 256),
+        Dim::fixed(Ffn, 32),
+    ];
+    let m = Model::new(dims);
+    let w = Linears::declare(
+        &m,
+        &mut vec![PathSeg::Field("w".into())],
+        &[Sets.into(), Hidden.into(), Ffn.into()],
+    );
+    let ports = [
+        Port {
+            role: Role::Tokens,
+            ty: TensorType::new([Rows, TopK, Hidden], DType::F32),
+        },
+        Port {
+            role: Role::Picks,
+            ty: TensorType::new([Rows, TopK], DType::U32),
+        },
+    ];
+    let ins = m.entry_many(EntryKind::Forward, &ports);
+    let out = ins[0].matmul_rows(&m.pick(&w, &ins[1]));
+    let mut g = m.finish_many(&[(Role::Logits, &out)]);
+    let x = g
+        .nodes
+        .iter()
+        .position(|n| matches!(n.op, Op::Input { entry: 0, port: 0 }))
+        .expect("x input");
+    g.nodes[x].ty.shape.0[1] = tessera_graph::DimExpr::Const(repeat);
+    g.entries[0].inputs[0].ty.shape.0[1] = tessera_graph::DimExpr::Const(repeat);
+    let mat = g
+        .nodes
+        .iter_mut()
+        .find(|n| matches!(n.op, Op::Matmul))
+        .expect("matmul");
+    mat.ty.shape.0[1] = tessera_graph::DimExpr::Const(repeat);
+    g
 }
 
 /// One output row's sum, added as the kernels add.
