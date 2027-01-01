@@ -323,3 +323,90 @@ fn moe_dec_gpu() {
         );
     }
 }
+
+#[test]
+fn tbfbits_nan_canonical() {
+    let cc = ["clang", "cc", "gcc"].into_iter().find(|cc| {
+        std::process::Command::new(cc)
+            .arg("--version")
+            .output()
+            .map(|out| out.status.success())
+            .unwrap_or(false)
+    });
+    let Some(cc) = cc else {
+        eprintln!("C compiler unavailable, skipping tbfbits NaN test");
+        return;
+    };
+    let kernel = include_str!("../src/trellis.kernel");
+    let start = kernel
+        .find("static inline uint tbfbits(")
+        .expect("tbfbits helper");
+    let rest = &kernel[start..];
+    let end = rest.find("// f32 to f16 bits").expect("tbfbits end");
+    let helper = &rest[..end];
+    let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("tbfbits-nan-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let source = dir.join("main.c");
+    let binary = dir.join("main");
+    std::fs::write(
+        &source,
+        format!(
+            r#"
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+typedef uint32_t uint;
+static inline uint as_uint(float f) {{ uint u; memcpy(&u, &f, 4); return u; }}
+static inline float as_float(uint u) {{ float f; memcpy(&f, &u, 4); return f; }}
+{helper}
+int main(void) {{
+    uint in_bits[15] = {{
+        0x7f800001u, 0x7fff8000u, 0xffff8000u, 0x7fc00000u, 0xffc00000u,
+        0x00000000u, 0x80000000u, 0x7f800000u, 0xff800000u, 0x3f808000u,
+        0x3f818000u, 0x00008000u, 0x007fffffu, 0x7f7fffffu, 0xbf808000u,
+    }};
+    uint out_bits[15];
+    for (int i = 0; i < 15; i++) {{
+        out_bits[i] = tbfbits(as_float(in_bits[i]));
+    }}
+    return fwrite(out_bits, sizeof(out_bits), 1u, stdout) == 1u ? 0 : 1;
+}}
+"#
+        ),
+    )
+    .unwrap();
+    let out = std::process::Command::new(cc)
+        .args(["-std=c11", "-O2", "-ffp-contract=off"])
+        .arg(&source)
+        .arg("-o")
+        .arg(&binary)
+        .output()
+        .unwrap();
+    let out = if out.status.success() {
+        std::process::Command::new(&binary).output().unwrap()
+    } else {
+        out
+    };
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(
+        out.status.success(),
+        "tbfbits host test failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let bits: Vec<u32> = out
+        .stdout
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|b| u32::from_ne_bytes(*b))
+        .collect();
+    assert_eq!(
+        bits,
+        [
+            0x7fc0, 0x7fc0, 0xffc0, 0x7fc0, 0xffc0, 0x0000, 0x8000, 0x7f80, 0xff80, 0x3f80, 0x3f82,
+            0x0000, 0x0080, 0x7f80, 0xbf80,
+        ]
+    );
+}

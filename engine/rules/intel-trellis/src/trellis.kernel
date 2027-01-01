@@ -37,7 +37,9 @@ static inline float tbf(uint h) {
 // f32 to bf16 bits, round to nearest even.
 static inline uint tbfbits(float v) {
     uint b = as_uint(v);
-    return (b + 0x7fffu + ((b >> 16u) & 1u)) >> 16u;
+    uint r = (b + 0x7fffu + ((b >> 16u) & 1u)) >> 16u;
+    uint n = ((b >> 16u) & 0x8000u) | 0x7fc0u;
+    return (b & 0x7fffffffu) > 0x7f800000u ? n : r;
 }
 
 // f32 to f16 bits, nearest even, inf on overflow.
