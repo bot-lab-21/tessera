@@ -49,6 +49,17 @@ fn nf4_row_scale() {
         .chain((32..64).map(|i| ex(i, 2.0)))
         .collect();
     assert_eq!((&eo[0..64], &eo[128..192], eo[96]), (&w0[..], &w0[..], 0.0));
+    let (fp4_path, mut fp4_raw) = (dir.join("fp4.bin"), [0x92u8; 68]);
+    fp4_raw[16] = 0xb5;
+    fp4_raw[64..].copy_from_slice(&[127, 128, 126, 0]);
+    std::fs::write(&fp4_path, fp4_raw).unwrap();
+    let mut fcfg = PleConfig::direct(fp4_path.clone(), 0, PleRowFormat::Fp4E8m0Group32, 2, 64, 4);
+    fcfg.tables[0].shards[0] = PleShard::new(fp4_path, 0, 2).with_scale_offset(64);
+    let mut fstore = PleStore::open(fcfg).unwrap();
+    let ft = fstore.fill_tokens(&[1, 0], 2).unwrap();
+    let (fo, mut w4) = (ft.floats().unwrap(), vec![0.0f32; 64]);
+    tessera_mem::ple::decode_fp4_e8m0(&fp4_raw[..32], &fp4_raw[64..66], &mut w4);
+    assert!((fo[64], fo[65], fo[96], fo[97]) == (1.0, -0.5, 6.0, -3.0) && fo[64..128] == w4[..]);
 }
 #[test]
 fn fp8_e8m0_exact() {

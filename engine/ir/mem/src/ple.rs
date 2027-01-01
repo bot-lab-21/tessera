@@ -47,6 +47,8 @@ pub enum PleRowFormat {
     Nf4RowScale { stride: usize },
     /// Split FP8 E4M3 codes with per-32 E8M0 scales.
     Fp8E8m0Group32,
+    /// Split FP4 E2M1 codes with per-32 E8M0 scales.
+    Fp4E8m0Group32,
     /// Row-trellis codes with external `suh` and `svh` scales.
     RowTrellis { k: u32, codebook: Codebook },
     /// FITQ `int8row` with separate per-row fp16 scales.
@@ -60,6 +62,7 @@ impl PleRowFormat {
             Self::F32 => row_dim * 4,
             Self::Bf16 => row_dim * 2,
             Self::Fp8(_) | Self::Fp8E8m0Group32 | Self::FitqInt8Row => row_dim,
+            Self::Fp4E8m0Group32 => row_dim / 2,
             Self::Fp8RowScale { stride } | Self::Nf4RowScale { stride } => stride,
             Self::RowTrellis { k, codebook } => {
                 trellis::row_bytes(k, codebook, row_dim).unwrap_or(0)
@@ -70,7 +73,7 @@ impl PleRowFormat {
     /// On-disk scale byte stride per row when stored separately.
     pub fn scale_bytes(self, row_dim: usize) -> usize {
         match self {
-            Self::Fp8E8m0Group32 => row_dim / 32,
+            Self::Fp8E8m0Group32 | Self::Fp4E8m0Group32 => row_dim / 32,
             Self::FitqInt8Row => 2,
             _ => 0,
         }
@@ -82,6 +85,7 @@ impl PleRowFormat {
             Self::Fp8RowScale { .. } | Self::FitqInt8Row => row_dim + 2,
             Self::Nf4RowScale { .. } => row_dim / 2 + 2,
             Self::Fp8E8m0Group32 => row_dim + row_dim / 32,
+            Self::Fp4E8m0Group32 => row_dim / 2 + row_dim / 32,
             _ => self.disk_bytes(row_dim),
         }
     }
@@ -100,8 +104,8 @@ impl PleRowFormat {
             }
             Self::Nf4RowScale { stride } => (stride < row_dim / 2 + 2)
                 .then(|| format!("NF4 stride {stride} < {}", row_dim / 2 + 2)),
-            Self::Fp8E8m0Group32 => (!row_dim.is_multiple_of(32))
-                .then(|| format!("FP8 E8M0 row_dim {row_dim} must divide by 32")),
+            Self::Fp8E8m0Group32 | Self::Fp4E8m0Group32 => (!row_dim.is_multiple_of(32))
+                .then(|| format!("MX E8M0 row_dim {row_dim} must divide by 32")),
             Self::RowTrellis { k, codebook } => trellis::row_bytes(k, codebook, row_dim)
                 .is_none()
                 .then(|| format!("invalid row-trellis K{k} {codebook:?} width {row_dim}")),
@@ -150,12 +154,36 @@ impl PleRowFormat {
                 let (codes, scales) = raw.split_at(row_dim);
                 decode_fp8_e8m0(codes, scales, &mut dst[..row_dim]);
             }
+            Self::Fp4E8m0Group32 => {
+                let (codes, scales) = raw.split_at(row_dim / 2);
+                decode_fp4_e8m0(codes, scales, &mut dst[..row_dim]);
+            }
             Self::FitqInt8Row => {
                 let (codes, sc) = raw.split_at(row_dim);
                 let scale = F16(u16::from_le_bytes([sc[0], sc[1]]));
                 fitq::decode_int8_row(codes, scale, &mut dst[..row_dim]);
             }
             Self::RowTrellis { .. } => unreachable!("row trellis needs scales"),
+        }
+    }
+}
+
+/// Decodes FP4 E2M1 nibble pairs with per-32 E8M0 scales.
+pub fn decode_fp4_e8m0(codes: &[u8], scales: &[u8], dst: &mut [f32]) {
+    const E2M1: [f32; 16] = [
+        0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0,
+    ];
+    let ((out_blks, _), (code_blks, _)) = (dst.as_chunks_mut::<32>(), codes.as_chunks::<16>());
+    for ((ob, cb), &sb) in out_blks.iter_mut().zip(code_blks).zip(scales) {
+        let scale = match sb {
+            255 => f32::NAN,
+            0 => f32::from_bits(0x0040_0000),
+            b => f32::from_bits((b as u32) << 23),
+        };
+        let (pairs, _) = ob.as_chunks_mut::<2>();
+        for (pair, &b) in pairs.iter_mut().zip(cb) {
+            pair[0] = E2M1[(b & 0x0f) as usize] * scale;
+            pair[1] = E2M1[(b >> 4) as usize] * scale;
         }
     }
 }

@@ -7,7 +7,7 @@ use tessera_kv::file_at::{RangeCache, advise_random};
 pub use tessera_kv::ple_io::PleShard;
 pub(super) use tessera_kv::ple_io::pad_tail;
 use tessera_mem::fitq;
-use tessera_mem::ple::{PleRowFormat, decode_fp8_e8m0};
+use tessera_mem::ple::{PleRowFormat, decode_fp4_e8m0, decode_fp8_e8m0};
 
 /// Maximum launch rows eligible for decode head-sharding.
 pub const HEAD_SHARD_MAX_ROWS: usize = 256;
@@ -136,7 +136,7 @@ pub(super) fn decode_misses_par(t: &super::TableReader, out: &mut [f32]) {
     let one = |s: &super::ShardSpan, id: u64, rel: usize, dr: u64, sc: f32, dst: &mut [f32]| {
         if matches!(
             t.cfg.format,
-            PleRowFormat::Fp8E8m0Group32 | PleRowFormat::FitqInt8Row
+            PleRowFormat::Fp8E8m0Group32 | PleRowFormat::Fp4E8m0Group32 | PleRowFormat::FitqInt8Row
         ) {
             let sp = if s.scale_bytes > 0 {
                 let o = s.scale_buf_off + (dr * sb) as usize;
@@ -147,11 +147,17 @@ pub(super) fn decode_misses_par(t: &super::TableReader, out: &mut [f32]) {
                     .and_then(|c| c.get(id, t.scale_bytes))
                     .expect("PLE scale")
             };
-            if matches!(t.cfg.format, PleRowFormat::FitqInt8Row) {
-                let scale = F16(u16::from_le_bytes([sp[0], sp[1]]));
-                fitq::decode_int8_row(&t.read_buf[rel..rel + t.disk_bytes], scale, dst);
-            } else {
-                decode_fp8_e8m0(&t.read_buf[rel..rel + t.disk_bytes], sp, dst);
+            match t.cfg.format {
+                PleRowFormat::FitqInt8Row => {
+                    let scale = F16(u16::from_le_bytes([sp[0], sp[1]]));
+                    fitq::decode_int8_row(&t.read_buf[rel..rel + t.disk_bytes], scale, dst);
+                }
+                PleRowFormat::Fp4E8m0Group32 => {
+                    decode_fp4_e8m0(&t.read_buf[rel..rel + t.disk_bytes], sp, dst);
+                }
+                _ => {
+                    decode_fp8_e8m0(&t.read_buf[rel..rel + t.disk_bytes], sp, dst);
+                }
             }
         } else {
             t.decode(id, &t.read_buf[rel..rel + t.cache_bytes], sc, dst);

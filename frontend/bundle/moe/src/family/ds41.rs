@@ -704,19 +704,24 @@ pub(crate) fn ple(ask: &Ask, _: &Weights) -> Result<Option<PleConfig>> {
             )
             .into());
         }
-        let want_w = sp.total_rows * eng.head_dim;
+        let want_w8 = sp.total_rows * eng.head_dim;
+        let want_w4 = sp.total_rows * (eng.head_dim / 2);
         let want_s = sp.total_rows * (eng.head_dim / 32);
-        if w_bytes != want_w || s_bytes != want_s {
+        let format = if w_bytes == want_w8 && s_bytes == want_s {
+            PleRowFormat::Fp8E8m0Group32
+        } else if w_bytes == want_w4 && s_bytes == want_s {
+            PleRowFormat::Fp4E8m0Group32
+        } else {
             return Err(format!(
-                "engram L{} bytes ({w_bytes}, {s_bytes}) != ({want_w}, {want_s})",
+                "engram L{} bytes ({w_bytes}, {s_bytes}) != ({want_w8}|{want_w4}, {want_s})",
                 sp.layer_id
             )
             .into());
-        }
+        };
         let shard = PleShard::new(w_path, w_off, sp.total_rows).with_scale_offset(s_off);
         tables.push(PleTable {
             shards: vec![shard],
-            format: PleRowFormat::Fp8E8m0Group32,
+            format,
             multipliers: sp.multipliers,
             offsets: sp.offsets,
             vocab_sizes: sp.vocab_sizes,
