@@ -6,7 +6,7 @@ use tessera_ax8860_axk::testutil::{Parity, bf16_pins, device, model};
 use tessera_ax8860_linear::{monokernel::*, pack::*, tiling::*};
 use tessera_graph::{
     DType, Dim, DimExpr, DimName::Rows, Entry, EntryKind, Graph, Node, NodeId, Op, Output, PathSeg,
-    Port, Role, TensorType, Weight,
+    Port, Role, Shape, TensorType, View, Weight,
 };
 use tessera_lower::{Backend, Pins, Source, form::BF16_FORM, form::named, lower};
 use tessera_testkit::graphs::{chain, dense};
@@ -58,10 +58,17 @@ fn matmul_graph(xs: &[u64], ws: &[u64], ys: &[u64], weight: bool) -> Graph {
     g.nodes.extend([
         nd(Op::Input { entry: 0, port: 0 }, vec![], xt),
         nd(w_op, vec![], wt),
-        nd(Op::Matmul, vec![NodeId(0), NodeId(1)], yt),
     ]);
-    let (node, kind) = (NodeId(2), EntryKind::Forward);
-    let outputs = vec![Output { role, node }];
+    let mut w_id = NodeId(1);
+    if ws.len() == 2 && xs.len() == 3 {
+        let rty = ty(&[xs[0], ys[2], ws[1]]);
+        let v = View::Reshape(Shape(rty.shape.0.clone()));
+        g.nodes.push(nd(Op::View(v), vec![w_id], rty));
+        w_id = NodeId(2);
+    }
+    let node = NodeId(g.nodes.len() as u32);
+    g.nodes.push(nd(Op::Matmul, vec![NodeId(0), w_id], yt));
+    let (kind, outputs) = (EntryKind::Forward, vec![Output { role, node }]);
     g.entries.push(Entry {
         kind,
         inputs,
@@ -80,13 +87,11 @@ fn bf16_kernels_multiply() {
         let g = dense(64, 256, n, 0);
         check(&g, bf16_pins(), m, 1.0, &["ax8860_matmul"], 4e-3);
     }
-}
-
-#[test]
-fn bf16_large_head() {
-    // An output head with more than 512 MB of weights.
     let head = dense(64, 2560, 151_936, 0);
     assert!(lower(&head, 0, &[(Rows, 1)], &device(bf16_pins())).is_ok());
+    let g_pre = chain(&[Dim::bounded(Rows, 256)], 5120, 5120, 1);
+    let p_pre = lower(&g_pre, 0, &[(Rows, 128)], &device(bf16_pins())).unwrap();
+    assert!(p_pre.steps[1].kernel.load(128).unwrap().reads[1] <= (5120 * 5120 * 2 * 2) as f64);
 }
 
 #[test]
@@ -110,15 +115,22 @@ fn quant_kernels_multiply() {
         check(&g, nv.clone(), 9, s, &["ax8860_matmul"], 5e-3);
     }
     let bg = matmul_graph(&[3, 0, 256], &[3, 144, 256], &[3, 0, 144], true);
+    let rg = matmul_graph(&[2, 0, 256], &[256, 256], &[2, 0, 128], true);
     let ks = "most=256 joined=2 bf16_buffers=2 bf16_ahead=1 buffers=2 ahead=1 \
               fp4_pass_in=512 fp8_pass_in=512 w4a8_buffers=2 w4a8_ahead=1 w4a8_pass_in=256";
     for form in ["bf16", "mxfp4p", "mxfp8p", "nvfp4p", "w4a8p"] {
-        let mut p = Parity::new(&bg, Pins::all(named(form).unwrap()).activations(BF16_FORM));
+        let pins = Pins::all(named(form).unwrap()).activations(BF16_FORM);
+        let mut p = Parity::new(&bg, pins.clone());
         for k in ks.split_whitespace() {
             p.device.knobs.parse(&format!("ax8860_matmul:{k}")).unwrap();
         }
         let inp = p.inputs(&[(Rows, 4)]);
         assert!(p.step(&[(Rows, 4)], &inp, &["ax8860_matmul"]) < 2.5e-2);
+        if form == "mxfp4p" {
+            assert!(lower(&rg, 0, &[(Rows, 4)], &device(pins)).is_err());
+        } else {
+            check(&rg, pins, 4, 1.0, &["ax8860_matmul"], 2.5e-2);
+        }
     }
 }
 
@@ -130,13 +142,6 @@ fn quantized_beats_bf16() {
             assert!(sim_cycles(f, m, 4096, 4096) < bf);
         }
     }
-}
-
-#[test]
-fn prefill_tiles_rows() {
-    let g_pre = chain(&[Dim::bounded(Rows, 256)], 5120, 5120, 1);
-    let p_pre = lower(&g_pre, 0, &[(Rows, 128)], &device(bf16_pins())).unwrap();
-    assert!(p_pre.steps[1].kernel.load(128).unwrap().reads[1] <= (5120 * 5120 * 2 * 2) as f64);
 }
 
 #[test]

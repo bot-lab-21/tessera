@@ -2,7 +2,7 @@
 
 use crate::cost::{BEAT_BYTES, OCM_BYTES, OCM_SAFE, SIM_COST, SimCost, transfer_bytes};
 use tessera_ax8860_axk::{AxKernel, Axk, Const, LACKS, is_bf16};
-use tessera_graph::Op;
+use tessera_graph::{Op, View};
 use tessera_lower::form::Load as Stored;
 use tessera_lower::{Draft, Load, Ops, T, Term, Tree, plan_target};
 use tessera_sites::Matmul;
@@ -213,6 +213,34 @@ struct Site {
     w_form: &'static dyn Stored,
 }
 
+fn batched_weight(tree: &Tree, w: T, [batches, n, k]: [usize; 3]) -> Option<T> {
+    if tree.leaf(w) {
+        return Some(w);
+    }
+    let wn = tree.node(w);
+    if !matches!(wn.term, Term::Op(Op::View(View::Reshape(_)))) {
+        return None;
+    }
+    let leaf = *wn.args.first()?;
+    let ln = tree.node(leaf);
+    if !tree.leaf(leaf) || ln.form.name() != wn.form.name() {
+        return None;
+    }
+    let [leaf_n, leaf_k] = ln.shape[..] else {
+        return None;
+    };
+    if leaf_k != k || batches.checked_mul(n) != Some(leaf_n) {
+        return None;
+    }
+    let flat_ok = match ln.form.name() {
+        "bf16" | "mxfp8p" | "nvfp4p" => true,
+        "w4a8p" => batches == 1 || n.is_multiple_of(JOB_OUTPUTS),
+        "mxfp4p" => batches == 1,
+        _ => false,
+    };
+    flat_ok.then_some(leaf)
+}
+
 fn find_site(tree: &Tree, at: T) -> Option<Site> {
     let node = tree.node(at);
     if node.term != Term::Op(Op::Matmul) {
@@ -238,22 +266,24 @@ fn find_site(tree: &Tree, at: T) -> Option<Site> {
         });
     }
     let (x, w) = (node.args[0], *node.args.get(1)?);
-    if !tree.leaf(w) {
-        return None;
-    }
     let [batches, n, k] = tree.node(w).shape[..] else {
         return None;
     };
+    let w = batched_weight(tree, w, [batches, n, k])?;
     let elements = tree.elements(x);
     let stride = batches.checked_mul(k)?;
     if stride == 0 || !elements.is_multiple_of(stride) {
+        return None;
+    }
+    let m = elements / stride;
+    if tree.elements(at) != batches.checked_mul(m)?.checked_mul(n)? {
         return None;
     }
     Some(Site {
         x,
         w,
         batches,
-        m: elements / stride,
+        m,
         n,
         stored_n: n,
         k,
