@@ -827,6 +827,11 @@ impl Knobs {
         RankKnobs::of(self).phase_lane() as u8
     }
 
+    /// Whether `ranks:launch_times` times waited launches.
+    pub fn launch_times(&self) -> bool {
+        RankKnobs::of(self).launch_times() != 0
+    }
+
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
     }
@@ -843,6 +848,7 @@ knob_table! {
     eager_rows = 0, knob 0..=(u32::MAX as u64);
     phase_heavy = 0, knob 0..=64;
     phase_lane = 3, knob 1..=3;
+    launch_times = 0, knob 0..=1;
 }
 
 impl TryFrom<Vec<(String, u64)>> for Knobs {
