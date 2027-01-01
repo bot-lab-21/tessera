@@ -30,8 +30,8 @@ fn p(d: impl Into<tessera_graph::Shape>, dt: DType) -> Port {
     }
 }
 
-fn build(ragged: bool, ratio: usize) -> (Graph, Vec<Tensor>) {
-    let (seqs, ctx, heads, hd, ih, id) = (2usize, 12usize, 4usize, 16usize, 4usize, 8usize);
+fn build(ragged: bool, ratio: usize, hd: usize) -> (Graph, Vec<Tensor>) {
+    let (seqs, ctx, heads, ih, id) = (2usize, 12usize, 4usize, 4usize, 8usize);
     let ws = vec![
         Tensor::f32(vec![hd], fill(hd, 13, 1.0)),
         Tensor::f32(vec![heads], fill(heads, 7, 0.0)),
@@ -195,31 +195,32 @@ fn build(ragged: bool, ratio: usize) -> (Graph, Vec<Tensor>) {
 
 #[test]
 fn ds41_ops_parity() {
-    let (seqs, ctx, heads, hd, ih, id) = (2usize, 12usize, 4usize, 16usize, 4usize, 8usize);
-    let qd = fill(seqs * ctx * heads * hd, 37, 0.0);
-    let sd = fill(seqs * ctx * hd, 23, 0.04);
-    let rkd = fill(seqs * ctx * hd, 29, -0.03);
-    let rgd = fill(seqs * ctx * hd, 19, 0.02);
-    let iqd = fill(seqs * ctx * ih * id, 41, 0.05);
-    let iwd = fill(seqs * ctx * ih, 17, 0.15);
-    let ikd = fill(seqs * ctx * id, 23, -0.02);
-    let win = [
-        Tensor::f32(vec![seqs, ctx, heads, hd], qd.clone()),
-        Tensor::f32(vec![seqs, ctx, 1, hd], sd.clone()),
-        Tensor::f32(vec![seqs, ctx, hd], rkd.clone()),
-        Tensor::f32(vec![seqs, ctx, hd], rgd.clone()),
-        Tensor::f32(vec![seqs, ctx, ih, id], iqd.clone()),
-        Tensor::f32(vec![seqs, ctx, ih], iwd.clone()),
-        Tensor::f32(vec![seqs, ctx, id], ikd.clone()),
-    ];
-    let wv: Vec<_> = win.iter().map(Tensor::view).collect();
+    let (seqs, ctx, heads, ih, id) = (2usize, 12usize, 4usize, 4usize, 8usize);
     // Interleaved rows split a compressed row across slots.
     let mut dev = Device::guess(&runs()[0]).pinned(Pins::all(F32_FORM));
     dev.kept = tessera_lower::kept::named("interleaved").unwrap();
     let sz = [(Context, ctx as u64), (Rows, 2)];
-    assert!(lower(&build(true, 2).0, 0, &sz, &dev).is_err());
-    for ratio in [1usize, 2] {
-        let ((gw, ws), (gs, _)) = (build(false, ratio), build(true, ratio));
+    assert!(lower(&build(true, 2, 16).0, 0, &sz, &dev).is_err());
+    // Keys of one lane group, then of three.
+    for (ratio, hd) in [(1, 16), (2, 576)] {
+        let ((gw, ws), (gs, _)) = (build(false, ratio, hd), build(true, ratio, hd));
+        let qd = fill(seqs * ctx * heads * hd, 37, 0.0);
+        let sd = fill(seqs * ctx * hd, 23, 0.04);
+        let rkd = fill(seqs * ctx * hd, 29, -0.03);
+        let rgd = fill(seqs * ctx * hd, 19, 0.02);
+        let iqd = fill(seqs * ctx * ih * id, 41, 0.05);
+        let iwd = fill(seqs * ctx * ih, 17, 0.15);
+        let ikd = fill(seqs * ctx * id, 23, -0.02);
+        let win = [
+            Tensor::f32(vec![seqs, ctx, heads, hd], qd.clone()),
+            Tensor::f32(vec![seqs, ctx, 1, hd], sd.clone()),
+            Tensor::f32(vec![seqs, ctx, hd], rkd.clone()),
+            Tensor::f32(vec![seqs, ctx, hd], rgd.clone()),
+            Tensor::f32(vec![seqs, ctx, ih, id], iqd.clone()),
+            Tensor::f32(vec![seqs, ctx, ih], iwd.clone()),
+            Tensor::f32(vec![seqs, ctx, id], ikd.clone()),
+        ];
+        let wv: Vec<_> = win.iter().map(Tensor::view).collect();
         let want = tessera_interp::run(&gw, &ws, 0, &win).unwrap()[0]
             .floats()
             .unwrap()

@@ -81,7 +81,7 @@ mqa_attend_kernel! {
     emits = da_emits,
     source = da_source(self),
     launches = da_launches,
-    shape = Shape::grid((self.spec.groups().max(1), 1), ATTN_THREADS as usize),
+    shape = Shape::grid((self.spec.groups().max(1), 1), self.spec.width()),
     load = da_load,
     load_key = tessera_lower::load_key((self.spec.key(), self.swa_stride, self.swa_mode, self.ratio, self.window, self.id_stride, self.topk, self.cd, self.has_dep, self.no_sinks, self.comp_form.name())),
     unproven,
@@ -124,64 +124,30 @@ fn da_source(k: &DualAttendStep) -> Source {
         k.cd as u32,
     ];
     let hs = u32::from(!k.no_sinks);
-    let raw = match (s.ragged, k.swa_mode) {
-        (false, _) => ds_dual_attend_ir::<false, 0>(
-            r,
-            w,
-            is,
-            tk,
-            cd,
-            d,
-            hs,
-            s.hg,
-            s.q_form,
-            s.swa_form,
-            k.comp_form,
-            s.out_form,
-        ),
-        (true, 0) => ds_dual_attend_ir::<true, 0>(
-            r,
-            w,
-            is,
-            tk,
-            cd,
-            d,
-            hs,
-            s.hg,
-            s.q_form,
-            s.swa_form,
-            k.comp_form,
-            s.out_form,
-        ),
-        (true, 1) => ds_dual_attend_ir::<true, 1>(
-            r,
-            w,
-            is,
-            tk,
-            cd,
-            d,
-            hs,
-            s.hg,
-            s.q_form,
-            s.swa_form,
-            k.comp_form,
-            s.out_form,
-        ),
-        (true, _) => ds_dual_attend_ir::<true, 2>(
-            r,
-            w,
-            is,
-            tk,
-            cd,
-            d,
-            hs,
-            s.hg,
-            s.q_form,
-            s.swa_form,
-            k.comp_form,
-            s.out_form,
-        ),
+    let [n, st, hf] = s.reduction();
+    let ir = match (s.ragged, k.swa_mode) {
+        (false, _) => ds_dual_attend_ir::<false, 0>,
+        (true, 0) => ds_dual_attend_ir::<true, 0>,
+        (true, 1) => ds_dual_attend_ir::<true, 1>,
+        (true, _) => ds_dual_attend_ir::<true, 2>,
     };
+    let raw = ir(
+        r,
+        w,
+        is,
+        tk,
+        cd,
+        d,
+        hs,
+        s.hg,
+        n,
+        st,
+        hf,
+        s.q_form,
+        s.swa_form,
+        k.comp_form,
+        s.out_form,
+    );
     kept_source(
         raw,
         s.ragged,
@@ -206,8 +172,8 @@ fn da_launches(k: &DualAttendStep, step: &Step) -> Vec<Launch> {
 fn da_load(k: &DualAttendStep, _: usize) -> Option<Load> {
     let hpg = (k.spec.heads as f64 / k.spec.head_groups().max(1) as f64).max(1.0);
     let trip = Ops {
-        float: hpg * 4.0 * (k.spec.dim as f64 / ATTN_THREADS as f64),
-        loads: hpg * (k.spec.dim as f64 / ATTN_THREADS as f64),
+        float: hpg * 4.0 * (k.spec.dim as f64 / k.spec.width() as f64),
+        loads: hpg * (k.spec.dim as f64 / k.spec.width() as f64),
         width: 4.0,
         ..Ops::default()
     };

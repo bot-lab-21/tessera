@@ -7,9 +7,8 @@ use tessera_codegen::prelude::*;
 use tessera_lower::form::Load as Stored;
 use tessera_lower::{Arg, Extent, Kernel, Launch, Load, Ops, Shape, Source, Step, ZoneKind};
 
+/// Most threads that share one head group.
 pub(crate) const ATTN_THREADS: u32 = 256;
-pub(crate) const ATTN_STEPS: u32 = 8;
-pub(crate) const ATTN_HALF: u32 = 128;
 
 /// Picks how many Q heads share each KV read.
 pub(crate) fn head_group(heads: usize, rows_most: usize) -> usize {
@@ -61,13 +60,16 @@ macro_rules! mqa_attend_kernel {
             #[build] $dim: u32,
             #[build] has_sinks: u32,
             #[build] hg: usize,
+            #[build] width: u32,
+            #[build] steps: u32,
+            #[build] half: u32,
             scale: f32,
             #[build] q_form: &'static dyn Stored,
             #[build] swa_form: &'static dyn Stored,
             $( #[build] $ef: &'static dyn Stored, )*
             #[build] out_form: &'static dyn Stored,
         ) {
-            let group = gid() / crate::attend::ATTN_THREADS;
+            let group = gid() / width;
             let limit = if $ragged { total_rows } else { $seqs * $ctx };
             let $row = group / head_groups;
             if $row >= limit {
@@ -75,8 +77,8 @@ macro_rules! mqa_attend_kernel {
             }
             let h0 = (group % head_groups) * hg as u32;
             let $d0 = lid();
-            let $d1 = $d0 + crate::attend::ATTN_THREADS;
-            let $d2 = $d1 + crate::attend::ATTN_THREADS;
+            let $d1 = $d0 + width;
+            let $d2 = $d1 + width;
             let $s = if $ragged { slots[$row as u64] } else { $row / $ctx };
             let $p = if $ragged {
                 positions[$row as u64]
@@ -129,7 +131,7 @@ macro_rules! mqa_attend_kernel {
                 }
             }
 
-            let mut red = shared::<f32>(hg as u32 * crate::attend::ATTN_THREADS);
+            let mut red = shared::<f32>(hg as u32 * width);
             if in_bounds {
                 $($setup)*
                 for $idx in 0..($($count)*) {
@@ -141,15 +143,15 @@ macro_rules! mqa_attend_kernel {
                     if $valid {
                         for h in (0..hg as u32).unroll(hg as u32) {
                             let hi = h as usize;
-                            red[h * crate::attend::ATTN_THREADS + $d0] =
+                            red[h * width + $d0] =
                                 q_lo[hi] * $kv0 + q_hi[hi] * $kv1 + q_ex[hi] * $kv2;
                         }
                         barrier();
-                        let mut span = crate::attend::ATTN_HALF;
-                        for _step in 0..crate::attend::ATTN_STEPS {
+                        let mut span = half;
+                        for _step in 0..steps {
                             if $d0 < span {
                                 for h in (0..hg as u32).unroll(hg as u32) {
-                                    let b = h * crate::attend::ATTN_THREADS + $d0;
+                                    let b = h * width + $d0;
                                     red[b] += red[b + span];
                                 }
                             }
@@ -158,7 +160,7 @@ macro_rules! mqa_attend_kernel {
                         }
                         for h in (0..hg as u32).unroll(hg as u32) {
                             let hi = h as usize;
-                            let logit = red[h * crate::attend::ATTN_THREADS] * scale;
+                            let logit = red[h * width] * scale;
                             let next_m = max(best[hi], logit);
                             let w_old = exp(best[hi] - next_m);
                             let w_new = exp(logit - next_m);
@@ -264,7 +266,7 @@ mqa_attend_kernel! {
     emits = attn_emits,
     source = attn_source(self),
     launches = attn_launches,
-    shape = Shape::grid((self.spec.groups().max(1), 1), ATTN_THREADS as usize),
+    shape = Shape::grid((self.spec.groups().max(1), 1), self.spec.width()),
     load = attn_load,
     load_key = tessera_lower::load_key((self.spec.key(), self.max_blocks, self.comp_stride, self.ratio, self.window)),
     unproven,
@@ -289,11 +291,15 @@ fn attn_accepts(k: &HcaAttendStep, input: usize, form: &dyn Stored) -> bool {
 fn attn_source(k: &HcaAttendStep) -> Source {
     let [r, w, d] = [k.ratio as u32, k.window as u32, k.spec.dim as u32];
     let s = &k.spec;
-    let raw = if s.ragged {
-        hca_attend_ir::<true>(r, w, d, 1, s.hg, s.q_form, s.swa_form, s.out_form)
+    let [n, st, hf] = s.reduction();
+    let ir = if s.ragged {
+        hca_attend_ir::<true>
     } else {
-        hca_attend_ir::<false>(r, w, d, 1, s.hg, s.q_form, s.swa_form, s.out_form)
+        hca_attend_ir::<false>
     };
+    let raw = ir(
+        r, w, d, 1, s.hg, n, st, hf, s.q_form, s.swa_form, s.out_form,
+    );
     let mode = if s.ragged { "rows" } else { "seq" };
     kept_source(
         raw,
@@ -387,6 +393,17 @@ impl AttendSpec {
         self.heads.div_ceil(self.hg)
     }
 
+    /// Threads per group, at most one per key lane.
+    pub(crate) fn width(&self) -> usize {
+        self.dim.next_power_of_two().min(ATTN_THREADS as usize)
+    }
+
+    /// Width, step count and first span of the sum.
+    pub(crate) fn reduction(&self) -> [u32; 3] {
+        let n = self.width() as u32;
+        [n, n.ilog2(), n / 2]
+    }
+
     pub(crate) fn groups(&self) -> usize {
         self.total_rows.most() * self.head_groups()
     }
@@ -424,7 +441,7 @@ impl AttendSpec {
             Arg::value(&self.scale),
         ]);
         push_kept_vals(&mut args, self.ragged, self.kept, self.seqs, self.context);
-        let shape = Shape::grid((self.groups().max(1), 1), ATTN_THREADS as usize);
+        let shape = Shape::grid((self.groups().max(1), 1), self.width());
         vec![Launch { args, shape }]
     }
 
@@ -432,8 +449,8 @@ impl AttendSpec {
         let rows = self.total_rows.most() as f64;
         let bytes = rows * self.head_groups() as f64 * keys * self.dim as f64 * 4.0;
         Some(Load {
-            threads: self.groups().max(1) * ATTN_THREADS as usize,
-            group: ATTN_THREADS as usize,
+            threads: self.groups().max(1) * self.width(),
+            group: self.width(),
             trips: keys,
             trip,
             reads: vec![bytes],

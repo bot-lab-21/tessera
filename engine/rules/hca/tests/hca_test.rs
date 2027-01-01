@@ -188,8 +188,8 @@ fn hca_parity() {
         &[vec![2, 10, 4], vec![1; 16]],
         &forms[..1],
     );
-    // Non-multiple MQA heads=10 tail masking with hg=8.
-    check([1, 8, 10, 16, 4, 4, 8], &[vec![5, 3]], &forms[..1]);
+    // Masked tail of 10 heads, keys over 256 lanes.
+    check([1, 8, 10, 288, 4, 4, 8], &[vec![5, 3]], &forms[..1]);
     // Parallel block pooling, zero-copy output, and split paging.
     let (gs, _) = build([2, 16, 8, 16, 4, 4, 8], true);
     for s in runs() {
