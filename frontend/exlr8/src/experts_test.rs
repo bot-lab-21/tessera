@@ -480,6 +480,29 @@ fn single_file_prefix() {
     assert_eq!(release.i64s(&mults).unwrap(), [3, -5, 7]);
     assert_eq!(release.floats("mtp.layers.0.norm.weight").unwrap(), [3.0]);
 }
+/// A fresh fetch keeps only the override's dense file.
+#[test]
+fn single_override_file() {
+    let dir = Scratch::new("exlr8-single-override");
+    let norm = "model.layers.0.norm.weight";
+    assert!(!crate::is_release(&dir));
+    put(
+        &dir,
+        "dense/mxfp8/exlr8-dense.safetensors",
+        &[f32t(norm, &[5.0])],
+    );
+    write_manifest(&dir, "mx", r#"{"dense":["mxfp8"],"layers":{}}"#);
+    assert!(crate::is_release(&dir));
+    for manifest in [None, Some("mx")] {
+        let offer = tessera_checkpoint::open(&dir, manifest).unwrap();
+        assert_eq!(offer.floats(norm).unwrap(), [5.0]);
+    }
+    write_layer(&dir, 0, &[3], "");
+    for manifest in [None, Some("mx")] {
+        let offer = tessera_checkpoint::open(&dir, manifest).unwrap();
+        assert_eq!(offer.floats(norm).unwrap(), [5.0]);
+    }
+}
 /// Half-integer routed width (`k1p5`) with distinct shared FFN at `k2`.
 #[test]
 fn half_width_shared_ffn() {

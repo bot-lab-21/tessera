@@ -48,12 +48,25 @@ fn has_dense_shards(dir: &Path) -> bool {
             .any(|e| e.path().is_dir() && has_dense_in(&e.path()))
 }
 
+/// Whether `dense/` or an override directory holds one dense file.
+fn has_single_dense(dir: &Path) -> bool {
+    let dense = dir.join("dense");
+    let single = |d: &Path| d.join("exlr8-dense.safetensors").is_file();
+    single(&dense)
+        || std::fs::read_dir(&dense)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .any(|e| e.path().is_dir() && single(&e.path()))
+}
+
 /// Whether `dir` holds an exlr8 release directory.
 pub fn is_exlr8_release(dir: &Path) -> bool {
     let file = |stem: &str| dir.join(format!("{stem}.safetensors")).is_file();
     file(EXLR8_VOCAB)
         || has_override_vocab(dir)
         || has_dense_shards(dir)
+        || has_single_dense(dir)
         || file("exlr8-vocab")
-        || ((file(EXLR8_WHOLE) || file("dense/exlr8-dense")) && file(&exlr8_index_file(0)))
+        || (file(EXLR8_WHOLE) && file(&exlr8_index_file(0)))
 }
