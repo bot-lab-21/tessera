@@ -446,13 +446,17 @@ if ragged == 0 {
                     diff[:] = teng.sub(sl_lim, at_row[0..1, :]) on teng[0]
                     diff[:] = teng.max(diff, zero) on teng[0]
                     valid_f[:] = teng.min(diff, one32) on teng[0]
+                    valid_f[:] = teng.add(valid_f, zero) on teng[0]
                     invalid_f[:] = teng.sub(one32, valid_f) on teng[0]
+                    invalid_f[:] = teng.add(invalid_f, zero) on teng[0]
                     buffer z_tmp fp32[1, 8]
                     eq_one(z_tmp, at_row[8..9, :], zero, one32, zero)
                     is_z_f[:] = teng.mul(valid_f, z_tmp) on teng[0]
+                    is_z_f[:] = teng.add(is_z_f, zero) on teng[0]
                     buffer nz_tmp fp32[1, 8]
                     nz_tmp[:] = teng.sub(one32, z_tmp) on teng[0]
                     do_ld_f[:] = teng.mul(valid_f, nz_tmp) on teng[0]
+                    do_ld_f[:] = teng.add(do_ld_f, zero) on teng[0]
                 }
                 when s32[1] of valid_f[0, ..1] {
                     segment {
@@ -570,13 +574,17 @@ if ragged == 0 {
                     ok[:] = teng.mul(s0_v, same_s) on teng[0]
                     ok[:] = teng.mul(ok, no_mid_z) on teng[0]
                     fast_f[:] = teng.mul(ok, no_dup) on teng[0]
+                    fast_f[:] = teng.add(fast_f, zero) on teng[0]
                     not_fast_f[:] = teng.sub(one32, fast_f) on teng[0]
+                    not_fast_f[:] = teng.add(not_fast_f, zero) on teng[0]
                     buffer p0_z fp32[1, 8]
                     eq_one(p0_z, at_row[all_b..all_b + 1, :], zero, one32, zero)
                     f_zero_f[:] = teng.mul(fast_f, p0_z) on teng[0]
+                    f_zero_f[:] = teng.add(f_zero_f, zero) on teng[0]
                     buffer p0_nz fp32[1, 8]
                     p0_nz[:] = teng.sub(one32, p0_z) on teng[0]
                     f_load_f[:] = teng.mul(fast_f, p0_nz) on teng[0]
+                    f_load_f[:] = teng.add(f_load_f, zero) on teng[0]
                 }
                 when s32[1] of fast_f[0, ..1] {
                     segment {
@@ -786,31 +794,35 @@ if ragged == 0 {
                         dx[:] = teng.mul(x_m, dt_m[:, ..1]) on teng[0]
 
                         let w_ring = min(seg_h, 4)
-                        buffer st_old[w_ring] fp32[ns, dv_pad]
-                        buffer st_step[w_ring] fp32[ns, dv_pad]
+                        buffer st_old[seg_h] fp32[ns, dv_pad]
+                        buffer st_step[seg_h] fp32[ns, dv_pad]
                         buffer prod[w_ring] fp32[ns, dv_pad]
-                        buffer prev_o[w_ring] fp32[1, dv_pad]
-                        buffer cur_m[w_ring] fp32[1, dv_pad]
+                        buffer prev_o[seg_h] fp32[1, dv_pad]
+                        buffer cur_m[seg_h] fp32[1, dv_pad]
                         buffer prev_m[w_ring] fp32[1, dv_pad]
                         let st_src = fp32[heads, ns, hd] at state_out + begins[0, ..1]
                         let st_dst = fp32[heads, ns, hd] at state_out + begins[0, ..1]
+                        for lh in 0..seg_h {
+                            st_old[lh][:, ..j_len] = load st_src[h0 + lh, :, j0..+j_len] on sdma[0]
+                            load_out_at(prev_o[lh], prev_off[0, ..1], h0 + lh, j0, j_len, dv_pad, one32, 1, lh % 4)
+                        }
                         for lh in 0..seg_h {
                             let gi = (h0 + lh) / group - g0
                             let u = lh % 4
                             let b_col = fp32[ns, 1] of b_m[gi][..ns]
                             let c_col = fp32[ns, 1] of c_f[gi][..ns]
-                            st_old[u][:, ..j_len] = load st_src[h0 + lh, :, j0..+j_len] on sdma[0]
-                            bit_mask(st_step[u], st_old[u], tbl_keep, ns, dv_pad, u)
-                            st_step[u][:] = teng.mul(st_step[u], dec_m[lh..+1, ..1]) on teng[u]
-                            st_step[u][:] = teng.mul_add(b_col, dx[lh..+1, :], st_step[u]) on teng[u]
-                            prod[u][:] = teng.mul(st_step[u], c_col) on teng[u]
+                            bit_mask(st_step[lh], st_old[lh], tbl_keep, ns, dv_pad, u)
+                            st_step[lh][:] = teng.mul(st_step[lh], dec_m[lh..+1, ..1]) on teng[u]
+                            st_step[lh][:] = teng.mul_add(b_col, dx[lh..+1, :], st_step[lh]) on teng[u]
+                            prod[u][:] = teng.mul(st_step[lh], c_col) on teng[u]
                             sum_rows_u(prod[u], ns, u)
-                            st_dst[h0 + lh, :, j0..+j_len] = store st_step[u][:, ..j_len] on sdma[1]
-                            load_out_at(prev_o[u], prev_off[0, ..1], h0 + lh, j0, j_len, dv_pad, one32, 0, u)
-                            bit_mask(cur_m[u], prod[u][..1, :], tbl_adv, 1, dv_pad, u)
-                            bit_mask(prev_m[u], prev_o[u], tbl_prev, 1, dv_pad, u)
-                            cur_m[u][:] = teng.add(cur_m[u], prev_m[u]) on teng[u]
-                            store_out_at(cur_m[u], pass[5], 1, 0, h0 + lh, j0, j_len, dv_pad, one32, lh % 2, u)
+                            bit_mask(cur_m[lh], prod[u][..1, :], tbl_adv, 1, dv_pad, u)
+                            bit_mask(prev_m[u], prev_o[lh], tbl_prev, 1, dv_pad, u)
+                            cur_m[lh][:] = teng.add(cur_m[lh], prev_m[u]) on teng[u]
+                        }
+                        for lh in 0..seg_h {
+                            st_dst[h0 + lh, :, j0..+j_len] = store st_step[lh][:, ..j_len] on sdma[0]
+                            store_out_at(cur_m[lh], pass[5], 1, 0, h0 + lh, j0, j_len, dv_pad, one32, 1, lh % 4)
                         }
                         let next = s32[16] at steps_g + pass[7]
                         pass[:] = load next on sdma[0]
