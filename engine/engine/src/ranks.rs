@@ -1,7 +1,7 @@
 //! An engine as one rank of several.
 
 use crate::kept::Kept;
-use crate::{Asks, Engine, Error, Head, Hooks, Place, Row, VisualPrompt};
+use crate::{Asks, Engine, Error, Head, Hooks, Place, Row, VisualPrompt, metrics};
 use tessera_engine_comm::{Backed, HostPool, Transport};
 use tessera_engine_hooks as hooks;
 use tessera_graph::{Bf16, Graph};
@@ -63,6 +63,7 @@ impl Engine {
         let mut engine =
             Self::placed_with(graph, context, recipe, settings, Some(&place), plan, run)?;
         engine.control = Some(control);
+        metrics::share_every(engine.device.knobs.metrics_ms());
         engine.check_bounded_layout()?;
         Ok(engine)
     }
@@ -343,9 +344,13 @@ impl Engine {
         let Some(control) = &mut self.control else {
             return Ok(Vec::new());
         };
+        let shared = metrics::share(control.rank(), mine);
+        let mine = shared.as_deref().unwrap_or(mine);
         let mut parts =
             exchange_or_abort(&mut **control, mine).inspect_err(|_| self.control_broken = true)?;
         if control.rank() == 0 {
+            let others = (1..).zip(&parts[1..]);
+            others.for_each(|(rank, part)| metrics::keep(rank, part));
             self.gather(parts[1..].iter().map(|p| Profile::from_bytes(p)));
         }
         Ok(parts.swap_remove(0))

@@ -812,6 +812,11 @@ impl Knobs {
         RankKnobs::of(self).own_part8() != 0
     }
 
+    /// Milliseconds between `ranks:metrics_ms` snapshots. Zero is off.
+    pub fn metrics_ms(&self) -> u64 {
+        RankKnobs::of(self).metrics_ms() as u64
+    }
+
     /// Rows from which cross-rank launches skip graph replay.
     pub fn eager_rows(&self) -> u64 {
         RankKnobs::of(self).eager_rows() as u64
@@ -840,6 +845,7 @@ knob_table! {
     own_sketch = 0, knob 0..=32;
     own_sketch_bare = 0, knob 0..=1;
     own_part8 = 0, knob 0..=1;
+    metrics_ms = 0, knob 0..=(u32::MAX as u64);
     eager_rows = 0, knob 0..=(u32::MAX as u64);
     phase_heavy = 0, knob 0..=64;
     phase_lane = 3, knob 1..=3;
