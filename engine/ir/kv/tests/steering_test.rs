@@ -271,3 +271,30 @@ fn glp_controls() {
     assert!(load(&data, "r1").is_err());
     fs::remove_file(path).unwrap();
 }
+
+#[test]
+fn encode_and_decode_roundtrip() {
+    use tessera_kv::steering::{Mode, Profile, Scope};
+    let dir = [1.0f32, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0];
+    for mode in [Mode::Project, Mode::Add, Mode::Rotate] {
+        let p = Profile::from_parts(
+            "roundtrip-v1".into(),
+            Scope::Full,
+            mode,
+            4,
+            4,
+            vec![0, 2],
+            vec![0.5, 1.0],
+            &dir,
+        )
+        .unwrap();
+        let bytes = p.encode_safetensors("test-model", None, None).unwrap();
+        let back = Profile::from_bytes(&bytes, 4, 4, None).unwrap();
+        assert_eq!(back.name, "roundtrip-v1");
+        assert_eq!(back.mode, mode);
+        assert_eq!(back.scope, Scope::Full);
+        assert_eq!(back.layers, vec![0, 2]);
+        assert_eq!(back.alphas, vec![0.5, 1.0]);
+        assert_eq!(back.directions, dir);
+    }
+}
