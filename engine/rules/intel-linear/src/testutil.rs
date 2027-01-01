@@ -916,7 +916,7 @@ fn run_decode_cpu(dir: &std::path::Path, fmt: u32, kpf: u32, body: &str) -> Stri
     let c = dir.join(format!("{stem}.c"));
     let bin = dir.join(&stem);
     std::fs::write(&c, format!("{DECODE_HEAD}{body}")).unwrap();
-    let built = ["clang", "cc"]
+    let built = ["clang", "cc", "gcc"]
         .iter()
         .filter_map(|cc| {
             std::process::Command::new(cc)
@@ -935,7 +935,7 @@ fn run_decode_cpu(dir: &std::path::Path, fmt: u32, kpf: u32, body: &str) -> Stri
                 .ok()
         })
         .find(|out| out.status.success())
-        .unwrap_or_else(|| panic!("clang builds the {stem} harness"));
+        .unwrap_or_else(|| panic!("host C compiler failed to build the {stem} harness"));
     let log = String::from_utf8_lossy(&built.stderr).to_string();
     if let Some(err) = log.split_once("error:") {
         panic!("{stem}{} did not compile", err.1);
@@ -956,6 +956,7 @@ mod gemv_mxfp8_v2;
 mod mm_harness;
 mod mm_splitk_harness;
 pub mod picked;
+pub mod repro;
 pub mod top_k;
 pub use gemv_harness::{
     gemv_epi_accepts, gemv_rowchunk_gate, mxfp4_off, mxfp8_v2_gpu_parity, narrow_bf16_checks,

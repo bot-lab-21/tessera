@@ -84,11 +84,13 @@ __attribute__((intel_reqd_sub_group_size(16)))
 kernel void intel_attn_reduce(
     global const float *part,
     global float *out,
-    uint lists,
+    uint rows,
+    uint heads,
     uint splits,
     uint width) {
     uint list = get_group_id(0);
-    if (list >= lists) {
+    ulong lists = (ulong)rows * (ulong)heads;
+    if ((ulong)list >= lists) {
         return;
     }
     local float sm_sg[IA_SGS];
@@ -115,6 +117,7 @@ kernel void intel_attn_reduce(
     for (uint w = 1u; w < IA_SGS; w++) {
         best = max(best, sm_sg[w]);
     }
+    barrier(CLK_LOCAL_MEM_FENCE);
     float denom = 0.0f;
     for (uint s = tid; s < splits; s += IA_THREADS) {
         ulong off = base + (ulong)s * stride;

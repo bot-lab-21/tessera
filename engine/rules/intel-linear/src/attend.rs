@@ -128,6 +128,7 @@ fn smem_bytes(prefill: bool, width: usize) -> usize {
 struct AttnSpec {
     seqs: usize,
     rows: usize,
+    rows_ext: Extent,
     keys: Extent,
     heads: usize,
     kv_heads: usize,
@@ -138,6 +139,7 @@ struct AttnSpec {
     fmt: KvFmt,
     prefill: bool,
     splits: usize,
+    groups: usize,
     kpf: usize,
 }
 
@@ -182,29 +184,37 @@ fn attn_load(k: &IntelAttn, _: usize) -> Option<Load> {
     let s = &k.0;
     let keys = s.keys.most().max(1) as f64;
     let kv_eb = s.kv_form.element_bytes();
+    let out_bytes = 4.0 * s.rows as f64 * s.heads as f64 * s.width as f64;
+    let kv_bytes = 2.0
+        * kv_eb
+        * keys
+        * s.kv_heads as f64
+        * s.width as f64
+        * if s.prefill {
+            s.rows.div_ceil(BQ) as f64
+        } else {
+            s.rows as f64
+        };
     if s.prefill {
-        let blocks = s.rows.div_ceil(BQ);
-        let groups = blocks * s.heads;
-        let kv_bytes = 2.0 * kv_eb * keys * (s.kv_heads * s.width) as f64 * blocks as f64;
         Some(Load {
-            threads: groups * THREADS,
+            threads: s.groups.checked_mul(THREADS)?,
             group: THREADS,
             trips: (keys / BK as f64).max(1.0),
-            reads: vec![(4 * s.rows * s.heads * s.width) as f64, kv_bytes],
-            written: (4 * s.rows * s.heads * s.width) as f64,
+            reads: vec![out_bytes, kv_bytes],
+            written: out_bytes,
             flight: 256.0,
             group_bytes: smem_bytes(true, s.width) as f64,
             ..Load::default()
         })
     } else {
-        let groups = s.rows * s.kv_heads * s.splits;
-        let kv_bytes = 2.0 * kv_eb * keys * (s.kv_heads * s.width) as f64 * s.rows as f64;
+        let part_bytes =
+            4.0 * s.rows as f64 * s.heads as f64 * s.splits as f64 * (s.width + 2) as f64;
         Some(Load {
-            threads: groups * THREADS,
+            threads: s.groups.checked_mul(THREADS)?,
             group: THREADS,
             trips: (keys / (8 * s.splits) as f64).max(1.0),
-            reads: vec![(4 * s.rows * s.heads * s.width) as f64, kv_bytes],
-            written: (4 * s.rows * s.heads * s.splits * (s.width + 2)) as f64,
+            reads: vec![out_bytes, kv_bytes],
+            written: part_bytes,
             flight: 256.0,
             group_bytes: smem_bytes(false, s.width) as f64,
             ..Load::default()
@@ -223,20 +233,16 @@ fn attn_launches(k: &IntelAttn, step: &Step) -> Vec<Launch> {
     args.push(table.unwrap_or_else(|| step.read(3)));
     args.push(step.out());
     args.push(Arg::value(&s.scale));
-    args.push(Arg::count(s.rows));
+    args.push(Arg::size(s.rows_ext));
     args.push(Arg::size(s.keys));
     for v in [
         s.heads, s.kv_heads, s.splits, kept.mode, kept.param, kept.shift, kept.mask, s.seqs,
     ] {
         args.push(Arg::count(v));
     }
-    let groups = match s.prefill {
-        true => s.rows.div_ceil(BQ) * s.heads,
-        false => s.rows * s.kv_heads * s.splits,
-    };
     vec![Launch {
         args,
-        shape: Shape::grid((groups, 1), THREADS),
+        shape: Shape::grid((s.groups, 1), THREADS),
     }]
 }
 
@@ -246,8 +252,8 @@ fn attn_launches(k: &IntelAttn, step: &Step) -> Vec<Launch> {
     name = "intel_attn_reduce",
     source = reduce_source(),
     order = Order::PerConfig,
-    sizes = [self.rows * self.heads, self.splits, self.width],
-    work = self.rows * self.heads * self.splits * self.width,
+    sizes = [self.lists, self.splits, self.width],
+    work = self.lists * self.splits * self.width,
     guess = GUESS,
     emits = f32_only,
     accepts = reduce_accepts,
@@ -261,8 +267,9 @@ fn attn_launches(k: &IntelAttn, step: &Step) -> Vec<Launch> {
     launches = reduce_launches,
 )]
 struct IntelAttnReduce {
-    rows: usize,
+    rows_ext: Extent,
     heads: usize,
+    lists: usize,
     splits: usize,
     width: usize,
 }
@@ -272,29 +279,29 @@ fn reduce_accepts(_: &IntelAttnReduce, _: usize, form: &dyn Stored) -> bool {
 }
 
 fn reduce_load(r: &IntelAttnReduce, _: usize) -> Option<Load> {
-    let lists = r.rows * r.heads;
+    let lists = r.lists as f64;
     Some(Load {
-        threads: lists * THREADS,
+        threads: r.lists.checked_mul(THREADS)?,
         group: THREADS,
         trips: r.splits as f64,
-        reads: vec![(4 * lists * r.splits * (r.width + 2)) as f64],
-        written: (4 * lists * r.width) as f64,
+        reads: vec![4.0 * lists * r.splits as f64 * (r.width + 2) as f64],
+        written: 4.0 * lists * r.width as f64,
         flight: 128.0,
         ..Load::default()
     })
 }
 
 fn reduce_launches(r: &IntelAttnReduce, step: &Step) -> Vec<Launch> {
-    let lists = r.rows * r.heads;
     vec![Launch {
         args: vec![
             step.read(0),
             step.out(),
-            Arg::count(lists),
+            Arg::size(r.rows_ext),
+            Arg::count(r.heads),
             Arg::count(r.splits),
             Arg::count(r.width),
         ],
-        shape: Shape::grid((lists, 1), THREADS),
+        shape: Shape::grid((r.lists, 1), THREADS),
     }]
 }
 
@@ -303,23 +310,64 @@ fn propose_intel_attn(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let (q, k, v, slots, positions) = (r.q, r.k, r.v, r.slots, r.positions);
     let (rows, heads, width, seqs, kv_heads, kv_form) =
         (r.rows, r.heads, r.width, r.seqs, r.kv_heads, r.kv_form);
-    if !matches!(width, 64 | 128 | 256) {
+    let rows_ext = tree.node(q).extents.first().copied()?;
+    let keys = tree.node(k).extents.get(1).copied()?;
+    if rows == 0
+        || heads == 0
+        || seqs == 0
+        || r.context == 0
+        || keys.most() == 0
+        || !matches!(width, 64 | 128 | 256)
+    {
+        return None;
+    }
+    let out_len = rows.checked_mul(heads)?.checked_mul(width)?;
+    let lists = rows.checked_mul(heads)?;
+    let work = lists.checked_mul(keys.most())?.checked_mul(width)?;
+    if work == 0 || out_len.checked_mul(4).is_none() {
         return None;
     }
     let fmt = KvFmt::from_name(kv_form.name())?;
     let kept = row_map(r.kept, r.context)?;
     let tune = Tune::at(&tree.knobs, tessera_lower::plan_target(tree, rows));
     let prefill = rows >= tune.prefill_min_rows();
-    let keys = tree.node(k).extents[1];
     let splits = if prefill {
         1
     } else {
-        choose_splits(tune, rows * kv_heads, keys.most())
+        let base_groups = rows.checked_mul(kv_heads)?;
+        choose_splits(tune, base_groups, keys.most())
     };
+    let groups = if prefill {
+        rows.div_ceil(BQ).checked_mul(heads)?
+    } else {
+        rows.checked_mul(kv_heads)?.checked_mul(splits)?
+    };
+    let counts = [
+        rows,
+        keys.most(),
+        heads,
+        kv_heads,
+        splits,
+        kept.mode,
+        kept.param,
+        kept.shift,
+        kept.mask,
+        seqs,
+        width,
+        lists,
+        groups,
+    ];
+    if groups == 0
+        || groups.checked_mul(THREADS).is_none()
+        || counts.into_iter().any(|n| u32::try_from(n).is_err())
+    {
+        return None;
+    }
     let kpf = if prefill { 0 } else { tune.kpf().min(4) };
     let spec = AttnSpec {
         seqs,
         rows,
+        rows_ext,
         keys,
         heads,
         kv_heads,
@@ -330,9 +378,9 @@ fn propose_intel_attn(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         fmt,
         prefill,
         splits,
+        groups,
         kpf,
     };
-    let out_len = rows * heads * width;
     if splits == 1 {
         return Some(vec![Draft::new(
             IntelAttn(spec),
@@ -340,10 +388,18 @@ fn propose_intel_attn(tree: &Tree, at: T) -> Option<Vec<Draft>> {
             out_len,
         )]);
     }
-    let part_len = rows * heads * splits * (width + 2);
+    let split_lists = lists.checked_mul(splits)?;
+    let stride = width.checked_add(2)?;
+    let part_len = split_lists.checked_mul(stride)?;
+    let reduce_work = split_lists.checked_mul(width)?;
+    if reduce_work == 0 || part_len.checked_mul(4).is_none() || lists.checked_mul(THREADS).is_none()
+    {
+        return None;
+    }
     let reduce = IntelAttnReduce {
-        rows,
+        rows_ext,
         heads,
+        lists,
         splits,
         width,
     };
