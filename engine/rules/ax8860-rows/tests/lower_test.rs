@@ -1,6 +1,6 @@
 use DimName::{Candidates, EditWords, Heads, Hidden, Rows, Vocab, VocabWords};
 use tessera_ax8860_attention as _;
-use tessera_ax8860_axk::testutil::{Parity, bf16_pins, device};
+use tessera_ax8860_axk::testutil::{Board, Parity, bf16_pins, device};
 use tessera_ax8860_rows as _;
 use tessera_graph::Role::{self, Logits, Tokens};
 use tessera_graph::{Act::*, DType, Dim, DimExpr, DimName, EntryKind, Graph, Port, TensorType};
@@ -113,26 +113,29 @@ fn scores_candidates() {
 
 #[test]
 fn argmax_finds_first() {
-    // Sums of small integers are exact in bf16.
-    let coarse = |x: Values| {
-        let vs = x.floats().unwrap().iter().map(|v| (v * 4.0).round());
-        Values::f32(x.shape.clone(), vs.collect())
-    };
-    for width in [100, 151_936] {
-        let g = binary(width, Role::Tokens, |x, y| x.add(y).top_k(1));
-        for pins in [Pins::default(), bf16_pins()] {
-            let mut p = Parity::new(&g, pins);
-            for rows in [1, 9] {
-                let xs: Vec<_> = p.inputs(&[(Rows, rows)]).into_iter().map(coarse).collect();
-                p.step(&[(Rows, rows)], &xs, &["ax8860_map", "ax8860_argmax"]);
-            }
-        }
+    let (mut pt, ni, pi) = (floats([Rows, Hidden]), f32::NEG_INFINITY, f32::INFINITY);
+    let devs = [Pins::default(), bf16_pins()].map(|p| device(p).ranked(vec![0; 4]).as_rank(2));
+    let (e1, f): (&[u32], _) = (&[131_136, 65_569, 65_570], u32::from_le_bytes);
+    let e2: &[u32] = &[148, 148, 148, 148, 75, 110, 74, 76, 76, 75, 74, 77];
+    let e3: &[u32] = &[16, 16, 16, 16, 9, 11, 8, 10, 10, 11, 16, 16];
+    for (n, k, b, e) in [(131_136, 1, 1, e1), (148, 4, 0, e2), (16, 4, 1, e3)] {
+        let (m, w, z) = (model(&[(Hidden, n)]), (n / 4) as usize, (n / 2) as usize);
+        pt.ty.dtype = [DType::F32, DType::Bf16][b];
+        let ([x], q) = (m.entry(EntryKind::Forward, [pt.clone()]), [3.395e38, ni][b]);
+        let (mut g, fm) = (m.finish([(Tokens, &x.top_k(k))]), ["f32", "bf16"][b]);
+        g.nodes[0].ty.placement = tessera_graph::Placement::Split { axis: 1, groups: 0 };
+        let p = lower(&g, 0, &[(Rows, 3)], &devs[b]).unwrap();
+        let mut v = [vec![ni; w], vec![[f32::MIN, -3.38e38][b]; w], vec![0.0; w]].concat();
+        (v[z], v[z + 1], v[z + 2], v[w + 1], v[z - 1]) = (q, q + 5e35, pi, -2e38, -2e38);
+        let o = &Board::default().run(&p, &[], &[Values::f32(vec![3, w], v)])[0];
+        let g0: Vec<_> = o.as_chunks::<4>().0.iter().copied().map(f).collect();
+        assert!(p.steps[0].rule == "ax8860_argmax" && p.inputs[0].form.name() == fm && g0 == e);
     }
 }
 
 #[test]
 fn masks_allow_logits() {
-    for w in [112u64, 151_936] {
+    for w in [112u64, 131_136] {
         let d = [(Hidden, w), (VocabWords, w.div_ceil(32)), (EditWords, 0)];
         let d = d.map(|(n, v)| Dim::fixed(n, v));
         let m = Model::new([vec![Dim::bounded(Rows, 64)], d.to_vec()].concat());
