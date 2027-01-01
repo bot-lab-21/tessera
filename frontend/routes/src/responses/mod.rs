@@ -239,8 +239,25 @@ fn norm_message(mut obj: Map<String, Value>) -> Result<Value, Refusal> {
     Ok(Value::Object(obj))
 }
 
+/// Copies the stored item that an `item_reference` names.
+fn stored_item(store: &dyn ResponseStore, id: Option<&Value>) -> Result<Value, Refusal> {
+    let id = id
+        .and_then(Value::as_str)
+        .ok_or_else(|| bad("item_reference missing `id`", "input"))?;
+    let found = store
+        .item(id)
+        .map_err(|e| refuse(500, format!("store error: {e}"), None))?;
+    found.ok_or_else(|| {
+        refuse(
+            404,
+            format!("Item with id `{id}` not found."),
+            Some("input"),
+        )
+    })
+}
+
 /// Normalizes one input item into canonical OpenAI JSON.
-fn norm_item(item: Value) -> Result<Value, Refusal> {
+fn norm_item(item: Value, store: &dyn ResponseStore) -> Result<Value, Refusal> {
     let Value::Object(mut obj) = item else {
         return Err(bad("input item must be an object", "input"));
     };
@@ -249,6 +266,7 @@ fn norm_item(item: Value) -> Result<Value, Refusal> {
         .and_then(Value::as_str)
         .map(str::to_string)
         .or_else(|| obj.contains_key("role").then(|| "message".into()))
+        .or_else(|| obj.contains_key("id").then(|| "item_reference".into()))
         .ok_or_else(|| bad("input item missing `type`", "input"))?;
     match kind.as_str() {
         "message" => norm_message(obj),
@@ -290,6 +308,7 @@ fn norm_item(item: Value) -> Result<Value, Refusal> {
                 .or_insert_with(|| json!(next_id("rs")));
             Ok(Value::Object(obj))
         }
+        "item_reference" => stored_item(store, obj.get("id")),
         other => Err(bad(
             format!("unsupported input item type `{other}`"),
             "input",
@@ -298,7 +317,7 @@ fn norm_item(item: Value) -> Result<Value, Refusal> {
 }
 
 /// Normalizes request `input` into canonical item objects.
-fn normalize_input(input: Input) -> Result<Vec<Value>, Refusal> {
+fn normalize_input(input: Input, store: &dyn ResponseStore) -> Result<Vec<Value>, Refusal> {
     match input {
         Input::Text(s) => Ok(vec![json!({
             "id": next_id("msg"),
@@ -309,7 +328,7 @@ fn normalize_input(input: Input) -> Result<Vec<Value>, Refusal> {
         Input::Items(items) => {
             let mut out = Vec::with_capacity(items.len());
             for item in items {
-                out.push(norm_item(item)?);
+                out.push(norm_item(item, store)?);
             }
             Ok(out)
         }
@@ -715,7 +734,7 @@ fn start(
             input_items.extend(out.iter().cloned());
         }
     }
-    input_items.extend(normalize_input(req.input)?);
+    input_items.extend(normalize_input(req.input, &*store)?);
     if input_items.is_empty() {
         return Err(bad("`input` must not be empty", "input"));
     }

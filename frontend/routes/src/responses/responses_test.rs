@@ -33,24 +33,24 @@ fn responses_crud_and_chain() {
     assert!(first["object"] == "response" && first["status"] == "completed");
     assert!(id.starts_with("resp_") && first["output"][0]["content"][0]["text"] == "hello");
     assert_eq!(first["metadata"]["k"], "v");
-    let (gs, got) = get(&format!("/v1/responses/{id}"));
-    assert_eq!((gs, got["id"].as_str()), (200, Some(id.as_str())));
+    assert_eq!(get(&format!("/v1/responses/{id}")), (200, first.clone()));
     let (cs, second) = post(json!({"model": "m", "previous_response_id": id, "input": "next"}));
     let id2 = second["id"].as_str().unwrap();
     assert!(cs == 200 && second["previous_response_id"] == id.as_str());
     let (is, items) = get(&format!("/v1/responses/{id2}/input_items"));
     assert!(is == 200 && items["object"] == "list" && items["has_more"] == false);
     assert_eq!(items["data"].as_array().unwrap().len(), 3);
-    let (_, temp) = post(json!({"model": "m", "input": "ephemeral", "store": false}));
-    let temp_id = temp["id"].as_str().unwrap();
-    assert_eq!(get(&format!("/v1/responses/{temp_id}")).0, 404);
-    let del_path = format!("/v1/responses/{id}");
+    let del_path = format!("/v1/responses/{id2}");
     let (ds, del) = send_json((&slot, &store), "DELETE", &del_path, None);
     assert!(ds == 200 && del["deleted"] == true && del["object"] == "response.deleted");
     assert_eq!(get(&del_path).0, 404);
+    let refs = json!([{"type": "item_reference", "id": items["data"][0]["id"]}, {"id": first["output"][0]["id"]}, {"role": "user", "content": "next"}]);
+    let (ts, temp) = post(json!({"model": "m", "input": refs, "store": false}));
+    assert!(ts == 200 && temp["usage"] == second["usage"], "{temp}");
+    assert!(get(&format!("/v1/responses/{}", temp["id"].as_str().unwrap())).0 == 404);
     let missing = json!({"model": "m", "previous_response_id": "missing", "input": "a"});
     for (bad_body, want) in [
-        (json!({"model": "x", "input": "a"}), 404),
+        (json!({"model": "m", "input": [{"id": "msg_0"}]}), 404),
         (missing, 400),
         (json!({"model": "m", "input": "a", "background": true}), 400),
     ] {

@@ -5,7 +5,7 @@ fn memory_store_bounds() {
     let rec = |id: &str, v: u64| StoredResponse {
         id: id.into(),
         response: json!(v),
-        input_items: vec![],
+        input_items: vec![json!({"id": format!("i{v}")})],
     };
     let val = |st: &MemoryStore, id| st.get(id).unwrap().and_then(|r| r.response.as_u64());
     assert_eq!(MemoryStore::default().max_entries, 4_096);
@@ -31,5 +31,5 @@ fn memory_store_bounds() {
     assert!(val(&store, "d").is_none() && val(&store, "e") == Some(8));
     assert_eq!(val(&store, "b"), Some(9));
     assert!(store.delete("e").unwrap() && store.delete("b").unwrap());
-    assert!(store.state.read().unwrap().order.is_empty());
+    assert!(matches!(store.state.read().unwrap(), s if s.order.is_empty() && s.items.is_empty()));
 }
