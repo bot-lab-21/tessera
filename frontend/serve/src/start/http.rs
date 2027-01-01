@@ -276,6 +276,7 @@ where
         },
         || slots.iter().all(|s| s.get().is_some()),
         || {
+            crate::stop::steps().halt_and_wait();
             if let Some(s) = &session.0 {
                 s.stop();
             }

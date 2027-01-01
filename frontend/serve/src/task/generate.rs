@@ -622,7 +622,6 @@ impl Source<'_> {
         }
         Ok((engine, kv_on))
     }
-
     /// Opens under `recipe` over fresh links, else under the last.
     fn reload(
         &self,
@@ -640,7 +639,6 @@ impl Source<'_> {
         };
         reopen(&self.recipe, recipe, open)
     }
-
     /// Waits for room, loads, and tells the seat the cost.
     fn enter(
         &self,
@@ -673,7 +671,6 @@ impl Source<'_> {
         Ok((engine, kv_on))
     }
 }
-
 /// Why `serve` stopped stepping.
 enum Stopped {
     /// The model must leave the device.
@@ -681,7 +678,6 @@ enum Stopped {
     /// An apply asked for this recipe.
     Retune(Parked, Box<Asked>),
 }
-
 /// Drains jobs, yields before compute, and steps once.
 pub(super) fn step_serve(
     batch: &mut Batch<'_>,
@@ -690,6 +686,9 @@ pub(super) fn step_serve(
     ranked: bool,
     gates: Option<&Gates>,
 ) -> Result<bool, String> {
+    let Some(_step) = crate::stop::steps().begin() else {
+        return Ok(false);
+    };
     let ready = jobs.ready(batch.busy());
     if pager.is_none() && !ready.is_empty() {
         batch.settle().map_err(|e| e.to_string())?;
@@ -708,7 +707,6 @@ pub(super) fn step_serve(
     batch.step().map_err(|e| e.to_string())?;
     Ok(batch.busy())
 }
-
 /// Steps `batch` until the model must leave or reload.
 fn serve(
     mut batch: Batch,
@@ -718,30 +716,35 @@ fn serve(
     pager: &mut Option<Pager<'_>>,
     ranked: bool,
     gates: Option<&Gates>,
-) -> Result<Stopped, String> {
+) -> Result<Option<Stopped>, String> {
     let park = |b: Batch| b.park().map_err(|e| e.to_string());
-    let step = || -> Result<Stopped, String> {
+    let step = || -> Result<Option<Stopped>, String> {
         loop {
+            if crate::stop::steps().is_halted() {
+                return Ok(None);
+            }
             // A paging seat asks for its next step.
             if pager.is_some() {
                 seat.asker().nudge();
             }
             match seat.next() {
                 Turn::Step { admit } => batch.admitting(admit),
-                Turn::Leave => return Ok(Stopped::Left(park(batch)?)),
+                Turn::Leave => return Ok(Some(Stopped::Left(park(batch)?))),
                 Turn::Load => continue,
             }
             if let Some(recipe) = tuner.and_then(Tuner::take) {
                 seat.stepped((false, batch.running()), batch.bytes());
-                return Ok(Stopped::Retune(park(batch)?, Box::new(recipe)));
+                return Ok(Some(Stopped::Retune(park(batch)?, Box::new(recipe))));
             }
             let busy = step_serve(&mut batch, jobs, pager, ranked, gates)?;
+            if crate::stop::steps().is_halted() {
+                return Ok(None);
+            }
             seat.stepped((busy, batch.running()), batch.bytes());
         }
     };
     Tuner::track(tuner, step())
 }
-
 /// Model overrides with vision path and embed-overlay fallback.
 pub(crate) fn config_with_vision(o: &Options, s: &Settings) -> tessera_bundle::Overrides {
     let mut cfg = o.config.clone();
@@ -757,7 +760,6 @@ pub(crate) fn config_with_vision(o: &Options, s: &Settings) -> tessera_bundle::O
     }
     cfg
 }
-
 /// Opens a multimodal tower on rank 0 when present.
 fn open_tower<T, D>(
     o: &Options,
@@ -775,9 +777,7 @@ fn open_tower<T, D>(
     })?;
     Ok(Some(Arc::new(t)))
 }
-
 pub(crate) type Towers = (Option<Arc<VisionTower>>, Option<Arc<AudioTower>>);
-
 pub(crate) fn open_towers(
     o: &Options,
     v: Option<tessera_bundle::DecoderVision>,
@@ -789,7 +789,6 @@ pub(crate) fn open_towers(
         open_tower(o, a, "audio encoder", AudioTower::open, s)?,
     ))
 }
-
 /// Loads the generator, fills the slot, then steps jobs.
 pub(super) fn open(load: &Load, settings: Settings) -> Result<(), String> {
     let o = load.options;
@@ -917,6 +916,9 @@ pub(super) fn open(load: &Load, settings: Settings) -> Result<(), String> {
             pending = pager.is_some();
             res
         })?;
+        let Some(stopped) = stopped else {
+            return Ok(());
+        };
         let start = Instant::now();
         let stopped = match (stopped, &tuner) {
             (Stopped::Retune(held, asked), Some(tuner)) => match agreed(&mut engine, &asked)? {
@@ -962,7 +964,6 @@ pub(super) fn open(load: &Load, settings: Settings) -> Result<(), String> {
         }
     }
 }
-
 fn retune_ok(e: &mut Engine, r: &Recipe, alone: bool) -> Result<bool, String> {
     if !alone {
         return e.retune(r).map_err(|e| e.to_string());
@@ -970,13 +971,11 @@ fn retune_ok(e: &mut Engine, r: &Recipe, alone: bool) -> Result<bool, String> {
     let run = std::panic::AssertUnwindSafe(|| e.retune(r));
     Ok(matches!(std::panic::catch_unwind(run), Ok(Ok(true))))
 }
-
 /// Hands `asked` to the other ranks for their verdict.
 fn agreed(engine: &mut Engine, asked: &Asked) -> Result<Result<(), String>, String> {
     engine.tune_ranks(&asked.ask).map_err(|e| e.to_string())?;
     engine.agree(Ok(())).map_err(|e| e.to_string())
 }
-
 /// Runs rank 0's launches. Reloads with it on each tune.
 fn follow(source: &mut Source, mut engine: Engine) -> Result<(), String> {
     while let Some(ask) = engine.heed().map_err(|e| e.to_string())? {

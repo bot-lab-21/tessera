@@ -4,7 +4,7 @@ use crate::task::draft::{SpecBatch, drive_batch, drive_tuned};
 use crate::task::intake::{Arrival, Feed};
 use crate::task::tune::{ReloadMode, Served, Tuner};
 use serde_json::{Value, json};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock, mpsc};
 use tessera_engine::progress::{Open, Progress, Unit};
 use tessera_engine::settings::FAST_MAX_ROWS;
@@ -191,6 +191,7 @@ struct Answers {
     left: Vec<usize>,
     submitted: usize,
     steps: usize,
+    count: Option<Arc<AtomicUsize>>,
 }
 impl SpecBatch for Answers {
     fn busy(&self) -> bool {
@@ -204,6 +205,9 @@ impl SpecBatch for Answers {
         Ok(())
     }
     fn step(&mut self) -> Result<bool, Error> {
+        if let Some(count) = &self.count {
+            count.fetch_add(1, Ordering::AcqRel);
+        }
         self.steps += 1;
         for left in &mut self.left {
             *left -= 1;
@@ -260,6 +264,61 @@ fn check_spec(immediate: bool) {
         let b = br#"{"prompt_tokens":3,"tokens":1}"#;
         assert_eq!(t.measure(b, tk, &mock).unwrap_err(), ended);
     });
+}
+/// A prompt nobody waits for stops between two steps.
+#[test]
+fn halt_leaves_prompt() {
+    static STEPS: crate::stop::Steps = crate::stop::Steps::new();
+    let ((queue, jobs), (client, left)) = (mpsc::channel(), mpsc::channel::<()>());
+    let sink: Sink = Box::new(move |_| client.send(()).is_err());
+    queue.send(Job::new(Request::default(), sink)).unwrap();
+    drop(queue);
+    let gates = Arc::new(crate::task::priority::Gates::default());
+    let (step, held) = (gates.input.hold(), gates.clone());
+    let count = Arc::new(AtomicUsize::new(0));
+    let engine = {
+        let count = count.clone();
+        std::thread::spawn(move || {
+            let mut feed = Feed::new(jobs, Box::new(Arrival::default()));
+            feed.steps = &STEPS;
+            let mut batch = Answers {
+                count: Some(count),
+                ..Answers::default()
+            };
+            drive_tuned(&mut batch, &mut feed, None, Some(&held)).map(drop)
+        })
+    };
+    assert!(left.recv().is_err(), "a step runs");
+    assert!(!STEPS.is_idle(), "a step runs");
+    let done = Arc::new(AtomicBool::new(false));
+    let halt = {
+        let done = done.clone();
+        std::thread::spawn(move || {
+            STEPS.halt_and_wait();
+            done.store(true, Ordering::Release);
+        })
+    };
+    while !STEPS.is_halted() {
+        std::thread::yield_now();
+    }
+    assert!(!done.load(Ordering::Acquire), "halt waits for step");
+    assert!(STEPS.begin().is_none(), "halted step refused");
+    drop(step);
+    halt.join().unwrap();
+    assert!(done.load(Ordering::Acquire));
+    engine.join().unwrap().unwrap();
+    assert_eq!(count.load(Ordering::Acquire), 1, "no later step");
+}
+
+#[test]
+fn closed_pull_stays_idle() {
+    static STEPS: crate::stop::Steps = crate::stop::Steps::new();
+    let (queue, jobs) = mpsc::channel::<Job>();
+    drop(queue);
+    let mut feed = Feed::new(jobs, Box::new(Arrival::default()));
+    feed.steps = &STEPS;
+    assert!(feed.pull(false).is_none());
+    assert!(STEPS.is_idle(), "closed pull stays idle");
 }
 #[test]
 fn spec_measures() {

@@ -5,6 +5,8 @@ use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::time::{Duration, Instant};
 use tessera_engine::turns::Asker;
 
+use crate::stop::{Step, Steps, steps};
+
 /// Minimum interval between idle host heap trims.
 const IDLE_TRIM_COOLDOWN: Duration = Duration::from_secs(5);
 
@@ -70,6 +72,9 @@ pub(crate) struct Feed<J> {
     jobs: mpsc::Receiver<J>,
     intake: Box<dyn Intake<J>>,
     wake: Option<Wake>,
+    pub steps: &'static Steps,
+    /// The step of the last `pull`, until the next.
+    step: Option<Step<'static>>,
     admit_wait: Duration,
     admit_cap: usize,
     last_trim: Option<Instant>,
@@ -81,6 +86,8 @@ impl<J> Feed<J> {
             jobs,
             intake,
             wake: None,
+            steps: steps(),
+            step: None,
             admit_wait: Duration::ZERO,
             admit_cap: 1,
             last_trim: None,
@@ -93,12 +100,8 @@ impl<J> Feed<J> {
         wake: Wake,
     ) -> Self {
         Self {
-            jobs,
-            intake,
             wake: Some(wake),
-            admit_wait: Duration::ZERO,
-            admit_cap: 1,
-            last_trim: None,
+            ..Self::new(jobs, intake)
         }
     }
 
@@ -174,6 +177,16 @@ impl<J> Feed<J> {
 
     /// As `ready`, but waits when idle. `None`: the queue closed.
     pub fn pull(&mut self, busy: bool) -> Option<Vec<J>> {
+        self.step = None;
+        if self.steps.is_halted() {
+            return None;
+        }
+        let jobs = self.wait(busy)?;
+        self.step = Some(self.steps.begin()?);
+        Some(jobs)
+    }
+
+    fn wait(&mut self, busy: bool) -> Option<Vec<J>> {
         let jobs = self.ready(busy);
         if busy || !jobs.is_empty() {
             return Some(jobs);
