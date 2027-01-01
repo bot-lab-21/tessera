@@ -8,7 +8,6 @@ description = "AX8860P Neutron v7 linear matmul lowering rules"
 
 [dependencies]
 npu_tinyc = { package = "open-npu-tinyc", version = "0.8.0" }
-tessera-ax8860 = { workspace = true }
 tessera-ax8860-axk = { workspace = true }
 tessera-graph = { workspace = true }
 tessera-lower = { workspace = true }
@@ -16,5 +15,6 @@ tessera-sites = { workspace = true }
 
 [dev-dependencies]
 npu_sim = { package = "open-npu-sim", version = "0.8.0" }
+tessera-ax8860 = { workspace = true }
 tessera-ax8860-axk = { workspace = true, features = ["testutil"] }
 tessera-testkit = { workspace = true }

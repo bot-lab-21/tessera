@@ -130,8 +130,3 @@ pub fn pack_code2(
     }
     Ok((bytes, build_code2_table(levels), scale))
 }
-
-/// Signal-to-quantization-noise ratio in decibels.
-pub fn sqnr_db(reference: &[f32], approx: &[f32]) -> f32 {
-    tessera_ax8860::transcode::sqnr_db(reference, approx)
-}

@@ -1,7 +1,7 @@
 # Rules that stickler checks in CI and in the pre-commit hook.
 
 # The stickler release that checks this repository.
-stickler.version = "0.4.39"
+stickler.version = "0.4.42"
 stickler.releases = "https://github.com/kindlingai/tessera-stickler/releases/download"
 
 # Words in one comment block. Adjacent comment lines are one block.
@@ -298,6 +298,20 @@ layers = [
 
 # Crates in `dir` may name only `crates` and each other in normal dependencies.
 facade = { dir = "frontend/", crates = ["tessera-engine", "tessera-automod"] }
+
+# Crates in `dir` may not reach `target` in builds outside tests.
+# Optional dependencies pass when only `test_features` turn them on.
+# Each `allow` needs a maintainer's approval and a reason.
+reach = [
+    { dir = "engine/rules/", target = "tessera-gpukit", test_features = ["testutil"], allow = [
+        { from = "tessera-device-grid", reason = "Runs persistent grids." },
+        { from = "tessera-p2p-ce", reason = "Runs sums between ranks." },
+        { from = "tessera-resident", reason = "Runs resident kernels." },
+        { from = "tessera-rocm-linear", reason = "Its launch hook caches unpacked weights. Move the hook to a crate that runs kernels." },
+        { from = "tessera-rule-cases", reason = "Holds tests that run kernels." },
+        { from = "tessera-rules", reason = "Collects the rule crates, tessera-rocm-linear included." },
+    ] },
+]
 
 # A note for a crate whose dependencies all sit this many layers
 # below it. The `engine/plan/` crates fill five layers, so 2 is too few.

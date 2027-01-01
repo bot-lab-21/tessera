@@ -1,6 +1,7 @@
 use npu_sim::timing::{Costs, simulate};
 use npu_tinyc::asm::write_axmodel;
 use npu_tinyc::compile::{Format, MatMul};
+use tessera_ax8860::transcode::sqnr_db;
 use tessera_ax8860_axk::testutil::{Parity, bf16_pins, device, model};
 use tessera_ax8860_linear::{monokernel::*, pack::*, tiling::*};
 use tessera_graph::{
