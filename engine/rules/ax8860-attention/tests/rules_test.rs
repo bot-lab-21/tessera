@@ -405,3 +405,73 @@ fn runs_rope_qsa_group() {
     dev.kept = kept::named("paged").unwrap();
     assert!(!lo(&ggi, &s3(2, 2, 16), &dev) && !lo(&gq, &s3(2, 2, 16), &dev));
 }
+
+fn si_graph(dm: [u64; 4], p: [u32; 5], cs: u64, mode: u8) -> Graph {
+    let ([s, cx, ih, id], f, (hc, ragged)) = (dm, Dim::fixed, (cs > 0, mode > 0));
+    let cfg = SparseIndex {
+        ratio: p[0],
+        topk: p[1],
+        cand_topk: p[2],
+        block_size: p[3],
+        cand_off: p[4],
+        has_cand: hc,
+        ragged,
+    };
+    let (kd, b) = (id / u64::from(p[0]), 3 + usize::from(hc));
+    let mut ds = vec![f(Seqs, s), f(Heads, ih), f(HeadDim, id)];
+    if !ragged {
+        let m = Model::new([&ds[..], &[f(Context, cx)]].concat());
+        let p0 = floats([Seqs, Context, Heads, HeadDim]);
+        let p1 = floats([Seqs, Context, Heads]);
+        let [q, w, k] = m.entry(Forward, [p0, p1, floats([Seqs, Context, HeadDim])]);
+        return m.finish([(Role::Tokens, &m.sparse_index(cfg, [&q, &w, &k], None, None))]);
+    }
+    ds.extend([Dim::bounded(Rows, 16), Dim::bounded(Context, cx)]);
+    ds.extend([f(Hidden, kd), f(KvHeads, s * cx), f(Picks, cs.max(1))]);
+    let m = Model::new(ds);
+    let pk = m.kept(TensorType::new([Seqs, Context, Hidden], DType::F32));
+    let k0 = floats([KvHeads, if mode == 2 { HeadDim } else { Hidden }]);
+    let mut pts = vec![floats([Rows, Heads, HeadDim]), floats([Rows, Heads]), k0];
+    let _ = hc.then(|| pts.push(ids([Rows, Picks])));
+    pts.extend([ids([KvHeads]), ids([KvHeads]), ids([Rows]), ids([Rows])]);
+    let n = m.entry_many(Step, &pts);
+    let (a, at) = ([&n[b], &n[b + 1]], Some([&n[b + 2], &n[b + 3]]));
+    let k = (mode == 2).then(|| m.cache_comp(&pk, p[0], &n[2], a));
+    let k = k.unwrap_or_else(|| n[2].append(&pk, a));
+    let y = m.sparse_index(cfg, [&n[0], &n[1], &k], hc.then(|| &n[3]), at);
+    m.finish([(Role::Tokens, &y)])
+}
+
+#[test]
+fn runs_sparse_index() {
+    let (mut dev, mut dbf, m) = (device(Pins::default()), device(bf16_pins()), u32::MAX);
+    let chk = |g: &_, s: &_, d: &_, x: &_| run_chk(g, s, d, &[], &mut Run::default(), x, [0; 4]);
+    let d2 = |s, c, r, d| si_graph([s, c, 2, d], [r, 4, 2, 2, 0], 0, 0);
+    let f2 = |g, d| chk(&g, &[], d, &Parity::new(&g, bf16_pins()).inputs(&[]));
+    let _ = [d2(2, 16, 2, 16), d2(1, 5, 1, 16)].map(|g| f2(g, &dbf));
+    let (sz0, sz1) = ([(Rows, 8), (Context, 136)], [(Rows, 5), (Context, 64)]);
+    let g0 = si_graph([2, 136, 4, 32], [1, 8, 4, 8, 0], 0, 1);
+    let mut x0 = Parity::new(&g0, bf16_pins()).inputs(&sz0);
+    let (a0, b0): (Vec<_>, Vec<_>) = (0..272).map(|i| (i / 136, i % 136)).unzip();
+    (x0[3], x0[4], x0[5]) = (u32t(a0), u32t(b0), u32t(vec![0, 0, 1, m, 0, 1, 0, 1]));
+    x0[6] = u32t(vec![0, 4, 135, 10, 136, 80, 3, 135]);
+    for (t, a, b) in [(0, 384, 512), (1, 16, 12), (2, 160, 192)] {
+        let mut v = x0[t].floats().unwrap().to_vec();
+        (v[a], v[b]) = (f32::NAN, f32::INFINITY);
+        x0[t] = Tensor::f32(x0[t].shape.clone(), v);
+    }
+    dbf.knobs.parse("ax8860_sparse_index:max_cores=2").unwrap();
+    chk(&g0, &sz0, &dbf, &x0);
+    let g1 = si_graph([1, 64, 2, 16], [2, 8, 0, 4, 2], 6, 2);
+    let mut x1 = Parity::new(&g1, Pins::default()).inputs(&sz1);
+    (x1[4], x1[5], x1[6]) = (u32t(vec![0; 64]), u32t((0..64).collect()), u32t(vec![0; 5]));
+    x1[3] = u32t([m, m, 3, m, 1, 7].repeat(5)).reshaped(vec![5, 6]);
+    x1[7] = u32t(vec![63, 15, 0, 40, 23]);
+    dev.knobs.parse("ax8860_sparse_index:max_cores=3").unwrap();
+    chk(&g1, &sz1, &dev, &x1);
+    let fill = |t: &Tensor, v| Tensor::f32(t.shape.clone(), vec![v; t.len()]);
+    (x1[0], x1[1], x1[2]) = (fill(&x1[0], 1.0), fill(&x1[1], -1.0), fill(&x1[2], 1.0));
+    chk(&g1, &sz1, &dev, &x1);
+    dev.kept = kept::named("paged").unwrap();
+    assert!(lower(&g0, 0, &sz0, &dev).is_err() && lower(&d2(1, 16, 2, 24), 0, &[], &dbf).is_err());
+}

@@ -14,6 +14,7 @@ mod qsa;
 mod rope;
 mod rope_adj;
 mod rope_util;
+mod sparse_index;
 
 /// Keys of one attention product.
 pub(crate) const PRODUCT_KEYS: usize = 128;
