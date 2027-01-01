@@ -25,6 +25,8 @@ fn auto_links() {
     // Same-host distinct GPUs pick P2P. Others stay Host.
     let two_cuda = [cap(7, 2, 0, false, 0.0), cap(7, 2, 1, false, 0.0)];
     assert_eq!(choose_sums(Sums::Auto, &two_cuda), Sums::P2p);
+    let four_npu: Vec<PeerCap> = (0..4).map(|r| cap(7, 5, r, false, 0.0)).collect();
+    assert_eq!(choose_sums(Sums::Auto, &four_npu), Sums::P2p);
     assert_eq!(choose_sums(Sums::Host, &two_cuda), Sums::Host);
     let same_dev = [cap(7, 2, 0, false, 0.0), cap(7, 2, 0, false, 0.0)];
     assert_eq!(choose_sums(Sums::Auto, &same_dev), Sums::Host);

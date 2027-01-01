@@ -172,8 +172,10 @@ pub fn choose_sums(want: Sums, caps: &[PeerCap]) -> Sums {
     }
     let first = caps[0];
     let same_host = first.host != 0 && caps.iter().all(|c| c.host == first.host);
-    let p2p_gpu = matches!(first.backend, BACKEND_CUDA | BACKEND_ROCM | BACKEND_INTEL)
-        && caps.iter().all(|c| c.backend == first.backend);
+    let p2p_gpu = matches!(
+        first.backend,
+        BACKEND_CUDA | BACKEND_ROCM | BACKEND_INTEL | BACKEND_AX8860
+    ) && caps.iter().all(|c| c.backend == first.backend);
     let mut distinct = true;
     for i in 0..ranks {
         for j in (i + 1)..ranks {
