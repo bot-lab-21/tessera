@@ -3,6 +3,9 @@
 pub mod hf;
 #[cfg(test)]
 mod hf_test;
+mod parallel;
+#[cfg(test)]
+mod parallel_test;
 mod prefix_cache;
 #[cfg(test)]
 mod prefix_cache_test;

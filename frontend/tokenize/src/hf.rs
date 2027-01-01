@@ -1,6 +1,7 @@
 //! Hugging Face `tokenizer.json` files, through the `tokenizers` crate.
 
 use super::Error;
+use super::parallel::Plan;
 use super::prefix_cache::PrefixCache;
 use super::tekken;
 use super::tiktoken;
@@ -18,13 +19,14 @@ const QWEN2_SPLIT: &str = concat!(
     r" ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+",
 );
 
-/// Tokenizer, marked twin, prefix cache, Tekken start, space marker.
+/// Tokenizer, marked twin, prefix cache, Tekken start, space marker, plan.
 pub struct Hf(
     tokenizers::Tokenizer,
-    Option<Box<tokenizers::Tokenizer>>,
+    Option<Box<(tokenizers::Tokenizer, Plan)>>,
     PrefixCache,
     Option<u32>,
     Option<char>,
+    Plan,
 );
 
 /// The steps of a tokenizer `part`, from its `key` list.
@@ -72,7 +74,8 @@ impl Hf {
         tok.with_padding(None);
         let cache = PrefixCache::new(&tok);
         let marker = space_marker(&tok);
-        Ok(Self(tok, None, cache, None, marker))
+        let plan = Plan::new(&tok);
+        Ok(Self(tok, None, cache, None, marker, plan))
     }
 
     /// Loads a tokenizer, rank, or vocabulary file.
@@ -186,12 +189,12 @@ impl Hf {
 
     /// Ids of `text`: added tokens match, none are added.
     pub fn encode(&self, text: &str) -> Result<Vec<u32>, Error> {
-        self.2.encode(&self.0, false, text)
+        self.2.encode(&self.0, &self.5, false, text)
     }
 
     /// Ids of `text` with the special tokens the file adds.
     pub fn encode_special(&self, text: &str) -> Result<Vec<u32>, Error> {
-        Ok(self.0.encode(text, true)?.get_ids().to_vec())
+        self.5.encode_special(&self.0, text)
     }
 
     /// Ids of a raw prompt, with the file's special tokens.
@@ -232,17 +235,18 @@ impl Hf {
         twin.with_normalizer(Some(normalizer));
         twin.with_pre_tokenizer(Some(pre));
         self.2.verify_tokenizer(&twin);
-        self.1 = Some(Box::new(twin));
+        let plan = Plan::new(&twin);
+        self.1 = Some(Box::new((twin, plan)));
         Ok(())
     }
 
     /// Ids of a marked prompt, through any twin.
     pub fn encode_marked(&self, text: &str) -> Result<Vec<u32>, Error> {
-        let (tokenizer, marked) = match self.1.as_deref() {
-            Some(twin) => (twin, true),
-            None => (&self.0, false),
+        let (tokenizer, plan, marked) = match self.1.as_deref() {
+            Some((twin, plan)) => (twin, plan, true),
+            None => (&self.0, &self.5, false),
         };
-        self.2.encode(tokenizer, marked, text)
+        self.2.encode(tokenizer, plan, marked, text)
     }
 
     /// The text of every added token.

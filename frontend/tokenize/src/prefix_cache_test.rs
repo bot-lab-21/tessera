@@ -1,4 +1,4 @@
-use super::{hf::Hf, prefix_cache::PrefixCache};
+use super::{hf::Hf, parallel::Plan, prefix_cache::PrefixCache};
 use serde_json::{Value, json};
 
 fn document(normalizer: Value, norm: bool, longer: &str) -> String {
@@ -30,11 +30,15 @@ fn prefix_cache_bit_exact() {
         (Value::Null, "d <|user|>x", None),
     ] {
         let tok = tokenizers::Tokenizer::from_bytes(document(norm, true, longer)).unwrap();
+        let plan = Plan::new(&tok);
         let cache = PrefixCache::new(&tok);
-        cache.encode(&tok, false, &first).unwrap();
+        cache.encode(&tok, &plan, false, &first).unwrap();
         assert_eq!(cache.lookup_prefix(false, &text).map(|h| h.cut), cut);
         let fresh = tok.encode(text.as_str(), false).unwrap();
-        assert_eq!(cache.encode(&tok, false, &text).unwrap(), fresh.get_ids());
+        assert_eq!(
+            cache.encode(&tok, &plan, false, &text).unwrap(),
+            fresh.get_ids()
+        );
     }
     let raw = document(Value::Null, false, "<|user|>x");
     let open = || {

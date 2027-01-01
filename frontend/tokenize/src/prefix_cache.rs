@@ -1,6 +1,7 @@
 //! Incremental prefix cache for multi-turn chat tokenization.
 
 use super::Error;
+use super::parallel::Plan;
 use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
 use tokenizers::normalizers::NormalizerWrapper;
@@ -106,17 +107,21 @@ impl PrefixCache {
     pub(crate) fn encode(
         &self,
         tokenizer: &tokenizers::Tokenizer,
+        plan: &Plan,
         marked: bool,
         text: &str,
     ) -> Result<Vec<u32>, Error> {
-        if text.len() < MIN_CACHE_BYTES || self.safe_barriers.is_empty() {
+        if text.len() < MIN_CACHE_BYTES {
             return Ok(tokenizer.encode(text, false)?.get_ids().to_vec());
+        }
+        if self.safe_barriers.is_empty() {
+            return Ok(plan.encode(tokenizer, text, &self.safe_barriers, 0, 0)?.0);
         }
         if let Some(exact) = self.lookup_exact(marked, text) {
             return Ok(exact);
         }
         if let Some(hit) = self.lookup_prefix(marked, text)
-            && let Some((ids, barriers)) = self.encode_suffix(tokenizer, text, &hit)?
+            && let Some((ids, barriers)) = self.encode_suffix(tokenizer, plan, text, &hit)?
         {
             self.store(
                 marked,
@@ -127,9 +132,7 @@ impl PrefixCache {
             );
             return Ok(ids);
         }
-        let enc = tokenizer.encode(text, false)?;
-        let ids = enc.get_ids().to_vec();
-        let barriers = self.extract_barriers(&ids, enc.get_offsets(), 0, 0);
+        let (ids, barriers) = plan.encode(tokenizer, text, &self.safe_barriers, 0, 0)?;
         self.store(marked, text, &ids, barriers, None);
         Ok(ids)
     }
@@ -180,42 +183,26 @@ impl PrefixCache {
     fn encode_suffix(
         &self,
         tokenizer: &tokenizers::Tokenizer,
+        plan: &Plan,
         text: &str,
         hit: &Hit,
     ) -> Result<Option<Encoded>, Error> {
-        let enc = tokenizer.encode(&text[hit.cut..], false)?;
-        let tail_ids = enc.get_ids();
+        let (tail_ids, tail_barriers) = plan.encode(
+            tokenizer,
+            &text[hit.cut..],
+            &self.safe_barriers,
+            hit.cut,
+            hit.prefix_ids.len(),
+        )?;
         if tail_ids.first().copied() != Some(hit.barrier_id) {
             return Ok(None);
         }
         let mut ids = Vec::with_capacity(hit.prefix_ids.len() + tail_ids.len());
         ids.extend_from_slice(&hit.prefix_ids);
-        ids.extend_from_slice(tail_ids);
+        ids.extend_from_slice(&tail_ids);
         let mut barriers = hit.prefix_barriers.clone();
-        barriers.extend(self.extract_barriers(
-            tail_ids,
-            enc.get_offsets(),
-            hit.cut,
-            hit.prefix_ids.len(),
-        ));
+        barriers.extend(tail_barriers);
         Ok(Some((ids, barriers)))
-    }
-
-    fn extract_barriers(
-        &self,
-        ids: &[u32],
-        offsets: &[(usize, usize)],
-        byte_base: usize,
-        tok_base: usize,
-    ) -> Vec<(usize, usize)> {
-        ids.iter()
-            .zip(offsets.iter())
-            .enumerate()
-            .filter_map(|(i, (&id, &(s, e)))| {
-                (e > s && self.safe_barriers.contains_key(&id))
-                    .then_some((byte_base + s, tok_base + i))
-            })
-            .collect()
     }
 
     fn store(
