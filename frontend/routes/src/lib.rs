@@ -49,7 +49,7 @@ use tessera_engine::turns::Turns;
 #[doc(hidden)]
 pub use tessera_frontend_registry::register;
 pub use tessera_tasks::api::Model;
-use tessera_tasks::api::{Finish, ToolChoice};
+use tessera_tasks::api::{Finish, Tokens, ToolChoice};
 use wire::{Detokenize, Messages, Tokenize};
 pub use wire::{Refusal, bad, refuse};
 
@@ -175,8 +175,8 @@ pub(crate) fn unframe_guided(
     }
 }
 
-/// A prompt, its images, and its thinking budget.
-type Rendered = (String, Vec<Vec<u8>>, Option<u32>);
+/// A prompt, images, thinking budget, and whether thinking is allowed.
+type Rendered = (String, Vec<Vec<u8>>, Option<u32>, bool);
 
 /// The messages as one prompt, by the model's template.
 fn render(
@@ -239,7 +239,7 @@ fn render(
     let off = think == Some(false) && *choice == ToolChoice::Auto;
     let off = (off, !tools.is_empty() && !guided_format);
     let budget = skip_thinking(model, off, &mut prompt, asked).filter(|_| !guided_format);
-    Ok((prompt, images, budget))
+    Ok((prompt, images, budget, think != Some(false)))
 }
 
 /// Thinking off when its budget is zero tokens.
@@ -823,6 +823,31 @@ pub(crate) fn take_meta(
     }
 }
 
+/// Ids of thinking closers that are one control token each.
+pub(crate) fn control_close_ids(tokens: &dyn Tokens, parser: Option<&ResponseParser>) -> Vec<u32> {
+    let Some(parser) = parser.filter(|p| p.control_thinking_close()) else {
+        return Vec::new();
+    };
+    let markers = parser.markers().think_close;
+    if markers.is_empty() {
+        return Vec::new();
+    }
+    let mut ids = Vec::with_capacity(markers.len());
+    for marker in markers {
+        let Ok(encoded) = tokens.encode(marker) else {
+            return Vec::new();
+        };
+        let [id] = encoded.as_slice() else {
+            return Vec::new();
+        };
+        if tokens.decode_raw(&[*id]) != marker {
+            return Vec::new();
+        }
+        ids.push(*id);
+    }
+    ids
+}
+
 /// Parsed events, and the reasoning tokens so far.
 #[derive(Default)]
 pub(crate) struct Fed {
@@ -838,11 +863,16 @@ impl Fed {
         token: Option<usize>,
         text: &str,
         end: Option<Finish>,
+        control: bool,
     ) {
         if let Some(id) = token
             && (end.is_none() || !text.is_empty())
         {
-            stream.push_for(id, text, &mut self.events);
+            if control {
+                stream.push_control(id, text, &mut self.events);
+            } else {
+                stream.push_for(id, text, &mut self.events);
+            }
         }
         if let Some(finish) = end {
             stream.finish_with(finish == Finish::Stop, &mut self.events);

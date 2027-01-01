@@ -405,24 +405,24 @@ pub(crate) fn step_refusal(err: StepErr) -> Refusal {
     }
 }
 
-/// Maps one generator step into token index, text, and end.
-pub(crate) fn next_step(
-    step: Step,
-    seen: &mut usize,
-) -> (Option<usize>, String, Option<(Finish, usize, usize)>) {
+/// One step's token index, text, end, and control flag.
+pub(crate) type Stepped = (Option<usize>, String, Option<(Finish, usize, usize)>, bool);
+
+/// Maps a step to token index, text, end, control.
+pub(crate) fn next_step(step: Step, seen: &mut usize, control_close: &[u32]) -> Stepped {
     match step {
         Step::Logprob(_)
         | Step::PromptLogprobs(_)
         | Step::Spec(_)
         | Step::Stopped(_)
-        | Step::Error { .. } => (None, String::new(), None),
-        Step::Token { text, .. } => {
+        | Step::Error { .. } => (None, String::new(), None, false),
+        Step::Token { id, text } => {
             *seen += 1;
-            (Some(*seen), text, None)
+            (Some(*seen), text, None, control_close.contains(&id))
         }
-        Step::Text { token, text } => {
+        Step::Text { token, id, text } => {
             *seen = (*seen).max(token);
-            (Some(token), text, None)
+            (Some(token), text, None, control_close.contains(&id))
         }
         Step::Done {
             text,
@@ -436,7 +436,7 @@ pub(crate) fn next_step(
                 }
                 *seen
             });
-            (tok, text, Some((finish, tokens, cached)))
+            (tok, text, Some((finish, tokens, cached)), false)
         }
     }
 }

@@ -11,7 +11,7 @@ use crate::{Fed, Usage, recv_step};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::sync::mpsc;
-use tessera_chat::{ResponseEvent, ToolCall};
+use tessera_chat::{ParsedResponse, ResponseEvent, ToolCall};
 use tessera_tasks::api::{Finish, Step, ToolChoice};
 
 /// Tool name to its namespace, if any.
@@ -160,18 +160,27 @@ fn done_item(reasoning: bool, text: &str) -> Value {
 }
 
 /// Builds final output items for a non-streamed response.
-fn output_items(started: &Started, text: &str, finish: Finish) -> Result<Vec<Value>, Refusal> {
+fn output_items(
+    started: &Started,
+    text: &str,
+    finish: Finish,
+    parsed: ParsedResponse,
+) -> Result<Vec<Value>, Refusal> {
     let Some(parser) = &started.parser else {
         return Ok(vec![done_item(false, text)]);
     };
     let s = started;
-    let parsed = parser.parse_in(
-        text,
-        s.tools_on,
-        s.thinking,
-        s.content,
-        finish == Finish::Stop,
-    );
+    let parsed = if s.control_close.is_empty() {
+        parser.parse_in(
+            text,
+            s.tools_on,
+            s.thinking,
+            s.content,
+            finish == Finish::Stop,
+        )
+    } else {
+        parsed
+    };
     let limit = match s.parallel_tools {
         true => parsed.tool_calls.len(),
         false => 1.min(parsed.tool_calls.len()),
@@ -202,13 +211,18 @@ fn output_items(started: &Started, text: &str, finish: Finish) -> Result<Vec<Val
 /// Completes a non-streamed response and saves it when requested.
 pub(super) fn whole(started: Started, peer: &Peer) -> Response {
     let s = &started;
-    let flags = (s.tools_on, s.thinking, s.content);
-    let (text, finish, usage, _) =
+    let flags = (
+        s.control_close.as_slice(),
+        s.tools_on,
+        s.thinking,
+        s.content,
+    );
+    let (text, finish, usage, _, parsed) =
         match collect_steps(&s.steps, peer, s.parser.as_ref(), flags, &s.forced_prefix) {
             Ok(got) => got,
             Err(err) => return step_refusal(err).into(),
         };
-    let output = match output_items(s, &text, finish) {
+    let output = match output_items(s, &text, finish, parsed) {
         Ok(o) => o,
         Err(e) => return e.into(),
     };
@@ -553,16 +567,19 @@ pub(super) fn forward(started: Started, out: &mpsc::Sender<String>) {
     {
         return;
     }
-    let mut stream = started
-        .parser
-        .as_ref()
-        .map(|p| p.stream_with(started.tools_on, started.thinking, started.content));
+    let mut stream = started.parser.as_ref().map(|p| {
+        if started.control_close.is_empty() {
+            p.stream_with(started.tools_on, started.thinking, started.content)
+        } else {
+            p.stream_control(started.tools_on, started.thinking, started.content)
+        }
+    });
     let mut fed = Fed::default();
     let mut seen = 0usize;
     if !started.forced_prefix.is_empty()
         && let Some(s) = &mut stream
     {
-        fed.feed(s, Some(0), &started.forced_prefix, None);
+        fed.feed(s, Some(0), &started.forced_prefix, None, false);
     }
     let mut spec = None;
     while let Some(step) = recv_step(&started.steps, || started.cancel.is_set()) {
@@ -574,9 +591,9 @@ pub(super) fn forward(started: Started, out: &mpsc::Sender<String>) {
             spec = Some(s);
             continue;
         }
-        let (tok, piece, end) = next_step(step, &mut seen);
+        let (tok, piece, end, control) = next_step(step, &mut seen, &started.control_close);
         if let Some(s) = &mut stream {
-            fed.feed(s, tok, &piece, end.map(|e| e.0));
+            fed.feed(s, tok, &piece, end.map(|e| e.0), control);
         } else if !piece.is_empty() {
             fed.events.push(ResponseEvent::Content(piece));
         }

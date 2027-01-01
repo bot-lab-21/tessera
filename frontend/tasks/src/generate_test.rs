@@ -151,6 +151,7 @@ fn check_stop_token_identity() {
     want_spec.record(4, 2);
     let t = |token, s: &str| Step::Text {
         token,
+        id: token as u32 - 1,
         text: s.into(),
     };
     let mut want = vec![t(1, " preface"), t(1, " "), t(2, "<think>"), t(2, "é")];

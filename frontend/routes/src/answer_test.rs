@@ -289,6 +289,7 @@ fn check_stop_tail_usage() {
         .iter()
         .map(|&(t, s)| Step::Text {
             token: t,
+            id: 0,
             text: s.into(),
         })
         .collect();

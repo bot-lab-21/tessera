@@ -16,3 +16,18 @@ impl Tokens for MockTokens {
         ids.iter().map(|&id| spell(id)).collect()
     }
 }
+
+/// Tokens of a HuggingFace tokenizer directory.
+pub struct HfTokens(pub tessera_tokenize::hf::Hf);
+
+impl Tokens for HfTokens {
+    fn encode(&self, text: &str) -> Result<Vec<u32>, Error> {
+        self.0.encode(text)
+    }
+    fn decode(&self, ids: &[u32]) -> String {
+        self.0.decode(ids)
+    }
+    fn decode_raw(&self, ids: &[u32]) -> String {
+        self.0.decode_raw(ids)
+    }
+}

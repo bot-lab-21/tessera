@@ -1,4 +1,6 @@
-use crate::mocks::{MockChat, MockGenerator, call, json, loaded, loaded_as, models_call, served};
+use crate::mocks::{
+    HfTokens, MockChat, MockGenerator, call, json, loaded, loaded_as, models_call, served,
+};
 use crate::{Fault, Model, Slot};
 use serde_json::json;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -512,4 +514,24 @@ fn models_fault_routes() {
     assert_eq!((status, kind), (500, Some("server_error")));
     let chat = models_call(&live, None, "/v1/chat/completions", Some(json!({})));
     assert_eq!(chat.0, 500);
+}
+
+#[test]
+fn control_close_ids() {
+    let dir = tessera_testkit::Scratch::new("m5-close");
+    let doc = json!({
+        "config": {"pattern": ".", "default_num_special_tokens": 10},
+        "vocab": [],
+        "special_tokens": [
+            {"rank": 5, "token_str": "[THINK]", "is_control": false},
+            {"rank": 6, "token_str": "[/THINK]", "is_control": false},
+        ],
+    });
+    std::fs::write(dir.join("tekken.json"), doc.to_string()).unwrap();
+    let hf = tessera_tokenize::hf::Hf::open_dir(&dir).unwrap();
+    let cfg = r#"{"response_template":{"fields":{"thinking":{"open":"[THINK]","close":"[/THINK]","control_close":true}}}}"#;
+    let parser = tessera_chat::ResponseParser::from_config(cfg)
+        .unwrap()
+        .unwrap();
+    assert_eq!(crate::control_close_ids(&HfTokens(hf), Some(&parser)), [6]);
 }

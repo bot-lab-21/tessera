@@ -699,6 +699,7 @@ struct Started {
     allowed_tools: Vec<String>,
     namespaces: Namespaces,
     forced_prefix: String,
+    control_close: Vec<u32>,
     steps: mpsc::Receiver<Step>,
     store: Arc<dyn ResponseStore>,
     ask: AskHold,
@@ -781,6 +782,7 @@ fn start(
     let guided = format.is_some();
     crate::unframe_guided(guided, &mut parser, &mut think, &mut effort);
     crate::starve_think(model, req.thinking_budget, &mut think, &mut effort);
+    let think_on = think != Some(false);
     let summary = req.reasoning.as_ref().and_then(|r| r.summary.clone());
     let (mut msgs, images) = to_messages(req.instructions.as_deref(), &input_items)?;
     if let Some(recall) = &model.recall {
@@ -862,6 +864,11 @@ fn start(
         input_tokens,
         input_items,
     };
+    let control_close = if think_on {
+        crate::control_close_ids(model.tokens.as_ref(), parser.as_ref())
+    } else {
+        Vec::new()
+    };
     Ok(Started {
         meta,
         stream: req.stream,
@@ -874,6 +881,7 @@ fn start(
         allowed_tools: tools.names,
         namespaces: tools.namespaces,
         forced_prefix,
+        control_close,
         steps,
         store,
         ask,

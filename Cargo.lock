@@ -5026,6 +5026,7 @@ dependencies = [
  "tessera-speech",
  "tessera-tasks",
  "tessera-testkit",
+ "tessera-tokenize",
  "tessera-video",
 ]
 

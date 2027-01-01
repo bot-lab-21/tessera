@@ -64,6 +64,9 @@ struct FieldSpec {
     call_prefix: Option<String>,
     /// Ends of text-block openers whose blocks may hold a call.
     in_text: Option<Vec<String>>,
+    /// The closer is one control token.
+    #[serde(default)]
+    control_close: bool,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -372,6 +375,7 @@ impl ResponseParser {
         template: ResponseTemplate,
     ) -> Result<Self, Box<dyn Error + Send + Sync>> {
         let (mut thinking, mut content, mut tool_calls) = (None, None, None);
+        let mut control_thinking = false;
         let stops = match template.stop {
             Some(list) => {
                 let mut items = list.list();
@@ -421,7 +425,10 @@ impl ResponseParser {
                 in_text: spec.in_text,
             };
             match name.as_str() {
-                "thinking" | "reasoning_content" => thinking = Some(block),
+                "thinking" | "reasoning_content" => {
+                    thinking = Some(block);
+                    control_thinking = spec.control_close;
+                }
                 "tool_calls" => tool_calls = Some(block),
                 _ => {}
             }
@@ -442,6 +449,7 @@ impl ResponseParser {
             tool_prompt: template.tool_prompt,
             thinking_off: template.thinking_off,
             thinking_off_budget: template.thinking_off_budget,
+            control_thinking_close: control_thinking,
         };
         let in_text = parser.tool_calls.as_ref().and_then(|t| t.in_text.as_ref());
         if in_text.is_some_and(|ends| ends.iter().any(String::is_empty)) {
