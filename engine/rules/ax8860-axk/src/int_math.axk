@@ -2,6 +2,7 @@
 const byte_3 = teng.fp32(16777216.0)
 const whole = teng.fp32(12582912.0)
 const middle = teng.fp32(-32767.5)
+const middle_wide = teng.fp32(-32768.0)
 const down_16 = teng.fp32(1.0 / 65536)
 const up_16 = teng.fp32(-65536.0)
 const low_most = teng.fp32(65535.0)
@@ -39,10 +40,10 @@ def to_s32(list, number, count) {
     join(bf16[2 * count] of list, bf16[2 * count, 2] of parts)
 }
 
-# Converts `count` (multiple of 8) exact integer fp32 values < 2^31 to s32.
+# Converts `count` (multiple of 8) non-negative exact integer fp32 values < 2^31 to s32.
 def to_s32_wide(list, number, count) {
     base = load whole
-    center = load middle
+    center = load middle_wide
     down = load down_16
     up = load up_16
     zero = load zero32
@@ -55,7 +56,7 @@ def to_s32_wide(list, number, count) {
     parts[:, 1..2] = teng.mul_add(high, down, base) on teng[0]
     high[:] = teng.sub(parts[:, 1..2], base) on teng[0]
     low[:] = teng.mul_add(high, up, number) on teng[0]
-    # A rounded half leaves `low` at 65536.
+    # Exact 65536 multiples with an odd high half round down and leave `low` at 65536.
     carry[:] = teng.sub(low, most) on teng[0]
     carry[:] = teng.max(carry, zero) on teng[0]
     low[:] = teng.mul_add(carry, up, low) on teng[0]

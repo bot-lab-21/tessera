@@ -99,12 +99,12 @@ fn wide_s32_offsets() {
     let values = [
         0.0f32,
         65_535.0,
-        65_536.0,
         8_454_143.0,
         8_454_144.0,
+        8_519_679.0,
+        16_777_215.0,
         16_777_216.0,
         ((1u32 << 31) - 65_536) as f32,
-        123_456.0,
     ];
     let mut mem = Memory::new();
     let alloc = |m: &Memory, n| m.alloc(n, 4096, false).unwrap().0;
