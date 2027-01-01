@@ -9,9 +9,13 @@ use crate::http::{Peer, Response};
 use crate::wire::{Refusal, refuse};
 use crate::{Fed, Usage, recv_step};
 use serde_json::{Value, json};
+use std::collections::HashMap;
 use std::sync::mpsc;
 use tessera_chat::{ResponseEvent, ToolCall};
 use tessera_tasks::api::{Finish, Step, ToolChoice};
+
+/// Tool name to its namespace, if any.
+pub(super) type Namespaces = HashMap<String, Option<String>>;
 
 /// Echoed metadata for one OpenAI response object.
 pub(super) struct Meta {
@@ -97,18 +101,27 @@ impl Meta {
     }
 }
 
+/// Adds the `namespace` of the called tool, if any.
+fn with_namespace(mut item: Value, namespaces: &Namespaces) -> Value {
+    if let Some(Some(namespace)) = item["name"].as_str().and_then(|n| namespaces.get(n)) {
+        item["namespace"] = json!(namespace);
+    }
+    item
+}
+
 /// Formats one parsed tool call as a Responses item.
-fn call_item(tc: &ToolCall) -> Value {
+fn call_item(tc: &ToolCall, namespaces: &Namespaces) -> Value {
     let call_id = tc.id.clone().unwrap_or_else(next_call_id);
     let args = format_args(&tc.function.arguments);
-    json!({
+    let item = json!({
         "id": next_id("fc"),
         "type": "function_call",
         "status": "completed",
         "call_id": call_id,
         "name": tc.function.name,
         "arguments": args,
-    })
+    });
+    with_namespace(item, namespaces)
 }
 
 /// Maps engine finish state to Responses status and reason.
@@ -181,7 +194,7 @@ fn output_items(started: &Started, text: &str, finish: Finish) -> Result<Vec<Val
         out.push(done_item(false, &parsed.content));
     }
     for tc in &chosen {
-        out.push(call_item(tc));
+        out.push(call_item(tc, &s.namespaces));
     }
     Ok(out)
 }
@@ -235,6 +248,7 @@ pub(super) struct Emitter {
     parallel_tools: bool,
     tool_choice: ToolChoice,
     allowed_tools: Vec<String>,
+    namespaces: Namespaces,
 }
 
 impl Emitter {
@@ -242,6 +256,7 @@ impl Emitter {
         parallel_tools: bool,
         tool_choice: ToolChoice,
         allowed_tools: Vec<String>,
+        namespaces: Namespaces,
     ) -> Self {
         Self {
             seq: 0,
@@ -253,6 +268,7 @@ impl Emitter {
             parallel_tools,
             tool_choice,
             allowed_tools,
+            namespaces,
         }
     }
 
@@ -297,7 +313,7 @@ impl Emitter {
                     "id": id, "type": "function_call", "status": "completed",
                     "call_id": call_id, "name": name, "arguments": args,
                 });
-                (index, item)
+                (index, with_namespace(item, &self.namespaces))
             }
         };
         self.output.push(item.clone());
@@ -402,6 +418,7 @@ impl Emitter {
             "id": id, "type": "function_call", "status": "in_progress",
             "call_id": call_id, "name": name, "arguments": "",
         });
+        let item = with_namespace(item, &self.namespaces);
         if !self.send(
             out,
             "response.output_item.added",
@@ -526,6 +543,7 @@ pub(super) fn forward(started: Started, out: &mpsc::Sender<String>) {
         started.parallel_tools,
         started.tool_choice.clone(),
         started.allowed_tools.clone(),
+        started.namespaces.clone(),
     );
     let initial = started
         .meta
