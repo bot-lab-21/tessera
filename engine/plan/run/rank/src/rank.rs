@@ -78,6 +78,8 @@ pub struct Rank<T: Transport> {
     pdl: bool,
     /// Cached cluster check for whether any rank is integrated.
     any_integrated: Option<bool>,
+    /// Whether `ranks:launch_times` is on.
+    launch_times: bool,
 }
 impl<T: Transport> Drop for Rank<T> {
     fn drop(&mut self) {
@@ -141,6 +143,7 @@ impl<T: Transport> Rank<T> {
             vote_replan: false,
             pdl: Launching::default().pdl,
             any_integrated: None,
+            launch_times: false,
         }
     }
     fn grid_ref(&self) -> Option<RefMut<'_, dyn Sum + 'static>> {

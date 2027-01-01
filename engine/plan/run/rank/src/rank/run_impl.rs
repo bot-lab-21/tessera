@@ -2,6 +2,7 @@
 use super::{Inner, Rank, carried, gathered, gathered_rows, grid_mut, summed, summed_slice, wire};
 use std::{ops::Range, sync::Arc, time::Instant};
 use tessera_engine_comm::Transport;
+use tessera_engine_settings::metrics::LAUNCH;
 use tessera_gpukit::Platform;
 use tessera_lower::Precision;
 use tessera_lower::{
@@ -438,7 +439,12 @@ impl<T: Transport> Run for Rank<T> {
     }
     /// Runs these steps. Sums wait for every rank.
     fn submit(&mut self, steps: Range<usize>) -> Result<(), Error> {
-        self.run_steps(steps, true)
+        let start = self.launch_times.then(Instant::now);
+        self.run_steps(steps, true)?;
+        if let Some(start) = start {
+            LAUNCH.observe(start.elapsed().as_micros() as u64);
+        }
+        Ok(())
     }
     fn agree_prep(&mut self, res: Result<(), Error>) -> Result<(), Error> {
         self.agree_outcome(res)
@@ -554,7 +560,10 @@ impl<T: Transport> Run for Rank<T> {
         }
         self.runner.run_mut().launching(how)
     }
-    fwd_run!(mut knobs(knobs: &tessera_lower::Knobs, chip: &str) -> ());
+    fn knobs(&mut self, knobs: &tessera_lower::Knobs, chip: &str) {
+        self.launch_times = knobs.launch_times();
+        self.runner.run_mut().knobs(knobs, chip)
+    }
     fwd_run!(mut persist(grid: Box<dyn tessera_run::Grid>) -> Result<(), Error>);
     fwd_run!(mut profiling(on: bool) -> ());
     fwd_run!(mut take_profile() -> Option<tessera_run::Profile>);

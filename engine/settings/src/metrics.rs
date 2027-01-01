@@ -308,6 +308,26 @@ crate::declare_metric!(
         60_000_000,
     ]
 );
+crate::declare_metric!(
+    pub LAUNCH = "tessera:launch_seconds",
+    "Seconds per waited rank launch, with `ranks:launch_times`.",
+    1_000_000,
+    [
+        1_000,
+        2_500,
+        5_000,
+        10_000,
+        25_000,
+        50_000,
+        100_000,
+        250_000,
+        500_000,
+        1_000_000,
+        2_500_000,
+        5_000_000,
+        10_000_000,
+    ]
+);
 
 /// Per-instance contribution to one gauge, zeroed on drop.
 pub struct GaugeSlot {

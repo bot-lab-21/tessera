@@ -3,6 +3,7 @@
 use std::ops::Range;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
+use tessera_engine_settings::metrics::LAUNCH;
 use tessera_graph::NodeId;
 use tessera_interp::Tensor;
 use tessera_lower::kernels::{AllGather, GatherRows, Map, ReduceScatter};
@@ -493,4 +494,18 @@ fn rank_pager_settles() {
     );
     fl.store(true, Relaxed);
     assert!(ng(r.verify_rows(s, 4, &[vr]).map(|_| ())) && ps.load(Relaxed) == b + 5);
+}
+
+#[test]
+fn launch_times_knob() {
+    let run = tessera_run::open(two_step_cross(0, 8, 8, all_reduce(8)), &host()).unwrap();
+    let mut sc = Scripted::quiet(2);
+    sc.packets[1].resize(32, 0);
+    let spy = Box::new(FailRun(run, [false, false, false, true], None, None));
+    let mut r = Rank::with_runner(spy, sc).unwrap();
+    let (before, mut knobs) = (LAUNCH.count(), tessera_lower::Knobs::default());
+    assert!(r.submit(0..2).is_ok() && LAUNCH.count() == before);
+    knobs.set("ranks:launch_times", 1).unwrap();
+    r.knobs(&knobs, "");
+    assert!(r.submit(0..2).is_ok() && r.queue(0..2).is_ok() && LAUNCH.count() == before + 1);
 }
