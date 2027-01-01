@@ -32,6 +32,18 @@ tessera_engine::metric!(
     pub(crate) STRICT_ENFORCED in TOOLS = Counter "tessera:strict_tools_enforced_total",
     "Strict tool-call requests enforced with grammar."
 );
+tessera_engine::metric!(
+    pub(crate) SPEC_DRAFTED = "tessera:spec_step_draft_tokens",
+    "Draft tokens offered in one verify step.",
+    1,
+    [0, 1, 2, 3, 4, 5, 6, 8, 10, 12, 15]
+);
+tessera_engine::metric!(
+    pub(crate) SPEC_ACCEPTED = "tessera:spec_step_accepted_tokens",
+    "Draft tokens accepted in one verify step.",
+    1,
+    [0, 1, 2, 3, 4, 5, 6, 8, 10, 12, 15]
+);
 
 /// Work for the engine thread's batch, run between steps.
 pub type Command = Box<dyn FnOnce(&mut dyn tessera_engine::LiveBatch) + Send>;
@@ -744,6 +756,8 @@ impl Answer {
             Event::Scores(_) => true,
             Event::Spec { drafted, accepted } => {
                 self.spec.record(drafted, accepted);
+                SPEC_DRAFTED.observe(drafted as u64);
+                SPEC_ACCEPTED.observe(accepted as u64);
                 true
             }
             Event::Logprob(lp) => {

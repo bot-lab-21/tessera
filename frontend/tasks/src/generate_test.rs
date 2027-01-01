@@ -1,6 +1,8 @@
 use crate::Error;
 use crate::api::*;
-use crate::generate::{Generate, Queued, STRICT_BYPASSED, STRICT_ENFORCED, Steer};
+use crate::generate::{
+    Generate, Queued, SPEC_ACCEPTED, SPEC_DRAFTED, STRICT_BYPASSED, STRICT_ENFORCED, Steer,
+};
 use crate::guided::Guides;
 use crate::scopes::{think_limit, think_phase};
 use std::sync::{Arc, Mutex, mpsc};
@@ -139,7 +141,11 @@ fn check_stop_token_identity() {
         drafted: 4,
         accepted: 2,
     };
+    let (acc, dra) = (SPEC_ACCEPTED.sum() + 2, SPEC_DRAFTED.sum() + 4);
+    let steps = (SPEC_ACCEPTED.count() + 1, SPEC_DRAFTED.count() + 1);
     assert!(engine_sink(sp) && engine_sink(Event::Token(0)) && engine_sink(Event::Token(1)));
+    assert_eq!((SPEC_ACCEPTED.sum(), SPEC_DRAFTED.sum()), (acc, dra));
+    assert_eq!((SPEC_ACCEPTED.count(), SPEC_DRAFTED.count()), steps);
     assert!(!engine_sink(Event::Done(Reason::Stop)));
     let mut want_spec = tessera_engine::SpecStats::default();
     want_spec.record(4, 2);
