@@ -34,6 +34,42 @@ def turn_scales(turned, long, scales, blocks_in, to_bf16, unit) {
     }
 }
 
+# Native NVFP4 product for 128 outputs with on-device f32 tensor scale.
+def native_product(to, x, own, own_scales, turned, params, raw, ts, width, step, count) {
+    let n = width / block
+    let scale_stride = 128 / block
+    let passes = div_ceil(width, native)
+    let unit = step % 4
+    let flat = fp8[n, 128] of turned[..128 * n]
+    let from = fp8[128, n] of own_scales
+    for c in 0..div_ceil(n, bytes_wide) {
+        # The last columns can have some scales again.
+        let first_of = min(bytes_wide * c, n - bytes_wide)
+        flat[first_of..+bytes_wide, :] = dau.transpose(from[:, first_of..+bytes_wide]) on dau[(unit + c) % 4]
+    }
+    let codes = fp4[128, width] of own
+    let unscaled = raw[..count, :]
+    for i in 0..passes {
+        let size = min(native, width - native * i)
+        let of = native * i..+size
+        let ps = params[i][..512 + scale_stride * size]
+        ps[:] = dau.add_zeros(u8[scale_stride * size] of turned[scale_stride * native * i..+scale_stride * size]) on dau[(unit + i) % 4]
+        if passes == 1 {
+            unscaled[:] = conv.nvfp4(x[:, of], codes[:, of], ps) on conv[unit]
+        }
+        if passes > 1 && i == 0 {
+            raw[:] = conv.nvfp4.first(x[:, of], codes[:, of], ps) on conv[unit]
+        }
+        if i > 0 && i < passes - 1 {
+            raw[:] = conv.nvfp4.middle(x[:, of], codes[:, of], ps) on conv[unit]
+        }
+        if i > 0 && i == passes - 1 {
+            unscaled[:] = conv.nvfp4.last(x[:, of], codes[:, of], ps, raw) on conv[unit]
+        }
+    }
+    to[:] = teng.mul(unscaled, ts[:, ..1]) on teng[unit]
+}
+
 # to[r, o] = w[o, from + c] * x[r, from + c] for 128 outputs of matrices with `width` inputs
 def product(to, x, codes, turned, params, width, from, unit, one, one32, one16, zero) {
     let size = min(most, width - from)

@@ -1,17 +1,23 @@
-use tessera_ax8860_axk::testutil::Parity;
+use tessera_ax8860_axk::testutil::{Parity, device};
 use tessera_ax8860_experts as _;
 use tessera_ax8860_linear as _;
 use tessera_ax8860_rows as _;
 use tessera_graph::{Dim, DimName::Rows, Graph, Op, Row, Stage};
 use tessera_interp::Tensor;
-use tessera_lower::{Compute, Pins, form::BF16_FORM, form::named};
+use tessera_lower::{Compute, Pins, form::BF16_FORM, form::named, lower};
 use tessera_testkit::graphs::*;
 
 /// If `hot`, one row has only infinities.
-fn check(g: &Graph, form: &str, rules: &[&str], hot: bool) {
+fn check(g: &Graph, form: &str, rules: &[&str], hot: bool, scale: f32, knobs: &str, ms: &[u64]) {
     let pins = Pins::all(named(form).unwrap()).activations(BF16_FORM);
     let mut parity = Parity::new(g, pins.pin("before*", BF16_FORM).pin("after*", BF16_FORM));
-    for m in [1, 33] {
+    if scale != 1.0 {
+        parity.scale_weights(scale);
+    }
+    if !knobs.is_empty() {
+        parity.device.knobs.parse(knobs).unwrap();
+    }
+    for &m in ms {
         let mut x = parity.inputs(&[(Rows, m)]);
         if hot && m > 1 {
             let mut v = x[0].floats().unwrap().to_vec();
@@ -23,25 +29,33 @@ fn check(g: &Graph, form: &str, rules: &[&str], hot: bool) {
     }
 }
 
-fn routed(form: &str, sizes: [u64; 4]) {
+fn routed(form: &str, sizes: [u64; 4], scale: f32, knobs: &str, ms: &[u64]) {
     let rules = ["ax8860_matmul", "ax8860_experts", "ax8860_matmul"];
-    check(
-        &moe_layer(&[Dim::bounded(Rows, 64)], sizes),
-        form,
-        &rules,
-        false,
-    );
+    let g = moe_layer(&[Dim::bounded(Rows, 64)], sizes);
+    check(&g, form, &rules, false, scale, knobs, ms);
 }
 
 #[test]
 fn routed_bf16_match() {
-    routed("bf16", [12, 8, 400, 272]);
+    routed("bf16", [12, 8, 400, 272], 1.0, "", &[1, 33]);
 }
 
 #[test]
 fn routed_planar_match() {
-    routed("mxfp4p", [9, 1, 576, 512]);
-    routed("mxfp8p", [9, 2, 768, 512]);
+    routed("mxfp4p", [9, 1, 576, 512], 1.0, "", &[1, 33]);
+    routed("mxfp4p", [9, 1, 1024, 1024], 1.0, "", &[1]);
+    routed("mxfp8p", [9, 2, 768, 512], 1.0, "", &[1, 33]);
+}
+
+#[test]
+fn routed_nvfp4p_match() {
+    routed("nvfp4p", [9, 2, 576, 512], 0.3318336, "", &[1, 33]);
+    routed("nvfp4p", [9, 2, 2048, 512], 85.2, "", &[1]);
+    let picks = "ax8860_experts:share=1024";
+    routed("nvfp4p", [9, 2, 576, 512], 0.3318336, picks, &[1]);
+    let small = moe_layer(&[Dim::bounded(Rows, 64)], [9, 2, 256, 256]);
+    let dev = device(Pins::all(named("nvfp4p").unwrap()).activations(BF16_FORM));
+    assert!(lower(&small, 0, &[(Rows, 1)], &dev).is_err());
 }
 
 #[test]
@@ -55,14 +69,15 @@ fn single_products_match() {
             n: 80,
             max_rows: 64,
         });
-        // The matmul needs its inputs without scales of one.
         let nodes = g.nodes.clone();
         for a in g.nodes.iter_mut().flat_map(|n| &mut n.args) {
             let n = &nodes[a.0 as usize];
             let one = n.op == Op::Row(Row(vec![Stage::Scale(1.0)]));
             *a = if one { n.args[0] } else { *a };
         }
-        check(&g, "mxfp4p", &["ax8860_experts"], true);
+        for (f, s) in [("mxfp4p", 1.0), ("nvfp4p", 0.3318336)] {
+            check(&g, f, &["ax8860_experts"], true, s, "", &[1, 33]);
+        }
     }
 }
 
@@ -74,7 +89,6 @@ fn routers_match() {
         (264, 6, Bias::Input, Gates::Picked, 1.0),
         (40, 4, Bias::None, Gates::Softmax, 1.0),
     ] {
-        // Row 1 sums to 0. Row 2 has two scores.
         let hard = |(i, v): (usize, &f32)| match (i / width, i % width) {
             (1, c) => [200.0, 100.0, -100.0, -200.0].get(c).map_or(-900.0, |v| *v),
             (2, c) if c != 5 && c != width - 1 => f32::NEG_INFINITY,

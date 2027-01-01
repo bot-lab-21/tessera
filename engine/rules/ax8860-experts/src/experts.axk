@@ -19,7 +19,8 @@ param own_inputs = 0 in [0, 1]
 # 0: bf16 weights.
 # 1: each matrix has FP4 codes, then an E8M0 scale for 32 inputs.
 # 2: a set has a header, FP8 codes of all matrices, then their E8M0 scales for 32 inputs.
-param format = 0 in 0..=2
+# 3: a set has a header (with f32 tensor scale at byte 32), FP4 codes, then E4M3 scales for 16 inputs.
+param format = 0 in 0..=3
 # Rows of one stored matrix, and the first row to use.
 param first_rows = 1024
 param first_at = 0
@@ -46,11 +47,14 @@ cores n_cores
 
 # Inputs of one product.
 let most = 384 * (1 + (format > 0))
+# Inputs of one native FP4 product.
+param native = 1536 in 1024..=1536 step 32
+let bytes_wide = 32
 # Inputs with one scale, and scales of one output that the DAU transposes together.
-let block = 32
-let columns = 16
-# Codes of 32 inputs in bytes.
-let code_bytes = 64 * (format == 0) + 16 * (format == 1) + 32 * (format == 2)
+let block = 32 * (format != 3) + 16 * (format == 3)
+let columns = 16 * (format != 3) + 32 * (format == 3)
+# Codes of `block` inputs in bytes.
+let code_bytes = 64 * (format == 0) + 16 * (format == 1) + 32 * (format == 2) + 8 * (format == 3)
 let header = 128
 # One load has 16 outputs of 8 picks.
 let lanes = 8
@@ -70,12 +74,12 @@ if fp32_inputs == 1 {
     input x bf16[x_rows, inputs]
 }
 input ids s32[batch * picks]
-input first u8[header * (format == 2) + experts * first_rows * (inputs * code_bytes / block + inputs / block * (format > 0))]
+input first u8[header * (format >= 2) + experts * first_rows * (inputs * code_bytes / block + inputs / block * (format > 0))]
 if gated == 1 {
-    input up u8[header * (format == 2) + experts * up_rows * (inputs * code_bytes / block + inputs / block * (format > 0))]
+    input up u8[header * (format >= 2) + experts * up_rows * (inputs * code_bytes / block + inputs / block * (format > 0))]
 }
 if inner > 0 {
-    input down u8[header * (format == 2) + experts * down_rows * (inner * code_bytes / block + inner / block * (format > 0))]
+    input down u8[header * (format >= 2) + experts * down_rows * (inner * code_bytes / block + inner / block * (format > 0))]
 }
 if mixed == 1 {
     if fp32_gates == 1 {
@@ -99,14 +103,14 @@ include "product.axk"
 
 # out[q, r, 16 * i + o] = set[order[i], at + 16 * q + o] * x[r]
 # The load `q` uses the weight buffer `turn + q`. Each stored matrix has `stored` rows.
-def products(out, x, set, stored, at, order, width, blocks, one, one32, weights, scales, long, turned, params, raw, raw_at, turn, used, one16, zero, to_bf16) {
+def products(out, x, set, stored, at, order, width, blocks, one, one32, weights, scales, long, turned, params, raw, raw_at, turn, used, one16, zero, to_bf16, ts) {
     let parts = div_ceil(width, most)
     let row = width * code_bytes / block
-    let scale_row = width / block
+    let scale_row = width / block * (format > 0) + (format == 0)
     for q in 0..blocks {
         let b = (turn + q) % buffers
         let from = at + wide * q
-        if format == 2 {
+        if format >= 2 {
             let codes = u8[experts, stored * row] of set[header..+experts * stored * row]
             let after = u8[experts, stored * scale_row] of set[header + experts * stored * row..+experts * stored * scale_row]
             weights[b][:] = load codes[order, from * row..+wide * row] on sdma[q % 2]
@@ -118,25 +122,34 @@ def products(out, x, set, stored, at, order, width, blocks, one, one32, weights,
                 scales[b][:] = load matrices[order, stored * row + from * scale_row..+wide * scale_row] on sdma[q % 2]
             }
         }
-        if format > 0 {
-            turn_scales(turned[b], long[b], scales[b], scale_row, to_bf16, q % 4)
-        }
-        for j in 0..parts {
-            let n = b * parts + j
-            let unit = (q * parts + j) % 4
-            if parts == 1 {
-                product(out[q, ..used, :], x, weights[b], turned[b], params[n], width, 0, unit, one, one32, one16, zero)
-            } else {
-                product(raw[raw_at + j][q, ..used, :], x, weights[b], turned[b], params[n], width, most * j, unit, one, one32, one16, zero)
+        if format == 3 {
+            buffer some_params[div_ceil(width, native)] u8[512 + 8 * min(native, width)]
+            buffer partial fp32[div_ceil(used, 8) * 8, 128]
+            native_product(out[q, ..used, :], x, weights[b], scales[b], turned[b], some_params, partial, ts, width, q, used)
+        } else {
+            let turned_fp8 = fp8[2 * scale_row, 128] of turned[b]
+            if format > 0 {
+                turn_scales(turned_fp8, long[b], scales[b], scale_row, to_bf16, q % 4)
+            }
+            for j in 0..parts {
+                let n = b * parts + j
+                let unit = (q * parts + j) % 4
+                if parts == 1 {
+                    product(out[q, ..used, :], x, weights[b], turned_fp8, params[n], width, 0, unit, one, one32, one16, zero)
+                } else {
+                    product(raw[raw_at + j][q, ..used, :], x, weights[b], turned_fp8, params[n], width, most * j, unit, one, one32, one16, zero)
+                }
             }
         }
     }
-    for j in 1..parts {
-        let unit = (turn / blocks) % 4
-        if j < parts - 1 {
-            raw[raw_at][:, ..used, :] = teng.add(raw[raw_at][:, ..used, :], raw[raw_at + j][:, ..used, :]) on teng[unit]
-        } else {
-            out[:, ..used, :] = teng.add(raw[raw_at][:, ..used, :], raw[raw_at + j][:, ..used, :]) on teng[unit]
+    if format != 3 {
+        for j in 1..parts {
+            let unit = (turn / blocks) % 4
+            if j < parts - 1 {
+                raw[raw_at][:, ..used, :] = teng.add(raw[raw_at][:, ..used, :], raw[raw_at + j][:, ..used, :]) on teng[unit]
+            } else {
+                out[:, ..used, :] = teng.add(raw[raw_at][:, ..used, :], raw[raw_at + j][:, ..used, :]) on teng[unit]
+            }
         }
     }
 }
@@ -197,17 +210,29 @@ def stage(done, x, per, width, start, count, set, stored, at, gate, base, blocks
     }
     let sets = 1 + gate
     let parts = div_ceil(width, most)
+    let use_raw = format != 3
+    let raw_parts = parts * use_raw + (use_raw == 0)
     # The rows of x that 8 picks use.
     let even = lanes % per == 0 || per % lanes == 0
     let span = min(count * picks / per, div_ceil(lanes, per) * even + ((lanes - 2) / per + 2) * (even == 0))
     let row = width * code_bytes / block
     let scale_row = width / block * (format > 0) + (format == 0)
+    buffer ts_set fp32[1, 8]
+    buffer ts_up fp32[1, 8]
+    if format == 3 {
+        let ts_s = fp32[1, 8] of set[32..+32]
+        ts_set[:] = load ts_s on sdma[0]
+        if gate {
+            let ts_u = fp32[1, 8] of up[32..+32]
+            ts_up[:] = load ts_u on sdma[1]
+        }
+    }
     buffer weights[buffers] u8[lanes, wide * row]
     buffer scales[buffers] u8[lanes, wide * scale_row]
-    buffer long[buffers] fp4[lanes * wide * scale_row * 4]
-    buffer turned[buffers] fp8[2 * scale_row, lanes * wide]
-    buffer params[buffers * parts] u8[512 + 512 * min(most / block, scale_row)]
-    buffer raw[turns * sets * parts] fp32[blocks, span, lanes * wide]
+    buffer long[buffers] fp4[lanes * wide * scale_row * 4 * use_raw + (use_raw == 0) * 64]
+    buffer turned[buffers] u8[(128 + 128 * use_raw) * scale_row]
+    buffer params[buffers * raw_parts] u8[512 + 512 * min(most / block, scale_row) * use_raw]
+    buffer raw[turns * sets * raw_parts] fp32[blocks * use_raw + (use_raw == 0), span * use_raw + (use_raw == 0), lanes * wide]
     buffer u[turns] fp32[blocks, span, lanes * wide]
     let gate_blocks = blocks * gate + (gate == 0)
     buffer v[turns] bf16[gate_blocks, span, lanes * wide]
@@ -220,15 +245,15 @@ def stage(done, x, per, width, start, count, set, stored, at, gate, base, blocks
         let used = (p + here - 1) / per + 1 - row
         let turn = group % turns
         let load_at = group * sets * blocks
-        let raw_at = turn * sets * parts
+        let raw_at = turn * sets * raw_parts
         buffer order s32[lanes]
         order_of(order, start * picks + p, here)
         let xs = x[row..+used, :]
         if gate {
-            products(v[turn], xs, set, stored, at + wide * base, order, width, blocks, one, one32, weights, scales, long, turned, params, raw, raw_at, load_at, used, one16, zero, to_bf16)
-            products(u[turn], xs, up, up_rows, up_at + wide * base, order, width, blocks, one, one32, weights, scales, long, turned, params, raw, raw_at + parts, load_at + blocks, used, one16, zero, to_bf16)
+            products(v[turn], xs, set, stored, at + wide * base, order, width, blocks, one, one32, weights, scales, long, turned, params, raw, raw_at, load_at, used, one16, zero, to_bf16, ts_set)
+            products(u[turn], xs, up, up_rows, up_at + wide * base, order, width, blocks, one, one32, weights, scales, long, turned, params, raw, raw_at + raw_parts, load_at + blocks, used, one16, zero, to_bf16, ts_up)
         } else {
-            products(u[turn], xs, set, stored, at + wide * base, order, width, blocks, one, one32, weights, scales, long, turned, params, raw, raw_at, load_at, used, one16, zero, to_bf16)
+            products(u[turn], xs, set, stored, at + wide * base, order, width, blocks, one, one32, weights, scales, long, turned, params, raw, raw_at, load_at, used, one16, zero, to_bf16, ts_set)
         }
         for i in 0..here {
             let own = u[turn][:, (p + i) / per - row, wide * i..+wide]

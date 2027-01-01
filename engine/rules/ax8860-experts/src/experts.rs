@@ -23,9 +23,11 @@ const STEP: usize = 16;
 const SCALED_STEP: usize = 64;
 /// The scales of this many inputs are transposed together.
 const LEAST_SCALED: usize = 512;
-/// Inputs with one scale.
+/// Inputs with one scale for MXFP4/MXFP8.
 const SCALE_INPUTS: usize = 32;
-/// Bytes before the FP8 codes of a set.
+/// Inputs with one scale for NVFP4.
+const NVFP4_SCALE_INPUTS: usize = 16;
+/// Bytes before the codes of a planar set.
 const PLANAR_HEADER: usize = 128;
 /// Outputs of one product: 16 for each of 8 picks.
 const JOB_OUTPUTS: usize = 128;
@@ -53,7 +55,7 @@ tessera_lower::knob_table! {
 /// The kernel's number for the weight form of all sets.
 fn format(tree: &Tree, sets: &[(Set, usize, usize)]) -> Option<usize> {
     let name = tree.node(sets.first()?.0.w).form.name();
-    let format = ["bf16", "mxfp4p", "mxfp8p"]
+    let format = ["bf16", "mxfp4p", "mxfp8p", "nvfp4p"]
         .iter()
         .position(|&n| n == name)?;
     for &(set, inputs, outputs) in sets {
@@ -126,16 +128,26 @@ fn first_bytes(site: &Experts, format: usize) -> Option<Vec<i32>> {
         for (i, set) in sets.into_iter().enumerate() {
             let Some((set, width)) = set else { continue };
             let weights = set.stride * width;
-            let scales = weights / SCALE_INPUTS;
+            let scale_inputs = if format == 3 {
+                NVFP4_SCALE_INPUTS
+            } else {
+                SCALE_INPUTS
+            };
+            let scales = weights / scale_inputs;
             let (codes_at, scales_at) = match format {
                 0 => (e * weights * 2, 0),
                 1 => {
                     let at = e * (weights / 2 + scales);
                     (at, at + weights / 2)
                 }
-                _ => {
+                2 => {
                     let codes = PLANAR_HEADER + e * weights;
                     (codes, PLANAR_HEADER + site.count * weights + e * scales)
+                }
+                _ => {
+                    let half = weights / 2;
+                    let codes = PLANAR_HEADER + e * half;
+                    (codes, PLANAR_HEADER + site.count * half + e * scales)
                 }
             };
             line[2 * i] = i32::try_from(codes_at).ok()?;
@@ -165,11 +177,18 @@ fn visit(
         let part = Visits::new(site, rows, share, cores);
         let tables = part.tables(facts.clone())?;
         for buffers in (1..=tune.buffers()).rev() {
-            let mut params = params.to_vec();
-            params.extend([("rows", rows), ("share", share), ("buffers", buffers)]);
-            if let Some(text) = VISITS.exact_with(tree, &params, &tables) {
-                let visits = part.most * site.rows.div_ceil(rows);
-                return Some((text, rows, visits, part.scratch(site, share, cores)));
+            for program in [0, tune.program()] {
+                let mut params = params.to_vec();
+                params.extend([
+                    ("rows", rows),
+                    ("share", share),
+                    ("buffers", buffers),
+                    ("program", program),
+                ]);
+                if let Some(text) = VISITS.exact_with(tree, &params, &tables) {
+                    let visits = part.most * site.rows.div_ceil(rows);
+                    return Some((text, rows, visits, part.scratch(site, share, cores)));
+                }
             }
         }
         rows /= 2;

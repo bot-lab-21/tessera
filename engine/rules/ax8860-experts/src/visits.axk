@@ -20,7 +20,8 @@ param own_inputs = 0 in [0, 1]
 # 0: bf16 weights.
 # 1: each matrix has FP4 codes, then an E8M0 scale for 32 inputs.
 # 2: a set has a header, FP8 codes of all matrices, then their E8M0 scales for 32 inputs.
-param format = 0 in 0..=2
+# 3: a set has a header (with f32 tensor scale at byte 32), FP4 codes, then E4M3 scales for 16 inputs.
+param format = 0 in 0..=3
 # Rows of one stored matrix, and the first row to use.
 param first_rows = 1024
 param first_at = 0
@@ -41,22 +42,27 @@ param buffers = 4
 param band = 32
 # OCM bytes for the picks that one segment adds.
 param sum_bytes = 2097152
+# OCM bytes for the program of a segment. 0 is the default size.
+param program = 0
 
+if program > 0 {
+    program_bytes program
+}
 cores n_cores
 
 let units = 4
 # Inputs of one product.
 let most = 384 * (1 + (format > 0))
-# Inputs of one product that uses the stored E8M0 scales.
+# Inputs of one native FP4 product.
 param native = 1536 in 1024..=1536 step 32
 # Scales of one output that the DAU transposes together, if they are bytes.
 let bytes_wide = 32
 # Inputs with one scale, and scales of one output that the DAU transposes together.
-let block = 32
-let columns = 16
-# Codes of 32 inputs in bytes.
-let code_bytes = 64 * (format == 0) + 16 * (format == 1) + 32 * (format == 2)
-let header = 128 * (format == 2)
+let block = 32 * (format != 3) + 16 * (format == 3)
+let columns = 16 * (format != 3) + 32 * (format == 3)
+# Codes of `block` inputs in bytes.
+let code_bytes = 64 * (format == 0) + 16 * (format == 1) + 32 * (format == 2) + 8 * (format == 3)
+let header = 128 * (format >= 2)
 let between = inner + outputs * (inner == 0)
 let least = min(inputs, inner + inputs * (inner == 0))
 let per = picks * (own_inputs == 0) + own_inputs
@@ -131,42 +137,9 @@ const line_bytes = teng.fp32(32.0)
 const core_count = teng.fp32(1.0 * cores)
 include "product.axk"
 
-# As outputs_of, for a loaded matrix with many FP4 codes.
-def native_product(to, x, own, own_scales, turned, params, raw, width, step) {
-    let n = width / block
-    let passes = div_ceil(width, native)
-    let unit = step % 4
-    let flat = fp8[n, 128] of turned[..128 * n]
-    let from = fp8[128, n] of own_scales
-    for c in 0..div_ceil(n, bytes_wide) {
-        # The last columns can have some scales again.
-        let first_of = min(bytes_wide * c, n - bytes_wide)
-        flat[first_of..+bytes_wide, :] = dau.transpose(from[:, first_of..+bytes_wide]) on dau[(unit + c) % 4]
-    }
-    let codes = fp4[128, width] of own
-    for i in 0..passes {
-        let size = min(native, width - native * i)
-        let of = native * i..+size
-        let ps = params[i][..512 + 4 * size]
-        ps[:] = dau.add_zeros(u8[4 * size] of turned[4 * native * i..+4 * size]) on dau[(unit + i) % 4]
-        if passes == 1 {
-            to[:] = conv.mxfp4(x[:, of], codes[:, of], ps) on conv[unit]
-        }
-        if passes > 1 && i == 0 {
-            raw[:] = conv.mxfp4.first(x[:, of], codes[:, of], ps) on conv[unit]
-        }
-        if i > 0 && i < passes - 1 {
-            raw[:] = conv.mxfp4.middle(x[:, of], codes[:, of], ps) on conv[unit]
-        }
-        if i > 0 && i == passes - 1 {
-            to[:] = conv.mxfp4.last(x[:, of], codes[:, of], ps, raw) on conv[unit]
-        }
-    }
-}
-
 # to[r, o] = w[at + o] * x[r] for `size` outputs of the matrix at `codes_at` and `scales_at` of `set`.
 # `step` selects the buffers and the units.
-def outputs_of(to, x, set, codes_at, scales_at, stored, at, size, width, step, weights, scales, long, turns, params, raw, count, one, one32, one16, zero, to_bf16) {
+def outputs_of(to, x, set, codes_at, scales_at, stored, at, size, width, step, weights, scales, long, turns, params, raw, count, one, one32, one16, zero, to_bf16, ts) {
     let parts = div_ceil(width, most)
     let row = width * code_bytes / block
     let scale_row = width / block * (format > 0) + (format == 0)
@@ -179,10 +152,11 @@ def outputs_of(to, x, set, codes_at, scales_at, stored, at, size, width, step, w
         let after = u8[stored, scale_row] at set + scales_at
         own_scales[..size, :] = load after[at..+size, :] on sdma[step % 2]
     }
-    if format == 1 && scale_row >= bytes_wide {
-        buffer some_params[div_ceil(width, native)] u8[512 + 4 * min(native, width)]
+    if format == 3 && scale_row >= bytes_wide {
+        let scale_stride = 128 / block
+        buffer some_params[div_ceil(width, native)] u8[512 + scale_stride * min(native, width)]
         buffer partial fp32[div_ceil(count, 8) * 8, 128]
-        native_product(to, x, own, own_scales, turns[b], some_params, partial, width, step)
+        native_product(to, x, own, own_scales, turns[b], some_params, partial, ts, width, step, count)
     } else {
         let turned = fp8[2 * scale_row, 128] of turns[b][..256 * scale_row]
         if format > 0 {
@@ -346,30 +320,30 @@ def sort_picks(start, n) {
 }
 
 # to[r, :] = all outputs of the matrix at `codes_at` and `scales_at` of `set`
-def whole_product(to, x, set, codes_at, scales_at, stored, at, size, width, turn, weights, scales, long, turns, params, raw, one, one32, one16, zero, to_bf16) {
+def whole_product(to, x, set, codes_at, scales_at, stored, at, size, width, turn, weights, scales, long, turns, params, raw, one, one32, one16, zero, to_bf16, ts) {
     for b in 0..div_ceil(size, 128) {
         let first_of = 128 * b
         let n = min(128, size - first_of)
-        outputs_of(to[b], x, set, codes_at, scales_at, stored, at + first_of, n, width, turn + b, weights, scales, long, turns, params, raw, share, one, one32, one16, zero, to_bf16)
+        outputs_of(to[b], x, set, codes_at, scales_at, stored, at + first_of, n, width, turn + b, weights, scales, long, turns, params, raw, share, one, one32, one16, zero, to_bf16, ts)
     }
 }
 
 # y[r, :] = the first product of x[r, :], with its gate
-def first_stage(y, x, facts, size, weights, scales, long, turns, params, raw, one, one32, table, one16, zero, to_bf16) {
+def first_stage(y, x, facts, size, weights, scales, long, turns, params, raw, one, one32, table, one16, zero, to_bf16, ts_first, ts_up) {
     let parts = div_ceil(size, 128)
     buffer u[parts] fp32[share, 128]
     if gated {
         buffer g[parts] bf16[share, 128]
         buffer bent[parts] bf16[share, 128]
-        whole_product(g, x, first, facts[0, ..1], facts[0, 1..2], first_rows, first_at, size, inputs, 0, weights, scales, long, turns, params, raw, one, one32, one16, zero, to_bf16)
-        whole_product(u, x, up, facts[0, 2..3], facts[0, 3..4], up_rows, up_at, size, inputs, parts, weights, scales, long, turns, params, raw, one, one32, one16, zero, to_bf16)
+        whole_product(g, x, first, facts[0, ..1], facts[0, 1..2], first_rows, first_at, size, inputs, 0, weights, scales, long, turns, params, raw, one, one32, one16, zero, to_bf16, ts_first)
+        whole_product(u, x, up, facts[0, 2..3], facts[0, 3..4], up_rows, up_at, size, inputs, parts, weights, scales, long, turns, params, raw, one, one32, one16, zero, to_bf16, ts_up)
         for b in 0..parts {
             let n = min(128, size - 128 * b)
             bent[b][:, ..n] = teng.silu(table, g[b][:, ..n]) on teng[b % units]
             y[:, 128 * b..+n] = teng.mul(bent[b][:, ..n], u[b][:, ..n]) on teng[b % units]
         }
     } else {
-        whole_product(u, x, first, facts[0, ..1], facts[0, 1..2], first_rows, first_at, size, inputs, 0, weights, scales, long, turns, params, raw, one, one32, one16, zero, to_bf16)
+        whole_product(u, x, first, facts[0, ..1], facts[0, 1..2], first_rows, first_at, size, inputs, 0, weights, scales, long, turns, params, raw, one, one32, one16, zero, to_bf16, ts_first)
         for b in 0..parts {
             let n = min(128, size - 128 * b)
             y[:, 128 * b..+n] = teng.mul(u[b][:, ..n], one32) on teng[b % units]
@@ -411,23 +385,38 @@ def visit_expert(y, x_of, target, facts, begin, over, pass) {
     let row = widest * code_bytes / block
     let scale_row = widest / block * (format > 0) + (format == 0)
     let parts = div_ceil(widest, most)
+    buffer ts_first fp32[1, 8]
+    buffer ts_up fp32[1, 8]
+    buffer ts_down fp32[1, 8]
+    if format == 3 {
+        let ts_f = fp32[1, 8] of first[32..+32]
+        ts_first[:] = load ts_f on sdma[0]
+        if gated == 1 {
+            let ts_u = fp32[1, 8] of up[32..+32]
+            ts_up[:] = load ts_u on sdma[1]
+        }
+        if inner > 0 {
+            let ts_d = fp32[1, 8] of down[32..+32]
+            ts_down[:] = load ts_d on sdma[0]
+        }
+    }
     buffer weights[buffers] u8[128 * row]
     buffer scales[buffers] u8[128 * scale_row]
-    buffer turns[buffers] u8[256 * scale_row]
-    # FP4 products with enough scales do not use these.
-    let other_way = format != 1 || least / block < bytes_wide
+    # NVFP4 products with enough scales do not use `long`, `params`, or `raw`.
+    let other_way = format != 3 || least / block < bytes_wide
+    buffer turns[buffers] u8[(128 + 128 * other_way) * scale_row]
     let used = other_way * parts + (other_way == 0)
     buffer long[buffers] u8[other_way * 256 * scale_row + (other_way == 0) * 32]
     buffer params[buffers * used] u8[512 + other_way * 512 * min(most / block, scale_row)]
     buffer raw[used] fp32[share, 128]
     if inner == 0 {
-        first_stage(y, xs, facts, outputs, weights, scales, long, turns, params, raw, one, one32, table, one16, zero, to_bf16)
+        first_stage(y, xs, facts, outputs, weights, scales, long, turns, params, raw, one, one32, table, one16, zero, to_bf16, ts_first, ts_up)
     } else {
         buffer h bf16[share, inner]
-        first_stage(h, xs, facts, inner, weights, scales, long, turns, params, raw, one, one32, table, one16, zero, to_bf16)
+        first_stage(h, xs, facts, inner, weights, scales, long, turns, params, raw, one, one32, table, one16, zero, to_bf16, ts_first, ts_up)
         let blocks = div_ceil(outputs, 128)
         buffer wide[blocks] fp32[share, 128]
-        whole_product(wide, h, down, facts[0, 4..5], facts[0, 5..6], down_rows, down_at, outputs, inner, (1 + gated) * div_ceil(inner, 128), weights, scales, long, turns, params, raw, one, one32, one16, zero, to_bf16)
+        whole_product(wide, h, down, facts[0, 4..5], facts[0, 5..6], down_rows, down_at, outputs, inner, (1 + gated) * div_ceil(inner, 128), weights, scales, long, turns, params, raw, one, one32, one16, zero, to_bf16, ts_down)
         for b in 0..blocks {
             let n = min(128, outputs - 128 * b)
             y[:, 128 * b..+n] = teng.mul(wide[b][:, ..n], one32) on teng[b % units]
