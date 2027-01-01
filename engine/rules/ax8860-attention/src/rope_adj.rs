@@ -5,7 +5,7 @@ use tessera_ax8860_axk::{
     AxKernel, Axk, Const, IDS_AXK, INT_MATH_AXK, LACKS, fp32_flag, pick_cores,
 };
 use tessera_graph::{Pairs, Stage};
-use tessera_lower::{Draft, Load, Ops, T, Tree, plan_target, sites};
+use tessera_lower::{Draft, T, Tree, plan_target, sites};
 
 static KERNEL: Axk = Axk::including(
     include_str!("rope_adj.axk"),
@@ -15,7 +15,6 @@ static KERNEL: Axk = Axk::including(
         ("rope_common.axk", ROPE_COMMON_AXK),
     ],
 );
-const BEAT_BYTES: usize = 32;
 const WIDTH_STEP: usize = 16;
 
 tessera_lower::knob_table! {
@@ -87,22 +86,6 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         ("swap_words", Const::Words(swap_words(width, width, false))),
     ];
     let (text, _) = KERNEL.largest_with(tree, &params, &consts, "row_tile", 1)?;
-    let load = Load {
-        flight: BEAT_BYTES as f64,
-        reads: vec![xf.bytes(site.len) as f64, (4 * batch) as f64],
-        trip: Ops {
-            float: 48.0,
-            loads: 1.0,
-            width: BEAT_BYTES as f64,
-            fresh: 1.0,
-            ..Ops::default()
-        },
-        trips: (4 * site.len).div_ceil(BEAT_BYTES * cores) as f64,
-        group: 1,
-        threads: cores,
-        written: of.bytes(site.len) as f64,
-        ..Load::default()
-    };
     let kernel = AxKernel {
         name: "ax8860_rope_adj",
         text,
@@ -110,7 +93,6 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         work: site.len,
         reads: vec![xf, tree.node(pos).form],
         writes: vec![of],
-        load,
     };
     Some(vec![Draft::new(kernel, [site.x, pos], site.len)])
 }

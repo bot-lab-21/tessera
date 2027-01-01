@@ -5,7 +5,7 @@ use tessera_ax8860_axk::{AxKernel, Axk, LACKS, is_bf16};
 use tessera_graph::Stage as Row;
 use tessera_lower::form::Load as Stored;
 use tessera_lower::sites::{Chain, Stage};
-use tessera_lower::{Draft, Load, Ops, T, Tree, plan_target};
+use tessera_lower::{Draft, T, Tree, plan_target};
 
 static KERNEL: Axk = Axk::new(include_str!("rows.axk"));
 /// Bytes that a unit reads in one cycle.
@@ -166,23 +166,6 @@ impl Site<'_, '_> {
                 return None;
             }
         };
-        let threads = cores * units;
-        let load = Load {
-            reads: read_bytes,
-            trip: Ops {
-                float: (jobs * BEAT_BYTES / size_of::<f32>()) as f64,
-                loads: 1.0,
-                width: BEAT_BYTES as f64,
-                fresh: 1.0,
-                ..Ops::default()
-            },
-            trips: beats.div_ceil(jobs * threads) as f64,
-            group: 1,
-            threads,
-            written: written as f64,
-            flight: BEAT_BYTES as f64,
-            ..Load::default()
-        };
         let kernel = AxKernel {
             name: self.norm.map_or("ax8860_map", Norm::name),
             text,
@@ -190,7 +173,6 @@ impl Site<'_, '_> {
             work: len * jobs,
             reads: forms,
             writes,
-            load,
         };
         Some(Draft::new(kernel, reads, len))
     }

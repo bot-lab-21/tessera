@@ -13,6 +13,7 @@ tessera-lower = { workspace = true }
 tessera-sites = { workspace = true }
 
 [dev-dependencies]
+tessera-ax8860-attention = { workspace = true }
 tessera-ax8860-axk = { workspace = true, features = ["testutil"] }
 tessera-interp = { workspace = true }
 tessera-testkit = { workspace = true }

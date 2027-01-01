@@ -2,15 +2,13 @@
 
 use tessera_ax8860_axk::{AxKernel, Axk, Const, IDS_AXK, INT_MATH_AXK, LACKS, fp32_flag};
 use tessera_graph::{Op, Select};
-use tessera_lower::{Draft, Load, Ops, T, Term, Tree, plan_target};
+use tessera_lower::{Draft, T, Term, Tree, plan_target};
 
 static KERNEL: Axk = Axk::including(
     include_str!("kept_gather.axk"),
     &[("ids.axk", IDS_AXK), ("int_math.axk", INT_MATH_AXK)],
 );
 
-/// Bytes per SDMA beat.
-const BEAT_BYTES: usize = 32;
 /// Feature tile alignment for vector operations.
 const FEAT_STEP: usize = 16;
 /// Exact fp32 integer limit for slot index conversion.
@@ -136,25 +134,6 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         tile_f = (tile_f / 2).next_multiple_of(FEAT_STEP);
     };
 
-    let row_beats = t_form
-        .bytes(feat)
-        .max(out_form.bytes(feat))
-        .div_ceil(BEAT_BYTES);
-    let load = Load {
-        flight: BEAT_BYTES as f64,
-        reads: vec![read_bytes as f64, (rows * size_of::<u32>()) as f64],
-        trip: Ops {
-            loads: 1.0,
-            width: BEAT_BYTES as f64,
-            fresh: 1.0,
-            ..Ops::default()
-        },
-        trips: (rows * keys * row_beats).div_ceil(cores) as f64,
-        group: 1,
-        threads: cores,
-        written: written_bytes as f64,
-        ..Load::default()
-    };
     let kernel = AxKernel {
         name: "ax8860_kept_gather",
         text,
@@ -162,7 +141,6 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         work: out_len,
         reads: vec![t_form, tree.node(ids).form],
         writes: vec![out_form],
-        load,
     };
     Some(vec![Draft::new(kernel, [table, ids], out_len)])
 }

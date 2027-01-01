@@ -116,21 +116,16 @@ fn arc_b70_fit() -> Fit {
 
 /// AX8860P constants. A thread is one vector unit.
 fn ax8860p_fit() -> Fit {
-    /// Loads run ahead, so each line waits this long.
+    /// A step, or the wait for one line.
     const CYCLE: f64 = 1e-9;
-    /// Floats of one unit in a cycle.
-    const FLOATS: f64 = 8.0;
-    /// Vector units of all cores.
-    const UNITS: f64 = 16.0;
     /// A queued task on 4 cores.
     const LAUNCH: f64 = 4.0e-5;
     const CORES: f64 = 4.0;
     /// Flops a second of the matrix units.
     const TILE: f64 = 40.0e12;
-    let step = CYCLE / FLOATS;
     let mut f = tuned_fit(
-        [LAUNCH, 1.0e-11, step, step],
-        [UNITS / step, CYCLE, CYCLE, 5.0e11],
+        [LAUNCH, 1.0e-11, CYCLE, CYCLE],
+        [CORES / CYCLE, CYCLE, CYCLE, 5.0e11],
         [204.0e9, 144.0e9, 180.0e9, TILE, CORES],
         [2.5e-8, CORES / TILE],
     );

@@ -1,6 +1,6 @@
 //! Dual-bank sparse and window attention lowering rule for the NPU.
 
-use crate::{ATTEND_INCLUDES, PRODUCT_KEYS, attend_load};
+use crate::{ATTEND_INCLUDES, PRODUCT_KEYS};
 use tessera_ax8860_axk::{AxKernel, Axk, Const, KeptKernel, KeptOut, LACKS, fp32_flag, pick_cores};
 use tessera_graph::Op;
 use tessera_lower::form::{Load as Stored, kv_read, plain, writable};
@@ -263,11 +263,8 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         }
         None
     };
-    let (cores, text) = if want_row && let Some((t, _)) = compile_mode(row_cores, 1) {
-        (row_cores, t)
-    } else {
-        (head_cores, compile_mode(head_cores, 0)?.0)
-    };
+    let by_row = want_row.then(|| compile_mode(row_cores, 1)).flatten();
+    let (text, _) = by_row.or_else(|| compile_mode(head_cores, 0))?;
 
     let mut reads = vec![Read::Node(q), Read::Node(swa), comp_read, Read::Node(ids)];
     let mut read_forms = vec![q_form, swa_form, comp_form, tree.node(ids).form];
@@ -286,16 +283,6 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     }
     let seen = swa_keys + topk;
     let out_len = total_rows * heads * dim;
-    let load = attend_load(
-        vec![
-            q_form.bytes(out_len) as f64,
-            swa_form.bytes(seqs.min(total_rows) * swa_keys * dim) as f64,
-            comp_form.bytes(total_rows * topk * dim) as f64,
-        ],
-        (out_len * seen).div_ceil(PRODUCT_KEYS * cores),
-        cores,
-        out_form.bytes(out_len),
-    );
     let kernel = KeptKernel {
         base: AxKernel {
             name: "ax8860_dual_attend",
@@ -304,10 +291,10 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
             work: out_len * seen * 2,
             reads: read_forms,
             writes: vec![out_form],
-            load,
         },
         kept_out: KeptOut::None,
         skip_tail,
+        passes: 1,
         commit_text: None,
     };
     Some(vec![Draft::new(kernel, reads, out_len)])

@@ -4,6 +4,7 @@ mod kernel;
 mod source;
 #[cfg(any(test, feature = "testutil"))]
 pub mod testutil;
+mod time;
 
 pub use kernel::{AxKernel, KeptKernel, KeptOut, LACKS, fp32_flag, is_bf16, pick_cores};
 pub use source::{Axk, Const};

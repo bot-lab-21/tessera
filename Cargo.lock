@@ -2639,6 +2639,7 @@ dependencies = [
  "tessera-interp",
  "tessera-kernels",
  "tessera-lower",
+ "tessera-rule-cases",
  "tessera-sites",
  "tessera-testkit",
  "tessera-trace",
@@ -2703,6 +2704,7 @@ dependencies = [
 name = "tessera-ax8860-rows"
 version = "0.1.0"
 dependencies = [
+ "tessera-ax8860-attention",
  "tessera-ax8860-axk",
  "tessera-graph",
  "tessera-interp",

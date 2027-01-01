@@ -3,7 +3,7 @@
 use tessera_ax8860_axk::{AxKernel, Axk, Const, LACKS, is_bf16};
 use tessera_graph::Stage;
 use tessera_kernels::route::{match_bias, route_head, route_take, whole_rows};
-use tessera_lower::{Compute, Draft, Load, Ops, T, Term, Tree, sites};
+use tessera_lower::{Compute, Draft, T, Term, Tree, sites};
 
 static KERNEL: Axk = Axk::new(include_str!("route.axk"));
 /// Bytes of one OCM beat.
@@ -12,8 +12,6 @@ const BEAT_BYTES: usize = 32;
 const BEAT: usize = BEAT_BYTES / 4;
 /// Bytes of an id that the kernel makes.
 const DIGITS: i32 = 3;
-/// Jobs that read all columns to find one pick.
-const JOBS: usize = 8;
 
 /// How gates come from the picked scores.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -101,25 +99,6 @@ fn draft(tree: &Tree, at: T, ids: T, site: Site) -> Option<Draft> {
     if write_ids && site.mode != Mode::Ids {
         writes.push(tree.node(ids).form);
     }
-    let bytes = from.iter().zip(&reads);
-    let load = Load {
-        flight: BEAT_BYTES as f64,
-        reads: bytes
-            .map(|(&t, f)| f.bytes(tree.elements(t)) as f64)
-            .collect(),
-        trip: Ops {
-            float: BEAT as f64,
-            loads: 1.0,
-            width: BEAT_BYTES as f64,
-            fresh: 1.0,
-            ..Ops::default()
-        },
-        trips: (JOBS * k * rows * width.div_ceil(BEAT)).div_ceil(cores) as f64,
-        group: 1,
-        threads: cores,
-        written: writes.iter().map(|f| f.bytes(rows * k) as f64).sum(),
-        ..Load::default()
-    };
     let two = writes.len() > 1;
     let kernel = AxKernel {
         name: "ax8860_route",
@@ -128,7 +107,6 @@ fn draft(tree: &Tree, at: T, ids: T, site: Site) -> Option<Draft> {
         work: rows * width * k,
         reads,
         writes,
-        load,
     };
     let draft = Draft::new(kernel, from, rows * k);
     Some(if two {

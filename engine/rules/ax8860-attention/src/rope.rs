@@ -5,7 +5,7 @@ use tessera_ax8860_axk::{AxKernel, Axk, Const, LACKS, is_bf16};
 use tessera_graph::{Pairs, Stage};
 use tessera_kernels::rope::fused_norm;
 use tessera_lower::form::{Load as Stored, plain};
-use tessera_lower::{Draft, Load, Ops, T, Tree, sites};
+use tessera_lower::{Draft, T, Tree, sites};
 
 static KERNEL: Axk = Axk::including(
     include_str!("rope.axk"),
@@ -18,8 +18,6 @@ const DIGITS: usize = 3;
 const EXACT_BITS: i32 = 14;
 /// Words are exact in fp32 without these bits.
 const LOW_BITS: u32 = (1 << 9) - 1;
-/// Bytes of one OCM beat.
-const BEAT_BYTES: usize = 32;
 
 /// Turns of each digit: exact parts, then rests.
 fn turn_words(theta: f32, width: usize, turned: usize) -> Vec<i32> {
@@ -89,23 +87,6 @@ fn draft(tree: &Tree, at: T, site: &sites::Stage, x: T, norm: Option<Norm>) -> O
         ("fp32_weight", fp32_weight),
     ];
     let (text, _) = KERNEL.largest_with(tree, &params, &consts, "rows", batch.div_ceil(cores))?;
-    let beats = (4 * site.len).div_ceil(BEAT_BYTES);
-    let load = Load {
-        flight: BEAT_BYTES as f64,
-        reads: vec![x_form.bytes(site.len) as f64, (4 * batch) as f64],
-        trip: Ops {
-            float: (6 * BEAT_BYTES / 4) as f64,
-            loads: 1.0,
-            width: BEAT_BYTES as f64,
-            fresh: 1.0,
-            ..Ops::default()
-        },
-        trips: beats.div_ceil(cores) as f64,
-        group: 1,
-        threads: cores,
-        written: form.bytes(site.len) as f64,
-        ..Load::default()
-    };
     let kernel = AxKernel {
         name: if norm.is_some() {
             "ax8860_norm_rope"
@@ -117,7 +98,6 @@ fn draft(tree: &Tree, at: T, site: &sites::Stage, x: T, norm: Option<Norm>) -> O
         work: site.len,
         reads,
         writes: vec![form],
-        load,
     };
     Some(Draft::new(kernel, from, site.len))
 }

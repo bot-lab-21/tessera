@@ -3,7 +3,7 @@
 use crate::site::{Experts, Set};
 use tessera_ax8860_axk::{AxKernel, Axk, Const, IDS_AXK, INT_MATH_AXK, LACKS, is_bf16};
 use tessera_lower::form::F32_FORM;
-use tessera_lower::{Draft, Load, Ops, T, Tree, plan_target};
+use tessera_lower::{Draft, T, Tree, plan_target};
 
 const PRODUCT: (&str, &str) = ("product.axk", include_str!("product.axk"));
 /// Loads an expert for each pick.
@@ -29,10 +29,6 @@ const SCALE_INPUTS: usize = 32;
 const NVFP4_SCALE_INPUTS: usize = 16;
 /// Bytes before the codes of a planar set.
 const PLANAR_HEADER: usize = 128;
-/// Outputs of one product: 16 for each of 8 picks.
-const JOB_OUTPUTS: usize = 128;
-/// Bytes of one OCM line.
-const LINE_BYTES: usize = 128;
 /// A list of rows has a multiple of this.
 const LIST_STEP: usize = 8;
 /// Bytes of one line of a plan.
@@ -75,8 +71,6 @@ fn format(tree: &Tree, sets: &[(Set, usize, usize)]) -> Option<usize> {
 struct Visits {
     /// Picks in full lists.
     slots: usize,
-    /// Visits of all cores.
-    most: usize,
     /// Lines in the plan of one core.
     lines: usize,
 }
@@ -85,9 +79,10 @@ impl Visits {
     fn new(site: &Experts, rows: usize, share: usize, cores: usize) -> Self {
         let slots = (rows * site.picks).next_multiple_of(LIST_STEP);
         let different = slots.min(site.count);
+        // Visits of all cores.
         let most = different + (slots - different) / share;
         let lines = (most.div_ceil(cores) + 1).next_multiple_of(LIST_STEP);
-        Self { slots, most, lines }
+        Self { slots, lines }
     }
 
     /// FP32 elements of temporary memory.
@@ -157,13 +152,13 @@ fn first_bytes(site: &Experts, format: usize) -> Option<Vec<i32>> {
     Some(facts)
 }
 
-/// The kernel, its rows, its visits and its temporary elements.
+/// The kernel, its rows and its temporary elements.
 fn visit(
     tree: &Tree,
     site: &Experts,
     params: &[(&'static str, usize)],
     (format, cores): (usize, usize),
-) -> Option<(&'static str, usize, usize, usize)> {
+) -> Option<(&'static str, usize, usize)> {
     // One row of bf16 is faster without the sort.
     if format == 0 && site.rows == 1 {
         return None;
@@ -186,8 +181,7 @@ fn visit(
                     ("program", program),
                 ]);
                 if let Some(text) = VISITS.exact_with(tree, &params, &tables) {
-                    let visits = part.most * site.rows.div_ceil(rows);
-                    return Some((text, rows, visits, part.scratch(site, share, cores)));
+                    return Some((text, rows, part.scratch(site, share, cores)));
                 }
             }
         }
@@ -265,39 +259,14 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     }
     let weights: usize = sets.iter().map(|(_, k, n)| k * n).sum();
     let between = site.down.map_or(0, |_| (picked * site.middle).div_ceil(2));
-    let (text, rows, loaded, scratch) = match visit(tree, &site, &params, (format, cores)) {
+    let (text, rows, scratch) = match visit(tree, &site, &params, (format, cores)) {
         Some(built) => built,
         None => {
             let (text, rows) = each_pick(tree, &site, &params)?;
-            (text, rows, picked, between)
+            (text, rows, between)
         }
     };
 
-    let mut bytes = Vec::with_capacity(reads.len());
-    for &t in &reads {
-        let node = tree.node(t);
-        let used = sets.iter().find(|(set, ..)| set.w == t);
-        let elements = used.map_or(tree.elements(t), |(_, k, n)| loaded * k * n);
-        bytes.push(node.form.bytes(elements) as f64);
-    }
-    // 16 results of each of 8 picks are used.
-    let products = (picked * weights).div_ceil(JOB_OUTPUTS);
-    let load = Load {
-        group_bytes: 0.0,
-        flight: (2 * LINE_BYTES) as f64,
-        reads: bytes,
-        trip: Ops {
-            bf16_flops: (2 * JOB_OUTPUTS) as f64,
-            loads: (2 * JOB_OUTPUTS) as f64 / LINE_BYTES as f64,
-            width: LINE_BYTES as f64,
-            fresh: 1.0,
-            ..Ops::default()
-        },
-        trips: products.div_ceil(cores) as f64,
-        group: 1,
-        threads: cores,
-        written: node.form.bytes(tree.elements(at)) as f64,
-    };
     let mut writes = vec![node.form];
     if scratch > 0 {
         writes.push(F32_FORM);
@@ -316,7 +285,6 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         work: picked * weights,
         reads: reads.iter().map(|&t| tree.node(t).form).collect(),
         writes,
-        load,
     };
     let draft = Draft::new(kernel, reads, tree.elements(at)).scratch(scratch);
     Some(vec![draft])

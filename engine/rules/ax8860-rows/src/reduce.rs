@@ -3,16 +3,12 @@
 use crate::pick_cores;
 use tessera_ax8860_axk::{AxKernel, Axk, Const, LACKS, is_bf16};
 use tessera_graph::Op;
-use tessera_lower::{Draft, Load, Ops, T, Term, Tree, plan_target};
+use tessera_lower::{Draft, T, Term, Tree, plan_target};
 
 static KERNEL: Axk = Axk::new(include_str!("reduce.axk"));
 static ROW_MEAN: Axk = Axk::new(include_str!("row_mean.axk"));
-/// Bytes of one OCM beat.
-const BEAT_BYTES: usize = 32;
 /// Inner tile alignment in elements.
 const INNER_STEP: usize = 16;
-/// TENG units of a core.
-const UNITS: usize = 4;
 /// Cores of the device.
 const CORES: usize = 4;
 
@@ -72,23 +68,6 @@ fn row_mean(tree: &Tree, at: T, [rows, width]: [usize; 2]) -> Option<Vec<Draft>>
             _ => group /= 2,
         }
     };
-    let threads = cores * UNITS;
-    let load = Load {
-        flight: BEAT_BYTES as f64,
-        reads: vec![bytes as f64],
-        trip: Ops {
-            float: 8.0,
-            loads: 1.0,
-            width: BEAT_BYTES as f64,
-            fresh: 1.0,
-            ..Ops::default()
-        },
-        trips: (rows * width).div_ceil(8 * threads) as f64,
-        group: 1,
-        threads,
-        written: to.bytes(rows) as f64,
-        ..Load::default()
-    };
     let kernel = AxKernel {
         name: "ax8860_row_mean",
         text,
@@ -96,7 +75,6 @@ fn row_mean(tree: &Tree, at: T, [rows, width]: [usize; 2]) -> Option<Vec<Draft>>
         work: rows * width,
         reads: vec![from],
         writes: vec![to],
-        load,
     };
     Some(vec![Draft::new(kernel, vec![x], rows)])
 }
@@ -171,31 +149,13 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
 
     let mut reads = vec![x];
     let mut read_forms = vec![xn.form];
-    let mut read_bytes = vec![xn.form.bytes(outer * count * inner) as f64];
     if let Some(w) = w_opt {
         let wf = tree.node(w).form;
         reads.push(w);
         read_forms.push(wf);
-        read_bytes.push(wf.bytes(outer * count) as f64);
     }
     let out_len = outer * inner;
     let work = out_len * count * if mode == 0 { 2 } else { 1 };
-    let load = Load {
-        flight: BEAT_BYTES as f64,
-        reads: read_bytes,
-        trip: Ops {
-            float: if mode == 0 { 16.0 } else { 8.0 },
-            loads: 1.0,
-            width: BEAT_BYTES as f64,
-            fresh: 1.0,
-            ..Ops::default()
-        },
-        trips: (out_len * count).div_ceil(8 * cores) as f64,
-        group: 1,
-        threads: cores,
-        written: node.form.bytes(out_len) as f64,
-        ..Load::default()
-    };
     let kernel = AxKernel {
         name,
         text,
@@ -203,7 +163,6 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         work,
         reads: read_forms,
         writes: vec![node.form],
-        load,
     };
     Some(vec![Draft::new(kernel, reads, out_len)])
 }

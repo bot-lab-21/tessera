@@ -2,7 +2,7 @@
 
 use tessera_ax8860_axk::{AxKernel, Axk, LACKS, is_bf16};
 use tessera_graph::{Op, Select};
-use tessera_lower::{Draft, Load, Ops, T, Term, Tree, plan_target};
+use tessera_lower::{Draft, T, Term, Tree, plan_target};
 
 static KERNEL: Axk = Axk::new(include_str!("gather.axk"));
 /// Ids in a full beat.
@@ -58,7 +58,6 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     ];
     let (text, _) = KERNEL.largest(tree, &params, "tile", jobs.div_ceil(cores))?;
     let len = rows * width;
-    let threads = cores * SDMA_UNITS;
     let kernel = AxKernel {
         name: "ax8860_gather",
         text,
@@ -66,21 +65,6 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         work: len,
         reads: vec![form, tree.node(ids).form],
         writes: vec![out],
-        load: Load {
-            reads: vec![form.bytes(len) as f64, (rows * size_of::<u32>()) as f64],
-            trip: Ops {
-                loads: 1.0,
-                width: BEAT_BYTES as f64,
-                fresh: 1.0,
-                ..Ops::default()
-            },
-            trips: (rows * row_beats).div_ceil(threads) as f64,
-            group: 1,
-            threads,
-            written: out.bytes(len) as f64,
-            flight: BEAT_BYTES as f64,
-            ..Load::default()
-        },
     };
     Some(vec![Draft::new(kernel, [table, ids], len)])
 }

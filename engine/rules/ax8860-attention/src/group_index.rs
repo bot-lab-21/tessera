@@ -6,7 +6,7 @@ use tessera_ax8860_axk::{
 };
 use tessera_graph::Op;
 use tessera_lower::form::{F32_FORM, U32_FORM, kv_read, plain};
-use tessera_lower::{Draft, Keeping, Load, Ops, Read, T, Term, Tree, plan_target};
+use tessera_lower::{Draft, Keeping, Read, T, Term, Tree, plan_target};
 use tessera_sites::GroupIndex;
 
 static KERNEL: Axk = Axk::including(
@@ -19,7 +19,6 @@ static KERNEL: Axk = Axk::including(
     ],
 );
 const PRODUCT_GROUPS: usize = 128;
-const BEAT_BYTES: usize = 32;
 const DIM_STEP: usize = 16;
 
 tessera_lower::knob_table! {
@@ -198,26 +197,6 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     }
     let out_len = site.out();
     let work = total_pick * max_groups * site.heads * site.dim * 2;
-    let load = Load {
-        flight: BEAT_BYTES as f64,
-        reads: vec![
-            forms[0].bytes(total_pick * site.heads * site.dim) as f64,
-            grp_form.bytes(site.seqs * max_groups * site.dim) as f64,
-        ],
-        trip: Ops {
-            float: (2 * PRODUCT_GROUPS * site.heads) as f64,
-            loads: 1.0,
-            width: BEAT_BYTES as f64,
-            fresh: 1.0,
-            ..Ops::default()
-        },
-        trips: (total_pick * max_groups * site.heads).div_ceil(PRODUCT_GROUPS * active_cores)
-            as f64,
-        group: 1,
-        threads: active_cores,
-        written: U32_FORM.bytes(out_len) as f64,
-        ..Load::default()
-    };
     let kernel = KeptKernel {
         base: AxKernel {
             name: "ax8860_group_index",
@@ -226,10 +205,10 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
             work,
             reads: read_forms,
             writes,
-            load,
         },
         kept_out: keeping.map_or(KeptOut::None, KeptOut::Pair),
         skip_tail: 0,
+        passes: 1,
         commit_text,
     };
     Some(vec![Draft::new(kernel, reads, out_len)])

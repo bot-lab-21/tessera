@@ -443,6 +443,7 @@ impl<'a> Cover<'a> {
                 proposed = true;
                 if let Some(below) = self.need(n.args[0], zone)
                     && let Some(scatter) = Scatter::at(self.tree, t, index)
+                    && tessera_steps::KernelRef::new(scatter).fits(&self.device.platform)
                 {
                     let len = scatter.rows * scatter.width;
                     let cost = below + self.device.seconds_in(zone, &scatter, len, false);

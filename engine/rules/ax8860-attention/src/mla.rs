@@ -1,6 +1,6 @@
 //! Extended ragged attention lowering rule for AX8860P.
 
-use crate::{ATTEND_INCLUDES, PRODUCT_KEYS, attend_load};
+use crate::{ATTEND_INCLUDES, PRODUCT_KEYS};
 use tessera_ax8860_axk::{AxKernel, Axk, Const, LACKS, fp32_flag, pick_cores};
 use tessera_graph::{Mask, Op, View};
 use tessera_lower::{Draft, T, Term, Tree, plan_target};
@@ -185,25 +185,11 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         }
         None
     };
-    let (cores, text) = if want_row && let Some((t, _)) = compile_mode(row_cores, 1) {
-        (row_cores, t)
-    } else {
-        (head_cores, compile_mode(head_cores, 0)?.0)
-    };
+    let by_row = want_row.then(|| compile_mode(row_cores, 1)).flatten();
+    let (text, _) = by_row.or_else(|| compile_mode(head_cores, 0))?;
 
     let reads: Vec<_> = from.iter().map(|&t| tree.node(t).form).collect();
     let len = batch * heads * out_width;
-    let kv_rows = if ring_kv { keys } else { most };
-    let load = attend_load(
-        vec![
-            reads[0].bytes(batch * heads * k_width) as f64,
-            reads[1].bytes(kv_rows * kv_heads * k_width) as f64,
-            reads[2].bytes(kv_rows * kv_heads * out_width) as f64,
-        ],
-        (batch * heads * (k_width + out_width) * seen).div_ceil(PRODUCT_KEYS * cores),
-        cores,
-        outer.form.bytes(len),
-    );
     let kernel = AxKernel {
         name: "ax8860_mla",
         text,
@@ -211,7 +197,6 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         work: batch * heads * seen * (k_width + out_width),
         reads,
         writes: vec![outer.form],
-        load,
     };
     Some(vec![Draft::new(kernel, from, len)])
 }

@@ -4,7 +4,7 @@ use crate::cost::{BEAT_BYTES, OCM_BYTES, OCM_SAFE, SIM_COST, SimCost, transfer_b
 use tessera_ax8860_axk::{AxKernel, Axk, Const, LACKS, is_bf16};
 use tessera_graph::{Op, View};
 use tessera_lower::form::Load as Stored;
-use tessera_lower::{Draft, Load, Ops, T, Term, Tree, plan_target};
+use tessera_lower::{Draft, T, Term, Tree, plan_target};
 use tessera_sites::Matmul;
 
 const SRC_BF16: &str = include_str!("matmul_bf16.axk");
@@ -25,8 +25,6 @@ const BF16_MAX_PASS: usize = 384;
 const FP8_MAX_PASS: usize = 1536;
 /// Largest 4-bit inputs per CONV pass.
 const FP4_MAX_PASS: usize = 1536;
-/// Bytes of one OCM line.
-const LINE_BYTES: usize = 128;
 /// Largest row count in the CONV batch field.
 const MAX_ROWS: usize = 1 << 10;
 
@@ -931,8 +929,7 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         ("fp32_results", usize::from(fp32_results)),
     ];
     let products = site.n.div_ceil(JOB_OUTPUTS).div_ceil(cores);
-    let w_bytes = site.w_form.bytes_shape(&tree.node(site.w).shape);
-    let (text, rows, pass_in) = build_kernel(
+    let (text, rows, _) = build_kernel(
         tree,
         kind,
         &base,
@@ -941,28 +938,6 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         &tune,
     )?;
     let total_m = site.batches * site.m;
-    let weight_loads = site.m.div_ceil(rows);
-    let trip_bytes = (JOB_OUTPUTS as f64 * pass_in as f64 * site.w_form.element_bytes()) as usize;
-    let load = Load {
-        group_bytes: 0.0,
-        flight: (2 * LINE_BYTES) as f64,
-        reads: vec![
-            x_form.bytes(total_m * site.k) as f64,
-            (w_bytes * weight_loads) as f64,
-        ],
-        trip: Ops {
-            bf16_flops: (2 * site.m * JOB_OUTPUTS * pass_in) as f64,
-            loads: (trip_bytes / LINE_BYTES * weight_loads) as f64,
-            width: LINE_BYTES as f64,
-            fresh: 1.0,
-            ..Ops::default()
-        },
-        trips: (site.batches * site.n.div_ceil(JOB_OUTPUTS) * site.k.div_ceil(pass_in))
-            .div_ceil(cores) as f64,
-        group: 1,
-        threads: cores,
-        written: out_form.bytes(total_m * site.n) as f64,
-    };
     let kernel = AxKernel {
         name: kind.name(),
         text,
@@ -970,7 +945,6 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         work: total_m * site.n * site.k,
         reads: vec![x_form, site.w_form],
         writes: vec![out_form],
-        load,
     };
     Some(vec![Draft::new(kernel, [site.x, site.w], total_m * site.n)])
 }

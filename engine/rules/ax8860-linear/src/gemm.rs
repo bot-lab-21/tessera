@@ -1,9 +1,8 @@
 //! General TENG FP32 matmul for AX8860P.
 
-use crate::cost::{BEAT_BYTES, SIM_COST, channel_stretch};
 use tessera_ax8860_axk::{AxKernel, Axk, Const, LACKS, is_bf16};
 use tessera_graph::Op;
-use tessera_lower::{Draft, Load, Ops, T, Term, Tree, plan_target};
+use tessera_lower::{Draft, T, Term, Tree, plan_target};
 
 static KERNEL: Axk = Axk::new(include_str!("gemm.axk"));
 /// Inner tile alignment in elements.
@@ -175,58 +174,6 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         tile_k = (tile_k / 2).next_multiple_of(K_STEP);
     };
 
-    let mut w_passes = 0usize;
-    for core in 0..cores {
-        let (r0, r1) = (core * rows / cores, (core + 1) * rows / cores);
-        for wb in r0 / w_div..r1.div_ceil(w_div) {
-            let wb_rows = r1.min((wb + 1) * w_div) - r0.max(wb * w_div);
-            w_passes += wb_rows.div_ceil(tile_m);
-        }
-    }
-    let w_elem = if fw == 1 { 4 } else { 2 };
-    let stretch = channel_stretch(k * w_elem, tile_k.min(k) * w_elem);
-    let line_bytes = 4 * BEAT_BYTES;
-    let (trip, trips) = if use_conv {
-        let jobs = n.div_ceil(CONV_N) * k.div_ceil(tile_k) * w_passes;
-        let k_step = tile_k.min(k);
-        // Fixed per-job dispatch overhead plus tensor work.
-        let job_steps = SIM_COST.gemm_conv_overhead + (tile_m * CONV_N * k_step) as f64 / 32.0;
-        (
-            Ops {
-                float: job_steps,
-                loads: (2 * CONV_N * k_step / line_bytes) as f64,
-                width: line_bytes as f64,
-                fresh: 1.0,
-                ..Ops::default()
-            },
-            jobs.div_ceil(cores) as f64,
-        )
-    } else {
-        let segs = (w_passes * n.div_ceil(tile_n)).div_ceil(cores);
-        (
-            Ops {
-                float: SIM_COST.gemm_teng_step,
-                loads: 1.0,
-                width: BEAT_BYTES as f64,
-                fresh: 1.0,
-                ..Ops::default()
-            },
-            ((rows * n * k).div_ceil(8 * cores) + segs * SIM_COST.gemm_teng_seg) as f64,
-        )
-    };
-    let load = Load {
-        flight: (2 * line_bytes) as f64,
-        reads: vec![
-            xn.form.bytes(m * k) as f64,
-            wn.form.bytes(n * k) as f64 * w_passes as f64 * stretch,
-        ],
-        trip,
-        trips,
-        group: 1,
-        threads: cores,
-        written: node.form.bytes(out_len) as f64,
-        ..Load::default()
-    };
     let kernel = AxKernel {
         name: "ax8860_gemm",
         text,
@@ -234,7 +181,6 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         work: rows * n * k,
         reads: vec![xn.form, wn.form],
         writes: vec![node.form],
-        load,
     };
     Some(vec![Draft::new(kernel, [x, w], out_len)])
 }

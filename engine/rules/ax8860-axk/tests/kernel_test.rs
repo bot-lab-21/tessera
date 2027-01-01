@@ -7,7 +7,7 @@ use tessera_ax8860_axk::{
     AxKernel, IDS_AXK, INT_MATH_AXK, KeptKernel, KeptOut, fp32_flag, pick_cores,
 };
 use tessera_lower::form::{BF16_FORM, F32_FORM, U32_FORM};
-use tessera_lower::{Arg, Extent, Keeping, Kernel, KernelRef, Load, Slot, Step};
+use tessera_lower::{Arg, Extent, Keeping, Kernel, KernelRef, Slot, Step};
 
 fn buf(id: u32) -> Arg {
     Arg::Buffer(Slot::floats(id, 4), Extent::Fixed(0))
@@ -34,7 +34,6 @@ fn kept_kernel_bindings() {
         work: 4,
         reads: vec![F32_FORM, F32_FORM, F32_FORM],
         writes: vec![F32_FORM, F32_FORM],
-        load: Load::default(),
     };
     let reads = vec![Slot::floats(1, 4), Slot::floats(2, 4), Slot::floats(3, 4)];
     let step = |k: KernelRef| {
@@ -47,10 +46,11 @@ fn kept_kernel_bindings() {
         base: base.clone(),
         kept_out: KeptOut::None,
         skip_tail: 1,
+        passes: 1,
         commit_text: Some("c"),
     };
     assert!(none.accepts(0, F32_FORM) && none.emits(F32_FORM) && none.emits_at(1, F32_FORM));
-    assert!(none.load(4).is_some() && none.commit().is_none());
+    assert!(none.commit().is_none());
     let args = step(KernelRef::new(none)).launches()[0].args.clone();
     assert_eq!(args, vec![buf(1), buf(2), buf(10), buf(11)]);
 
@@ -58,6 +58,7 @@ fn kept_kernel_bindings() {
         base: base.clone(),
         kept_out: KeptOut::Single(Keeping::Peeks),
         skip_tail: 0,
+        passes: 1,
         commit_text: Some("commit"),
     };
     let twin = single.commit().unwrap();
@@ -72,6 +73,7 @@ fn kept_kernel_bindings() {
         base: pair_base,
         kept_out: KeptOut::Pair(Keeping::Peeks),
         skip_tail: 0,
+        passes: 1,
         commit_text: Some("commit"),
     };
     let pair_twin = pair.commit().unwrap();

@@ -142,7 +142,6 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     };
 
     let total = if ragged { batch } else { seqs * batch } * width;
-    let hist = (taps - 1) * dilation;
     Some(stream_draft(
         tree,
         Stream {
@@ -152,13 +151,9 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
             keeping,
             sizes: vec![seqs, batch, width, taps, dilation],
             work: total * taps * 2,
+            passes: 1,
             inputs: vec![x, w],
-            streamed: vec![xn.form.bytes(total), wn.form.bytes(tree.elements(w))],
             state: state_idx.zip(extra),
-            state_elems: seqs * hist * width,
-            trip_float: 2 * taps * 8,
-            lane_work: total * taps,
-            cores,
             out: node.form,
             out_len: total,
         },

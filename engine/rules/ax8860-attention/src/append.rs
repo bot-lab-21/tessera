@@ -3,7 +3,7 @@
 use crate::BEAT_BYTES;
 use tessera_ax8860_axk::{AxKernel, Axk, LACKS, fp32_flag};
 use tessera_graph::Op;
-use tessera_lower::{Draft, Load, Ops, T, Term, Tree, plan_target};
+use tessera_lower::{Draft, T, Term, Tree, plan_target};
 
 static KERNEL: Axk = Axk::including(
     include_str!("append.axk"),
@@ -58,21 +58,6 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         ("fp32_kept", fp32_flag(form)?),
     ];
     let (text, _) = KERNEL.largest(tree, &params, "rows", batch.min(tune.rows()))?;
-    let load = Load {
-        flight: BEAT_BYTES as f64,
-        reads: vec![x_form.bytes(len) as f64, (8 * batch) as f64],
-        trip: Ops {
-            loads: 1.0,
-            width: BEAT_BYTES as f64,
-            fresh: 1.0,
-            ..Ops::default()
-        },
-        trips: form.bytes(len).div_ceil(BEAT_BYTES) as f64,
-        group: 1,
-        threads: 1,
-        written: form.bytes(len) as f64,
-        ..Load::default()
-    };
     let kernel = AxKernel {
         name: "ax8860_append",
         text,
@@ -80,7 +65,6 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         work: len,
         reads: vec![x_form, ids[0], ids[1]],
         writes: vec![form],
-        load,
     };
     Some(vec![Draft::new(kernel, [x, slots, positions], len)])
 }

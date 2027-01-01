@@ -4,7 +4,7 @@ use crate::{ATTEND_INCLUDES, BEAT_BYTES, PRODUCT_KEYS};
 use tessera_ax8860_axk::{AxKernel, Axk, Const, KeptKernel, KeptOut, LACKS, fp32_flag};
 use tessera_graph::Op;
 use tessera_lower::form::{Load as Stored, U32_FORM, kv_read, plain};
-use tessera_lower::{Draft, Load, Ops, Read, T, Term, Tree, plan_target};
+use tessera_lower::{Draft, Read, T, Term, Tree, plan_target};
 
 static KERNEL: Axk = Axk::including(include_str!("sparse_index.axk"), ATTEND_INCLUDES);
 const DIM_STEP: usize = 16;
@@ -147,7 +147,7 @@ fn compile_best(
     shape: [usize; 6],
     knobs: [usize; 3],
     strides: &StepStrides,
-) -> Option<&'static str> {
+) -> Option<(&'static str, usize)> {
     let [hw_cores, active, total_rows, min_core, max_core, max_prods] = shape;
     let [max_u, max_rb, max_gpp] = knobs;
     let mask_tbl = out_mask_words();
@@ -178,7 +178,7 @@ fn compile_best(
                     if let Some((text, _)) =
                         KERNEL.largest_with(tree, &params, &consts, "products", max_prods)
                     {
-                        return Some(text);
+                        return Some((text, max_passes));
                     }
                 }
                 gpp /= 2;
@@ -362,7 +362,7 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         ("bsearch_steps", tune.bsearch_steps()),
         ("prog_kb", tune.prog_kb()),
     ];
-    let text = compile_best(
+    let (text, passes) = compile_best(
         tree,
         &base,
         &k_offs,
@@ -387,25 +387,6 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         read_forms.push(tree.node(k).form);
     }
     let out_len = total_rows * out_w;
-    let load = Load {
-        flight: BEAT_BYTES as f64,
-        reads: vec![
-            q_form.bytes(total_rows * ih * id) as f64,
-            k_form.bytes(seqs.min(total_rows) * max_cols * id) as f64,
-        ],
-        trip: Ops {
-            float: (2 * PRODUCT_KEYS * ih) as f64,
-            loads: 1.0,
-            width: BEAT_BYTES as f64,
-            fresh: 1.0,
-            ..Ops::default()
-        },
-        trips: (total_rows * max_cols * ih).div_ceil(PRODUCT_KEYS * active) as f64,
-        group: 1,
-        threads: active,
-        written: U32_FORM.bytes(out_len) as f64,
-        ..Load::default()
-    };
     let kernel = KeptKernel {
         base: AxKernel {
             name: "ax8860_sparse_index",
@@ -414,10 +395,10 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
             work: total_rows * max_cols * ih * id * 2,
             reads: read_forms,
             writes: vec![U32_FORM],
-            load,
         },
         kept_out: KeptOut::None,
         skip_tail,
+        passes,
         commit_text: None,
     };
     Some(vec![Draft::new(kernel, reads, out_len)])

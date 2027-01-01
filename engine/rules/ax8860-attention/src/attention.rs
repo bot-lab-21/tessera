@@ -1,6 +1,6 @@
 //! Attention in key blocks over kept rows or whole sequences.
 
-use crate::{ATTEND_INCLUDES, PRODUCT_KEYS, attend_load};
+use crate::{ATTEND_INCLUDES, PRODUCT_KEYS};
 use tessera_ax8860_axk::{AxKernel, Axk, Const, LACKS, is_bf16};
 use tessera_graph::Mask;
 use tessera_lower::{Draft, T, Tree, plan_target};
@@ -204,9 +204,9 @@ fn propose(
 ) -> Option<Vec<Draft>> {
     let a = &site.sizes;
     let keys = a.keys.most().min(a.context);
-    let (name, listed, batch, slots_read) = match places_at {
-        Places::Listed(_) => ("ax8860_attention", 1, a.queries, a.segments),
-        Places::Whole { .. } => ("ax8860_forward_attention", 0, a.seqs * a.queries, a.seqs),
+    let (name, listed, batch) = match places_at {
+        Places::Listed(_) => ("ax8860_attention", 1, a.queries),
+        Places::Whole { .. } => ("ax8860_forward_attention", 0, a.seqs * a.queries),
     };
     if !site.scale.is_finite() || batch == 0 || a.heads == 0 || a.kv_heads == 0 || keys == 0 {
         return None;
@@ -271,18 +271,7 @@ fn propose(
         rows /= 2;
     }
     let (_, text) = best?;
-    let kept = slots_read * keys * a.kv_heads * a.width;
     let len = batch * a.heads * a.width;
-    let load = attend_load(
-        vec![
-            reads[0].bytes(len) as f64,
-            reads[1].bytes(kept) as f64,
-            reads[2].bytes(kept) as f64,
-        ],
-        (len * keys).div_ceil(PRODUCT_KEYS * cores),
-        cores,
-        form.bytes(len),
-    );
     let kernel = AxKernel {
         name,
         text,
@@ -290,7 +279,6 @@ fn propose(
         work: len * keys,
         reads,
         writes: vec![form],
-        load,
     };
     Some(vec![Draft::new(kernel, from, len)])
 }

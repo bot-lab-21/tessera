@@ -11,9 +11,7 @@ use tessera_testkit::graphs::*;
 fn check(g: &Graph, form: &str, rules: &[&str], hot: bool, scale: f32, knobs: &str, ms: &[u64]) {
     let pins = Pins::all(named(form).unwrap()).activations(BF16_FORM);
     let mut parity = Parity::new(g, pins.pin("before*", BF16_FORM).pin("after*", BF16_FORM));
-    if scale != 1.0 {
-        parity.scale_weights(scale);
-    }
+    parity.scale_weights(scale);
     if !knobs.is_empty() {
         parity.device.knobs.parse(knobs).unwrap();
     }
@@ -36,12 +34,8 @@ fn routed(form: &str, sizes: [u64; 4], scale: f32, knobs: &str, ms: &[u64]) {
 }
 
 #[test]
-fn routed_bf16_match() {
-    routed("bf16", [12, 8, 400, 272], 1.0, "", &[1, 33]);
-}
-
-#[test]
 fn routed_planar_match() {
+    routed("bf16", [12, 8, 400, 272], 1.0, "", &[1, 33]);
     routed("mxfp4p", [9, 1, 576, 512], 1.0, "", &[1, 33]);
     routed("mxfp4p", [9, 1, 1024, 1024], 1.0, "", &[1]);
     routed("mxfp8p", [9, 2, 768, 512], 1.0, "", &[1, 33]);

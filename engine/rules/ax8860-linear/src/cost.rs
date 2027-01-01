@@ -1,5 +1,7 @@
 //! Cost constants and DRAM transfer models for linear rules.
 
+use npu_sim::timing::Costs;
+
 /// DRAM channel interleave period in bytes.
 pub(crate) const DRAM_PERIOD: usize = 4096;
 /// Bytes per DRAM channel stripe.
@@ -13,7 +15,7 @@ pub(crate) const OCM_BYTES: usize = 0x70_0000 - 0x65c00;
 /// Main OCM tensor budget leaving margin before probing is needed.
 pub(crate) const OCM_SAFE: usize = 0x6f_8000 - 0x65c00 - 0x1_0000;
 
-/// Simulator-calibrated hardware constants (`open-npu-sim 0.8.0`).
+/// Hardware constants of the device model.
 #[derive(Clone, Copy)]
 pub(crate) struct SimCost {
     /// Total chip DRAM rate in bytes per cycle.
@@ -36,41 +38,20 @@ pub(crate) struct SimCost {
     pub idma_pass_cycles: f64,
     /// Compute-to-weight-load ratio where channel pairing fades.
     pub pair_ratio: f64,
-    /// Fixed dispatch steps per CONV job in `ax8860_gemm`.
-    pub gemm_conv_overhead: f64,
-    /// Float steps per 8-wide TENG reduction in `ax8860_gemm`.
-    pub gemm_teng_step: f64,
-    /// Segment overhead steps for TENG `ax8860_gemm`.
-    pub gemm_teng_seg: usize,
 }
 
 pub(crate) const SIM_COST: SimCost = SimCost {
-    dram_bytes: 216.0,
-    sdma_port_bytes: 32.0,
-    dram_line_gap: 28.0,
-    dram_line_least: 126.0,
-    dram_latency: 84.0,
-    conv_latency: 750.0,
-    unit_latency: 96.0,
-    idma_latency: 2_500.0,
+    dram_bytes: Costs::MAIX2027.dram_bytes,
+    sdma_port_bytes: BEAT_BYTES as f64,
+    dram_line_gap: Costs::MAIX2027.dram_line_gap,
+    dram_line_least: Costs::MAIX2027.dram_line_least,
+    dram_latency: Costs::MAIX2027.dram_latency,
+    conv_latency: Costs::MAIX2027.conv_latency,
+    unit_latency: Costs::MAIX2027.unit,
+    idma_latency: Costs::MAIX2027.idma_latency,
     idma_pass_cycles: 15.0,
     pair_ratio: 1.5,
-    gemm_conv_overhead: 20_000.0,
-    gemm_teng_step: 2.5,
-    gemm_teng_seg: 7_500,
 };
-
-/// Channel-conflict factor for one strided weight load.
-pub(crate) fn channel_stretch(stride: usize, line: usize) -> f64 {
-    if line == 0 || line >= stride {
-        return 1.0;
-    }
-    let (mut a, mut b) = (stride, DRAM_PERIOD);
-    while b != 0 {
-        (a, b) = (b, a % b);
-    }
-    (a as f64 / line as f64).clamp(1.0, DRAM_CHANNELS as f64)
-}
 
 /// 8-channel DRAM conflict factor for a strided load pair.
 pub(crate) fn channel_factor(

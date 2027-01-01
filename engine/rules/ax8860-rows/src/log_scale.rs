@@ -2,13 +2,12 @@
 
 use tessera_ax8860_axk::{AxKernel, Axk, Const, IDS_AXK, INT_MATH_AXK, LACKS, fp32_flag};
 use tessera_graph::Stage;
-use tessera_lower::{Draft, Load, Ops, T, Tree, plan_target, sites};
+use tessera_lower::{Draft, T, Tree, plan_target, sites};
 
 static KERNEL: Axk = Axk::including(
     include_str!("log_scale.axk"),
     &[("ids.axk", IDS_AXK), ("int_math.axk", INT_MATH_AXK)],
 );
-const BEAT_BYTES: usize = 32;
 const W_STEP: usize = 16;
 
 tessera_lower::knob_table! {
@@ -82,25 +81,6 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         tile_w = (tile_w / 2).next_multiple_of(W_STEP);
     };
 
-    let load = Load {
-        flight: BEAT_BYTES as f64,
-        reads: vec![
-            x_form.bytes(site.len) as f64,
-            ids_form.bytes(positions) as f64,
-        ],
-        trip: Ops {
-            float: 8.0,
-            loads: 1.0,
-            width: BEAT_BYTES as f64,
-            fresh: 1.0,
-            ..Ops::default()
-        },
-        trips: site.len.div_ceil(8 * active) as f64,
-        group: 1,
-        threads: active,
-        written: out_form.bytes(site.len) as f64,
-        ..Load::default()
-    };
     let kernel = AxKernel {
         name: "ax8860_log_scale",
         text,
@@ -108,7 +88,6 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         work: site.len,
         reads: vec![x_form, ids_form],
         writes: vec![out_form],
-        load,
     };
     Some(vec![Draft::new(kernel, [site.x, ids], site.len)])
 }

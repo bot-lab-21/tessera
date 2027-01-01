@@ -140,26 +140,27 @@ struct SsmBuild {
     seg_heads: usize,
 }
 
+/// The kernel, and its passes for each sequence.
 fn compile_ssm(
     tree: &Tree,
     params: &[(&'static str, usize)],
     b: &SsmBuild,
-) -> Option<&'static str> {
+) -> Option<(&'static str, usize)> {
     shrink_fit(b.tile_hd, b.seg_heads, |hd, sh| {
         let mut p = params.to_vec();
         p.extend([("tile_hd", hd), ("seg_heads", sh)]);
-        let try_rt = |rt: usize| -> Option<&'static str> {
+        let try_rt = |rt: usize| {
             let consts =
                 build_consts(b.ragged, b.seqs, b.batch, rt, b.strides, b.state_slot_bytes)?;
             let (text, got) = KERNEL.largest_with(tree, &p, &consts, "row_tile", rt)?;
-            (got == rt).then_some(text)
+            (got == rt).then_some((text, b.batch / rt))
         };
         // Reject infeasible tile pairs in one compile.
         let fallback = try_rt(1)?;
         let mut rt = b.row_tile.min(b.batch).max(1);
         while rt > 1 {
-            if let Some(text) = try_rt(rt) {
-                return Some(text);
+            if let Some(built) = try_rt(rt) {
+                return Some(built);
             }
             rt /= 2;
         }
@@ -251,17 +252,13 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
             .min(site.heads.div_ceil(setup.cores))
             .max(1),
     };
-    let text = compile_ssm(tree, &base, &build)?;
-    let commit_text = compile_commit(base, 14, setup.keeping, |p| compile_ssm(tree, p, &build))?;
+    let (text, passes) = compile_ssm(tree, &base, &build)?;
+    let commit_text = compile_commit(base, 14, setup.keeping, |p| {
+        compile_ssm(tree, p, &build).map(|(text, _)| text)
+    })?;
 
     let out_len = setup.rows_total * site.heads * site.head_dim;
     let work = setup.rows_total * site.heads * site.state_dim * site.head_dim * 5;
-    let streamed = site
-        .reads
-        .iter()
-        .zip(setup.forms)
-        .map(|(&t, form)| form.bytes(tree.elements(t)))
-        .collect();
     Some(stream_draft(
         tree,
         Stream {
@@ -278,13 +275,9 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
                 site.head_dim,
             ],
             work,
+            passes,
             inputs: site.reads.to_vec(),
-            streamed,
             state: site.state,
-            state_elems: setup.state_copies * site.heads * site.state_dim * site.head_dim,
-            trip_float: 5 * 8,
-            lane_work: work,
-            cores: setup.cores,
             out: tree.node(at).form,
             out_len,
         },

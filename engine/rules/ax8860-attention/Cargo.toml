@@ -16,5 +16,6 @@ tessera-sites = { workspace = true }
 [dev-dependencies]
 tessera-ax8860-axk = { workspace = true, features = ["testutil"] }
 tessera-interp = { workspace = true }
+tessera-rule-cases = { workspace = true }
 tessera-testkit = { workspace = true }
 tessera-trace = { workspace = true }

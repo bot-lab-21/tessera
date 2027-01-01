@@ -121,6 +121,11 @@ impl Case {
         self
     }
 
+    pub fn seqs(mut self, seqs: usize) -> Self {
+        self.seqs = seqs;
+        self
+    }
+
     pub fn ctopk(mut self, ctopk: u32) -> Self {
         self.ctopk = ctopk;
         self

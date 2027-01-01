@@ -54,10 +54,8 @@ fn delta_ragged_rules() {
 
 #[test]
 fn delta_forward_rules() {
-    let gf = delta(
-        &[Dim::fixed(Seqs, 1), Dim::bounded(Context, 32)],
-        [4, 2, 128],
-    );
+    let lead = [Dim::fixed(Seqs, 1), Dim::bounded(Context, 32)];
+    let gf = delta(&lead, [4, 2, 128]);
     let mut pf = Parity::new(&gf, bf16_pins());
     for n in [16u64, 4] {
         let mut ins = pf.inputs(&[(Context, n)]);
@@ -115,8 +113,7 @@ fn ssm_rules() {
         let o4 = go(&p4, &[0, 1, 0, 0], &[0, 0, 1, 1], 1);
         let w = o4.len() / 4;
         assert!(o2[o2.len() / 2..].iter().all(|&v| v == 0.0) && o4[2 * w..3 * w] == o4[3 * w..]);
-        o1.extend_from_slice(&o4[2 * w..3 * w]);
-        o1.extend_from_slice(&go(&p2, &[1, 0], &[0, 3], 9));
+        o1.extend([&o4[2 * w..3 * w], &go(&p2, &[1, 0], &[0, 3], 9)].concat());
         assert!(o1.iter().all(|v| v.is_finite()));
         o1.into_iter().map(f32::to_bits).collect::<Vec<_>>()
     };
@@ -130,8 +127,7 @@ fn ssm_rules() {
         fi[3] = Tensor::f32(fi[3].shape.clone(), decs.collect());
         assert!(pf.step(&[(Seqs, 2), (Context, ctx)], &fi, &["ax8860_ssm"]) < tol);
     }
-    let mut f16 = Pins::all(form::named("f16").unwrap());
-    f16.outputs = f16.weights;
+    let f16 = Pins::default().outputs(form::named("f16").unwrap());
     assert!(lower(&fwd, 0, &[(Seqs, 1), (Context, 128)], &device(bf16_pins())).is_ok());
     assert!(lower(&fwd, 0, &[(Seqs, 1), (Context, 4)], &device(f16)).is_err());
 }

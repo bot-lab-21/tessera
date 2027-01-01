@@ -2,7 +2,7 @@
 
 use tessera_ax8860_axk::{AxKernel, Axk, LACKS, is_bf16};
 use tessera_lower::sites::Top;
-use tessera_lower::{Draft, Load, Ops, T, Tree, plan_target};
+use tessera_lower::{Draft, T, Tree, plan_target};
 
 static KERNEL: Axk = Axk::new(include_str!("argmax.axk"));
 /// Bytes that a unit reads in one cycle.
@@ -57,7 +57,6 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         let params = [&params[..], &[("ahead", ahead)]].concat();
         KERNEL.largest(tree, &params, "tile", most)
     })?;
-    let threads = cores * UNITS;
     let kernel = AxKernel {
         name: "ax8860_argmax",
         text,
@@ -65,22 +64,6 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         work: rows * width,
         reads: vec![form],
         writes: vec![out],
-        load: Load {
-            reads: vec![form.bytes(rows * width) as f64],
-            trip: Ops {
-                float: (BEAT_BYTES / form.bytes(1)) as f64,
-                loads: 1.0,
-                width: BEAT_BYTES as f64,
-                fresh: 1.0,
-                ..Ops::default()
-            },
-            trips: (rows * row_beats).div_ceil(threads) as f64,
-            group: 1,
-            threads,
-            written: out.bytes(rows) as f64,
-            flight: BEAT_BYTES as f64,
-            ..Load::default()
-        },
     };
     Some(vec![Draft::new(kernel, [site.x], rows)])
 }

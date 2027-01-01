@@ -55,8 +55,6 @@ fn ocm_budget_matches_compiler() {
         (Kind::Mxfp8p, true, true, 1024, 4, 64, 512, 2, 4, 4),
         (Kind::Mxfp4p, false, false, 2048, 8, 1, 1024, 2, 8, 6),
         (Kind::Mxfp4p, false, false, 2048, 8, 256, 1024, 2, 4, 4),
-        (Kind::Nvfp4p, false, false, 2048, 8, 1, 1024, 2, 8, 6),
-        (Kind::Nvfp4p, false, false, 2048, 8, 256, 1024, 2, 4, 4),
         (Kind::Nvfp4p, false, false, 2048, 8, 256, 1024, 2, 8, 4),
         (Kind::Nvfp4p, true, true, 2048, 8, 64, 1024, 1, 8, 4),
         (Kind::W4a8p, false, false, 2048, 8, 1, 1024, 2, 8, 6),

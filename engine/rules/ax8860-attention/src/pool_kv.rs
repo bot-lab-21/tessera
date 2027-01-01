@@ -1,11 +1,11 @@
 //! Softmax-gated KV pooling lowering rule for the NPU.
 
+use crate::ATTEND_INCLUDES;
 use crate::cache_comp::ramp_words;
-use crate::{ATTEND_INCLUDES, BEAT_BYTES};
 use tessera_ax8860_axk::{AxKernel, Axk, Const, KeptKernel, KeptOut, LACKS, fp32_flag};
 use tessera_graph::Op;
 use tessera_lower::form::F32_FORM;
-use tessera_lower::{Draft, Keeping, Load, Ops, Read, T, Term, Tree, plan_target};
+use tessera_lower::{Draft, Keeping, Read, T, Term, Tree, plan_target};
 
 static KERNEL: Axk = Axk::including(include_str!("pool_kv.axk"), ATTEND_INCLUDES);
 /// Minimum vector width alignment in elements.
@@ -173,31 +173,6 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         read_forms.extend([tree.node(sl).form, tree.node(pos).form, F32_FORM]);
     }
     let out_len = if ragged { batch } else { seqs * batch } * dim;
-    let state_bytes = if ragged {
-        F32_FORM.bytes(seqs * 2 * ratio * dim)
-    } else {
-        0
-    };
-    let load = Load {
-        flight: BEAT_BYTES as f64,
-        reads: vec![
-            kvn.form.bytes(out_len) as f64,
-            gn.form.bytes(out_len) as f64,
-            state_bytes as f64,
-        ],
-        trip: Ops {
-            float: (ratio * 16) as f64,
-            loads: 1.0,
-            width: BEAT_BYTES as f64,
-            fresh: 1.0,
-            ..Ops::default()
-        },
-        trips: (out_len * ratio).div_ceil(8 * active) as f64,
-        group: 1,
-        threads: active,
-        written: (node.form.bytes(out_len) + state_bytes) as f64,
-        ..Load::default()
-    };
     let writes = if ragged {
         vec![node.form, F32_FORM]
     } else {
@@ -211,10 +186,10 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
             work: out_len * ratio * 6,
             reads: read_forms,
             writes,
-            load,
         },
         kept_out: keeping.map_or(KeptOut::None, KeptOut::Single),
         skip_tail: 0,
+        passes: 1,
         commit_text,
     };
     Some(vec![Draft::new(kernel, reads, out_len)])

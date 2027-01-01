@@ -247,6 +247,13 @@ opt-level = 3
 [profile.dev.package.tessera-interp]
 opt-level = 3
 
+# NPU rules compile and time each kernel that they propose.
+[profile.dev.package.open-npu-tinyc]
+opt-level = 3
+
+[profile.dev.package.open-npu-sim]
+opt-level = 3
+
 # Weight loads decode trellis codes and zero host buffers in this crate.
 [profile.dev.package.tessera-mem]
 opt-level = 3

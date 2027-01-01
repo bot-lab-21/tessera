@@ -1,12 +1,10 @@
 //! Products of each row with its listed table rows.
 
 use tessera_ax8860_axk::{AxKernel, Axk, LACKS, is_bf16};
-use tessera_lower::{Draft, Load, Ops, T, Tree, plan_target};
+use tessera_lower::{Draft, T, Tree, plan_target};
 use tessera_sites::Matmul;
 
 static KERNEL: Axk = Axk::new(include_str!("scores.axk"));
-/// Bytes that a unit reads in one cycle.
-const BEAT_BYTES: usize = 32;
 /// Cores of the chip.
 const CORES: usize = 4;
 /// Results of one product.
@@ -65,26 +63,6 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         work: listed * width,
         reads: forms.to_vec(),
         writes: vec![out],
-        load: Load {
-            reads: vec![
-                forms[0].bytes(rows * width) as f64,
-                forms[1].bytes(listed * width) as f64,
-                forms[2].bytes(listed) as f64,
-            ],
-            trip: Ops {
-                float: (2 * BEAT_BYTES / size_of::<u16>()) as f64,
-                loads: 1.0,
-                width: BEAT_BYTES as f64,
-                fresh: 1.0,
-                ..Ops::default()
-            },
-            trips: forms[1].bytes(listed * width).div_ceil(BEAT_BYTES * cores) as f64,
-            group: 1,
-            threads: cores,
-            written: out.bytes(listed) as f64,
-            flight: BEAT_BYTES as f64,
-            ..Load::default()
-        },
     };
     Some(vec![Draft::new(kernel, [site.x, site.w, pick.ids], listed)])
 }

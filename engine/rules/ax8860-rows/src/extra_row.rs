@@ -4,7 +4,7 @@ use tessera_ax8860_axk::{
     AxKernel, Axk, Const, IDS_AXK, INT_MATH_AXK, LACKS, fp32_flag, is_bf16, pick_cores,
 };
 use tessera_graph::{Op, Select, Stage};
-use tessera_lower::{Draft, Load, Ops, T, Term, Tree, plan_target, sites};
+use tessera_lower::{Draft, T, Term, Tree, plan_target, sites};
 
 static KERNEL: Axk = Axk::including(
     include_str!("extra_row.axk"),
@@ -315,36 +315,12 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     };
 
     let read_forms: Vec<_> = sp.reads.iter().map(|&t| tree.node(t).form).collect();
-    let mut read_bytes: Vec<_> = sp
-        .reads
-        .iter()
-        .map(|&t| tree.node(t).form.bytes(tree.elements(t)) as f64)
-        .collect();
     let mult = match sp.mode {
         4 => sp.picks,
-        5 => {
-            read_bytes[0] *= sp.rows as f64;
-            sp.table_rows
-        }
+        5 => sp.table_rows,
         _ => 1,
     };
     let out_form = tree.node(at).form;
-    let load = Load {
-        flight: BEAT_BYTES as f64,
-        reads: read_bytes,
-        trip: Ops {
-            float: 16.0,
-            loads: 1.0,
-            width: BEAT_BYTES as f64,
-            fresh: 1.0,
-            ..Ops::default()
-        },
-        trips: (sp.rows * sp.width * mult).div_ceil(8 * cores) as f64,
-        group: 1,
-        threads: cores,
-        written: out_form.bytes(sp.out_len) as f64,
-        ..Load::default()
-    };
     let kernel = AxKernel {
         name: sp.name,
         text,
@@ -352,7 +328,6 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         work: sp.out_len.max(sp.rows * sp.width * mult),
         reads: read_forms,
         writes: vec![out_form],
-        load,
     };
     Some(vec![Draft::new(kernel, sp.reads, sp.out_len)])
 }

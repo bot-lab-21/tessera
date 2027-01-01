@@ -8,7 +8,7 @@ use tessera_ax8860_axk::{
 };
 use tessera_graph::Op;
 use tessera_lower::form::{U32_FORM, kv_read, plain};
-use tessera_lower::{Draft, Keeping, Load, Ops, Read, T, Term, Tree, plan_target};
+use tessera_lower::{Draft, Keeping, Read, T, Term, Tree, plan_target};
 
 static KERNEL: Axk = Axk::including(
     include_str!("qsa.axk"),
@@ -19,7 +19,6 @@ static KERNEL: Axk = Axk::including(
         ("rope_common.axk", ROPE_COMMON_AXK),
     ],
 );
-const BEAT_BYTES: usize = 32;
 const STEP: usize = 16;
 
 tessera_lower::knob_table! {
@@ -270,27 +269,6 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     } else {
         0
     };
-    let mut read_bytes = vec![
-        if scored {
-            qf.bytes(rows * heads * dim) as f64
-        } else {
-            0.0
-        },
-        k_form.bytes(k_read_blocks * compress * dim) as f64,
-        knf.bytes(dim) as f64,
-    ];
-    let mut written = U32_FORM.bytes(out_len) as f64;
-    if let Some(bf) = bk_form {
-        let bk_read_blocks = (if copy_cache == 1 { slots * blocks } else { 0 })
-            + if scored { rows * blocks } else { 0 };
-        read_bytes.push(bf.bytes(bk_read_blocks * dim) as f64);
-        let bk_write_blocks = if copy_cache == 1 {
-            slots * blocks
-        } else {
-            hit_blocks
-        };
-        written += bf.bytes(bk_write_blocks * dim) as f64;
-    }
     let work = (k_read_blocks * compress * dim
         + if scored {
             rows * blocks * heads * dim
@@ -298,22 +276,6 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
             0
         })
     .max(1);
-    let load = Load {
-        flight: BEAT_BYTES as f64,
-        reads: read_bytes,
-        trip: Ops {
-            float: 16.0,
-            loads: 1.0,
-            width: BEAT_BYTES as f64,
-            fresh: 1.0,
-            ..Ops::default()
-        },
-        trips: work.div_ceil(16 * active_cores) as f64,
-        group: 1,
-        threads: active_cores,
-        written,
-        ..Load::default()
-    };
     let base = AxKernel {
         name: "ax8860_qsa",
         text,
@@ -321,12 +283,12 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         work,
         reads: read_forms,
         writes,
-        load,
     };
     let kernel = KeptKernel {
         base,
         kept_out,
         skip_tail: 0,
+        passes: 1,
         commit_text,
     };
     Some(vec![Draft::new(kernel, reads, out_len)])

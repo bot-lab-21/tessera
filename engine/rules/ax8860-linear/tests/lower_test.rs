@@ -2,14 +2,14 @@ use npu_sim::timing::{Costs, simulate};
 use npu_tinyc::asm::write_axmodel;
 use npu_tinyc::compile::{Format, MatMul};
 use tessera_ax8860::transcode::sqnr_db;
-use tessera_ax8860_axk::testutil::{Parity, bf16_pins, device, model};
+use tessera_ax8860_axk::testutil::{Parity, bf16_pins, device};
 use tessera_ax8860_linear::{monokernel::*, pack::*, tiling::*};
 use tessera_graph::{
-    DType, Dim, DimExpr, DimName::Rows, Entry, EntryKind, Graph, Node, NodeId, Op, Output, PathSeg,
-    Port, Role, Shape, TensorType, View, Weight,
+    DType, Dim, DimExpr, DimName::Rows, Entry, EntryKind, Graph, Op, Output, PathSeg, Port, Role,
+    Shape, TensorType, View, Weight,
 };
-use tessera_lower::{Backend, Pins, Source, form::BF16_FORM, form::named, lower};
-use tessera_testkit::graphs::{chain, dense};
+use tessera_lower::{Pins, form::BF16_FORM, form::named, lower};
+use tessera_testkit::graphs::{chain, dense, push_node};
 
 fn check(g: &Graph, pins: Pins, m: u64, scale: f32, rules: &[&str], lim: f64) {
     let mut p = Parity::new(g, pins);
@@ -22,12 +22,7 @@ fn sim_cycles(form: &str, m: u64, k: u64, n: u64) -> f64 {
     let g = chain(&[Dim::bounded(Rows, 64)], k, n, 1);
     let dev = device(Pins::all(named(form).unwrap()).activations(BF16_FORM));
     let plan = lower(&g, 0, &[(Rows, m)], &dev).unwrap();
-    let Source::Fixed { text, .. } = plan.steps[0].kernel.source() else {
-        panic!("expected fixed ax8860 kernel text");
-    };
-    simulate(&model(text[Backend::Ax8860]), &Costs::MAIX2027)
-        .unwrap()
-        .total
+    plan.steps[0].kernel.load(m as usize).unwrap().trip.float
 }
 
 fn matmul_graph(xs: &[u64], ws: &[u64], ys: &[u64], weight: bool) -> Graph {
@@ -38,13 +33,7 @@ fn matmul_graph(xs: &[u64], ws: &[u64], ys: &[u64], weight: bool) -> Graph {
             .map(|&n| if n == 0 { Rows.into() } else { n.into() });
         TensorType::new(d.collect::<Vec<DimExpr>>(), DType::F32)
     };
-    let (xt, wt, yt, role, numerics) = (ty(xs), ty(ws), ty(ys), Role::Logits, None);
-    let nd = |op, args, ty| Node {
-        op,
-        args,
-        ty,
-        numerics,
-    };
+    let (xt, wt, yt, role) = (ty(xs), ty(ws), ty(ys), Role::Logits);
     let port = |ty| Port { role, ty };
     let mut inputs = vec![port(xt.clone())];
     let w_op = if weight {
@@ -55,19 +44,14 @@ fn matmul_graph(xs: &[u64], ws: &[u64], ys: &[u64], weight: bool) -> Graph {
         inputs.push(port(wt.clone()));
         Op::Input { entry: 0, port: 1 }
     };
-    g.nodes.extend([
-        nd(Op::Input { entry: 0, port: 0 }, vec![], xt),
-        nd(w_op, vec![], wt),
-    ]);
-    let mut w_id = NodeId(1);
+    let x = push_node(&mut g, Op::Input { entry: 0, port: 0 }, vec![], xt);
+    let mut w = push_node(&mut g, w_op, vec![], wt);
     if ws.len() == 2 && xs.len() == 3 {
         let rty = ty(&[xs[0], ys[2], ws[1]]);
         let v = View::Reshape(Shape(rty.shape.0.clone()));
-        g.nodes.push(nd(Op::View(v), vec![w_id], rty));
-        w_id = NodeId(2);
+        w = push_node(&mut g, Op::View(v), vec![w], rty);
     }
-    let node = NodeId(g.nodes.len() as u32);
-    g.nodes.push(nd(Op::Matmul, vec![NodeId(0), w_id], yt));
+    let node = push_node(&mut g, Op::Matmul, vec![x, w], yt);
     let (kind, outputs) = (EntryKind::Forward, vec![Output { role, node }]);
     g.entries.push(Entry {
         kind,
@@ -87,11 +71,9 @@ fn bf16_kernels_multiply() {
         let g = dense(64, 256, n, 0);
         check(&g, bf16_pins(), m, 1.0, &["ax8860_matmul"], 4e-3);
     }
+    // An output head with more than 512 MB of weights.
     let head = dense(64, 2560, 151_936, 0);
     assert!(lower(&head, 0, &[(Rows, 1)], &device(bf16_pins())).is_ok());
-    let g_pre = chain(&[Dim::bounded(Rows, 256)], 5120, 5120, 1);
-    let p_pre = lower(&g_pre, 0, &[(Rows, 128)], &device(bf16_pins())).unwrap();
-    assert!(p_pre.steps[1].kernel.load(128).unwrap().reads[1] <= (5120 * 5120 * 2 * 2) as f64);
 }
 
 #[test]

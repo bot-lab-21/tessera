@@ -100,7 +100,6 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
             tune.max_cores(),
         ],
     )?;
-    let [q, k, v, _, _] = site.reads;
     let consts = [("scale", Const::Value(site.scale))];
     let base = [
         ("n_cores", setup.cores),
@@ -154,17 +153,9 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
             keeping: setup.keeping,
             sizes: vec![site.seqs, batch, site.heads, site.key_width, site.width],
             work,
+            passes: 1,
             inputs: site.reads.to_vec(),
-            streamed: vec![
-                setup.forms[0].bytes(tree.elements(q)),
-                setup.forms[1].bytes(tree.elements(k)),
-                setup.forms[2].bytes(tree.elements(v)),
-            ],
             state: site.state,
-            state_elems: setup.state_copies * site.heads * site.key_width * site.width,
-            trip_float: 6 * site.householder * 8,
-            lane_work: work,
-            cores: setup.cores,
             out: node.form,
             out_len: site.out(),
         },

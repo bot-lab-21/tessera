@@ -4,7 +4,7 @@ use crate::{ATTEND_INCLUDES, BEAT_BYTES};
 use tessera_ax8860_axk::{AxKernel, Axk, Const, KeptKernel, KeptOut, LACKS, fp32_flag, pick_cores};
 use tessera_graph::Op;
 use tessera_lower::form::{kv_read, plain};
-use tessera_lower::{Draft, Keeping, Load, Ops, Read, T, Term, Tree, plan_target};
+use tessera_lower::{Draft, Keeping, Read, T, Term, Tree, plan_target};
 
 static KERNEL: Axk = Axk::including(include_str!("cache_comp.axk"), ATTEND_INCLUDES);
 
@@ -115,21 +115,6 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         return None;
     };
     let elems = batch * dim;
-    let load = Load {
-        flight: BEAT_BYTES as f64,
-        reads: vec![src_form.bytes(elems) as f64 / ratio as f64],
-        trip: Ops {
-            loads: 1.0,
-            width: BEAT_BYTES as f64,
-            fresh: 1.0,
-            ..Ops::default()
-        },
-        trips: kept_form.bytes(elems).div_ceil(BEAT_BYTES * ratio * cores) as f64,
-        group: 1,
-        threads: cores,
-        written: kept_form.bytes(elems) as f64 / ratio as f64,
-        ..Load::default()
-    };
     let kernel = KeptKernel {
         base: AxKernel {
             name: "ax8860_cache_comp",
@@ -143,10 +128,10 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
                 kept_form,
             ],
             writes: vec![node.form, kept_form],
-            load,
         },
         kept_out: KeptOut::Single(Keeping::Stores),
         skip_tail: 0,
+        passes: 1,
         commit_text: None,
     };
     let reads = [

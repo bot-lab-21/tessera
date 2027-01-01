@@ -4,11 +4,9 @@ use crate::pick_cores;
 use tessera_ax8860_axk::{AxKernel, Axk, LACKS, is_bf16};
 use tessera_graph::{Op, View};
 use tessera_lower::form::Load as Stored;
-use tessera_lower::{Draft, Load, Ops, T, Term, Tree, plan_target};
+use tessera_lower::{Draft, T, Term, Tree, plan_target};
 
 static KERNEL: Axk = Axk::new(include_str!("view.axk"));
-/// Bytes of one OCM beat.
-const BEAT_BYTES: usize = 32;
 /// Copy tile alignment in elements.
 const INNER_STEP: usize = 16;
 
@@ -313,27 +311,6 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let text = compile(tree, &base, rows_cap, planes, s.work_w, &tune)?;
 
     let read_forms: Vec<_> = s.reads.iter().map(|&t| tree.node(t).form).collect();
-    let read_bytes: Vec<_> = s
-        .reads
-        .iter()
-        .map(|&t| tree.node(t).form.bytes(tree.elements(t)) as f64)
-        .collect();
-    let out_bytes = node.form.bytes(out_len) as f64;
-    let load = Load {
-        flight: BEAT_BYTES as f64,
-        reads: read_bytes,
-        trip: Ops {
-            loads: 1.0,
-            width: BEAT_BYTES as f64,
-            fresh: 1.0,
-            ..Ops::default()
-        },
-        trips: (out_bytes as usize).div_ceil(BEAT_BYTES * cores) as f64,
-        group: 1,
-        threads: cores,
-        written: out_bytes,
-        ..Load::default()
-    };
     let kernel = AxKernel {
         name: s.name,
         text,
@@ -341,7 +318,6 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         work: out_len,
         reads: read_forms,
         writes: vec![node.form],
-        load,
     };
     Some(vec![Draft::new(kernel, s.reads, out_len)])
 }

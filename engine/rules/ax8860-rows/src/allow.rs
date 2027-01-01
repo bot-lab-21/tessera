@@ -3,7 +3,7 @@
 use tessera_ax8860_axk::{AxKernel, Axk, Const, LACKS, is_bf16};
 use tessera_graph::Stage as Row;
 use tessera_lower::sites::Stage;
-use tessera_lower::{Draft, Load, Ops, T, Tree, plan_target};
+use tessera_lower::{Draft, T, Tree, plan_target};
 
 static KERNEL: Axk = Axk::new(include_str!("allow.axk"));
 /// Bytes that a unit reads in one cycle.
@@ -92,8 +92,6 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let parts = cores.div_ceil(rows);
     let most = groups.div_ceil(parts).min(tune.tile());
     let (text, _) = KERNEL.largest_with(tree, &params, &consts, "tile", most)?;
-    let threads = cores * UNITS;
-    let mask_bytes = rows * width.div_ceil(8);
     let kernel = AxKernel {
         name: "ax8860_allow",
         text,
@@ -101,22 +99,6 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         work: rows * width,
         reads: vec![form, tree.node(bits).form],
         writes: vec![out],
-        load: Load {
-            reads: vec![form.bytes(rows * width) as f64, mask_bytes as f64],
-            trip: Ops {
-                float: (JOBS * BEAT_BYTES / size_of::<f32>()) as f64,
-                loads: 1.0,
-                width: BEAT_BYTES as f64,
-                fresh: 1.0,
-                ..Ops::default()
-            },
-            trips: beats.div_ceil(threads) as f64,
-            group: 1,
-            threads,
-            written: out.bytes(rows * width) as f64,
-            flight: BEAT_BYTES as f64,
-            ..Load::default()
-        },
     };
     Some(vec![Draft::new(kernel, [site.x, bits], rows * width)])
 }
