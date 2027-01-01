@@ -266,7 +266,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
     /// Installs a cached plan. True if later reloads outdate it.
     fn restore_plan(
         &mut self,
-        mut cached: Prepared<<D as Device>::Kernel>,
+        mut cached: Prepared<Option<<D as Device>::Kernel>>,
         reuse_bound: bool,
     ) -> bool {
         self.base.swap(&mut cached.plan);
@@ -800,8 +800,20 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
         let jobs = self
             .compiled
             .pending(&plan.steps, D::BACKEND, |j| kernels::ready(ctx, j));
-        self.build_jobs(&jobs, plan.steps.len().saturating_sub(jobs.len()))?;
+        let needed = plan
+            .steps
+            .iter()
+            .filter(|s| kernels::needs_kernel(s))
+            .count();
+        self.build_jobs(&jobs, needed.saturating_sub(jobs.len()))?;
         for (i, step) in plan.steps.iter().enumerate() {
+            if !kernels::needs_kernel(step) {
+                kernels.push(None);
+                waits.push(false);
+                ids.push(0);
+                planned_marked.push(false);
+                continue;
+            }
             let fixed = |t, e, m| -> Result<_, Error> {
                 Ok(if m {
                     cached_prefixed::<D>(marks::OFF, t, e)?
@@ -813,7 +825,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
             let got = self
                 .compiled
                 .get(step, D::BACKEND, fixed, |s, e| Ok(ctx.compile(s, e)?))?;
-            kernels.push(got.kernel);
+            kernels.push(Some(got.kernel));
             waits.push(got.waits);
             ids.push(got.id);
             planned_marked.push(can_mark && !resident[i] && got.marked);

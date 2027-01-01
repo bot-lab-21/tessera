@@ -249,6 +249,13 @@ fn cache_key_hash() {
         ..step("a")
     };
     assert!(made.pending(&[st], Backend::Cuda, |_| false).is_empty());
+    let s = tessera_lower::kernels::Stage {
+        bytes: 64,
+        batch: 0,
+    };
+    let no = s.step(Slot::floats(0, 16), vec![]);
+    let mut k = Kernels::<usize>::default();
+    assert!(k.pending(&[no], Backend::Cuda, |_| false).is_empty());
 }
 
 #[cfg(target_os = "linux")]

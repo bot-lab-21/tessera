@@ -54,11 +54,16 @@ fn launch_threads(step: &Step) -> u32 {
     widest(step, threads)
 }
 
+/// Whether `step` needs a compiled device kernel.
+pub fn needs_kernel(step: &Step) -> bool {
+    !step.kernel.crosses() && (step.kernel.resident().is_some() || !step.launches().is_empty())
+}
+
 /// Resource counts and active CTAs/SM for each step.
 pub fn step_attrs<D: Device>(
     ctx: &D,
     plan: &Plan,
-    kernels: &[D::Kernel],
+    kernels: &[Option<D::Kernel>],
     resident: &[bool],
     files: Option<&Overrides<D::Kernel>>,
     ids: Option<&[usize]>,
@@ -66,6 +71,10 @@ pub fn step_attrs<D: Device>(
     let mut out = Vec::with_capacity(plan.steps.len());
     let mut seen: HashMap<(usize, u32, u32), Option<KernelAttrs>> = HashMap::new();
     for i in 0..plan.steps.len() {
+        let Some(kernel) = kernels[i].as_ref() else {
+            out.push(None);
+            continue;
+        };
         let step = &plan.steps[i];
         let (threads, shared) = match step.kernel.resident().filter(|_| resident[i]) {
             Some(r) => (r.threads, r.shared),
@@ -83,8 +92,8 @@ pub fn step_attrs<D: Device>(
         let attr = match ids {
             Some(ids) => *seen
                 .entry((ids[i], threads, shared))
-                .or_insert_with(|| ctx.attrs(&kernels[i], threads, shared)),
-            None => ctx.attrs(&kernels[i], threads, shared),
+                .or_insert_with(|| ctx.attrs(kernel, threads, shared)),
+            None => ctx.attrs(kernel, threads, shared),
         };
         out.push(attr);
     }
@@ -237,6 +246,9 @@ impl<T> Kernels<T> {
         let mut seen_made = HashSet::new();
         let mut out = Vec::new();
         for step in steps {
+            if !needs_kernel(step) {
+                continue;
+            }
             let (entry, hash, is_made) = step.kernel.identity_info();
             if is_made {
                 let grp = group(step);

@@ -58,9 +58,9 @@ pub(crate) struct Runner<D: Device> {
     pub(crate) ctx: &'static D,
     pub(crate) base: Base,
     /// Each step's running kernel: a file's, else the plan's.
-    kernels: Vec<D::Kernel>,
+    kernels: Vec<Option<D::Kernel>>,
     /// Each step's kernel as planned.
-    planned: Vec<D::Kernel>,
+    planned: Vec<Option<D::Kernel>>,
     /// Kernel files in place of planned kernels, when set.
     overrides: Option<Overrides<D::Kernel>>,
     /// Each distinct entry, with its first step.
@@ -77,7 +77,7 @@ pub(crate) struct Runner<D: Device> {
     missed: Vec<Reload>,
     compiled: Kernels<D::Kernel>,
     /// Inactive plans' compiled tables, bounded by LRU and step budget.
-    pub(crate) plans: Lru<u64, Prepared<D::Kernel>>,
+    pub(crate) plans: Lru<u64, Prepared<Option<D::Kernel>>>,
     /// Active plan's bound device addresses, in buffer order.
     pub(crate) ptrs: Vec<u64>,
     /// Caller's un-rewritten buffer sizes for the active plan.
@@ -318,7 +318,10 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
                 let _clear = Clear(self.ctx);
                 self.ctx.programmatic(overlap);
                 self.ctx.launch_l2(self.step_l2(step, idx));
-                self.fire(&self.kernels[step], shape, shared, &mut args)
+                match self.kernels[step].as_ref() {
+                    Some(kernel) => self.fire(kernel, shape, shared, &mut args),
+                    None => Err(tessera_gpukit::Error::Gpu("step has no device kernel").into()),
+                }
             }
         };
         fired.map_err(|e| {

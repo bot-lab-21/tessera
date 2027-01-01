@@ -58,9 +58,12 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
         };
         let can_mark = Dialect::of(D::BACKEND) == Dialect::Cuda;
         for (i, kernel) in self.kernels.iter_mut().enumerate() {
+            if self.planned[i].is_none() {
+                continue;
+            }
             let entry = &self.entries[self.uses[i]].0;
             let overridden = files.kernel(entry);
-            *kernel = overridden.unwrap_or(&self.planned[i]).clone();
+            *kernel = overridden.cloned().or_else(|| self.planned[i].clone());
             if overridden.is_some() {
                 self.waits[i] = false;
             }
