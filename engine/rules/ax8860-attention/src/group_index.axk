@@ -8,6 +8,7 @@ param slots = 1
 param pick_rows = 1
 param pool_rows = 1
 param ctx = 16
+param kept_ctx = 16
 param heads = 4
 param dim = 32
 param ratio = 2
@@ -33,6 +34,7 @@ param seg_expand = 8
 cores n_cores
 
 let max_groups = ctx / ratio
+let kept_groups = kept_ctx / ratio
 let total_pick = pick_rows * (ragged == 1) + slots * ctx * (ragged == 0)
 let total_pool = pool_rows * (ragged == 1) + slots * ctx * (ragged == 0)
 let kn_rows = 1 + (layer_norm == 1)
@@ -54,6 +56,7 @@ let s_own = (s_last - s_first + 1) * (r_own > 0)
 
 assert dim % 16 == 0, "group_index dim must be a multiple of 16"
 assert ratio >= 1 && ctx % ratio == 0, "ctx must divide by ratio"
+assert kept_ctx >= ctx && kept_ctx % ratio == 0, "kept_ctx must cover ctx and divide by ratio"
 assert rope == 0 || (rope <= 128 && rope % 16 == 0), "rope must be 0 or multiple of 16 <= 128"
 
 if fp32_q == 1 {
@@ -94,9 +97,9 @@ if ragged == 1 {
         input pick_pos s32[pick_rows]
     }
     if fp32_grp == 1 {
-        input grp_in fp32[slots, max_groups, dim]
+        input grp_in fp32[slots, kept_groups, dim]
     } else {
-        input grp_in bf16[slots, max_groups, dim]
+        input grp_in bf16[slots, kept_groups, dim]
     }
     input raw_in fp32[slots, ratio, 2 * dim]
 } else {
@@ -106,9 +109,9 @@ output out s32[total_pick, cand_topk]
 if ragged == 1 {
     output raw_out fp32[slots, ratio, 2 * dim]
     if fp32_grp == 1 {
-        output grp_out fp32[slots, max_groups, dim]
+        output grp_out fp32[slots, kept_groups, dim]
     } else {
-        output grp_out bf16[slots, max_groups, dim]
+        output grp_out bf16[slots, kept_groups, dim]
     }
 }
 
@@ -132,6 +135,7 @@ const ratio_m1 = teng.fp32(1.0 * (ratio - 1))
 const inv_ratio = teng.fp32(1.0 / ratio)
 const div_shift = teng.fp32(0.5 - 0.5 / ratio)
 const max_g_f = teng.fp32(1.0 * max_groups)
+const kept_g_f = teng.fp32(1.0 * kept_groups)
 const g_keep_f = teng.fp32(1.0 * group_topk)
 const ctx_f = teng.fp32(1.0 * ctx)
 
@@ -352,6 +356,7 @@ if ragged == 0 {
                         inv_r = load inv_ratio
                         sh_r = load div_shift
                         mgf = load max_g_f
+                        kgf = load kept_g_f
                         gbb = load grp_bytes_f
                         keep buffer g_v fp32[1, 8]
                         keep buffer fire_i s32[8]
@@ -397,7 +402,7 @@ if ragged == 0 {
                         clear(sc_f, zero)
                         sc_f[..1, :] = teng.mul(fire[:, ..1], one32) on teng[0]
                         to_s32(fire_i, sc_f, 8)
-                        g_lin[:] = teng.mul_add(ramp[:, s..+1], mgf, g_v) on teng[0]
+                        g_lin[:] = teng.mul_add(ramp[:, s..+1], kgf, g_v) on teng[0]
                         clear(sc_f, zero)
                         sc_f[..1, :] = teng.mul(g_lin[:, ..1], gbb) on teng[0]
                         to_s32_wide(grp_off, sc_f, 8)
@@ -451,6 +456,7 @@ for ri in 0..r_own {
         inv_r = load inv_ratio
         sh_r = load div_shift
         mgf = load max_g_f
+        kpgf = load kept_g_f
         gkf = load g_keep_f
         cf = load ctx_f
         sf = load slots_f
@@ -514,7 +520,7 @@ for ri in 0..r_own {
             r_sl_ok[:] = teng.min(r_sl_ok, one32) on teng[0]
             buffer sl_c fp32[1, 8]
             sl_c[:] = teng.min(row_s, sm1) on teng[0]
-            row_grp_base[:] = teng.mul(sl_c, mgf) on teng[0]
+            row_grp_base[:] = teng.mul(sl_c, kpgf) on teng[0]
         } else {
             clear(row_s, zero)
             clear(row_grp_base, zero)

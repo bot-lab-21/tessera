@@ -369,7 +369,7 @@ fn runs_rope_qsa_group() {
         dim: 32,
         seqs: 2,
         max_rows: 16,
-        context: 16,
+        context: 128,
         ratio: 4,
         rope: 16,
         group_topk: 2,
@@ -379,7 +379,7 @@ fn runs_rope_qsa_group() {
     let (mut sgi, mut bg) = (Parity::new(&ggi, Pins::default()), Run::default());
     dev.knobs.parse("ax8860_group_index:max_cores=3").unwrap();
     for [a, b, acc, b1] in [[0, 6, 6, 4], [6, 10, 1, 0], [7, 9, 2, 1], [0, 9, 0, 0]] {
-        let (s, pk) = (s3(2, (b - a + b1) as u64, 16), usize::from(acc == 1));
+        let (s, pk) = (s3(2, (b - a + b1) as u64, 32), usize::from(acc == 1));
         let mut x = sgi.inputs(&s);
         x[6] = u32t([vec![u32::from(acc == 0); b - a], vec![1; b1]].concat());
         x[7] = u32t((a as u32..b as u32).chain(0..b1 as u32).collect());
@@ -400,9 +400,9 @@ fn runs_rope_qsa_group() {
     run_chk(&ggif, &[], &dbf, &[], &mut Run::default(), &xgf, [0; 4]);
     (gs.heads, gs.dim, gs.seqs, gs.context) = (16, 64, 1, 1024);
     (gs.ratio, gs.group_topk, gs.cand_topk) = (8, 8, 64);
-    assert!(lo(&group_step(&gs), &s3(1, 1, 1024), &dev));
+    assert!(lo(&group_step(&gs), &s3(1, 1, 256), &dev));
     dev.kept = kept::named("paged").unwrap();
-    assert!(!lo(&ggi, &s3(2, 2, 16), &dev) && !lo(&gq, &s3(2, 2, 16), &dev));
+    assert!(!lo(&ggi, &s3(2, 2, 32), &dev) && !lo(&gq, &s3(2, 2, 16), &dev));
 }
 
 fn si_graph(dm: [u64; 4], p: [u32; 5], cs: u64, mode: u8) -> Graph {

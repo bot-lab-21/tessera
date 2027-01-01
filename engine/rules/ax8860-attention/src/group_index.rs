@@ -103,21 +103,22 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         fp32_flag(forms[5])?,
     ];
     let ragged = site.state.is_some();
-    let (grp_form, fgrp) = match site.state {
+    let (grp_form, fgrp, kept_ctx) = match site.state {
         Some(([_, gk], _)) => {
             let (_, layout, ctx) = tree.kept_layout(gk)?;
-            if layout.name() != "dense" || ctx != site.context {
+            if layout.name() != "dense" || ctx < site.context || !ctx.is_multiple_of(ratio) {
                 return None;
             }
             let gf = kv_read(tree.kept_row_form(gk));
-            (gf, fp32_flag(gf)?)
+            (gf, fp32_flag(gf)?, ctx)
         }
-        None => (F32_FORM, 1),
+        None => (F32_FORM, 1, site.context),
     };
     let max_groups = (site.context / ratio).max(1);
+    let kept_groups = (kept_ctx / ratio).max(1);
     if ragged
         && !exact_offset(
-            site.seqs.checked_mul(max_groups)?,
+            site.seqs.checked_mul(kept_groups)?,
             site.dim.checked_mul(2 + 2 * fgrp)?,
         )
     {
@@ -139,6 +140,7 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         ("pick_rows", pick_rows),
         ("pool_rows", pool_rows),
         ("ctx", site.context),
+        ("kept_ctx", kept_ctx),
         ("heads", site.heads),
         ("dim", site.dim),
         ("ratio", ratio),
