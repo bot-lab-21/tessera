@@ -11,9 +11,10 @@ default = []
 cuda = ["tessera-gpukit/cuda", "tessera-p2p-ce/cuda"]
 rocm = ["tessera-gpukit/rocm", "tessera-p2p-ce/rocm"]
 intel = ["tessera-gpukit/intel"]
-ax8860 = ["tessera-gpukit/ax8860"]
+ax8860 = ["tessera-gpukit/ax8860", "dep:tessera-ax8860-rt", "tessera-ax8860-rt/ax8860"]
 
 [dependencies]
+tessera-ax8860-rt = { workspace = true, optional = true }
 tessera-device = { workspace = true }
 tessera-engine-comm = { workspace = true }
 tessera-gpukit = { workspace = true }

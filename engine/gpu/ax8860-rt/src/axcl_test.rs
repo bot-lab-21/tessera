@@ -49,6 +49,7 @@ fn setup() -> (Guard, Arc<AxclDriver>, Arc<AxclModel>, u64, u64) {
     lock(&LOG).clear();
     let _ = AXCL_API.set(Ok(AxclApi {
         get_device_count: count,
+        get_device_info: None,
         create_context: mkctx,
         destroy_context: rmctx,
         set_current_context: setctx,

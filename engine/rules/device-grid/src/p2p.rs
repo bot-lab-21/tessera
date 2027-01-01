@@ -874,7 +874,14 @@ pub fn open(
     boot: &mut dyn Transport,
     knobs: &Knobs,
 ) -> Result<Box<dyn Sum>, Error> {
+    #[cfg(feature = "ax8860")]
+    if gpu == Some(Gpu::Ax8860) {
+        return crate::axccl::open(boot);
+    }
     let gpu = gpu.filter(|b| b.persistent() || *b == Gpu::Intel);
-    dispatch(gpu, Start(boot, knobs))
-        .unwrap_or_else(|_| Err(Error::Plan("p2p needs a CUDA, ROCm or Intel GPU".into())))
+    dispatch(gpu, Start(boot, knobs)).unwrap_or_else(|_| {
+        Err(Error::Plan(
+            "p2p needs a CUDA, ROCm, Intel or NPU GPU".into(),
+        ))
+    })
 }

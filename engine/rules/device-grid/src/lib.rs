@@ -1,6 +1,10 @@
 //! Persistent-grid collectives and the resident whole-step decoder.
 
 pub mod arx;
+#[cfg(feature = "ax8860")]
+pub(crate) mod axccl;
+#[cfg(all(test, feature = "ax8860"))]
+mod axccl_test;
 pub mod p2p;
 #[cfg(test)]
 mod p2p_test;

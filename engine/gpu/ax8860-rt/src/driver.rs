@@ -584,7 +584,7 @@ impl Driver {
         }
     }
 
-    fn axcl(&self) -> Option<&AxclDriver> {
+    pub(crate) fn axcl(&self) -> Option<&Arc<AxclDriver>> {
         match &self.0 {
             DriverInner::Axcl(a) => Some(a),
             DriverInner::Native(_) => None,

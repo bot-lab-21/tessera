@@ -56,6 +56,11 @@ impl Context {
         self.0.drv.set_wait_tuning(spin_us, timeout_ms);
     }
 
+    /// Underlying runtime driver handle.
+    pub fn driver(&self) -> &Driver {
+        &self.0.drv
+    }
+
     /// Allocates cacheable CMM memory for fast CPU reads.
     pub fn alloc_cached(&self, size: usize) -> Result<u64, Error> {
         self.0.drv.alloc_cmm(size, true).map_err(err)

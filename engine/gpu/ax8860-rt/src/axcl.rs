@@ -14,6 +14,8 @@ pub(crate) type CPtr = *const c_void;
 
 const MEM_HUGE_FIRST: u32 = 0;
 const MEM_ATTR_CMM: u32 = 0;
+const DEV_ATTR_CARD_ID: u32 = 15;
+const INVALID_CARD_ID: u64 = 0xffff_ffff;
 const MEMCPY_H2D: u32 = 1;
 const MEMCPY_D2H: u32 = 2;
 const MEMCPY_D2D: u32 = 3;
@@ -45,6 +47,7 @@ fn need(ok: bool, msg: &str) -> Result<(), String> {
 
 pub(crate) struct AxclApi {
     pub(crate) get_device_count: unsafe extern "C" fn(*mut u32) -> c_int,
+    pub(crate) get_device_info: Option<unsafe extern "C" fn(i32, u32, *mut u64) -> c_int>,
     pub(crate) create_context: unsafe extern "C" fn(*mut Ptr, i32) -> c_int,
     pub(crate) destroy_context: unsafe extern "C" fn(Ptr) -> c_int,
     pub(crate) set_current_context: unsafe extern "C" fn(Ptr) -> c_int,
@@ -167,6 +170,7 @@ impl AxclApi {
             need(rc == 0, &format!("axclInit: {rc:#x}"))?;
             Ok(Self {
                 get_device_count: load_fn(&find, "axclrtGetDeviceCount")?,
+                get_device_info: load_fn(&find, "axclrtGetDeviceInfo").ok(),
                 create_context: load_fn(&find, "axclrtCreateContext")?,
                 destroy_context: load_fn(&find, "axclrtDestroyContext")?,
                 set_current_context: load_fn(&find, "axclrtSetCurrentContext")?,
@@ -325,6 +329,7 @@ unsafe impl Send for StreamState {}
 
 /// Per-device AXCL host driver handle.
 pub(crate) struct AxclDriver {
+    device_id: i32,
     zero: u64,
     closed: AtomicBool,
     fault: Fault,
@@ -414,6 +419,7 @@ impl AxclDriver {
             return Err(e);
         }
         let drv = Arc::new(Self {
+            device_id,
             zero: zero_ptr as u64,
             closed: AtomicBool::new(false),
             fault: Fault::new(),
@@ -437,6 +443,30 @@ impl AxclDriver {
 
     pub fn bind(&self) -> Result<(), String> {
         self.ctx.bind()
+    }
+
+    pub fn device_id(&self) -> i32 {
+        self.device_id
+    }
+
+    pub(crate) fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::Acquire)
+    }
+
+    pub fn card_id(&self) -> Option<u32> {
+        let f = self.ctx.api.get_device_info?;
+        let mut val = INVALID_CARD_ID;
+        // SAFETY: `f` writes one `u64` into valid `val`.
+        let rc = unsafe { f(self.device_id, DEV_ATTR_CARD_ID, &mut val) };
+        (rc == 0 && val != INVALID_CARD_ID).then_some(val as u32)
+    }
+
+    pub fn with_stream<T>(&self, f: impl FnOnce(Ptr) -> Result<T, String>) -> Result<T, String> {
+        self.fault.check()?;
+        self.bind()?;
+        let st = lock(&self.stream);
+        let stream = st.stream.ok_or_else(|| "AXCL stream closed".to_string())?;
+        f(stream)
     }
 
     pub fn set_wait_tuning(&self, _spin_us: u64, timeout_ms: u64) {
