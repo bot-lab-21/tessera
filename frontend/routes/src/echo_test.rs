@@ -35,7 +35,7 @@ fn echo_and_prompt_logprobs() {
     let (_, w) = json(&slot, text, Some(json!({"prompt": "abc", "logprobs": 0})));
     assert_eq!(w["choices"][0]["logprobs"]["text_offset"], json!([0, 1, 1]));
     let invalid = [entry(1, b"x\xE2", 0.0), entry(2, b"a", 0.0)];
-    assert!(format_logprobs(Kind::Text, true, &invalid)["text_offset"] == json!([0, 2]));
+    assert!(format_logprobs(Kind::Text, true, false, &invalid)["text_offset"] == json!([0, 2]));
     let req = json!({"prompt": "abc", "max_tokens": 3, "echo": true, "logprobs": 0});
     let (status, got) = json(&slot, "/v1/completions", Some(req.clone()));
     let c = &got["choices"][0];
@@ -46,6 +46,23 @@ fn echo_and_prompt_logprobs() {
     assert!(lps["token_logprobs"][0].is_null() && lps["top_logprobs"][0].is_null());
     assert_eq!(lps["token_logprobs"].as_array().unwrap().len(), 6);
     assert_eq!(lps["top_logprobs"][1].as_object().unwrap().len(), 1);
+    let mut collision = steps.clone();
+    collision[0] = Step::PromptLogprobs(vec![StepLogprob {
+        top_logprobs: vec![top(98, b"b", -0.5), top(99, b"b", -2.5)],
+        ..entry(98, b"b", -0.5)
+    }]);
+    let cslot = mock(collision, None);
+    let creq = json!({"prompt": "abc", "max_tokens": 3, "echo": true, "logprobs": 2});
+    let by_text = json(&cslot, text, Some(creq.clone())).1;
+    let mut ireq = creq;
+    ireq["return_tokens_as_token_ids"] = json!(true);
+    let by_id = json(&cslot, text, Some(ireq)).1;
+    let t = &by_text["choices"][0]["logprobs"];
+    let i = &by_id["choices"][0]["logprobs"];
+    assert_eq!(t["top_logprobs"][1].as_object().unwrap().len(), 1);
+    assert!(i["top_logprobs"][1] == json!({"token_id:98": -0.5, "token_id:99": -2.5}));
+    let ids = [97, 98, 100, 101, 102].map(|n| format!("token_id:{n}"));
+    assert!(i["tokens"] == json!(ids) && t["text_offset"] == i["text_offset"]);
     let (s_status, sse) = stream(&slot, "/v1/completions", req);
     assert!(s_status == 200 && sse.contains("\"text\":\"abc\"") && sse.contains("\"text\":\"x\""));
     assert!(sse.contains("\"text_offset\":[3]") && sse.contains("\"text_offset\":[4,4]"));

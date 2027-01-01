@@ -63,6 +63,7 @@ struct Started {
     stream: bool,
     usage: bool,
     logprobs: bool,
+    token_ids: bool,
     echo: Option<EchoPrompt>,
     parsing: Parsing,
     steps: mpsc::Receiver<Step>,
@@ -214,11 +215,15 @@ fn start(
         crate::images::prepare_visual(&**generator, prompt, &images, model.info.context)
             .map_err(|e| bad(e.to_string(), "messages"))?;
     let logprobs = parse_logprobs(kind, common.logprobs.as_ref(), common.top_logprobs)?;
+    let token_ids = common
+        .return_tokens_as_token_ids
+        .unwrap_or(model.return_tokens_as_token_ids);
     let echo = echo.map(|mut e| {
         if e.text.is_some() {
             e.echo_top = logprobs;
         }
         e.first_token = model.tokens.decode_raw(&prompt[..1]);
+        e.first_id = token_ids.then_some(prompt[0]);
         e
     });
     let prompt_logprobs = echo.as_ref().and_then(EchoPrompt::need_top);
@@ -272,6 +277,7 @@ fn start(
         stream: common.stream,
         usage: common.stream_options.is_some_and(|o| o.include_usage),
         logprobs: logprobs.is_some(),
+        token_ids,
         echo,
         parsing,
         steps,
@@ -316,12 +322,7 @@ fn complete(
             _ => return Err(bad("give one prompt per request", "prompt")),
         },
     };
-    let echo = shows_prompt.then(|| EchoPrompt {
-        text: prompt_text,
-        first_token: String::new(),
-        echo_top: None,
-        prompt_top,
-    });
+    let echo = shows_prompt.then(|| EchoPrompt::new(prompt_text, prompt_top));
     start(
         model,
         (Kind::Text, echoed),
@@ -424,7 +425,7 @@ impl Started {
         logprobs: &[StepLogprob],
     ) -> Result<Value, Refusal> {
         let reason = end.map(|f| finish(f, false));
-        let lp = format_logprobs(self.kind, self.logprobs, logprobs);
+        let lp = format_logprobs(self.kind, self.logprobs, self.token_ids, logprobs);
         match (self.kind, self.stream) {
             (Kind::Text, _) => {
                 Ok(json!({"index": 0, "text": text, "logprobs": lp, "finish_reason": reason}))
@@ -646,7 +647,7 @@ impl Started {
                 }
                 role_sent = true;
             }
-            let lp = format_logprobs(self.kind, self.logprobs, lps);
+            let lp = format_logprobs(self.kind, self.logprobs, self.token_ids, lps);
             let choice = self.delta_choice(delta, reason, lp);
             send(self.body(json!([choice]), None))
         };

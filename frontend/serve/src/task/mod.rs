@@ -347,6 +347,7 @@ impl<'a> Load<'a> {
             default_thinking_budget: self.options.default_thinking_budget,
             steering: self.options.steering.get().cloned().unwrap_or_default(),
             default_sampling: self.sampling,
+            return_tokens_as_token_ids: self.options.return_tokens_as_token_ids,
             slots: Some(self.options.slots),
             kv_cache_tokens: self.options.kv_cache_tokens,
             speech: beside.speech,

@@ -89,6 +89,7 @@ pub(crate) const GENERATE_FLAGS: &[&str] = &[
     "[--default-reasoning-effort <effort>]",
     "[--default-thinking-budget <tokens>]",
     "[--sampling-defaults <model|greedy>]",
+    "[--return-tokens-as-token-ids]",
     "[--trust-chat-template]",
 ];
 
@@ -159,6 +160,8 @@ pub struct Options {
     pub default_thinking_budget: Option<u32>,
     /// Auto reads model defaults when available.
     pub sampling_source: SamplingSource,
+    /// Whether logprob tokens default to `token_id:<N>` labels.
+    pub return_tokens_as_token_ids: bool,
     pub name: Option<String>,
     /// The `--task` value, one the registry lists.
     pub(crate) task: &'static str,
@@ -254,6 +257,7 @@ impl Default for Options {
             default_effort: None,
             default_thinking_budget: None,
             sampling_source: SamplingSource::Auto,
+            return_tokens_as_token_ids: false,
             name: None,
             task: "generate",
             defer_bind: false,
@@ -364,6 +368,7 @@ impl Options {
             "--no-host-embed" => self.config.device_embed(),
             "--trust-chat-template" => self.config.trust_template(),
             "--attic" => self.attic = true,
+            "--return-tokens-as-token-ids" => self.return_tokens_as_token_ids = true,
             "--clamp-kv" => self.clamp_kv = true,
             _ => match task::owned(flag) {
                 Some(owned) if owned.value.is_empty() => {

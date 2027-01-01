@@ -31,6 +31,8 @@ pub(crate) struct EchoPrompt {
     pub(crate) text: Option<String>,
     /// Decoded text of prompt token 0.
     pub(crate) first_token: String,
+    /// Id of prompt token 0 when labels are token ids.
+    pub(crate) first_id: Option<u32>,
     /// Top-K limit for echoed OpenAI `logprobs`.
     pub(crate) echo_top: Option<usize>,
     /// Top-K limit for vLLM `prompt_logprobs`.
@@ -38,6 +40,22 @@ pub(crate) struct EchoPrompt {
 }
 
 impl EchoPrompt {
+    /// Echo settings before the first token is known.
+    pub(crate) fn new(text: Option<String>, prompt_top: Option<usize>) -> Self {
+        Self {
+            text,
+            first_token: String::new(),
+            first_id: None,
+            echo_top: None,
+            prompt_top,
+        }
+    }
+
+    /// Text and optional id of prompt token 0.
+    fn first(&self) -> (&str, Option<u32>) {
+        (&self.first_token, self.first_id)
+    }
+
     /// Top-K prompt logprobs the engine must compute, if any.
     pub(crate) fn need_top(&self) -> Option<usize> {
         match (self.echo_top, self.prompt_top) {
@@ -60,8 +78,10 @@ impl EchoPrompt {
             None => text.to_string(),
         };
         let lp = match self.echo_top {
-            Some(k) => echo_logprobs(&self.first_token, prompt_lps, gen_lps, k).0,
-            None if logprobs_on && !gen_lps.is_empty() => text_logprobs(gen_lps),
+            Some(k) => echo_logprobs(self.first(), prompt_lps, gen_lps, k).0,
+            None if logprobs_on && !gen_lps.is_empty() => {
+                text_logprobs(gen_lps, self.first_id.is_some())
+            }
             None => Value::Null,
         };
         let mut choice = json!({
@@ -127,7 +147,7 @@ impl EchoPrompt {
     pub(crate) fn stream_chunk(&self, prompt_lps: &[StepLogprob]) -> (Value, usize) {
         let text = self.text.as_deref().unwrap_or("");
         let (lp, next_off) = match self.echo_top {
-            Some(k) => echo_logprobs(&self.first_token, prompt_lps, &[], k),
+            Some(k) => echo_logprobs(self.first(), prompt_lps, &[], k),
             None => (Value::Null, text.chars().count()),
         };
         let mut choice = json!({
@@ -199,15 +219,27 @@ pub(crate) fn parse_logprobs(
     Ok(Some(n as usize))
 }
 
+/// Token label: decoded text, or `token_id:<id>`.
+fn label(id: u32, token: &str, ids: bool) -> String {
+    if ids {
+        format!("token_id:{id}")
+    } else {
+        token.to_string()
+    }
+}
+
 /// Formats one OpenAI chat `logprobs.content` entry.
-fn chat_logprob(entry: &StepLogprob) -> Value {
+fn chat_logprob(entry: &StepLogprob, ids: bool) -> Value {
     let top: Vec<Value> = entry
         .top_logprobs
         .iter()
-        .map(|t| json!({"token": t.token, "logprob": t.logprob, "bytes": t.bytes}))
+        .map(|t| {
+            let token = label(t.id, &t.token, ids);
+            json!({"token": token, "logprob": t.logprob, "bytes": t.bytes})
+        })
         .collect();
     json!({
-        "token": entry.token,
+        "token": label(entry.id, &entry.token, ids),
         "logprob": entry.logprob,
         "bytes": entry.bytes,
         "top_logprobs": top,
@@ -215,14 +247,14 @@ fn chat_logprob(entry: &StepLogprob) -> Value {
 }
 
 /// Formats OpenAI text-completion `logprobs` for `entries`.
-fn text_logprobs(entries: &[StepLogprob]) -> Value {
-    let tokens: Vec<&str> = entries.iter().map(|e| e.token.as_str()).collect();
+fn text_logprobs(entries: &[StepLogprob], ids: bool) -> Value {
+    let tokens: Vec<String> = entries.iter().map(|e| label(e.id, &e.token, ids)).collect();
     let token_lps: Vec<f32> = entries.iter().map(|e| e.logprob).collect();
     let top: Vec<Map<String, Value>> = entries
         .iter()
         .map(|e| {
             (e.top_logprobs.iter())
-                .map(|t| (t.token.clone(), json!(t.logprob)))
+                .map(|t| (label(t.id, &t.token, ids), json!(t.logprob)))
                 .collect()
         })
         .collect();
@@ -271,11 +303,19 @@ fn char_offsets<'a>(
 }
 
 /// Formats generated `entries` for chat or text completions.
-pub(crate) fn format_logprobs(kind: Kind, enabled: bool, entries: &[StepLogprob]) -> Value {
+pub(crate) fn format_logprobs(
+    kind: Kind,
+    enabled: bool,
+    ids: bool,
+    entries: &[StepLogprob],
+) -> Value {
     match kind {
         _ if !enabled || entries.is_empty() => Value::Null,
-        Kind::Chat => json!({"content": entries.iter().map(chat_logprob).collect::<Vec<_>>()}),
-        Kind::Text => text_logprobs(entries),
+        Kind::Chat => {
+            let content: Vec<Value> = entries.iter().map(|e| chat_logprob(e, ids)).collect();
+            json!({"content": content})
+        }
+        Kind::Text => text_logprobs(entries, ids),
     }
 }
 
@@ -295,25 +335,30 @@ pub(crate) fn stream_offsets(
 
 /// Formats OpenAI echoed `logprobs` with null at position 0.
 pub(crate) fn echo_logprobs(
-    first_token: &str,
+    (first_token, first_id): (&str, Option<u32>),
     prompt_lps: &[StepLogprob],
     gen_lps: &[StepLogprob],
     top_k: usize,
 ) -> (Value, usize) {
     let total = 1 + prompt_lps.len() + gen_lps.len();
-    let mut tokens: Vec<&str> = Vec::with_capacity(total);
+    let ids = first_id.is_some();
+    let mut tokens: Vec<String> = Vec::with_capacity(total);
     let mut token_lps: Vec<Value> = Vec::with_capacity(total);
     let mut top: Vec<Value> = Vec::with_capacity(total);
-    tokens.push(first_token);
+    tokens.push(match first_id {
+        Some(id) => label(id, first_token, true),
+        None => first_token.to_string(),
+    });
     token_lps.push(Value::Null);
     top.push(Value::Null);
     for entry in prompt_lps.iter().chain(gen_lps.iter()) {
-        tokens.push(entry.token.as_str());
+        let name = label(entry.id, &entry.token, ids);
+        tokens.push(name.clone());
         token_lps.push(json!(entry.logprob));
         let mut map = Map::new();
-        map.insert(entry.token.clone(), json!(entry.logprob));
+        map.insert(name, json!(entry.logprob));
         for t in entry.top_logprobs.iter().take(top_k) {
-            map.entry(t.token.clone())
+            map.entry(label(t.id, &t.token, ids))
                 .or_insert_with(|| json!(t.logprob));
         }
         top.push(Value::Object(map));
