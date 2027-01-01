@@ -168,20 +168,13 @@ mod fake_lender {
             let req: serde_json::Value =
                 serde_json::from_slice(&buf[..n as usize]).expect("a JSON request");
             if req["key"].as_str() != Some(key) {
-                match mode {
-                    Mode::Attic => {
-                        send_reply(cfd, r#"{"ok":false,"error":"wrong key"}"#, -1);
-                        continue;
-                    }
-                    Mode::Dispram => {
-                        send_reply(
-                            cfd,
-                            r#"{"ok": false, "error": "missing or unknown key"}"#,
-                            -1,
-                        );
-                        break;
-                    }
+                if let Mode::Attic = mode {
+                    send_reply(cfd, r#"{"ok":false,"error":"wrong key"}"#, -1);
+                    continue;
                 }
+                let body = r#"{"ok": false, "error": "missing or unknown key"}"#;
+                send_reply(cfd, body, -1);
+                break;
             }
             let cur = free.load(Ordering::Relaxed);
             let largest = cur.min(max_run);

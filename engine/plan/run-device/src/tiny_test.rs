@@ -7,7 +7,9 @@ use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
 use std::sync::{Arc, Mutex, MutexGuard};
 use tessera_engine_comm::{Error as CommError, Transport};
 use tessera_engine_settings::{Backend, Memory, Settings};
-use tessera_gpukit::device::{Caches, Device, KernelStats, Lanes, OVERLAP_LANE, cached_context};
+use tessera_gpukit::device::{
+    Caches, CaptureOpts, Device, Graphs, Hints, KernelStats, Lanes, OVERLAP_LANE, cached_context,
+};
 use tessera_gpukit::launch::{Bound, KernelArgs, Launch};
 use tessera_gpukit::{Error as GpuError, Limits, Platform};
 use tessera_lower::{KernelRef, Launching, Plan, Resident, Slot, Step};
@@ -369,6 +371,65 @@ impl Lanes for TinyDevice {
         }
     }
 }
+impl Graphs for TinyDevice {
+    type Graph = TinyGraph;
+    fn rebind(&self, g: &mut TinyGraph, r: &[(u64, u64, u64, usize)]) -> Result<bool, GpuError> {
+        let mut s = self.state();
+        if !s.rebind_graphs || s.fail_rebind {
+            return Ok(false);
+        }
+        for p in &mut g.1.0 {
+            if let Some(&(lo, _, d, _)) = r.iter().find(|&&(l, h, _, _)| *p >= l && *p < h) {
+                *p = d + (*p - lo);
+            }
+        }
+        s.rebinds += 1;
+        Ok(true)
+    }
+    fn capture(
+        &self,
+        _: CaptureOpts<'_>,
+        f: &mut dyn FnMut() -> Result<(), GpuError>,
+    ) -> Result<TinyGraph, GpuError> {
+        {
+            let mut s = self.state();
+            assert!(!s.grid_running, "capture while grid ran");
+            if std::mem::take(&mut s.fail_capture) {
+                s.events.push("capture_err".into());
+                let msg = s.capture_msg.clone().unwrap_or("out of memory".into());
+                return Err(GpuError::Cuda(msg));
+            }
+            s.recording = Some(Default::default());
+        }
+        let res = f();
+        let mut s = self.state();
+        let ops = s.recording.take().unwrap_or_default();
+        res?;
+        s.captures += 1;
+        Ok(TinyGraph(self.0.clone(), ops))
+    }
+    tiny_dev! {
+        assoc {}
+        get(self, s) {
+            recording() -> bool { s.recording.is_some() };
+            can_rebind(_g: &TinyGraph, _s: &[(u64, u64)]) -> bool { s.rebind_graphs };
+        }
+        set(self, s) {
+            replay(graph: &TinyGraph) -> Result<(), GpuError> { if s.defer_replays { let l = s.lane; s.pending_replays.push((l, graph.1.clone())); } else { s.replay_ops(&graph.1); } Ok(()) };
+            replay_chunks(g: &TinyGraph, ch: (usize, usize)) -> Result<(), GpuError> { s.last_chunks = Some(ch); drop(s); self.replay(g) };
+        }
+    }
+}
+impl Hints for TinyDevice {
+    tiny_dev! {
+        assoc {}
+        get(self, s) { overlap(_on: bool) -> () { drop(s); }; }
+        set(self, s) {
+            launch_l2(l2: (u64, usize, usize, bool)) -> () { s.next_l2 = l2; };
+            persist_l2(l2: (u64, usize, usize), f: &mut dyn FnMut()) -> Result<(), GpuError> { s.l2.push(l2); drop(s); f(); Ok(()) };
+        }
+    }
+}
 impl Device for TinyDevice {
     type Kernel = TinyKernel;
     type Graph = TinyGraph;
@@ -389,44 +450,6 @@ impl Device for TinyDevice {
             at
         });
         Ok(TinyKernel(Arc::new(TinyModule(self.0.clone(), id, sym))))
-    }
-    fn rebind_graph(
-        &self,
-        g: &mut TinyGraph,
-        r: &[(u64, u64, u64, usize)],
-    ) -> Result<bool, GpuError> {
-        let mut s = self.state();
-        if !s.rebind_graphs || s.fail_rebind {
-            return Ok(false);
-        }
-        for p in &mut g.1.0 {
-            if let Some(&(lo, _, d, _)) = r.iter().find(|&&(l, h, _, _)| *p >= l && *p < h) {
-                *p = d + (*p - lo);
-            }
-        }
-        s.rebinds += 1;
-        Ok(true)
-    }
-    fn capture<E: From<GpuError>>(
-        &self,
-        f: impl FnOnce() -> Result<(), E>,
-    ) -> Result<TinyGraph, E> {
-        {
-            let mut s = self.state();
-            assert!(!s.grid_running, "capture while grid ran");
-            if std::mem::take(&mut s.fail_capture) {
-                s.events.push("capture_err".into());
-                let msg = s.capture_msg.clone().unwrap_or("out of memory".into());
-                return Err(GpuError::Cuda(msg).into());
-            }
-            s.recording = Some(Default::default());
-        }
-        let res = f();
-        let mut s = self.state();
-        let ops = s.recording.take().unwrap_or_default();
-        res?;
-        s.captures += 1;
-        Ok(TinyGraph(self.0.clone(), ops))
     }
     fn upload(&self, ptr: u64, bytes: &[u8]) -> Result<(), GpuError> {
         let mut s = self.state();
@@ -452,10 +475,9 @@ impl Device for TinyDevice {
         get(self, s) {
             compile(src: &str, entry: &str) -> Result<TinyKernel, GpuError> { drop(s); self.compile_with(src, entry, &[]) };
             global(k: &TinyKernel, n: &str) -> Result<Option<u64>, GpuError> { drop(s); Ok((n == "tessera_marks").then_some(k.0.2).flatten()) };
-            capturing() -> bool { s.recording.is_some() };
-            can_rebind_graph(_g: &TinyGraph, _s: &[(u64, u64)]) -> bool { s.rebind_graphs };
             unified() -> bool { s.unified };
-            graphs() -> bool { !s.lanes };
+            graphs() -> Option<&dyn Graphs<Graph = TinyGraph>> { (!s.lanes).then_some(self) };
+            hints() -> Option<&dyn Hints> { drop(s); Some(self) };
             lanes() -> Option<&dyn Lanes> { s.lanes.then_some(self) };
             finished_ticket() -> u64 { s.finished };
             finished_work_ticket() -> u64 { s.work_finished };
@@ -470,7 +492,6 @@ impl Device for TinyDevice {
         }
         set(self, s) {
             resident(_k: &TinyKernel, threads: u32, shared: u32) -> Result<u32, GpuError> { s.attr_calls.push((threads, shared)); let d = (98_304 / 1024u32.saturating_add(shared).max(1)).clamp(1, 6); Ok(s.fixed_stats.map_or(d, |(_, _, cta)| cta)) };
-            replay(graph: &TinyGraph) -> Result<(), GpuError> { if s.defer_replays { let l = s.lane; s.pending_replays.push((l, graph.1.clone())); } else { s.replay_ops(&graph.1); } Ok(()) };
             free(ptr: u64) -> () { assert!(!s.grid_running, "free while grid ran"); assert!(s.mem.remove(&ptr).is_some(), "double free {ptr:#x}"); s.frees += 1; s.events.push(format!("free:{ptr:#x}")); };
             unpin(ptr: u64) -> () { assert!(!s.grid_running, "unpin while grid ran"); if s.pinned.remove(&ptr) { s.mem.remove(&ptr); s.unpins += 1; } };
             mapped(ptr: u64, size: usize) -> Option<std::ptr::NonNull<u8>> { let b = s.mapped.then(|| s.mem.get_mut(&ptr)).flatten()?; std::ptr::NonNull::new((size <= b.len()).then_some(b.as_mut_ptr())?) };
@@ -479,13 +500,11 @@ impl Device for TinyDevice {
             copy_d2d(dst: u64, src: u64, size: usize) -> Result<(), GpuError> { if size == 0 || dst == src { return Ok(()); } s.d2d_copies += 1; s.track(dst, size); let data = span_ref(&s.mem, src, size).to_vec(); span_mut(&mut s.mem, dst, size).copy_from_slice(&data); Ok(()) };
             pin(size: usize) -> Result<(u64, u64), GpuError> { assert!(!s.grid_running, "pin while grid ran"); let mut buf = vec![0u8; size.max(1)]; let ptr = buf.as_mut_ptr() as u64; s.mem.insert(ptr, buf); s.pinned.insert(ptr); s.pins += 1; s.peak_pins = s.peak_pins.max(s.pinned.len()); Ok((ptr, ptr)) };
             alloc(size: usize) -> Result<u64, GpuError> { assert!(!s.grid_running, "alloc while grid ran"); if std::mem::take(&mut s.fail_alloc) { return Err(GpuError::Cuda("out of memory".into())); } let ptr = s.next_ptr; s.next_ptr += (size.max(4096) as u64).next_multiple_of(4096) + 4096; s.mem.insert(ptr, vec![0u8; size.max(1)]); s.allocs += 1; s.events.push(format!("alloc:{ptr:#x}")); Ok(ptr) };
-            replay_chunks(g: &TinyGraph, ch: (usize, usize)) -> Result<(), GpuError> { s.last_chunks = Some(ch); drop(s); self.replay(g) };
             stamp() -> Result<bool, GpuError> { if s.use_stamps { let t = s.clock_us * 1e-6; s.stamps.push(t); } Ok(s.use_stamps) };
             stamps() -> Result<Vec<f64>, GpuError> { assert!(!s.gated, "stamps while gated"); Ok(std::mem::take(&mut s.stamps).windows(2).map(|w| w[1] - w[0]).collect()) };
             gate() -> Result<bool, GpuError> { s.gated |= s.use_stamps; Ok(s.use_stamps) };
             release() -> () { s.gated = false; };
             note_queued() -> u64 { if s.lanes { s.queued += 1; s.queued } else { u64::MAX } };
-            launch_l2(l2: (u64, usize, usize, bool)) -> () { s.next_l2 = l2; };
         }
     }
     fn queue_upload(&self, ptr: u64, pinned: &[u8]) -> Result<(), GpuError> {
@@ -506,14 +525,6 @@ impl Device for TinyDevice {
             span_mut(&mut s.mem, ptr, pinned.len()).copy_from_slice(pinned);
         }
         Ok(())
-    }
-    fn with_l2_persist<T, E: From<GpuError>>(
-        &self,
-        l2: (u64, usize, usize),
-        f: impl FnOnce() -> Result<T, E>,
-    ) -> Result<T, E> {
-        self.state().l2.push(l2);
-        f()
     }
 }
 #[derive(Default)]

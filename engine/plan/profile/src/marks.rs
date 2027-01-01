@@ -3,7 +3,7 @@
 use crate::{Marks, Profile, Region};
 use std::ops::Range;
 use tessera_gpukit::Error;
-use tessera_gpukit::device::{Device, DeviceBuffer, KernelAttrs};
+use tessera_gpukit::device::{Device, DeviceBuffer, KernelAttrs, overlap};
 use tessera_gpukit::launch::{KernelArgs, Launch};
 use tessera_lower::{Plan, Step};
 
@@ -98,7 +98,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Stamps<D> {
             .device_ptr(accum)
             .u32(slot as u32)
             .u32(mode);
-        ctx.programmatic(false);
+        overlap(ctx, false);
         ctx.launch(&self.kernel, (1, 1, 1), (1, 1, 1), 0, &mut args)
     }
 

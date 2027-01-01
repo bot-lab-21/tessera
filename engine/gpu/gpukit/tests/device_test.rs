@@ -3,70 +3,58 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use tessera_gpukit::backend::Backend;
-use tessera_gpukit::device::{Caches, Device, DeviceBuffer};
+use tessera_gpukit::device::{Caches, CaptureOpts, Device, DeviceBuffer, Graphs, Launches};
 use tessera_gpukit::{Error, Platform};
 
-macro_rules! mock_device {
-    ($name:ident, $backend:expr) => {
-        #[derive(Clone, Default)]
-        struct $name(Arc<AtomicBool>);
+macro_rules! dev_stubs {
+    ($(fn $n:ident($($a:tt)*) $(-> $r:ty)? = $b:expr;)*) => { $(fn $n($($a)*) $(-> $r)? { $b })* };
+}
 
-        impl Device for $name {
-            type Kernel = ();
-            type Graph = ();
-            const BACKEND: Backend = $backend;
-
-            fn open() -> Result<Self, Error> {
-                Ok(Self::default())
-            }
-            fn error(_: String) -> Error {
-                Error::Gpu("mock")
-            }
-            fn caches() -> &'static Caches<Self> {
-                unimplemented!()
-            }
-            fn name(&self) -> String {
-                stringify!($name).into()
-            }
-            fn platform(&self) -> Platform {
-                unimplemented!()
-            }
-            fn alloc(&self, _: usize) -> Result<u64, Error> {
-                Ok(4096)
-            }
-            fn free(&self, _: u64) {}
-            fn pin(&self, size: usize) -> Result<(u64, u64), Error> {
-                assert_eq!(size, 16);
-                let ptr = Box::into_raw(Box::new([0u8; 16])) as u64;
-                Ok((ptr, ptr))
-            }
-            fn unpin(&self, host: u64) {
-                unsafe { drop(Box::from_raw(host as *mut [u8; 16])) };
-            }
-            fn upload(&self, _: u64, _: &[u8]) -> Result<(), Error> {
-                Err(Error::Gpu("blocked during capture"))
-            }
-            fn download(&self, _: u64, _: &mut [u8]) -> Result<(), Error> {
-                Err(Error::Gpu("blocked during capture"))
-            }
-            fn zero(&self, _: u64, _: usize) -> Result<(), Error> {
-                Ok(())
-            }
-            fn compile(&self, _: &str, _: &str) -> Result<(), Error> {
-                Ok(())
-            }
-            fn finish(&self) -> Result<Option<f64>, Error> {
-                Ok(None)
-            }
-            fn capturing(&self) -> bool {
-                self.0.load(Ordering::SeqCst)
-            }
+/// The `Device` members that a mock never varies.
+macro_rules! inert_device {
+    ($backend:expr) => {
+        type Kernel = ();
+        type Graph = ();
+        const BACKEND: Backend = $backend;
+        dev_stubs! {
+            fn open() -> Result<Self, Error> = Ok(Self::default()); fn error(_: String) -> Error = Error::Gpu("mock"); fn caches() -> &'static Caches<Self> = unimplemented!();
+            fn name(&self) -> String = "mock".into(); fn platform(&self) -> Platform = unimplemented!(); fn alloc(&self, _: usize) -> Result<u64, Error> = Ok(4096); fn free(&self, _: u64) = ();
+            fn upload(&self, _: u64, _: &[u8]) -> Result<(), Error> = Err(Error::Gpu("blocked during capture")); fn download(&self, _: u64, _: &mut [u8]) -> Result<(), Error> = Err(Error::Gpu("blocked during capture"));
+            fn zero(&self, _: u64, _: usize) -> Result<(), Error> = Ok(()); fn compile(&self, _: &str, _: &str) -> Result<(), Error> = Ok(());
         }
     };
 }
 
-mock_device!(CudaMock, Backend::Cuda);
-mock_device!(MetalMock, Backend::Metal);
+#[derive(Clone, Default)]
+struct Mock<const METAL: bool>(Arc<AtomicBool>);
+
+impl<const METAL: bool> Device for Mock<METAL> {
+    inert_device!(if METAL { Backend::Metal } else { Backend::Cuda });
+
+    fn pin(&self, size: usize) -> Result<(u64, u64), Error> {
+        assert_eq!(size, 16);
+        let ptr = Box::into_raw(Box::new([0u8; 16])) as u64;
+        Ok((ptr, ptr))
+    }
+    fn unpin(&self, host: u64) {
+        unsafe { drop(Box::from_raw(host as *mut [u8; 16])) };
+    }
+    fn finish(&self) -> Result<Option<f64>, Error> {
+        Ok(None)
+    }
+    fn graphs(&self) -> Option<&dyn Graphs<Graph = ()>> {
+        Some(self)
+    }
+}
+
+impl<const METAL: bool> Graphs for Mock<METAL> {
+    type Graph = ();
+
+    dev_stubs! {
+        fn recording(&self) -> bool = self.0.load(Ordering::SeqCst); fn replay(&self, _: &()) -> Result<(), Error> = unimplemented!();
+        fn capture(&self, _: CaptureOpts<'_>, _: Launches<'_>) -> Result<(), Error> = unimplemented!();
+    }
+}
 
 /// Pinned buffer use before, during and after a capture.
 fn capture_scope<D: Device>(name: &str, ctx: &D, flag: &AtomicBool, expect_mapped: bool) {
@@ -97,9 +85,9 @@ fn capture_scope<D: Device>(name: &str, ctx: &D, flag: &AtomicBool, expect_mappe
 /// CUDA and ROCm keep pinned mappings while Metal blocks them.
 #[test]
 fn pinned_capture_scope() {
-    let cuda = CudaMock::default();
+    let cuda = Mock::<false>::default();
     capture_scope("cuda", &cuda, &cuda.0, true);
-    let metal = MetalMock::default();
+    let metal = Mock::<true>::default();
     capture_scope("metal", &metal, &metal.0, false);
 }
 
@@ -135,7 +123,7 @@ fn live_preset_agrees() {
 
 #[cfg(feature = "intel")]
 mod intel {
-    use super::{Device, Error};
+    use super::{CaptureOpts, Device, Error, Graphs};
     use tessera_gpukit::launch::launch_1d;
     use tessera_gpukit::{device::DeviceBuffer, intel, launch::KernelArgs, testing};
 
@@ -171,7 +159,7 @@ kernel void add(global uint *out, uint value) {
         let k = ctx.compile(SOURCE, "add")?;
         assert!(ctx.stats(&k).is_some());
         ctx.zero(src.device_ptr(), 16)?;
-        let graph = ctx.capture(|| -> Result<(), Error> {
+        let graph = ctx.capture(CaptureOpts::default(), &mut || {
             for value in [2, 3] {
                 let mut args = KernelArgs::new();
                 args.device_ptr(src.device_ptr()).u32(value);
@@ -287,9 +275,6 @@ fn fence_lane_split() {
     struct St(u8, u64, u64, u64, usize, usize, bool);
     #[derive(Clone, Default)]
     struct Dev(Arc<Mutex<St>>);
-    macro_rules! dev_stubs {
-        ($(fn $n:ident($($a:tt)*) $(-> $r:ty)? = $b:expr;)*) => { $(fn $n($($a)*) $(-> $r)? { $b })* };
-    }
     impl Lanes for Dev {
         dev_stubs! {
             fn select(&self, lane: u8) = { self.0.lock().unwrap().0 = lane; }; fn active(&self) -> u8 = self.0.lock().unwrap().0;
@@ -297,14 +282,9 @@ fn fence_lane_split() {
         }
     }
     impl Device for Dev {
-        type Kernel = ();
-        type Graph = ();
-        const BACKEND: Backend = Backend::Cuda;
+        inert_device!(Backend::Cuda);
         dev_stubs! {
-            fn open() -> Result<Self, Error> = Ok(Self::default()); fn error(_: String) -> Error = Error::Gpu("fence"); fn caches() -> &'static Caches<Self> = unimplemented!();
-            fn name(&self) -> String = "fence".into(); fn platform(&self) -> Platform = unimplemented!(); fn alloc(&self, _: usize) -> Result<u64, Error> = Ok(0); fn free(&self, _: u64) = ();
-            fn upload(&self, _: u64, _: &[u8]) -> Result<(), Error> = Ok(()); fn download(&self, _: u64, _: &mut [u8]) -> Result<(), Error> = Ok(()); fn zero(&self, _: u64, _: usize) -> Result<(), Error> = Ok(());
-            fn compile(&self, _: &str, _: &str) -> Result<(), Error> = Ok(()); fn lanes(&self) -> Option<&dyn Lanes> = Some(self);
+            fn lanes(&self) -> Option<&dyn Lanes> = Some(self);
             fn note_queued(&self) -> u64 = { let mut s = self.0.lock().unwrap(); s.1 += 1; s.1 }; fn finished_ticket(&self) -> u64 = self.0.lock().unwrap().2; fn finished_work_ticket(&self) -> u64 = self.0.lock().unwrap().3;
             fn finish(&self) -> Result<Option<f64>, Error> = { let mut s = self.0.lock().unwrap(); s.4 += 1; if !s.6 { (s.2, s.3) = (s.1, s.1); } Ok(None) };
             fn finish_work(&self) -> Result<Option<f64>, Error> = { let mut s = self.0.lock().unwrap(); s.5 += 1; if !s.6 { s.3 = s.1; } Ok(None) };

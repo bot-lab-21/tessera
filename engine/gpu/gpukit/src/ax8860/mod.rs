@@ -1,7 +1,7 @@
 //! AX8860P async NPU backend adapter over `tessera-ax8860-rt`.
 
 use crate::backend::Backend;
-use crate::device::{Caches, Device};
+use crate::device::{Caches, CaptureOpts, Device, Graphs, Launches};
 use crate::launch::{Bound, KernelArgs, Launch};
 use crate::{Error, Limits, Platform, platform::Asked};
 use std::ptr::NonNull;
@@ -191,21 +191,25 @@ impl Device for Context {
         self.0.drv.drain(true).map_err(err)
     }
 
-    fn graphs(&self) -> bool {
-        true
+    fn graphs(&self) -> Option<&dyn Graphs<Graph = Graph>> {
+        Some(self)
     }
+}
 
-    fn capturing(&self) -> bool {
+impl Graphs for Context {
+    type Graph = Graph;
+
+    fn recording(&self) -> bool {
         Recording::is_on()
     }
 
-    fn capture<E: From<Error>>(&self, f: impl FnOnce() -> Result<(), E>) -> Result<Self::Graph, E> {
+    fn capture(&self, _: CaptureOpts<'_>, run: Launches<'_>) -> Result<Graph, Error> {
         let recording = Recording::start().map_err(err)?;
-        f()?;
+        run()?;
         Ok(self.0.drv.graph(recording.end()))
     }
 
-    fn replay(&self, graph: &Self::Graph) -> Result<(), Error> {
+    fn replay(&self, graph: &Graph) -> Result<(), Error> {
         self.0.drv.replay(graph).map_err(err)
     }
 }

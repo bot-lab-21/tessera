@@ -1,6 +1,6 @@
 //! Launch, timing and staging helpers shared by persistent-grid collectives.
 
-use tessera_gpukit::device::Device;
+use tessera_gpukit::device::{Device, overlap};
 use tessera_gpukit::launch::{KernelArgs, Launch};
 use tessera_lower::Knobs;
 use tessera_resident::Error;
@@ -50,7 +50,7 @@ where
     }
     let mut args = KernelArgs::new();
     args.u64(from).u64(to).u64(bytes);
-    ctx.programmatic(pdl);
+    overlap(ctx, pdl);
     ctx.launch(kernel, (1, 1, 1), (threads, 1, 1), 0, &mut args)?;
     Ok(to)
 }

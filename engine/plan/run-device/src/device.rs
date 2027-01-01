@@ -11,7 +11,9 @@ use std::sync::Arc;
 use std::time::Instant;
 use tessera_engine_settings::{Memory, Settings};
 use tessera_gpukit::backend::{Backend, OnGpu};
-use tessera_gpukit::device::{Device, DeviceBuffer, KernelAttrs, QueueFence, cached_context};
+use tessera_gpukit::device::{
+    Device, DeviceBuffer, KernelAttrs, QueueFence, cached_context, graphs,
+};
 use tessera_gpukit::launch::{KernelArgs, Launch};
 use tessera_graph::DimName;
 use tessera_lower::{Dialect, Filed, Knobs, Launch as Call, Launching, Plan, Shape, Slot, Step};
@@ -53,6 +55,7 @@ mod split_ar_test;
 mod timing;
 
 pub(crate) use l2::replay_chunks_for;
+use l2::{hint, with_l2};
 
 pub(crate) struct Runner<D: Device> {
     pub(crate) ctx: &'static D,
@@ -287,8 +290,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
         self.gated.set(left.saturating_sub(1));
         let fired = match self.resident[step] {
             true => {
-                self.ctx.programmatic(false);
-                self.ctx.launch_l2((0, 0, 0, false));
+                hint(self.ctx, false, (0, 0, 0, false));
                 if self.override_launch(step).is_some_and(|o| !o.is_empty()) {
                     Err(Error::Grid(
                         "launch.toml overrides are unsupported on resident kernels".into(),
@@ -311,13 +313,11 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
                 struct Clear<'a, D: Device>(&'a D);
                 impl<D: Device> Drop for Clear<'_, D> {
                     fn drop(&mut self) {
-                        self.0.programmatic(false);
-                        self.0.launch_l2((0, 0, 0, false));
+                        hint(self.0, false, (0, 0, 0, false));
                     }
                 }
                 let _clear = Clear(self.ctx);
-                self.ctx.programmatic(overlap);
-                self.ctx.launch_l2(self.step_l2(step, idx));
+                hint(self.ctx, overlap, self.step_l2(step, idx));
                 match self.kernels[step].as_ref() {
                     Some(kernel) => self.fire(kernel, shape, shared, &mut args),
                     None => Err(tessera_gpukit::Error::Gpu("step has no device kernel").into()),
@@ -400,7 +400,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
         let metal_skip = D::BACKEND == Backend::Metal && self.pager.is_some();
         let marked_skip = self.base.profile.is_some() && self.has_marked_step(steps);
         self.launching.graphs
-            && self.ctx.graphs()
+            && self.ctx.graphs().is_some()
             && !profile_skip
             && !metal_skip
             && !marked_skip
@@ -438,10 +438,9 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
         if !self.can_record(&steps) {
             if profiled {
                 self.flush_stamps()?;
-                let res = self
-                    .ctx
-                    .with_l2_persist(l2, || self.profiled(steps.clone(), sums.as_deref_mut()))
-                    .map(|()| None);
+                let ctx = self.ctx;
+                let run = || self.profiled(steps.clone(), sums.as_deref_mut());
+                let res = with_l2(ctx, l2, run).map(|()| None);
                 self.settle_run(true, res)?;
                 self.note_pager_sync(true);
                 self.io_stage.borrow_mut().note_synced();
@@ -450,7 +449,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
             }
             let drain = wait || self.has_extra_lanes(&steps);
             let plain = |r: &Self| {
-                r.ctx.with_l2_persist(l2, || {
+                with_l2(r.ctx, l2, || {
                     r.launch_all(steps.clone(), None, false)
                         .map_err(Capture::into_error)
                 })
@@ -531,8 +530,9 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
         let chunks = replay_chunks_for(&self.knobs, &self.chip, rows);
         let replay = |r: &Self| {
             let graph = &r.graphs.get(&key).expect("captured above").ranges[&range];
-            r.ctx
-                .with_l2_persist(l2, || Ok(r.ctx.replay_chunks(graph, chunks)?))
+            with_l2(r.ctx, l2, || {
+                Ok(graphs(r.ctx)?.replay_chunks(graph, chunks)?)
+            })
         };
         let secs = self.settle_run(wait, self.waited(wait, timed, replay))?;
         self.note_pager_sync(wait);
@@ -780,7 +780,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Run for Runner<D> {
         let launches = self.base.launches(step)?;
         let l2 = self.resolve_l2_persist(0, &(step..step + 1));
         let res = self.waited(true, true, |r| {
-            r.ctx.with_l2_persist(l2, || {
+            with_l2(r.ctx, l2, || {
                 for _ in 0..times {
                     for (idx, launch) in launches.iter().enumerate() {
                         r.launch(step, idx, launch)?;

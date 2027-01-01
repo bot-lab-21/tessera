@@ -1,12 +1,13 @@
 //! Step timing, deferred graph/buffer retirement, and staged reloads.
 
+use super::l2::{hint, with_l2};
 use super::{Runner, build::fire_shape, device_buf};
 use crate::tap_stage::is_alloc_oom;
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::ops::Range;
 use std::time::Instant;
-use tessera_gpukit::device::{Device, OVERLAP_LANE};
+use tessera_gpukit::device::{CaptureOpts, Device, OVERLAP_LANE, capture, overlap};
 use tessera_gpukit::launch::Launch;
 use tessera_lower::Dialect;
 use tessera_lower::Step;
@@ -188,8 +189,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
             let (shape, shared) =
                 overrides::apply_launch(launch.shape, base_shared, self.override_launch(step));
             let mut args = self.bound(&launch.args, None)?;
-            self.ctx.programmatic(false);
-            self.ctx.launch_l2(self.step_l2(step, idx));
+            hint(self.ctx, false, self.step_l2(step, idx));
             self.fire(kernel, shape, shared, &mut args).map_err(|e| {
                 let name = self.base.plan.steps[step].kernel.name().to_string();
                 Error::Launch(step, name, Box::new(e))
@@ -652,7 +652,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
             let ctx = self.ctx;
             self.evicted
                 .extend(cache::drain_dead_ranges(&mut self.graphs, &dead, |g| {
-                    ctx.can_rebind_graph(g, movable)
+                    ctx.graphs().is_some_and(|d| d.can_rebind(g, movable))
                 }));
         }
         if !self.evicted.is_empty() || !self.retired.is_empty() {
@@ -681,7 +681,8 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
     ) -> Result<(), Error> {
         let ctx = self.ctx;
         let gone = cache::rebind_ranges(&mut self.graphs, remaps, |g| {
-            ctx.rebind_graph(g, remaps).unwrap_or(false)
+            ctx.graphs()
+                .is_some_and(|d| d.rebind(g, remaps).unwrap_or(false))
         });
         self.retire_gone(gone, sum)
     }
@@ -765,7 +766,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
             grid.sum(0, 0, 0, tessera_mem::DType::F32)?;
         }
         let eager = |r: &Self| {
-            r.ctx.with_l2_persist(l2, || {
+            with_l2(r.ctx, l2, || {
                 r.launch_all(steps.clone(), sums.as_deref_mut(), false)
                     .map_err(Capture::into_error)
             })
@@ -796,7 +797,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
         }
         let mut freed = false;
         loop {
-            let captured = self.ctx.capture_l2_tracked(l2, track, || {
+            let captured = capture(self.ctx, CaptureOpts { l2, track }, || {
                 let cap = if cross { sums.as_deref_mut() } else { None };
                 self.launch_all(steps.clone(), cap, profiled)
             });
@@ -972,7 +973,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
             let (mk, lg, ptrs) = (&mut self.marked, &mut self.ledger, &self.ptrs);
             let src = (entry.as_str(), text.as_str(), flags.as_slice());
             let one = marks::step_marks(ctx, mk, lg, src, |k| {
-                ctx.programmatic(false);
+                overlap(ctx, false);
                 fire_shape(ctx, k, shape, sh, a, |id| ptrs[id as usize])
             })
             .inspect_err(|_| self.invalidate_pager())?;

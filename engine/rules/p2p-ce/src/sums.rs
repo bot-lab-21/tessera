@@ -7,7 +7,7 @@ use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 use tessera_device::{Options, flatten};
 use tessera_gpukit::backend::{Backend as Gpu, OnGpu};
-use tessera_gpukit::device::{Device, DeviceBuffer, cached_context};
+use tessera_gpukit::device::{Device, DeviceBuffer, cached_context, overlap};
 use tessera_gpukit::launch::{KernelArgs, Launch};
 use tessera_lower::Knobs;
 use tessera_mem::DType;
@@ -572,7 +572,7 @@ where
         .u64(timeout)
         .u64(res.ctl.dev)
         .u64(ack_val);
-    ctx.programmatic(false);
+    overlap(ctx, false);
     let one = (1, 1, 1);
     let launch = || ctx.launch(&res.hand, one, one, 0, &mut args);
     Ok(ctx.on_lane(lane, launch)?)

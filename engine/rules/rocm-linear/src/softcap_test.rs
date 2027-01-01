@@ -223,7 +223,7 @@ fn launch_k<C: tessera_gpukit::launch::Launch>(
 #[test]
 fn rocm_e4m3_pf_parity() {
     use tessera_gpukit::backend::{Backend, picked};
-    use tessera_gpukit::device::Device as _;
+    use tessera_gpukit::device::{CaptureOpts, Device as _, Graphs as _};
     use tessera_gpukit::rocm::cached_context;
     use tessera_lower::Source;
 
@@ -302,7 +302,7 @@ fn rocm_e4m3_pf_parity() {
             };
             call_pf(&k_pm, do_cache);
             let graph = ctx
-                .capture(|| -> Result<(), tessera_gpukit::Error> {
+                .capture(CaptureOpts::default(), &mut || {
                     call_pf(&k_pm, do_cache);
                     Ok(())
                 })

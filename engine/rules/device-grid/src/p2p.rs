@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 use tessera_device::{Options, flatten};
 use tessera_engine_comm::{Error as CommError, Transport};
 use tessera_gpukit::backend::{Backend as Gpu, OnGpu, dispatch};
-use tessera_gpukit::device::{Device, DeviceBuffer, cached_context};
+use tessera_gpukit::device::{Device, DeviceBuffer, cached_context, overlap};
 use tessera_gpukit::launch::{KernelArgs, Launch};
 use tessera_lower::Knobs;
 use tessera_mem::DType;
@@ -503,7 +503,7 @@ where
             .u32(self.rank)
             .u32(sched)
             .u64(self.timeout_ticks);
-        self.ctx.programmatic(self.pdl);
+        overlap(&self.ctx, self.pdl);
         Ok(self
             .ctx
             .launch(kernel, (grid, 1, 1), (self.threads, 1, 1), 0, &mut args)?)

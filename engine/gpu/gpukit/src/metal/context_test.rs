@@ -1,6 +1,6 @@
 use super::Context;
 use super::context::ComputePipeline;
-use crate::device::{Device, DeviceBuffer, QueueFence};
+use crate::device::{CaptureOpts, Device, DeviceBuffer, Graphs, QueueFence};
 use crate::launch::{KernelArgs, Launch};
 
 const SRC: &str = "#include <metal_stdlib>\nusing namespace metal;
@@ -38,7 +38,7 @@ fn f32x4(v: [f32; 4]) -> [[u8; 4]; 4] {
 fn capture_chain(ctx: &Context, ptr: u64, steps: usize) -> super::Graph {
     let kernel = ctx.compile_kernel(CHAIN_SRC, "add_one").unwrap();
     let graph = ctx
-        .capture(|| -> Result<(), crate::Error> {
+        .capture(CaptureOpts::default(), &mut || {
             assert!(ctx.capturing());
             ctx.set_concurrent(true);
             for _ in 0..steps {
@@ -66,13 +66,13 @@ fn pin_round_trip() {
         let mut host = [1.0f32, 2.0, 3.0, 4.0];
         let reg = ctx.register(host.as_mut_ptr().cast(), 16).unwrap();
         let k = ctx.compile_kernel(CHAIN_SRC, "inc").unwrap();
-        let run = || {
+        let mut run = || {
             let mut a = KernelArgs::new();
             a.u64(buf.device_ptr()).device_ptr(reg);
             ctx.launch(&k, (1, 1, 1), (4, 1, 1), 0, &mut a)
         };
         run().unwrap();
-        let g = ctx.capture(run).unwrap();
+        let g = ctx.capture(CaptureOpts::default(), &mut run).unwrap();
         ctx.replay(&g).unwrap();
         ctx.finish().unwrap();
         let mut bytes = [0u8; 16];
@@ -146,14 +146,14 @@ fn graph_capture_guards() {
     let ptr = ctx.alloc(16).unwrap();
     let mut pinned = DeviceBuffer::pinned(&ctx, 16).unwrap();
     pinned.upload(0, &[7u8; 4]).unwrap();
-    let empty = ctx.capture(|| Ok::<_, crate::Error>(())).unwrap();
+    let empty = ctx.capture(CaptureOpts::default(), &mut || Ok(())).unwrap();
     ctx.replay(&empty).unwrap();
     ctx.finish().unwrap();
     let g1 = ctx
-        .capture(|| -> Result<(), crate::Error> {
+        .capture(CaptureOpts::default(), &mut || {
             let mut raw = [0u8; 4];
             assert!(
-                ctx.capture(|| Ok::<_, crate::Error>(())).is_err()
+                ctx.capture(CaptureOpts::default(), &mut || Ok(())).is_err()
                     && ctx.replay(&empty).is_err()
                     && ctx.finish().is_err()
                     && ctx.upload(ptr, &[0; 4]).is_err()
@@ -360,7 +360,9 @@ fn indirect_dispatch() {
         assert!(run(0).is_err() && run(grid + 2).is_err() && run(grid + 8).is_err());
         put([1, 1, 1]);
         run(grid).unwrap();
-        let g = ctx.capture(|| run(grid)).unwrap();
+        let g = ctx
+            .capture(CaptureOpts::default(), &mut || run(grid))
+            .unwrap();
         ctx.replay(&g).unwrap();
         assert!(ctx.finish().is_ok() && read_f32(&ctx, x) == 2.0);
         put([0, 1, 1]);

@@ -8,6 +8,9 @@ use tessera_gpukit::launch::Launch;
 use tessera_lower::module::Target;
 use tessera_lower::{Knobs, L2Policy};
 
+/// Address, window bytes and persisting bytes.
+type Window = (u64, usize, usize);
+
 const METAL_FIRST_CHUNK: usize = 64;
 const METAL_NEXT_CHUNK: usize = 512;
 
@@ -21,6 +24,28 @@ tessera_lower::knob_table! {
     kernel "cuda_l2_persist" as L2PersistKnobs;
     mib, knob 0..=usize::MAX as u64, unset;
     max_rows = 0, knob 0..=usize::MAX as u64;
+}
+
+/// Sets overlap and the L2 window of the next launch.
+pub(super) fn hint<D: Device>(ctx: &D, overlap: bool, l2: (u64, usize, usize, bool)) {
+    if let Some(hints) = ctx.hints() {
+        hints.overlap(overlap);
+        hints.launch_l2(l2);
+    }
+}
+
+/// Runs `f` with a persisting L2 window, where supported.
+pub(super) fn with_l2<D: Device, T, E: From<tessera_gpukit::Error>>(
+    ctx: &D,
+    l2: Window,
+    f: impl FnOnce() -> Result<T, E>,
+) -> Result<T, E> {
+    let Some(hints) = ctx.hints() else {
+        return f();
+    };
+    let (mut f, mut out) = (Some(f), None);
+    hints.persist_l2(l2, &mut || out = f.take().map(|f| f()))?;
+    out.expect("an L2 window runs its launches")
 }
 
 /// Resolves per-runner Metal replay chunk limits for `(rows, chip)`.
@@ -41,11 +66,7 @@ pub(crate) fn l2_persist_bytes_for(knobs: &Knobs, chip: &str, rows: u64) -> usiz
 
 impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
     /// Resolves `(ptr, window, persist)` bytes for `rows` and `steps`.
-    pub(super) fn resolve_l2_persist(
-        &self,
-        rows: u64,
-        steps: &Range<usize>,
-    ) -> (u64, usize, usize) {
+    pub(super) fn resolve_l2_persist(&self, rows: u64, steps: &Range<usize>) -> Window {
         if D::BACKEND != Backend::Cuda {
             return (0, 0, 0);
         }

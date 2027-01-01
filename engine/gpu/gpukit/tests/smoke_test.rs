@@ -61,7 +61,7 @@ mod cu {
     pub use tessera_gpukit::{
         Error,
         cuda::{BufferPool, Context, ContextConfig, Kernel, KernelArgs, launch_1d},
-        device::{Device, DeviceBuffer, OVERLAP_LANE},
+        device::{CaptureOpts, Device, DeviceBuffer, Graphs, OVERLAP_LANE},
     };
     pub type Buf = DeviceBuffer<Context>;
     pub const N: usize = 1024;
@@ -118,7 +118,7 @@ mod cu {
     ) {
         let lanes = ctx.lanes().expect("lanes");
         let g = ctx
-            .capture(|| -> Result<(), Error> {
+            .capture(CaptureOpts::default(), &mut || {
                 saxpy(ctx, k, da, dx, 2.0)?;
                 lanes.record(0, 0)?;
                 lanes.wait(lane, 0)?;

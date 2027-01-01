@@ -287,7 +287,10 @@ pub(crate) use shared_api;
 use super::{Api, Context, Handle, Kernel, Kind, lock_mut};
 use crate::Error;
 use crate::backend::Backend;
-use crate::device::{Caches, Device, Ipc, IpcHandle, KernelStats, Lanes, OVERLAP_LANE};
+use crate::device::{
+    Caches, CaptureOpts, Device, Graphs, Hints, Ipc, IpcHandle, KernelStats, Lanes, Launches,
+    OVERLAP_LANE, Remap,
+};
 use crate::platform::Platform;
 use std::cell::Cell;
 
@@ -333,6 +336,102 @@ impl<A: Api> Lanes for Context<A> {
     }
 }
 
+impl<A: Api> Graphs for Context<A> {
+    type Graph = Graph<A>;
+
+    fn recording(&self) -> bool {
+        !A::capturing().with(Cell::get).is_null()
+    }
+
+    fn capture(&self, opts: CaptureOpts<'_>, run: Launches<'_>) -> Result<Graph<A>, Error> {
+        let (_l2, _hold, api) = (self.lock_l2(), self.hold(), self.0.api);
+        self.set_current()?;
+        let z = (0, 0, 0);
+        let l2 = opts.l2;
+        let off = l2.0 == 0 || l2.1 == 0 || l2.2 == 0;
+        let eff_l2 = if off { z } else { l2 };
+        let (cached, prev_l2) = std::mem::take(&mut *lock_mut(&self.0.capture_stream));
+        let (stream, apply_l2) = match (cached as Handle, prev_l2 == eff_l2) {
+            (s, true) if !s.is_null() => (s, false),
+            (s, false) if !s.is_null() && eff_l2 != z => (s, true),
+            (s, _) => {
+                (!s.is_null()).then(|| api.destroy(Kind::Stream, s));
+                (api.stream()?, eff_l2 != z)
+            }
+        };
+        let mut guard = CaptureGuard::new(api, stream);
+        if apply_l2 {
+            api.apply_capture_l2_persist(&self.0.own, guard.stream, eff_l2)?;
+        }
+        api.begin_capture(guard.stream)?;
+        guard.active = true;
+        A::capturing().with(|c| c.set(guard.stream));
+        if !opts.track.is_empty() {
+            api.begin_track(opts.track, eff_l2.0);
+            guard.tracked = true;
+        }
+        let recorded = self.on_lane(0, run);
+        guard.active = false;
+        A::capturing().with(|c| c.set(std::ptr::null_mut()));
+        let ended = api.end_capture(guard.stream, &mut guard.graph);
+        if recorded.is_ok() && ended.is_ok() {
+            let s = std::mem::replace(&mut guard.stream, std::ptr::null_mut());
+            *lock_mut(&self.0.capture_stream) = (s as usize, eff_l2);
+        }
+        self.drain_if_retired(api);
+        recorded.and(ended)?;
+        let exec = api.instantiate(guard.graph)?;
+        let meta = guard.finish_track();
+        Ok(Graph::with_meta(api, exec, meta))
+    }
+
+    fn replay(&self, graph: &Graph<A>) -> Result<(), Error> {
+        self.set_current()?;
+        let api = self.0.api;
+        api.before_replay(&self.0.own)?;
+        api.replay(graph.exec, self.stream_of(api, self.active_lane())?)
+    }
+
+    fn can_rebind(&self, g: &Graph<A>, spans: &[(u64, u64)]) -> bool {
+        g.meta
+            .as_deref()
+            .is_some_and(|m| self.0.api.can_rebind(m, spans))
+    }
+
+    fn rebind(&self, g: &mut Graph<A>, remaps: &[Remap]) -> Result<bool, Error> {
+        let ok = self.locked(|a| {
+            Ok(g.meta
+                .as_deref_mut()
+                .is_some_and(|m| a.rebind_exec(g.exec, m, remaps)))
+        })?;
+        if !ok {
+            g.meta = None;
+        }
+        Ok(ok)
+    }
+}
+
+impl<A: Api> Hints for Context<A> {
+    fn overlap(&self, on: bool) {
+        A::programmatic(on);
+    }
+
+    fn launch_l2(&self, l2: (u64, usize, usize, bool)) {
+        A::launch_l2(l2);
+    }
+
+    fn persist_l2(&self, l2: (u64, usize, usize), f: &mut dyn FnMut()) -> Result<(), Error> {
+        if self.active_lane() != 0 {
+            f();
+            return Ok(());
+        }
+        let _l2 = self.lock_l2();
+        self.set_l2_persist(l2)?;
+        f();
+        Ok(())
+    }
+}
+
 impl<A: Api> Device for Context<A> {
     type Kernel = Kernel<A>;
     type Graph = Graph<A>;
@@ -359,8 +458,6 @@ impl<A: Api> Device for Context<A> {
             global(kernel: &Kernel<A>, name: &str) -> Result<Option<u64>, Error> { Context::global(self, kernel, name) };
             ticks() -> f64 { A::ticks(self) };
             release() -> () { if let Some(g) = self.0.gate.lock().unwrap_or_else(|e| e.into_inner()).as_ref() { g.open(); } };
-            programmatic(on: bool) -> () { A::programmatic(on); };
-            launch_l2(l2: (u64, usize, usize, bool)) -> () { A::launch_l2(l2); };
             pin(size: usize) -> Result<(u64, u64), Error> { Context::pin(self, size) };
             pin_fallback(size: usize) -> Result<(u64, u64), Error> { Context::pin_fallback(self, size) };
             unpin(host: u64) -> () { Context::unpin(self, host); };
@@ -371,15 +468,12 @@ impl<A: Api> Device for Context<A> {
             ipc() -> Option<&dyn Ipc> { Some(self) };
             resident(kernel: &Kernel<A>, threads: u32, shared: u32) -> Result<u32, Error> { Context::resident(self, kernel, threads, shared) };
             stats(kernel: &Kernel<A>) -> Option<KernelStats> { self.locked(|a| Ok(a.stats(kernel.raw))).ok().flatten() };
-            graphs() -> bool { true };
+            graphs() -> Option<&dyn Graphs<Graph = Graph<A>>> { Some(self) };
+            hints() -> Option<&dyn Hints> { (A::BACKEND == Backend::Cuda).then_some(self) };
             lanes() -> Option<&dyn Lanes> { Some(self) };
             queue_upload(ptr: u64, bytes: &[u8]) -> Result<(), Error> { self.locked(|a| { a.on_write(&self.0.own, ptr, bytes.len()); a.upload_async(ptr, bytes, self.stream_of(a, self.active_lane())?) }) };
             queue_zero(ptr: u64, size: usize) -> Result<(), Error> { if size == 0 { return Ok(()); } self.locked(|a| { a.on_write(&self.0.own, ptr, size); a.zero_async(ptr, size, self.stream_of(a, self.active_lane())?) }) };
             queue_download(ptr: u64, bytes: &mut [u8]) -> Result<(), Error> { self.locked(|a| a.download_async(ptr, bytes, self.stream_of(a, self.active_lane())?)) };
-            capturing() -> bool { !A::capturing().with(Cell::get).is_null() };
-            can_rebind_graph(graph: &Graph<A>, spans: &[(u64, u64)]) -> bool { Context::can_rebind_graph(self, graph, spans) };
-            rebind_graph(graph: &mut Graph<A>, remaps: &[super::Remap]) -> Result<bool, Error> { Context::rebind_graph(self, graph, remaps) };
-            replay(graph: &Graph<A>) -> Result<(), Error> { Context::replay(self, graph) };
             attic_bytes(ptr: u64) -> u64 { self.0.api.attic_bytes(&self.0.own, ptr) };
             download(ptr: u64, bytes: &mut [u8]) -> Result<(), Error> { self.locked(|a| a.download(ptr, bytes)) };
             compile(source: &str, entry: &str) -> Result<Kernel<A>, Error> { self.compile_kernel(source, entry) };
@@ -403,83 +497,6 @@ impl<A: Api> Device for Context<A> {
                 Some(v.saturating_add(1))
             })
             .map_or(u64::MAX, |v| v.saturating_add(1))
-    }
-
-    fn with_l2_persist<T, E: From<Error>>(
-        &self,
-        l2: (u64, usize, usize),
-        f: impl FnOnce() -> Result<T, E>,
-    ) -> Result<T, E> {
-        if self.active_lane() != 0 {
-            return f();
-        }
-        let _l2 = self.lock_l2();
-        self.set_l2_persist(l2).map_err(E::from)?;
-        f()
-    }
-
-    fn capture<E: From<Error>>(
-        &self,
-        record: impl FnOnce() -> Result<(), E>,
-    ) -> Result<Graph<A>, E> {
-        self.capture_l2_tracked((0, 0, 0), &[], record)
-    }
-
-    fn capture_l2<E: From<Error>>(
-        &self,
-        l2: (u64, usize, usize),
-        record: impl FnOnce() -> Result<(), E>,
-    ) -> Result<Graph<A>, E> {
-        self.capture_l2_tracked(l2, &[], record)
-    }
-
-    fn capture_l2_tracked<E: From<Error>>(
-        &self,
-        l2: (u64, usize, usize),
-        track: &[(u64, u64)],
-        record: impl FnOnce() -> Result<(), E>,
-    ) -> Result<Graph<A>, E> {
-        let (_l2, _hold, api) = (self.lock_l2(), self.hold(), self.0.api);
-        self.set_current()?;
-        let z = (0, 0, 0);
-        let eff_l2 = if l2.0 == 0 || l2.1 == 0 || l2.2 == 0 {
-            z
-        } else {
-            l2
-        };
-        let (cached, prev_l2) = std::mem::take(&mut *lock_mut(&self.0.capture_stream));
-        let (stream, apply_l2) = match (cached as Handle, prev_l2 == eff_l2) {
-            (s, true) if !s.is_null() => (s, false),
-            (s, false) if !s.is_null() && eff_l2 != z => (s, true),
-            (s, _) => {
-                (!s.is_null()).then(|| api.destroy(Kind::Stream, s));
-                (api.stream()?, eff_l2 != z)
-            }
-        };
-        let mut guard = CaptureGuard::new(api, stream);
-        if apply_l2 {
-            api.apply_capture_l2_persist(&self.0.own, guard.stream, eff_l2)?;
-        }
-        api.begin_capture(guard.stream)?;
-        guard.active = true;
-        A::capturing().with(|c| c.set(guard.stream));
-        if !track.is_empty() {
-            api.begin_track(track, eff_l2.0);
-            guard.tracked = true;
-        }
-        let recorded = self.on_lane(0, record);
-        guard.active = false;
-        A::capturing().with(|c| c.set(std::ptr::null_mut()));
-        let ended = api.end_capture(guard.stream, &mut guard.graph);
-        if recorded.is_ok() && ended.is_ok() {
-            let s = std::mem::replace(&mut guard.stream, std::ptr::null_mut());
-            *lock_mut(&self.0.capture_stream) = (s as usize, eff_l2);
-        }
-        self.drain_if_retired(api);
-        recorded.and(ended.map_err(E::from))?;
-        let exec = api.instantiate(guard.graph)?;
-        let meta = guard.finish_track();
-        Ok(Graph::with_meta(api, exec, meta))
     }
 
     fn upload_batch(&self, spans: &[(u64, &[u8])]) -> Result<(), Error> {
@@ -547,8 +564,6 @@ impl<A: Api> Context<A> {
         pub fn drain_failures(&self) -> u64 { self.0.drain_failures.load(std::sync::atomic::Ordering::Acquire) };
         pub fn synchronize_work(&self) -> Result<(), Error> { self.sync_streams(false) };
         pub fn synchronize(&self) -> Result<(), Error> { self.sync_streams(true) };
-        pub fn can_rebind_graph(&self, g: &Graph<A>, spans: &[(u64, u64)]) -> bool { g.meta.as_deref().is_some_and(|m| self.0.api.can_rebind(m, spans)) };
-        pub fn replay(&self, graph: &Graph<A>) -> Result<(), Error> { self.set_current()?; self.0.api.before_replay(&self.0.own)?; let s = self.stream_of(self.0.api, A::active_lane().with(Cell::get))?; self.0.api.replay(graph.exec, s) };
     }
 
     fn work_lane_handles(&self) -> Vec<usize> {
@@ -588,19 +603,6 @@ impl<A: Api> Context<A> {
         }
         self.0.work_finished.fetch_max(target, Ordering::Release);
         Ok(())
-    }
-
-    /// Updates `graph` kernel nodes in place for relocated `remaps`.
-    pub fn rebind_graph(&self, g: &mut Graph<A>, remaps: &[super::Remap]) -> Result<bool, Error> {
-        let ok = self.locked(|a| {
-            Ok(g.meta
-                .as_deref_mut()
-                .is_some_and(|m| a.rebind_exec(g.exec, m, remaps)))
-        })?;
-        if !ok {
-            g.meta = None;
-        }
-        Ok(ok)
     }
 
     pub(super) fn lock_l2(&self) -> Option<L2Guard> {

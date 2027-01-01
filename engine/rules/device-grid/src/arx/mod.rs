@@ -4,7 +4,7 @@ use std::time::Duration;
 use tessera_device::{Options, flatten};
 use tessera_engine_comm::{ArxLink, ArxMem};
 use tessera_gpukit::backend::{Backend as Gpu, OnGpu};
-use tessera_gpukit::device::{Device, DeviceBuffer, cached_context};
+use tessera_gpukit::device::{Device, DeviceBuffer, cached_context, overlap};
 use tessera_gpukit::launch::{KernelArgs, Launch};
 use tessera_lower::Knobs;
 use tessera_mem::DType;
@@ -330,7 +330,7 @@ where
         grid: u32,
         args: &mut KernelArgs,
     ) -> Result<(), Error> {
-        self.ctx.programmatic(self.pdl);
+        overlap(&self.ctx, self.pdl);
         Ok(self
             .ctx
             .launch(kernel, (grid, 1, 1), (THREADS, 1, 1), 0, args)?)

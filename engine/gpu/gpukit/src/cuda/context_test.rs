@@ -17,12 +17,9 @@ fn normalizes_cuda_targets() {
     assert_eq!(sm_arch("sm_80").unwrap(), "sm_80");
     assert_eq!(sm_arch("sm_121").unwrap(), "sm_121a");
     assert_eq!(sm_arch("compute_121a").unwrap(), "sm_121a");
-    assert!(compute_arch("").is_err());
-    assert!(compute_arch("sm_bad").is_err());
-    assert!(compute_arch("0.1").is_err());
-    assert!(compute_arch("sm_12é").is_err());
-    assert!(compute_arch("12é").is_err());
-    assert!(compute_arch("sm_🚀").is_err());
+    for bad in ["", "sm_bad", "0.1", "sm_12é", "12é", "sm_🚀"] {
+        assert!(compute_arch(bad).is_err(), "{bad}");
+    }
 }
 
 #[test]
@@ -102,8 +99,9 @@ fn l2_persist_abi() {
     go(L2Window::default(), (true, true));
 }
 
+#[derive(Default)]
 struct FakeVmm {
-    gran: Granule,
+    gran: Option<Granule>,
     fail_at: u8,
     can_alloc: Cell<bool>,
     fail_sync: Cell<bool>,
@@ -121,19 +119,10 @@ struct FakeVmm {
 impl FakeVmm {
     fn with(gran: Granule, fail_at: u8) -> Self {
         Self {
-            gran,
+            gran: Some(gran),
             fail_at,
             can_alloc: Cell::new(true),
-            fail_sync: Cell::new(false),
-            fail_unmap: Cell::new(false),
-            fail_release: Cell::new(false),
-            events_ready: Cell::new(false),
-            reuse_va: Cell::new(0),
-            next: RefCell::new(0),
-            live_handles: RefCell::new(Vec::new()),
-            live_vas: RefCell::new(Vec::new()),
-            live_events: RefCell::new(Vec::new()),
-            mapped: RefCell::new(Vec::new()),
+            ..Self::default()
         }
     }
 
@@ -148,7 +137,7 @@ impl FakeVmm {
 
 impl HostVmm for FakeVmm {
     fn granularity(&self, _: c_int) -> Granule {
-        self.gran
+        self.gran.expect("a granule")
     }
 
     fn create(&self, _: usize, _: c_int) -> Option<u64> {
@@ -217,15 +206,11 @@ impl HostVmm for FakeVmm {
     }
 
     fn poll_stream(&self, stream: usize) -> bool {
-        if !self.events_ready.get() {
-            return false;
-        }
-        self.destroy_stream(stream);
-        true
+        self.poll_event(stream)
     }
 
     fn destroy_stream(&self, stream: usize) {
-        self.live_events.borrow_mut().retain(|&e| e != stream);
+        self.destroy_event(stream);
     }
 
     fn unmap(&self, va: u64, size: usize) -> bool {

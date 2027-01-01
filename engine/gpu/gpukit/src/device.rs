@@ -56,6 +56,94 @@ pub trait Lanes {
     /// Makes `lane` wait on sync event `slot`.
     fn wait(&self, lane: u8, slot: usize) -> Result<(), Error>;
 }
+/// Settings for one capture.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct CaptureOpts<'a> {
+    /// L2 persistence window for the graph.
+    pub l2: (u64, usize, usize),
+    /// Spans whose launches `rebind` can move.
+    pub track: &'a [(u64, u64)],
+}
+
+/// Queues the launches of a capture.
+pub type Launches<'a> = &'a mut dyn FnMut() -> Result<(), Error>;
+/// One moved span: `(lo, hi, dst, len)`.
+pub type Remap = (u64, u64, u64, usize);
+
+/// Records launches once and replays them.
+pub trait Graphs {
+    type Graph;
+
+    /// Whether this thread is recording a graph now.
+    fn recording(&self) -> bool;
+
+    /// Runs `run` and keeps its launches as one graph.
+    fn capture(&self, opts: CaptureOpts<'_>, run: Launches<'_>) -> Result<Self::Graph, Error>;
+
+    /// Runs a captured graph, after copies.
+    fn replay(&self, graph: &Self::Graph) -> Result<(), Error>;
+
+    /// Runs a captured graph with chunked flush limits.
+    fn replay_chunks(&self, graph: &Self::Graph, _chunks: (usize, usize)) -> Result<(), Error> {
+        self.replay(graph)
+    }
+
+    /// True when `graph` can safely rebind all pointers in `spans`.
+    fn can_rebind(&self, _graph: &Self::Graph, _spans: &[(u64, u64)]) -> bool {
+        false
+    }
+
+    /// Rebinds `graph` pointers for relocated spans.
+    fn rebind(&self, _graph: &mut Self::Graph, _remaps: &[Remap]) -> Result<bool, Error> {
+        Ok(false)
+    }
+}
+
+/// Launch settings for this thread.
+pub trait Hints {
+    /// Lets this thread's launches overlap the one before.
+    fn overlap(&self, on: bool);
+
+    /// Sets this thread's next launch L2 access window.
+    fn launch_l2(&self, l2: (u64, usize, usize, bool));
+
+    /// Runs `f` with a persisting L2 window.
+    fn persist_l2(&self, l2: (u64, usize, usize), f: &mut dyn FnMut()) -> Result<(), Error>;
+}
+
+/// The graph recorder of `ctx`, or an error without one.
+pub fn graphs<D: Device>(ctx: &D) -> Result<&dyn Graphs<Graph = D::Graph>, Error> {
+    ctx.graphs()
+        .ok_or_else(|| D::error("this device cannot record graphs".into()))
+}
+
+/// Captures `record` as one graph and keeps its error type.
+pub fn capture<D: Device, E: From<Error>>(
+    ctx: &D,
+    opts: CaptureOpts<'_>,
+    record: impl FnOnce() -> Result<(), E>,
+) -> Result<D::Graph, E> {
+    let (mut record, mut failed) = (Some(record), None);
+    let graph = graphs(ctx)?.capture(opts, &mut || {
+        let record = record.take().expect("a capture records once");
+        record().map_err(|e| {
+            failed = Some(e);
+            D::error("the recorded launches failed".into())
+        })
+    });
+    match failed {
+        Some(e) => Err(e),
+        None => Ok(graph?),
+    }
+}
+
+/// Sets launch overlap on this thread, where supported.
+pub fn overlap<D: Device>(ctx: &D, on: bool) {
+    if let Some(hints) = ctx.hints() {
+        hints.overlap(on);
+    }
+}
+
 /// Selects a lane again on drop.
 struct Restore<'a>(&'a dyn Lanes, u8);
 impl Drop for Restore<'_> {
@@ -189,18 +277,6 @@ pub trait Device: Clone + Send + Sync + 'static {
     fn close(&self) -> Result<(), Error> {
         self.finish().map(drop)
     }
-    /// Lets this thread's launches overlap the one before.
-    fn programmatic(&self, _on: bool) {}
-    /// Sets this thread's next launch L2 access window.
-    fn launch_l2(&self, _l2: (u64, usize, usize, bool)) {}
-    /// Runs `f` with a persisting L2 window, when supported.
-    fn with_l2_persist<T, E: From<Error>>(
-        &self,
-        _l2: (u64, usize, usize),
-        f: impl FnOnce() -> Result<T, E>,
-    ) -> Result<T, E> {
-        f()
-    }
     /// Records a timing stamp. False where the device keeps none.
     fn stamp(&self) -> Result<bool, Error> {
         Ok(false)
@@ -278,10 +354,16 @@ pub trait Device: Clone + Send + Sync + 'static {
             ctas_per_sm,
         })
     }
-    /// Whether `capture` records launches here.
-    fn graphs(&self) -> bool {
-        false
+    /// Graph capture and replay, where supported.
+    fn graphs(&self) -> Option<&dyn Graphs<Graph = Self::Graph>> {
+        None
     }
+
+    /// Launch overlap and L2 settings, where supported.
+    fn hints(&self) -> Option<&dyn Hints> {
+        None
+    }
+
     /// Concurrent execution lanes, where supported.
     fn lanes(&self) -> Option<&dyn Lanes> {
         None
@@ -323,52 +405,7 @@ pub trait Device: Clone + Send + Sync + 'static {
     }
     /// Whether this thread is recording a device graph now.
     fn capturing(&self) -> bool {
-        false
-    }
-    /// Runs `record` and keeps its launches as one graph.
-    fn capture<E: From<Error>>(
-        &self,
-        record: impl FnOnce() -> Result<(), E>,
-    ) -> Result<Self::Graph, E> {
-        let _ = record;
-        Err(Self::error("this device cannot record graphs".into()).into())
-    }
-    /// Runs `record` with an L2 persistence window into one graph.
-    fn capture_l2<E: From<Error>>(
-        &self,
-        _l2: (u64, usize, usize),
-        record: impl FnOnce() -> Result<(), E>,
-    ) -> Result<Self::Graph, E> {
-        self.capture(record)
-    }
-    /// Captures a graph while tracking kernels touching `track` spans.
-    fn capture_l2_tracked<E: From<Error>>(
-        &self,
-        l2: (u64, usize, usize),
-        _track: &[(u64, u64)],
-        record: impl FnOnce() -> Result<(), E>,
-    ) -> Result<Self::Graph, E> {
-        self.capture_l2(l2, record)
-    }
-    /// True when `graph` can safely rebind all pointers in `spans`.
-    fn can_rebind_graph(&self, _graph: &Self::Graph, _spans: &[(u64, u64)]) -> bool {
-        false
-    }
-    /// Rebinds `graph` pointers for relocated `(lo, hi, dst, len)` spans.
-    fn rebind_graph(
-        &self,
-        _graph: &mut Self::Graph,
-        _remaps: &[(u64, u64, u64, usize)],
-    ) -> Result<bool, Error> {
-        Ok(false)
-    }
-    /// Runs a captured graph, after copies.
-    fn replay(&self, _: &Self::Graph) -> Result<(), Error> {
-        Err(Self::error("this device cannot record graphs".into()))
-    }
-    /// Runs a captured graph with chunked flush limits.
-    fn replay_chunks(&self, graph: &Self::Graph, _chunks: (usize, usize)) -> Result<(), Error> {
-        self.replay(graph)
+        self.graphs().is_some_and(|g| g.recording())
     }
 }
 

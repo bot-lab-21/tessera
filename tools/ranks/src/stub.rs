@@ -9,7 +9,7 @@ use tessera_device_grid::p2p::P2p;
 use tessera_engine_comm::{Link, ShmLink, Transport, VerbsLink};
 use tessera_frontend_comm::{CAPACITY, Sums, meet, shared, shm};
 use tessera_gpukit::backend::OnGpu;
-use tessera_gpukit::device::{Device, DeviceBuffer, cached_context};
+use tessera_gpukit::device::{CaptureOpts, Device, DeviceBuffer, cached_context, capture, graphs};
 use tessera_gpukit::launch::Launch;
 use tessera_graph::DType;
 use tessera_resident::proxy::Op;
@@ -130,14 +130,18 @@ where
         wrong += usize::from(!close(v, want));
     }
     // Verify CUDA/HIP graph capture and repeated replay.
-    if ctx.graphs() && sum.capturable() {
-        let graph = ctx.capture(|| -> Result<(), Box<dyn Error>> {
-            sum.sum(from.device_ptr(), to.device_ptr(), n, wire)?;
-            sum.sum(to.device_ptr(), to.device_ptr(), n, wire)?;
-            Ok(())
-        })?;
+    if ctx.graphs().is_some() && sum.capturable() {
+        let graph = capture(
+            ctx,
+            CaptureOpts::default(),
+            || -> Result<(), Box<dyn Error>> {
+                sum.sum(from.device_ptr(), to.device_ptr(), n, wire)?;
+                sum.sum(to.device_ptr(), to.device_ptr(), n, wire)?;
+                Ok(())
+            },
+        )?;
         for _ in 0..4 {
-            ctx.replay(&graph)?;
+            graphs(ctx)?.replay(&graph)?;
         }
         ctx.finish()?;
         sum.check()?;
@@ -170,18 +174,22 @@ where
                 }
             }
         }
-        if ctx.graphs() && sum.capturable() {
+        if ctx.graphs().is_some() && sum.capturable() {
             g_out.zero()?;
-            let graph = ctx.capture(|| -> Result<(), Box<dyn Error>> {
-                sum.sum(from.device_ptr(), to.device_ptr(), n, wire)?;
-                let ok = sum.gather(from.device_ptr(), g_out.device_ptr(), n, total, rows)?;
-                if !ok {
-                    return Err("gather declined inside graph".into());
-                }
-                Ok(())
-            })?;
+            let graph = capture(
+                ctx,
+                CaptureOpts::default(),
+                || -> Result<(), Box<dyn Error>> {
+                    sum.sum(from.device_ptr(), to.device_ptr(), n, wire)?;
+                    let ok = sum.gather(from.device_ptr(), g_out.device_ptr(), n, total, rows)?;
+                    if !ok {
+                        return Err("gather declined inside graph".into());
+                    }
+                    Ok(())
+                },
+            )?;
             for _ in 0..4 {
-                ctx.replay(&graph)?;
+                graphs(ctx)?.replay(&graph)?;
             }
             ctx.finish()?;
             sum.check()?;
@@ -387,13 +395,17 @@ where
     for (i, v) in read_bf16(&to, n)?.into_iter().enumerate() {
         wrong += usize::from(!close(v, (i % 97) as f32 * triangle * ranks as f32));
     }
-    if ctx.graphs() && sum.capturable() {
-        let graph = ctx.capture(|| -> Result<(), Box<dyn Error>> {
-            sum.sum_bf16(from.device_ptr(), to.device_ptr(), n, wire)?;
-            Ok(())
-        })?;
+    if ctx.graphs().is_some() && sum.capturable() {
+        let graph = capture(
+            ctx,
+            CaptureOpts::default(),
+            || -> Result<(), Box<dyn Error>> {
+                sum.sum_bf16(from.device_ptr(), to.device_ptr(), n, wire)?;
+                Ok(())
+            },
+        )?;
         for _ in 0..3 {
-            ctx.replay(&graph)?;
+            graphs(ctx)?.replay(&graph)?;
         }
         ctx.finish()?;
         sum.check()?;
@@ -491,23 +503,27 @@ where
     ctx.finish()?;
     sum.check()?;
     let direct = t0.elapsed().as_secs_f64() * 1e6 / f64::from(rounds);
-    if !ctx.graphs() || !sum.capturable() {
+    if ctx.graphs().is_none() || !sum.capturable() {
         return Ok((direct, 0.0));
     }
-    let graph = ctx.capture(|| -> Result<(), Box<dyn Error>> {
-        if !call(sum)? {
-            return Err("collective declined inside graph".into());
-        }
-        Ok(())
-    })?;
+    let graph = capture(
+        ctx,
+        CaptureOpts::default(),
+        || -> Result<(), Box<dyn Error>> {
+            if !call(sum)? {
+                return Err("collective declined inside graph".into());
+            }
+            Ok(())
+        },
+    )?;
     for _ in 0..5 {
-        ctx.replay(&graph)?;
+        graphs(ctx)?.replay(&graph)?;
     }
     ctx.finish()?;
     boot.exchange(&[])?;
     let tg = Instant::now();
     for _ in 0..rounds {
-        ctx.replay(&graph)?;
+        graphs(ctx)?.replay(&graph)?;
     }
     ctx.finish()?;
     sum.check()?;

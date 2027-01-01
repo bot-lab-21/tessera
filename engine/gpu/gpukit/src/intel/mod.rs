@@ -10,7 +10,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use crate::cache::{self, CacheKey};
-use crate::device::{Caches, Device, Ipc, IpcHandle, KernelStats, Residency};
+use crate::device::{
+    Caches, CaptureOpts, Device, Graphs, Ipc, IpcHandle, KernelStats, Launches, Residency,
+};
 use crate::launch::{Bound, KernelArgs, Launch};
 use crate::platform::Asked;
 use crate::{Error, Limits, Platform, backend::Backend};
@@ -793,15 +795,19 @@ impl Device for Context {
         })
     }
 
-    fn graphs(&self) -> bool {
-        true
+    fn graphs(&self) -> Option<&dyn Graphs<Graph = Graph>> {
+        Some(self)
     }
+}
 
-    fn capturing(&self) -> bool {
+impl Graphs for Context {
+    type Graph = Graph;
+
+    fn recording(&self) -> bool {
         CAPTURING.with(|c| c.borrow().is_some())
     }
 
-    fn capture<E: From<Error>>(&self, record: impl FnOnce() -> Result<(), E>) -> Result<Graph, E> {
+    fn capture(&self, _: CaptureOpts<'_>, run: Launches<'_>) -> Result<Graph, Error> {
         let state = &self.0;
         let desc = ze::ListDesc {
             ordinal: state.group,
@@ -822,7 +828,7 @@ impl Device for Context {
             });
         });
         let _guard = CaptureGuard;
-        let recorded = record();
+        let recorded = run();
         let captured = CAPTURING.with(|c| c.borrow_mut().take());
         recorded?;
         check(

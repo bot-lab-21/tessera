@@ -838,5 +838,5 @@ unsafe impl<A: Api> Sync for Kernel<A> {}
 mod shared;
 pub(crate) type MetaRef = dyn std::any::Any + Send + Sync;
 pub(crate) type GraphMeta = Box<MetaRef>;
-pub(crate) type Remap = (u64, u64, u64, usize);
+pub(crate) use crate::device::Remap;
 pub(crate) use shared::{bandwidth, device_memory, shared_api};

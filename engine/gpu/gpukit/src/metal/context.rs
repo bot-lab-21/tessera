@@ -3,7 +3,7 @@
 use super::lock;
 use crate::backend::Backend;
 use crate::cache::{self, DiskCache};
-use crate::device::{Caches, Device};
+use crate::device::{Caches, CaptureOpts, Device, Graphs, Launches};
 use crate::launch::{KernelArgs, Launch};
 use crate::metal::expand::expand;
 use crate::metal::graph::{Buf, Graph, Grid, KeptRef, Op, Recording, encode_eager, mtl_size};
@@ -941,23 +941,24 @@ impl Device for Context {
         }
         Ok(())
     }
-    fn graphs(&self) -> bool {
-        true
+    fn graphs(&self) -> Option<&dyn Graphs<Graph = Graph>> {
+        Some(self)
     }
-    fn capturing(&self) -> bool {
+}
+
+impl Graphs for Context {
+    type Graph = Graph;
+    fn recording(&self) -> bool {
         CAPTURING.with(|s| s.borrow().as_ref().is_some_and(|r| r.owner() == self.id()))
     }
-    fn capture<E: From<Error>>(
-        &self,
-        record: impl FnOnce() -> Result<(), E>,
-    ) -> Result<Self::Graph, E> {
+    fn capture(&self, _: CaptureOpts<'_>, run: Launches<'_>) -> Result<Graph, Error> {
         if CAPTURING.with(|slot| slot.borrow().is_some()) {
-            return Err(Error::Metal("nested Metal graph capture".into()).into());
+            return Err(Error::Metal("nested Metal graph capture".into()));
         }
         let init = Recording::new(self.id(), CONCURRENT.with(Cell::get));
         CAPTURING.with(|s| *s.borrow_mut() = Some(init));
         let _guard = CaptureGuard;
-        record()?;
+        run()?;
         let rec = CAPTURING
             .with(|slot| slot.borrow_mut().take())
             .ok_or_else(|| Error::Metal("Metal graph capture lost".into()))?;
