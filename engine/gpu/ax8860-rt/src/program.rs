@@ -1,7 +1,9 @@
 //! Puts launches of different kernels in one resident kernel.
 
 use crate::driver::Driver;
-use crate::session::{Chain, Session};
+use crate::graph::LaunchOf;
+use crate::session::{Chain, Entry, Session, Stay};
+use npu_tinyc::compile::Source;
 use std::sync::{Arc, Weak};
 
 /// A chain of launches with its resident kernel.
@@ -103,4 +105,47 @@ pub(crate) fn layout(kernels: &[usize]) -> Layout {
         from = command + 1;
     }
     Layout { block, steps }
+}
+
+/// Compiles `launches` into one resident program when possible.
+pub(crate) fn build(driver: &Driver, launches: &[LaunchOf]) -> Result<Option<Program>, String> {
+    if !driver.is_host_mapped() {
+        return Ok(None);
+    }
+    let mut sources: Vec<&Source> = Vec::new();
+    let mut kernels = Vec::with_capacity(launches.len());
+    for (kernel, ..) in launches {
+        let Some(source) = driver.kernel_source(kernel) else {
+            return Ok(None);
+        };
+        let known = sources.iter().position(|s| std::ptr::eq(*s, source));
+        kernels.push(known.unwrap_or(sources.len()));
+        if known.is_none() {
+            sources.push(source);
+        }
+    }
+    let plan = layout(&kernels);
+    let block: Vec<&Source> = plan.block.iter().map(|&k| sources[k]).collect();
+    let source = Source::resident("plan", &block)?;
+    let session = Arc::new(driver.resident(&source, &[], Stay::default())?);
+    let names: Vec<String> = (0..block.len()).map(|i| format!("k{i}")).collect();
+    let mut steps = Vec::with_capacity(plan.steps.len());
+    for step in &plan.steps {
+        let mut entries = Vec::with_capacity(step.len());
+        for &(command, launch) in step {
+            let (kernel, ins, outs) = &launches[launch];
+            entries.push(Entry {
+                name: &names[command],
+                tensors: driver.resolve_tensors(kernel, ins, outs)?,
+                flags: Vec::new(),
+            });
+        }
+        steps.push(entries);
+    }
+    let chain = session.chain(&steps)?;
+    Ok(Some(Program {
+        session,
+        chain,
+        driver: driver.clone(),
+    }))
 }

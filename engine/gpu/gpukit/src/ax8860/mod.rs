@@ -152,6 +152,9 @@ impl Device for Context {
     }
 
     fn mapped(&self, ptr: u64, size: usize) -> Option<NonNull<u8>> {
+        if !self.0.drv.is_host_mapped() {
+            return None;
+        }
         self.resolve_span(ptr, size).ok()?;
         NonNull::new(ptr as *mut u8)
     }

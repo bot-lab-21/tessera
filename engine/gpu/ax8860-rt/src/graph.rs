@@ -70,6 +70,12 @@ impl Driver {
         if let Some(program) = program {
             return self.run_program(program);
         }
+        if !self.is_host_mapped() {
+            for (kernel, ins, outs) in launches {
+                self.enqueue(kernel, ins, outs)?;
+            }
+            return Ok(());
+        }
         let mut steps = Vec::with_capacity(launches.len());
         for (kernel, ins, outs) in launches {
             steps.push((kernel.clone(), self.resolve_io(kernel, ins, outs)?));

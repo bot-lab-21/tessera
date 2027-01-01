@@ -100,3 +100,19 @@ fn plans_take_turns() {
     driver.drain(true).unwrap();
     assert!(session.is_idle() && driver.replay(&squares).is_err());
 }
+
+#[test]
+fn axcl_span_offsets() {
+    let mut map = HashMap::new();
+    map.insert(0x1_0000_0000u64, 4096usize);
+    assert_eq!(
+        crate::axcl::resolve_span_map(&map, 0x1_0000_0000, 4096),
+        Ok((0x1_0000_0000, 4096))
+    );
+    assert_eq!(
+        crate::axcl::resolve_span_map(&map, 0x1_0000_0400, 1024),
+        Ok((0x1_0000_0400, 3072))
+    );
+    assert!(crate::axcl::resolve_span_map(&map, 0x1_0000_0f00, 512).is_err());
+    assert!(crate::axcl::resolve_span_map(&map, 0x2_0000_0000, 64).is_err());
+}
