@@ -6,21 +6,28 @@ use std::borrow::Cow;
 use tessera_lower::form::Load;
 use tessera_lower::{Loaded, Share, Slot};
 
-/// Whether `slot` accepts a 1-expert-at-a-time `mxfp4 -> mxfp4p` upload.
+/// Whether `slot` accepts a streaming `mxfp4 -> mxfp4p` upload.
 pub(crate) fn is_mxfp4p_upload(src: &dyn Load, slot: Slot) -> bool {
     let (axes, dims) = slot.axes();
-    src.name() == "mxfp4" && slot.form.name() == "mxfp4p" && dims == 3 && axes[2].is_multiple_of(32)
+    src.name() == "mxfp4"
+        && slot.form.name() == "mxfp4p"
+        && matches!(dims, 2 | 3)
+        && axes[dims - 1].is_multiple_of(32)
 }
 
-/// Repacks and uploads 3D `mxfp4` weights as `mxfp4p`.
+/// Repacks and uploads 2D or 3D `mxfp4` weights as `mxfp4p`.
 pub(crate) fn upload_mxfp4p<R: Run + ?Sized>(
     r: &mut R,
     weight: u32,
     slot: Slot,
     bytes: &[u8],
 ) -> Result<(), Error> {
-    let (axes, _) = slot.axes();
-    let (experts, rows, cols) = (axes[0], axes[1], axes[2]);
+    let (axes, dims) = slot.axes();
+    let (experts, rows, cols) = if dims == 2 {
+        (1, axes[0], axes[1])
+    } else {
+        (axes[0], axes[1], axes[2])
+    };
     let eb = tessera_mem::mxfp4p::expert_bytes(rows, cols);
     if bytes.len() != experts * eb {
         return Err(Error::WeightSize {

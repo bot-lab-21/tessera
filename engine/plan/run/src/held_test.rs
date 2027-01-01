@@ -307,3 +307,29 @@ fn shared_budget_ledger() {
     let over = u2.base().try_reserve(8192);
     assert!(matches!(over, Err(OverBudget { .. })));
 }
+
+#[test]
+fn upload_2d_mxfp4p() {
+    let [mx4, mx4p] = ["mxfp4", "mxfp4p"].map(|n| tessera_lower::form::named(n).unwrap());
+    let (rows, cols) = (4usize, 64usize);
+    let mut slot = Slot::floats(0, rows * cols);
+    (slot.form, slot.dims, slot.shape) = (mx4p, 2, [rows as u32, cols as u32, 0, 0]);
+    assert!(crate::weights::is_mxfp4p_upload(mx4, slot));
+    let mut bad = slot;
+    bad.shape[1] = 48;
+    assert!(!crate::weights::is_mxfp4p_upload(mx4, bad));
+    let plan = Plan {
+        buffers: vec![slot.bytes()],
+        weights: vec![loaded(0, slot)],
+        ..Plan::default()
+    };
+    let mut runner = crate::open(plan, &host()).unwrap();
+    let vals: Vec<f32> = (0..rows * cols)
+        .map(|i| ((i % 13) as f32 - 6.0) * 0.25)
+        .collect();
+    let raw = mx4.pack(&vals);
+    crate::weights::upload_mxfp4p(&mut *runner, 0, slot, &raw).unwrap();
+    let mut want = vec![0u8; raw.len()];
+    tessera_mem::mxfp4p::repack_expert(&raw, &mut want, rows, cols);
+    assert_eq!(runner.held().bytes(slot).unwrap(), want);
+}
