@@ -174,7 +174,10 @@ impl Scheme {
     }
 
     pub(crate) fn allows_nvfp4(&self) -> bool {
-        matches!(self, Self::NvFp4 | Self::Mixed { .. })
+        matches!(
+            self,
+            Self::NvFp4 | Self::MixedFp8 { .. } | Self::Mixed { .. }
+        )
     }
 
     pub(crate) fn fp8_block(&self) -> Option<[usize; 2]> {

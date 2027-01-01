@@ -385,6 +385,8 @@ fn pairs_ue8m0_mxfp4() {
     let vals = sample_data(4 * 64);
     let mx4_want = block::MXFP4.pack(&vals);
     let (_, mx4_s, mx4_c) = split_blocks(&mx4_want, 0, 1, 16);
+    let nv4_want = block::NVFP4.pack(&vals);
+    let (nv4_h, nv4_s, nv4_c) = split_blocks(&nv4_want, 4, 1, 8);
     let dir = stage_dir(
         "ue8m0_mx4",
         Some(cfg),
@@ -393,10 +395,14 @@ fn pairs_ue8m0_mxfp4() {
             spec("l0.attn.scale", "F8_E8M0", &[2, 2], fp8_scales.clone()),
             spec("l0.exp.weight", "I8", &[4, 32], mx4_c),
             spec("l0.exp.scale", "F8_E8M0", &[4, 2], mx4_s),
+            spec("l0.nv.weight", "U8", &[4, 32], nv4_c),
+            spec("l0.nv.weight_scale", "F8_E4M3", &[4, 4], nv4_s),
+            spec("l0.nv.weight_scale_2", "F32", &[], nv4_h),
         ],
     );
     let offer = crate::open(&dir, None).unwrap();
     assert_eq!(offer.packed("l0.exp.weight").unwrap(), mx4_want);
+    assert_eq!(offer.packed("l0.nv.weight").unwrap(), nv4_want);
     let attn = offer.packed("l0.attn.weight").unwrap();
     let row_b = 2 * 33;
     assert_eq!(attn.len(), 64 * row_b);
