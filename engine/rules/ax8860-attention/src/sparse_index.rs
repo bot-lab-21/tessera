@@ -193,6 +193,35 @@ fn compile_best(
     None
 }
 
+fn live_cand_len(tree: &Tree, c: T, cand_stride: usize, cand_off: usize) -> usize {
+    let raw = cand_stride - cand_off;
+    let Term::Op(Op::SparseIndex(src)) = tree.node(c).term else {
+        return raw;
+    };
+    if src.has_cand || src.cand_topk == 0 || cand_off < src.topk as usize || src.ratio == 0 {
+        return raw;
+    }
+    let Some(&sk) = tree.node(c).args.get(2) else {
+        return raw;
+    };
+    let sctx = if src.ragged {
+        let &[ss, _, skd] = &tree.node(sk).shape[..] else {
+            return raw;
+        };
+        let Some((k_ctx, _, _, _)) = kept_comp(tree, sk, ss, skd) else {
+            return raw;
+        };
+        k_ctx
+    } else if let Some(&c_dim) = tree.node(sk).shape.get(1) {
+        c_dim
+    } else {
+        return raw;
+    };
+    let blks = (sctx / src.ratio as usize).div_ceil(src.block_size.max(1) as usize);
+    let live = blks.saturating_sub(cand_off - src.topk as usize);
+    raw.min(live.max(1))
+}
+
 fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let node = tree.node(at);
     let Term::Op(Op::SparseIndex(cfg)) = &node.term else {
@@ -251,7 +280,7 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let q_form = plain(tree.node(q).form);
     let w_form = plain(tree.node(w).form);
     let (fq, fw, fk) = (fp32_flag(q_form)?, fp32_flag(w_form)?, fp32_flag(k_form)?);
-    let (cand, cand_stride, cand_off) = if cfg.has_cand {
+    let (cand, cand_stride, cand_off, cand_len) = if cfg.has_cand {
         let c = *node.args.get(3)?;
         if tree.node(c).form.name() != "u32" {
             return None;
@@ -261,9 +290,10 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         if stride <= off {
             return None;
         }
-        (Some(c), stride, off)
+        let len = live_cand_len(tree, c, stride, off);
+        (Some(c), stride, off, len)
     } else {
-        (None, 1, 0)
+        (None, 1, 0, 1)
     };
     let (sl, pos) = if cfg.ragged {
         let off = 3 + usize::from(cfg.has_cand);
@@ -287,7 +317,7 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let max_core = total_rows.div_ceil(active);
     let max_comp = ctx / ratio;
     let max_cols = if cfg.has_cand {
-        (cand_stride - cand_off) * bs
+        cand_len * bs
     } else {
         max_comp
     };
@@ -325,6 +355,7 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         ("has_cand", usize::from(cfg.has_cand)),
         ("cand_stride", cand_stride),
         ("cand_off", cand_off),
+        ("cand_len", cand_len),
         ("fp32_q", fq),
         ("fp32_w", fw),
         ("fp32_k", fk),

@@ -407,7 +407,7 @@ fn runs_rope_qsa_group() {
 
 fn si_graph(dm: [u64; 4], p: [u32; 5], cs: u64, mode: u8) -> Graph {
     let ([s, cx, ih, id], f, (hc, ragged)) = (dm, Dim::fixed, (cs > 0, mode > 0));
-    let cfg = SparseIndex {
+    let mut cfg = SparseIndex {
         ratio: p[0],
         topk: p[1],
         cand_topk: p[2],
@@ -437,7 +437,9 @@ fn si_graph(dm: [u64; 4], p: [u32; 5], cs: u64, mode: u8) -> Graph {
     let (a, at) = ([&n[b], &n[b + 1]], Some([&n[b + 2], &n[b + 3]]));
     let k = (mode == 2).then(|| m.cache_comp(&pk, p[0], &n[2], a));
     let k = k.unwrap_or_else(|| n[2].append(&pk, a));
-    let y = m.sparse_index(cfg, [&n[0], &n[1], &k], hc.then(|| &n[3]), at);
+    let mut y = m.sparse_index(cfg, [&n[0], &n[1], &k], hc.then(|| &n[3]), at);
+    (cfg.cand_topk, cfg.cand_off, cfg.has_cand) = (0, p[1], true);
+    let _ = (mode == 3).then(|| y = m.sparse_index(cfg, [&n[0], &n[1], &k], Some(&y), at));
     m.finish([(Role::Tokens, &y)])
 }
 
@@ -471,6 +473,8 @@ fn runs_sparse_index() {
     let fill = |t: &Tensor, v| Tensor::f32(t.shape.clone(), vec![v; t.len()]);
     (x1[0], x1[1], x1[2]) = (fill(&x1[0], 1.0), fill(&x1[1], -1.0), fill(&x1[2], 1.0));
     chk(&g1, &sz1, &dev, &x1);
+    let g2 = si_graph([2, 136, 4, 32], [1, 8, 2048, 8, 0], 0, 3);
+    chk(&g2, &sz0, &dbf, &x0);
     dev.kept = kept::named("paged").unwrap();
     assert!(lower(&g0, 0, &sz0, &dev).is_err() && lower(&d2(1, 16, 2, 24), 0, &[], &dbf).is_err());
 }

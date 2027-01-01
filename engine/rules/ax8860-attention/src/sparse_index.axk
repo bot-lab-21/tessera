@@ -16,6 +16,7 @@ param bs = 8
 param has_cand = 0 in [0, 1]
 param cand_stride = 1
 param cand_off = 0
+param cand_len = 1
 param fp32_q = 0 in [0, 1]
 param fp32_w = 0 in [0, 1]
 param fp32_k = 0 in [0, 1]
@@ -32,7 +33,6 @@ program_bytes prog_kb * 1024
 
 let v_rows = max(row_batch, 2)
 let max_comp = ctx / ratio
-let cand_len = max(cand_stride - cand_off, 1)
 let max_cols = has_cand * (cand_len * bs) + (1 - has_cand) * max_comp
 let max_blks = div_ceil(max_comp, bs)
 let live_blk_cols = max_blks * bs
@@ -59,6 +59,7 @@ assert id % 16 == 0, "index dim must be a multiple of 16"
 assert ratio >= 1 && ctx >= ratio, "context must be at least ratio"
 assert topk >= 1, "topk must be positive"
 assert bs >= 1, "block size must be positive"
+assert cand_len >= 1 && (has_cand == 0 || cand_off + cand_len <= cand_stride), "invalid cand_len"
 assert active_cores <= n_cores, "active_cores exceeds n_cores"
 
 if fp32_q == 1 {
