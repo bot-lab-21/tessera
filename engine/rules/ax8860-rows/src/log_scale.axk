@@ -1,0 +1,125 @@
+# Position-dependent log scaling: y[p, j] = x[p, j] * (1 + alpha * ln(max(1, (pos[p] + 1) / floor))).
+kernel log_scale
+
+param n_cores = 1 in [1, 4]
+param active_cores = 1 in [1, 2, 3, 4]
+param rows = 1
+param span = 16
+param fp32_x = 1 in [0, 1]
+param fp32_out = 1 in [0, 1]
+param tile_w = 512
+param row_tile = 16
+
+cores n_cores
+
+let r_start = min(core, active_cores) * rows / active_cores
+let r_own = min(core + 1, active_cores) * rows / active_cores - r_start
+
+if fp32_x == 1 {
+    input x fp32[rows, span]
+} else {
+    input x bf16[rows, span]
+}
+input ids s32[rows]
+if fp32_out == 1 {
+    output out fp32[rows, span]
+} else {
+    output out bf16[rows, span]
+}
+
+include "ids.axk"
+include "int_math.axk"
+include "constants"
+
+const unity32 = teng.fp32(1.0)
+const zero32 = teng.fp32(0.0)
+const log2_tbl = teng.log2_table()
+
+if r_own == 0 {
+    segment {
+        z0 = load zero32
+        buffer dummy fp32[1, 16]
+        dummy[:] = teng.min(z0, z0) on teng[0]
+    }
+} else {
+    let aligned = (span % 16 == 0)
+    for pass in 0..div_ceil(r_own, row_tile) {
+        let r0 = r_start + pass * row_tile
+        let rn = min(row_tile, r_own - pass * row_tile)
+        let id_pad = div_ceil(rn, 8) * 8
+        segment {
+            one32 = load unity32
+            inv_f = load inv_floor
+            a_ln2 = load alpha_ln2
+            lg = load log2_tbl
+            keep buffer tau fp32[id_pad, 1]
+            buffer raw s32[id_pad]
+            raw[..rn] = load ids[r0..+rn] on sdma[0]
+            for i in rn..id_pad {
+                raw[i..+1] = load ids[r0..+1] on sdma[0]
+            }
+            to_values_u32(tau, raw, id_pad)
+            tau[:] = teng.add(tau, one32) on teng[0]
+            tau[:] = teng.mul(tau, inv_f) on teng[0]
+            tau[:] = teng.max(tau, one32) on teng[0]
+            tau[:] = teng.log2(lg, tau) on teng[0]
+            tau[:] = teng.mul_add(tau, a_ln2, one32) on teng[0]
+        }
+        for tb in 0..div_ceil(span, tile_w) {
+            let off = tb * tile_w
+            let len = min(tile_w, span - off)
+            let pad = div_ceil(len, 16) * 16
+            if aligned == 1 && len == pad {
+                segment {
+                    one32 = load unity32
+                    buffer v fp32[rn, pad]
+                    if fp32_x == 1 {
+                        v[:] = load x[r0..+rn, off..+len] on sdma[0]
+                    } else {
+                        buffer lo bf16[rn, pad]
+                        lo[:] = load x[r0..+rn, off..+len] on sdma[0]
+                        v[:] = teng.mul(lo, one32) on teng[0]
+                    }
+                    for g in 0..div_ceil(rn, 8) {
+                        let g0 = g * 8
+                        let gn = min(8, rn - g0)
+                        v[g0..+gn, :] = teng.mul(v[g0..+gn, :], tau[g0..+gn, :]) on teng[g % 4]
+                    }
+                    if fp32_out == 1 {
+                        out[r0..+rn, off..+len] = store v on sdma[1]
+                    } else {
+                        buffer lo_out bf16[rn, pad]
+                        lo_out[:] = teng.mul(v, one32) on teng[0]
+                        out[r0..+rn, off..+len] = store lo_out on sdma[1]
+                    }
+                }
+            } else {
+                for ri in 0..rn {
+                    let r = r0 + ri
+                    segment {
+                        one32 = load unity32
+                        z0 = load zero32
+                        buffer v fp32[1, pad]
+                        if fp32_x == 1 {
+                            v[:] = teng.min(z0, z0) on teng[0]
+                            v[:, ..len] = load x[r..+1, off..+len] on sdma[0]
+                        } else {
+                            buffer lo bf16[1, pad]
+                            lo[:] = teng.min(z0, z0) on teng[0]
+                            lo[:, ..len] = load x[r..+1, off..+len] on sdma[0]
+                            v[:] = teng.mul(lo, one32) on teng[0]
+                        }
+                        v[:] = teng.mul(v, tau[ri..+1, :]) on teng[0]
+                        if fp32_out == 1 {
+                            out[r..+1, off..+len] = store v[:, ..len] on sdma[1]
+                        } else {
+                            buffer lo_out bf16[1, pad]
+                            lo_out[:] = teng.mul(v, one32) on teng[0]
+                            out[r..+1, off..+len] = store lo_out[:, ..len] on sdma[1]
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

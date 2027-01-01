@@ -382,3 +382,28 @@ fn gathers_kept_sequences() {
         }
     }
 }
+
+#[test]
+fn scales_rows() {
+    let (ls, d, f) = ("ax8860_log_scale", Pins::default(), |s| named(s).unwrap());
+    let mx = |a, b| d.clone().activations(f(a)).outputs(f(b));
+    let pt = [floats([Rows, DimName::Heads, Hidden]), ids([Rows])];
+    for (h, w, pins, lim, ks) in [
+        (4, 16, d.clone(), 2e-5, "core_rows=2,max_cores=3"),
+        (4, 16, bf16_pins(), 6e-3, "tile_w=16,row_tile=2"),
+        (4, 16, mx("bf16", "f32"), 6e-3, "max_cores=1"),
+        (4, 16, mx("f32", "bf16"), 6e-3, "core_rows=4"),
+        (1, 10, d, 2e-5, "tile_w=16"),
+        (1, 37, bf16_pins(), 6e-3, "tile_w=16"),
+    ] {
+        let m = model(&[(DimName::Heads, h), (Hidden, w)]);
+        let [x, pos] = m.entry(EntryKind::Forward, pt.clone());
+        let g = m.finish([(Logits, &x.log_scale(&pos, 4.0, 0.1))]);
+        let mut pa = Parity::new(&g, pins);
+        ks.split(',')
+            .for_each(|k| pa.device.knobs.parse(&format!("{ls}:{k}")).unwrap());
+        let mut xs = pa.inputs(&[(Rows, 6)]);
+        xs[1] = Values::u32(vec![6], vec![0, 3, 4, 15, 255, 8192]);
+        assert!(pa.step(&[(Rows, 6)], &xs, &[ls]) < lim);
+    }
+}
