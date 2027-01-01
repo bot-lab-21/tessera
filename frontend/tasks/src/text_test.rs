@@ -64,6 +64,9 @@ fn whole_characters() {
     );
     let (spaced, _) = check_spool(&[10, 20, 30, 20], decode);
     assert_eq!(spaced, ["hello", " world", " ", " world"]);
+    for prompt in [&[30, 3, 4, 5, 6, 9][..], &[10, 1]] {
+        assert_eq!(Spool::after(prompt, decode).push(30, decode), " ");
+    }
     let mut seq = [10, 20].repeat(1_000);
     seq.extend(std::iter::repeat_n(9, 100));
     seq.extend(std::iter::repeat_n(30, 100));

@@ -45,6 +45,8 @@ pub(super) struct Live {
     generate: Arc<Generate>,
     id: LiveId,
     mark: Option<LiveMark>,
+    /// The tokens last set, which the next answer follows.
+    prompt: Vec<u32>,
 }
 
 impl Live {
@@ -55,6 +57,7 @@ impl Live {
             generate,
             id,
             mark: None,
+            prompt: Vec::new(),
         })
     }
 }
@@ -70,9 +73,11 @@ impl LiveSequence for Live {
         visual: Option<Arc<VisualPrompt>>,
     ) -> Result<usize, Error> {
         let id = self.id;
-        self.line.call(true, move |batch| {
-            batch.live_set_visual(id, &tokens, visual)
-        })
+        let (kept, tokens) = self.line.call(true, move |batch| {
+            Ok((batch.live_set_visual(id, &tokens, visual)?, tokens))
+        })?;
+        self.prompt = tokens;
+        Ok(kept)
     }
 
     fn peek(&mut self, ids: Vec<u32>) -> Result<Vec<f32>, Error> {
@@ -101,7 +106,7 @@ impl LiveSequence for Live {
 
     fn generate(&mut self, params: Params, sink: Sink) -> Result<(), Error> {
         let request = self.generate.request(Vec::new(), &[], None, &params, 0)?;
-        let sink = Answer::new(self.generate.clone(), params, sink, None, &[]).into_sink();
+        let sink = Answer::new(self.generate.clone(), params, sink, None, &self.prompt).into_sink();
         let id = self.id;
         self.line
             .call(false, move |batch| batch.live_generate(id, request, sink))

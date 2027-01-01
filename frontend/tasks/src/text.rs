@@ -27,18 +27,35 @@ fn fresh_tail(safe: &str, sent: &str) -> String {
 }
 
 impl Spool {
-    /// A spool whose text follows the last whole prompt token.
+    /// A spool primed with the prompt's last whole text.
     pub fn after(prompt: &[u32], decode: impl Fn(&[u32]) -> String) -> Self {
-        let whole = |&id: &u32| {
-            let text = decode(&[id]);
-            let clean = !text.is_empty() && !text.ends_with('\u{fffd}');
-            clean.then(|| Self {
-                buf: vec![id],
-                anchor: 1,
-                sent: text,
-            })
+        let whole = |text: &str| !text.is_empty() && !text.ends_with('\u{fffd}');
+        let primed = |ids: &[u32], sent: String| Self {
+            buf: ids.to_vec(),
+            anchor: ids.len(),
+            sent,
         };
-        prompt.iter().rev().find_map(whole).unwrap_or_default()
+        // A character spans at most `PENDING + 1` byte tokens.
+        let mut tries = PENDING + 1;
+        for start in (0..prompt.len()).rev() {
+            // Skip tokens whose own text is empty, such as specials.
+            let own = decode(&prompt[start..=start]);
+            if own.is_empty() {
+                continue;
+            }
+            if tries > 0 {
+                tries -= 1;
+                let text = decode(&prompt[start..]);
+                if whole(&text) {
+                    return primed(&prompt[start..], text);
+                }
+            }
+            // Suffixes from here end in U+FFFD, so take the token.
+            if whole(&own) {
+                return primed(&prompt[start..=start], own);
+            }
+        }
+        Self::default()
     }
 
     /// Adds `id`. Returns the text it completes, if any.
