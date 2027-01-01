@@ -5,6 +5,7 @@ use crate::ranks::SAVE_STATE;
 use crate::{Engine, Error};
 use std::sync::atomic::{AtomicBool, Ordering};
 use tessera_engine_hooks::{StateOp, snap_need};
+use tessera_kv::PageKey;
 use tessera_run::run::state_slices;
 use tessera_run::sizer;
 
@@ -64,6 +65,34 @@ impl Engine {
         self.flush_state_ops()?;
         let words = [SAVE_STATE, slot, snap].map(u32::to_le_bytes);
         self.round(words.as_flattened()).map(drop)
+    }
+
+    /// Loads `slot`'s stored state once every rank has its own.
+    pub(crate) fn load_stored_state(
+        &mut self,
+        key: Option<PageKey>,
+        slot: u32,
+    ) -> Result<bool, Error> {
+        let mut buf = Vec::new();
+        let read = self.read_state(key, &mut buf);
+        // An upload before the vote would strand this rank ahead.
+        let vote = read.as_ref().map_or(0, |&ok| 1 + usize::from(ok));
+        match self.sync_min(vote)? {
+            0 => Err(read.err().unwrap_or(Error::RowPlace)),
+            1 => Ok(false),
+            _ if self.runner.upload_state(slot, &buf)? => Ok(true),
+            _ => Err(Error::RowPlace),
+        }
+    }
+
+    /// Reads one stored state into `buf`. False on a miss.
+    fn read_state(&mut self, key: Option<PageKey>, buf: &mut Vec<u8>) -> Result<bool, Error> {
+        self.ensure_kept_plan()?;
+        let (Some(store), Some(key)) = (self.kv_store.as_mut(), key) else {
+            return Ok(false);
+        };
+        buf.resize(store.state_bytes(), 0);
+        store.load_state(key, buf).map_err(Error::Store)
     }
 
     /// Runs the save that rank 0 told, with its votes.

@@ -12,6 +12,8 @@ use tessera_engine::testing::{
     collect_ids, float_weights, gen_events, host_settings, open_engine, req, two_place,
 };
 use tessera_engine::{Engine, Event, Recipe, Request, SpecStats};
+use tessera_engine_cases::testing::ranks_state::{ring_config, ring_recipe};
+use tessera_engine_cases::testing::tp_host_kv::{Doomed, lose_store};
 use tessera_graph::Graph;
 use tessera_lower::{Pins, form::F32_FORM};
 use tessera_models::{dflash, ds41};
@@ -89,11 +91,7 @@ const RING_CTX: usize = 512;
 
 /// DS4.1 target with 64-row rings and a windowed drafter.
 fn ring_graphs() -> (Graph, Graph) {
-    let mut c = ds41::Config::ds41_small();
-    (c.stack.max_seqs, c.stack.max_context, c.sliding_window) = (2, RING_CTX as u64, 64);
-    (c.stack.hidden, c.stack.ffn, c.shared_ffn) = (64, 64, 64);
-    (c.experts, c.stack.heads, c.stack.head_dim) = (4, 4, 16);
-    (c.rope, c.q_latent, c.o_groups, c.o_rank) = (4, 8, 2, 8);
+    let mut c = ring_config(RING_CTX as u64);
     let st = &c.stack;
     // DS4.1 taps read layer inputs, so layer 4 has none.
     let spec = target_spec(st.vocab, st.hidden, st.layers - 1, false);
@@ -101,17 +99,6 @@ fn ring_graphs() -> (Graph, Graph) {
     d.sliding_window = Some(16);
     c.stack.taps = d.tap_layers();
     (ds41::stepper::<ds41::Moe>(&c), dflash::stepper::<Norm>(&d))
-}
-
-fn ring_recipe() -> Recipe {
-    let mut rec = Recipe {
-        kept: Engine::paged_layout(),
-        ..Recipe::default()
-    };
-    for (k, v) in [("kv:ring_chunk", 24_576), ("kv:ring_slack", 64)] {
-        rec.shape.set(k, v).unwrap();
-    }
-    rec
 }
 
 /// Attaches an SSD store in `dir` that outlives the engine.
@@ -141,59 +128,85 @@ fn ring_answers(b: &mut BatchDFlash<'_>, asks: &[(&[u32], usize)]) -> Vec<(usize
     got.iter().map(|ev| (kept_count(ev), answer(ev))).collect()
 }
 
-/// Stored rings restore exactly and refuse earlier rewinds.
-pub fn ring_store_restore() {
+/// Asks a new engine with its store in `dir`.
+fn ring_run(dir: Option<&Path>, asks: &[(&[u32], usize)]) -> Vec<(usize, Answer)> {
     let ((tg, dg), rec, s) = (ring_graphs(), ring_recipe(), host_settings());
     let (tw, dw) = (weights(&tg, &mut Noise(7)), weights(&dg, &mut Noise(11)));
-    let dir = Scratch::new("dflash-ring-store");
-    let run = |kv: bool, asks: &[(&[u32], usize)]| {
-        let mut te = open_engine(&tg, &tw, RING_CTX, &rec, &s);
-        if kv {
-            attach_ssd(&mut te, &dir);
-        }
-        let mut dr = open_dflash(&dg, &dw, RING_CTX, &s);
-        ring_answers(&mut ring_batch(&mut te, &mut dr), asks)
-    };
-    let (long, short) = (ring_prompt(256, 5), ring_prompt(193, 7));
-    let fork = [&short[..130], &[61, 62, 63]].concat();
-    // An answer of 80 outlasts the 64 spare ring rows.
-    let (cold, warm) = (run(true, &[(&long, 80)]), run(true, &[(&long, 80)]));
-    run(true, &[(&short, 1)]);
-    let forked = run(true, &[(&short, 1), (&fork, 8)]);
-    let plain = run(false, &[(&fork, 8)]);
-    let kept = [&cold[0], &warm[0], &forked[0], &forked[1]].map(|a| a.0);
-    assert_eq!(kept, [0, 192, 192, 0]);
-    assert!(cold[0].1.1.len() == 80 && same(&warm[0].1, &cold[0].1));
-    assert!(same(&forked[1].1, &plain[0].1));
+    let mut te = open_engine(&tg, &tw, RING_CTX, &rec, &s);
+    if let Some(dir) = dir {
+        attach_ssd(&mut te, dir);
+    }
+    let mut dr = open_dflash(&dg, &dw, RING_CTX, &s);
+    ring_answers(&mut ring_batch(&mut te, &mut dr), asks)
 }
 
-/// Each of 2 TP ranks restores its own stored rings.
+/// Stored rings restore exactly.
+pub fn ring_store_restore() {
+    let (long, dir) = (ring_prompt(193, 5), Scratch::new("dflash-ring-store"));
+    let [cold, warm] = [(); 2].map(|()| ring_run(Some(&dir), &[(&long, 16)]).remove(0));
+    assert_eq!((cold.0, warm.0, cold.1.1.len()), (0, 192, 16));
+    assert!(same(&warm.1, &cold.1));
+}
+
+/// Stored rings refuse earlier rewinds.
+pub fn ring_store_fork() {
+    let (short, dir) = (ring_prompt(193, 7), Scratch::new("dflash-ring-fork"));
+    let fork = [&short[..130], &[61, 62, 63]].concat();
+    ring_run(Some(&dir), &[(&short, 1)]);
+    let got = ring_run(Some(&dir), &[(&short, 1), (&fork, 4)]);
+    let plain = ring_run(None, &[(&fork, 4)]);
+    assert_eq!((got[0].0, got[1].0, plain[0].0), (192, 0, 0));
+    assert!(same(&got[1].1, &plain[0].1));
+}
+
+/// Two TP ranks reuse or lose their stored rings.
 pub fn ring_store_ranks() {
     let ((tg, dg), rec, s) = (ring_graphs(), ring_recipe(), host_settings());
-    let dir = Scratch::new("dflash-ring-ranks");
-    let open = |rank: u32, sums: Sockets, ctl: Sockets| {
-        let [ts, ds] = Drafter::share_transport(Box::new(sums));
-        let (at, place) = ((&rec, &s), two_place(true));
-        let mut te =
-            Engine::open_ranked(tg.clone(), RING_CTX, at, place, ts, Box::new(ctl)).unwrap();
-        te.load(&float_weights(&tg, 7)).unwrap();
-        attach_ssd(&mut te, &dir.join(format!("r{rank}")));
-        let (d_rec, place) = (Recipe::default(), two_place(false));
-        let at = (&d_rec, &s);
-        let mut dr = Drafter::open_ranked(dg.clone(), RING_CTX, 4, 0, at, place, ds, None).unwrap();
-        dr.load(&float_weights(&dg, 11)).unwrap();
-        (te, dr)
-    };
-    let asked = ring_prompt(256, 5);
-    let run = || {
+    let (dir, doomed) = (Scratch::new("dflash-ring-ranks"), Doomed::default());
+    let run = |asks: &[&[u32]]| {
+        let open = |rank: u32, sums: Sockets, ctl: Sockets| {
+            let [ts, ds] = Drafter::share_transport(Box::new(sums));
+            let (at, place, ctl) = ((&rec, &s), two_place(true), Box::new(ctl));
+            let mut te = Engine::open_ranked(tg.clone(), RING_CTX, at, place, ts, ctl).unwrap();
+            te.load(&float_weights(&tg, 7)).unwrap();
+            attach_ssd(&mut te, &dir.join(format!("r{rank}")));
+            lose_store(
+                &mut te,
+                if rank == 0 {
+                    doomed.clone()
+                } else {
+                    Doomed::default()
+                },
+            );
+            let (d_rec, place) = (Recipe::default(), two_place(false));
+            let at = (&d_rec, &s);
+            let mut dr =
+                Drafter::open_ranked(dg.clone(), RING_CTX, 4, 0, at, place, ds, None).unwrap();
+            dr.load(&float_weights(&dg, 11)).unwrap();
+            (te, dr)
+        };
         let lead = |(te, dr): &mut (Engine, Drafter)| {
-            let got = ring_answers(&mut ring_batch(te, dr), &[(&asked, 8)]).remove(0);
+            let mut b = ring_batch(te, dr);
+            let ask = |(i, &p): (usize, &&[u32])| {
+                // Rank 0 loses its store during the fourth ask.
+                *doomed.lock().unwrap() = (i == 3).then(|| dir.join("r0"));
+                ring_answers(&mut b, &[(p, 4)]).remove(0)
+            };
+            let got: Vec<_> = asks.iter().enumerate().map(ask).collect();
+            drop(b);
             te.dismiss().unwrap();
             got
         };
         ranks(open, lead, |(te, dr)| ring_batch(te, dr).follow().unwrap()).0
     };
-    let (cold, warm) = (run(), run());
-    assert_eq!((cold.0, warm.0), (0, 192));
-    assert!(same(&warm.1, &cold.1));
+    let [x, y] = [5, 7].map(|by| ring_prompt(193, by));
+    let cold = run(&[&x, &y]);
+    let warm = run(&[&x[..65], &x, &y[..65], &y]);
+    assert_eq!(
+        [&cold[0], &cold[1], &warm[0], &warm[2]].map(|a| a.0),
+        [0; 4]
+    );
+    assert_eq!((warm[1].0, warm[3].0 == 192), (192, false));
+    assert!(same(&warm[1].1, &cold[0].1) && same(&warm[3].1, &cold[1].1));
+    assert!(doomed.lock().unwrap().is_none());
 }

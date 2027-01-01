@@ -1,29 +1,28 @@
 //! Ranked recurrent state, PLE, and host-tier KV replay tests.
 
-#[test]
-fn ranks_replay_snaps() {
-    tessera_engine_cases::testing::ranks_state::ranks_replay_snaps();
+macro_rules! check_tests {
+    ($($name:ident),* $(,)?) => {$(
+        #[test]
+        fn $name() {
+            tessera_engine_cases::testing::ranks_state::$name();
+        }
+    )*};
 }
 
-#[test]
-fn ranks_replay_ple() {
-    tessera_engine_cases::testing::ranks_state::ranks_replay_ple();
-}
-
-#[test]
-fn ranks_replay_paged() {
-    tessera_engine_cases::testing::ranks_state::ranks_replay_paged();
+check_tests! {
+    ranks_replay_snaps,
+    ranks_replay_ple,
+    ranks_replay_paged,
+    ranks_ernie_warm_replay,
+    ranks_vote_snaps,
+    ranks_lose_state,
+    ranks_lose_rings,
 }
 
 #[test]
 fn tp_host_kv_replay() {
     use tessera_engine_cases::testing::tp_host_kv::run_all;
     run_all();
-}
-
-#[test]
-fn ranks_ernie_warm_replay() {
-    tessera_engine_cases::testing::ranks_state::ranks_ernie_warm_replay();
 }
 
 #[test]
@@ -326,9 +325,4 @@ fn ranks_coalesce_and_snaps() {
         assert_eq!(res, fol.join().unwrap());
         assert_eq!(res.0, [want, want, true]);
     }
-}
-
-#[test]
-fn ranks_vote_snaps() {
-    tessera_engine_cases::testing::ranks_state::ranks_vote_snaps();
 }

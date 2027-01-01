@@ -43,7 +43,7 @@ pub use prefix::Prefixes;
 pub use remote::Transport;
 pub use reuse::{Begin, Why, begin};
 pub use spec::{GroupSpec, Keep, KvConfig, StoreKind, TierSpec};
-pub use store::{KvMsg, KvStore, PageStore, StoreStats, decode_msg, page_keys};
+pub use store::{KvMsg, KvStore, PageKey, PageStore, StoreStats, decode_msg, page_keys};
 pub use tessera_mem::{Move, PageCopy};
 pub use tier::{RamStore, TieredStore, mem_available};
 pub use tiering::{Aged, EVICT_COLD, EVICT_PINNED, Room, Spot, Tiering};

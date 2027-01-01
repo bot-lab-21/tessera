@@ -383,6 +383,23 @@ pub fn batch_events(batch: &mut Batch, tokens: &[u32], max_tokens: usize) -> Vec
     answer(batch, req(tokens, max_tokens))
 }
 
+/// Kept rows, ids and logprobs of one answer.
+pub fn ask_scored(b: &mut Batch, toks: &[u32], n: usize) -> (Option<usize>, Vec<u32>, Vec<f32>) {
+    let logprobs = Some(0);
+    let ev = answer(
+        b,
+        Request {
+            logprobs,
+            ..req(toks, n)
+        },
+    );
+    let lp = ev.iter().filter_map(|e| match e {
+        Event::Logprob(l) => Some(l.logprob),
+        _ => None,
+    });
+    (kept_k(&ev), collect_ids(&ev), lp.collect())
+}
+
 /// A one-span image at `pos` over a `[h, w]` grid.
 pub fn image(pos: u32, [grid_h, grid_w]: [u32; 2], embeddings: Vec<f32>) -> VisualPrompt {
     let len = grid_h * grid_w;

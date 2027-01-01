@@ -204,6 +204,7 @@ check_tests! {
     bailing_tree_verify => run_bailing_tree;
     bailing_tree_reuse => tree_reuse::bailing_tree_reuse;
     ring_store_restore => tree_reuse::ring_store_restore;
+    ring_store_fork => tree_reuse::ring_store_fork;
     ring_store_ranks => tree_reuse::ring_store_ranks;
     mla_tree_shards => mla_tree_shards;
     mla_tree_parity => mla_tree_parity;

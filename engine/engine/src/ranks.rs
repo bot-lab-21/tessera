@@ -828,6 +828,8 @@ impl Engine {
             self.ensure_kept_plan()?;
         }
         if lead && self.is_lead() {
+            // Queued restores must not land on a loaded state.
+            self.flush_state_ops()?;
             let _ = self.told(&msg.encode())?;
         }
         let (store, run) = (self.kv_store.as_mut().expect("kv_store"), &mut self.runner);
@@ -844,10 +846,7 @@ impl Engine {
                 return Ok(0);
             }
             KvMsg::LoadState(key, slot) => {
-                let mut buf = vec![0u8; store.state_bytes()];
-                let loaded = store.load_state(*key, &mut buf).map_err(Error::Store)?;
-                let ok = loaded && run.upload_state(*slot, &buf)?;
-                return self.sync_min(usize::from(ok));
+                return self.load_stored_state(Some(*key), *slot).map(usize::from);
             }
             _ => {}
         }

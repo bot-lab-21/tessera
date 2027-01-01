@@ -776,17 +776,9 @@ impl Hooks for Engine {
     }
     fn load_kv_state(&mut self, slot: u32, tokens: &[u32], pages: usize) -> Result<bool, Error> {
         self.require_synced()?;
-        let Some(store) = self.kv_store.as_mut() else {
-            return Ok(false);
-        };
-        let Some(bkey) = store.boundary_key(tokens, pages) else {
-            return Ok(false);
-        };
-        self.ensure_kept_plan()?;
-        let (store, run) = (self.kv_store.as_mut().expect("kv_store"), &mut self.runner);
-        let mut buf = vec![0u8; store.state_bytes()];
-        let loaded = store.load_state(bkey, &mut buf).map_err(Error::Store)?;
-        Ok(loaded && run.upload_state(slot, &buf)?)
+        let store = self.kv_store.as_ref();
+        let key = store.and_then(|d| d.boundary_key(tokens, pages));
+        self.load_stored_state(key, slot)
     }
 
     fn fill_local(&mut self, rows: &[Row]) -> Result<(), Error> {

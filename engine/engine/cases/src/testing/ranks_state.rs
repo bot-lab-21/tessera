@@ -1,13 +1,13 @@
 //! Ranked recurrent state and PLE replay parity tests.
 
 use super::ranks;
-use super::tp_host_kv::{Fault, SharedState, SpyRun};
+use super::tp_host_kv::{Doomed, Fault, SharedState, SpyRun, lose_store};
 use std::sync::{Arc, Mutex};
 use tessera_engine::comm::{Error as CommError, Sockets, Transport};
 use tessera_engine::kv::KvConfig;
 use tessera_engine::testing::{
-    batch_events, collect_ids, float_weights, host_settings, kept_k, loopback_links, ple_table,
-    row, two_place,
+    ask_scored, batch_events, collect_ids, float_weights, host_settings, kept_k, loopback_links,
+    ple_table, row, two_place,
 };
 use tessera_engine::{Batch, Engine, Error, Fair, PleStore, Row};
 use tessera_engine_hooks::{
@@ -17,7 +17,7 @@ use tessera_graph::Graph;
 use tessera_lower::{Recipe, Settings, Wants, kept};
 use tessera_models::decoder::{Config, stepper};
 use tessera_models::shared::Swiglu;
-use tessera_models::{inkling2 as ik, qwen4_exp as q4};
+use tessera_models::{ds41, inkling2 as ik, qwen4_exp as q4};
 use tessera_testkit::Scratch;
 use tessera_trace::Norm;
 
@@ -433,11 +433,10 @@ pub fn kv_bounds_align() {
 /// Dynamic paged KV preserves dedicated buffers during owned-attention probing.
 pub fn owned_dynamic_kv() {
     use tessera_engine::{Memory, sizer};
-    use tessera_models::ds41::{Config as Ds41Cfg, Moe as Ds41Moe, stepper as ds41_step};
 
-    let mut cfg = Ds41Cfg::ds41_small();
+    let mut cfg = ds41::Config::ds41_small();
     cfg.stack.max_context = 2048;
-    let graph = ds41_step::<Ds41Moe>(&cfg);
+    let graph = ds41::stepper::<ds41::Moe>(&cfg);
     let mut recipe = Recipe {
         kept: Engine::paged_layout(),
         kept_rows: Some(16_384),
@@ -587,4 +586,109 @@ pub fn ranks_vote_snaps() {
             (([false, true], [false, true]), [false, true])
         );
     }
+}
+
+/// DS4.1 model with 64-row sliding windows.
+pub fn ring_config(ctx: u64) -> ds41::Config {
+    let mut c = ds41::Config::ds41_small();
+    (c.stack.max_seqs, c.stack.max_context, c.sliding_window) = (2, ctx, 64);
+    (c.stack.hidden, c.stack.ffn, c.shared_ffn) = (64, 64, 64);
+    (c.experts, c.stack.heads, c.stack.head_dim) = (4, 4, 16);
+    (c.rope, c.q_latent, c.o_groups, c.o_rank) = (4, 8, 2, 8);
+    c
+}
+
+/// Paged recipe without owned rows, to plan fewer sizes.
+fn store_recipe() -> Recipe {
+    let mut rec = Recipe {
+        kept: Engine::paged_layout(),
+        ..snap_recipe()
+    };
+    rec.shape.set("ranks:own_rows", 0).unwrap();
+    rec
+}
+
+/// Keeps `ring_config` windows in 128-row rings.
+pub fn ring_recipe() -> Recipe {
+    let mut rec = store_recipe();
+    for (k, v) in [("kv:ring_chunk", 24_576), ("kv:ring_slack", 64)] {
+        rec.shape.set(k, v).unwrap();
+    }
+    rec
+}
+
+const LOSE_CTX: usize = 256;
+
+/// Checks two-rank answers as stored state is reused or lost.
+fn lose_state(g: &Graph, rec: &Recipe) {
+    let (s, dir, doomed) = (
+        host_settings(),
+        Scratch::new("lose-state"),
+        Doomed::default(),
+    );
+    let run = |asks: &[&[u32]]| {
+        let open = |rank: u32, sm: Sockets, ct: Sockets| {
+            let (at, place) = ((rec, &s), two_place(false));
+            let mut e =
+                Engine::open_ranked(g.clone(), LOSE_CTX, at, place, sm, Box::new(ct)).unwrap();
+            e.load(&float_weights(g, 3)).unwrap();
+            let at = dir.join(format!("r{rank}"));
+            let spec = format!("ssd:{},size=64M,persist=on,keep=all", at.display());
+            e.set_kv_store(&KvConfig::parse(&spec).unwrap()).unwrap();
+            lose_store(
+                &mut e,
+                if rank == 1 {
+                    doomed.clone()
+                } else {
+                    Doomed::default()
+                },
+            );
+            e
+        };
+        let lead = |e: &mut Engine| {
+            let mut b = Batch::new(e, Box::new(Fair));
+            b.reuse();
+            let ask = |(i, p): (usize, &&[u32])| {
+                // Rank 1 loses its store during the fourth ask.
+                *doomed.lock().unwrap() = (i == 3).then(|| dir.join("r1"));
+                ask_scored(&mut b, p, 4)
+            };
+            let got: Vec<_> = asks.iter().enumerate().map(ask).collect();
+            drop(b);
+            e.dismiss().unwrap();
+            got
+        };
+        ranks(open, lead, |e| e.follow().unwrap()).0
+    };
+    let [x, y] = [5, 7].map(|by| (0..193).map(|i| (i * by) % 12 + 1).collect::<Vec<u32>>());
+    let cold = run(&[&x, &y]);
+    let warm = run(&[&x[..65], &x, &y[..65], &y]);
+    assert_eq!(
+        [&cold[0], &cold[1], &warm[0], &warm[2]].map(|a| a.0),
+        [None; 4]
+    );
+    assert_eq!((warm[1].0, warm[3].0 == Some(192)), (Some(192), false));
+    for (w, c) in [(&warm[1], &cold[0]), (&warm[3], &cold[1])] {
+        assert_eq!((&w.1, w.2.len()), (&c.1, 4));
+        assert!(tessera_testkit::max_abs_diff(&w.2, &c.2) < 1e-3);
+    }
+    assert!(doomed.lock().unwrap().is_none());
+}
+
+/// Two ranks reuse or lose stored recurrent state.
+pub fn ranks_lose_state() {
+    let mut c = ik::Config::small();
+    (c.stack.max_context, c.stack.layers) = (LOSE_CTX as u64, 4);
+    (c.loop_start, c.loop_end, c.loop_passes) = (0, 0, 1);
+    c.global.truncate(4);
+    lose_state(&ik::stepper::<ik::Plain>(&c), &store_recipe());
+}
+
+/// Two ranks reuse or lose stored rings.
+pub fn ranks_lose_rings() {
+    let (c, rec) = (ring_config(LOSE_CTX as u64), ring_recipe());
+    let g = ds41::stepper::<ds41::Moe>(&c);
+    let ring = |i| tessera_lower::sliding_ring_with(&g, i, &rec.shape).is_some();
+    assert!((0..g.kept.len() as u32).any(ring));
+    lose_state(&g, &rec);
 }
