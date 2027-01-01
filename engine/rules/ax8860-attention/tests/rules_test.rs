@@ -225,6 +225,22 @@ fn runs_dual_pool_comp() {
     (x4[2], x4[3]) = (u32t(vec![0, 0, 1, 1]), u32t(vec![0, 1, 0, 1]));
     (x2[2], x2[3]) = (u32t(vec![0, 1]), u32t(vec![1, 1]));
     assert!(pk.peek_commit([&b4, &b2], [&x4, &x2], 2, &kp, r2[0]) < 1e-4);
+    let (f, c, mut v) = (f32::INFINITY, &x4[0], x4[0].floats().unwrap().to_vec());
+    (0..3).for_each(|i| v[i * 32 + 32..i * 32 + 64].fill([f, f32::NAN, -f][i]));
+    let (g4, t) = (dual_graph(4, 16, 32, 3), Tensor::f32(vec![4, 32], v));
+    let w = [Tensor::f32(vec![32], vec![1.0; 32])];
+    for k in ["ax8860_pool_kv:max_cores=2", "ax8860_pool_kv:max_cores=3"] {
+        pk.device.knobs.parse(k).unwrap();
+        let pl = lower(&g4, 0, &b4, &pk.device).unwrap();
+        let mut b = <[Board; 2]>::default();
+        for (sl, ps) in [([0, 1, 2, m], [0; 4]), ([0, 3, 1, m], [1, 0, 1, 1])] {
+            let (s, p) = (u32t(sl.into()), u32t(ps.into()));
+            let o0 = b[0].run(&pl, &w, &[c.clone(), c.clone(), s.clone(), p.clone()]);
+            let o1 = b[1].run(&pl, &w, &[t.clone(), t.clone(), s, p]);
+            assert!(o0[0][..128] == o1[0][..128] && o1[0][384..512] == [0; 128]);
+        }
+        assert!(b[0].run(&pl, &w, &x4)[0] == b[1].run(&pl, &w, &x4)[0]);
+    }
     same_ring(&dual_graph(1, 1_048_576, 32, 1), &pk.device, 1_048_576);
     assert!(lower(&dual_graph(2, 16, 24, 3), 0, &sz[..1], &pk.device).is_err());
     pk.device.kept = kept::named("paged").unwrap();

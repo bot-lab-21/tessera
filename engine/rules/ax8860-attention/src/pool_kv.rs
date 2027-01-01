@@ -2,7 +2,7 @@
 
 use crate::cache_comp::ramp_words;
 use crate::{ATTEND_INCLUDES, BEAT_BYTES};
-use tessera_ax8860_axk::{AxKernel, Axk, Const, KeptKernel, KeptOut, LACKS, fp32_flag, pick_cores};
+use tessera_ax8860_axk::{AxKernel, Axk, Const, KeptKernel, KeptOut, LACKS, fp32_flag};
 use tessera_graph::Op;
 use tessera_lower::form::F32_FORM;
 use tessera_lower::{Draft, Keeping, Load, Ops, Read, T, Term, Tree, plan_target};
@@ -96,23 +96,25 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         return None;
     }
     let tune = PoolTune::at(&tree.knobs, plan_target(tree, batch));
-    let mut cores = if ragged {
-        if seqs >= 2 && tune.max_cores() >= 4 && batch >= tune.core_rows() {
-            4
-        } else {
-            1
-        }
+    let work = if ragged { seqs } else { seqs * (batch / ratio) };
+    let mut active = if work >= 2
+        && tune.max_cores() >= 2
+        && (if ragged { batch } else { work }) >= tune.core_rows()
+    {
+        work.min(tune.max_cores())
     } else {
-        pick_cores(seqs * (batch / ratio), tune.core_rows(), tune.max_cores())
+        1
     };
     let keeping = state_idx.map(|_| tree.keeping());
     let copy_state = usize::from(keeping == Some(Keeping::Peeks));
     let inv_dim = 1.0 / dim as f32;
     let min_ramp = if ragged { seqs.max(ratio) } else { 8 };
     let max_tile = tune.row_tile().min(batch).max(1);
-    let make_base = |nc: usize, cs: usize| {
+    let make_base = |ac: usize, cs: usize| {
+        let nc = if ac > 1 { 4 } else { 1 };
         [
             ("n_cores", nc),
+            ("active_cores", ac),
             ("ragged", usize::from(ragged)),
             ("slots", seqs),
             ("batch", batch),
@@ -128,15 +130,15 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     };
     let (text, tile_used) = if let Some(hit) = compile_pool(
         tree,
-        &make_base(cores, copy_state),
+        &make_base(active, copy_state),
         inv_dim,
         cfg.eps,
         min_ramp,
         max_tile,
     ) {
         hit
-    } else if cores > 1 {
-        cores = 1;
+    } else if active > 1 {
+        active = 1;
         compile_pool(
             tree,
             &make_base(1, copy_state),
@@ -152,7 +154,7 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         Some(
             compile_pool(
                 tree,
-                &make_base(cores, 0),
+                &make_base(active, 0),
                 inv_dim,
                 cfg.eps,
                 min_ramp,
@@ -190,9 +192,9 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
             fresh: 1.0,
             ..Ops::default()
         },
-        trips: (out_len * ratio).div_ceil(8 * cores) as f64,
+        trips: (out_len * ratio).div_ceil(8 * active) as f64,
         group: 1,
-        threads: cores,
+        threads: active,
         written: (node.form.bytes(out_len) + state_bytes) as f64,
         ..Load::default()
     };
@@ -205,7 +207,7 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         base: AxKernel {
             name: "ax8860_pool_kv",
             text,
-            sizes: vec![seqs, batch, dim, ratio, cores],
+            sizes: vec![seqs, batch, dim, ratio, active],
             work: out_len * ratio * 6,
             reads: read_forms,
             writes,
