@@ -1,8 +1,8 @@
 //! Compressed group indexer (`Op::GroupIndex`) rule for the NPU.
 
-use crate::rope_util::{ROPE_COMMON_AXK, compile_tiered, swap_words, turn_words};
+use crate::rope_util::{ROPE_COMMON_AXK, swap_words, turn_words};
 use tessera_ax8860_axk::{
-    AxKernel, Axk, Const, IDS_AXK, INT_MATH_AXK, KeptKernel, KeptOut, LACKS, fp32_flag, pick_cores,
+    AxKernel, Axk, Const, IDS_AXK, INT_MATH_AXK, KeptKernel, KeptOut, LACKS, fp32_flag,
 };
 use tessera_graph::Op;
 use tessera_lower::form::{F32_FORM, U32_FORM, kv_read, plain};
@@ -25,11 +25,59 @@ const DIM_STEP: usize = 16;
 tessera_lower::knob_table! {
     kernel "ax8860_group_index" as GroupIndexTune;
     products = 4, knob 1..=64;
-    seg_groups = 32, knob 1..=1024;
     seg_picks = 8, knob 1..=1024;
     seg_expand = 8, knob 1..=1024;
     core_rows = 4, knob 1..=1024;
     max_cores = 4, knob 1..=4;
+}
+
+/// Active cores in `1..=4` and launch core count.
+fn core_split(rows: usize, tune: &GroupIndexTune) -> (usize, usize) {
+    let active = if rows >= tune.core_rows() {
+        rows.min(tune.max_cores()).clamp(1, 4)
+    } else {
+        1
+    };
+    let n_cores = if active > 1 { 4 } else { 1 };
+    (active, n_cores)
+}
+
+/// Checks if byte offsets fit exact fp32 integers.
+fn exact_offset(rows: usize, stride: usize) -> bool {
+    let Some(bytes) = rows.checked_mul(stride) else {
+        return false;
+    };
+    let odd = stride >> stride.trailing_zeros();
+    bytes <= i32::MAX as usize && rows.saturating_mul(odd) < (1 << 23)
+}
+
+/// Compiles `KERNEL` by halving `seg_picks`, `seg_expand`, and `products`.
+fn compile_kernel(
+    tree: &Tree,
+    base: &[(&'static str, usize)],
+    consts: &[(&'static str, Const)],
+    [max_sp, max_se, max_prods]: [usize; 3],
+) -> Option<&'static str> {
+    let mut sp = max_sp.max(1);
+    loop {
+        let mut se = max_se.max(1);
+        loop {
+            let mut p = base.to_vec();
+            p.extend([("seg_picks", sp), ("seg_expand", se)]);
+            if let Some((text, _)) = KERNEL.largest_with(tree, &p, consts, "products", max_prods) {
+                return Some(text);
+            }
+            if se == 1 {
+                break;
+            }
+            se /= 2;
+        }
+        if sp == 1 {
+            break;
+        }
+        sp /= 2;
+    }
+    None
 }
 
 fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
@@ -86,6 +134,15 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         }
         None => (F32_FORM, 1),
     };
+    let max_groups = (site.context / ratio).max(1);
+    if ragged
+        && !exact_offset(
+            site.seqs.checked_mul(max_groups)?,
+            site.dim.checked_mul(2 + 2 * fgrp)?,
+        )
+    {
+        return None;
+    }
     let keeping = site.state.map(|_| tree.keeping());
     let total_pick = if ragged {
         pick_rows
@@ -93,13 +150,10 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         site.seqs * pick_rows
     };
     let tune = GroupIndexTune::at(&tree.knobs, plan_target(tree, total_pick));
-    let cores = if ragged {
-        1
-    } else {
-        pick_cores(total_pick, tune.core_rows(), tune.max_cores())
-    };
+    let (active_cores, n_cores) = core_split(total_pick, &tune);
     let base = [
-        ("n_cores", cores),
+        ("n_cores", n_cores),
+        ("active_cores", active_cores),
         ("ragged", usize::from(ragged)),
         ("slots", site.seqs),
         ("pick_rows", pick_rows),
@@ -133,30 +187,13 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         ),
         ("swap_words", Const::Words(swap_words(rope, rope, false))),
     ];
-    let max_groups = (site.context / ratio).max(1);
     let max_prods = max_groups
         .div_ceil(PRODUCT_GROUPS)
         .min(tune.products())
         .max(1);
-    let max_sg = if ragged {
-        tune.seg_groups().min(max_groups)
-    } else {
-        1
-    };
     let max_sp = tune.seg_picks().min((cfg.group_topk as usize).max(1));
     let max_se = tune.seg_expand().min(cfg.group_topk as usize + 1);
-    let (text, _, _) = compile_tiered(
-        &KERNEL,
-        tree,
-        &base,
-        &consts,
-        [
-            ("seg_picks", max_sp),
-            ("seg_expand", max_se),
-            ("seg_groups", max_sg),
-        ],
-        ("products", max_prods),
-    )?;
+    let text = compile_kernel(tree, &base, &consts, [max_sp, max_se, max_prods])?;
     let commit_text = (keeping == Some(Keeping::Peeks)).then_some(text);
 
     let mut reads: Vec<Read> = site.reads.into_iter().map(Read::Node).collect();
@@ -192,9 +229,10 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
             fresh: 1.0,
             ..Ops::default()
         },
-        trips: (total_pick * max_groups * site.heads).div_ceil(PRODUCT_GROUPS * cores) as f64,
+        trips: (total_pick * max_groups * site.heads).div_ceil(PRODUCT_GROUPS * active_cores)
+            as f64,
         group: 1,
-        threads: cores,
+        threads: active_cores,
         written: U32_FORM.bytes(out_len) as f64,
         ..Load::default()
     };
