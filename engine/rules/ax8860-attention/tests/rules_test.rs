@@ -290,7 +290,7 @@ fn run_chk(g: &Graph, s: &Sz, d: &Device, w: &[Tensor], b: &mut Run, x: &[Tensor
     let raw = b.0.run(&pl, w, if pk > 0 { x } else { &xr });
     if pk > 0 {
         (assert!(!tail.is_empty()), pl.steps = tail);
-        xr[si] = u32t([vec![0; acc], vec![u32::MAX; xr[si].shape[0] - acc]].concat());
+        xr[si].bytes_mut()[acc * 4..].fill(0xff);
         b.0.run(&pl, w, &xr);
     }
     let want = &rk(g, w, &mut b.1, 0, &cl).unwrap()[0];
@@ -324,7 +324,7 @@ fn runs_rope_qsa_group() {
     }
     let mut q = QsaIndex {
         seqs: 2,
-        context: 16,
+        context: 32,
         max_rows: Some(16),
         row_scale: 1,
         heads: 2,
@@ -338,16 +338,15 @@ fn runs_rope_qsa_group() {
         block_cache: true,
     };
     let (gq, mut bp) = (pre(qsa_index(&q), 1, 4), bf16_pins());
-    let wq = [Tensor::f32(vec![32], vec![0.25; 32])];
     bp.kept = bp.activations;
-    let mut pb = Parity::new(&gq, bp);
-    let (mut sq, mut bq) = (Parity::new(&gq, Pins::default()), Run::default());
+    let (mut pb, mut sq) = (Parity::new(&gq, bp), Parity::new(&gq, Pins::default()));
+    let (wq, mut bq) = ([Tensor::f32(vec![32], vec![0.25; 32])], Run::default());
     let qr = ["ax8860_append", "ax8860_rope", "ax8860_qsa"];
     let qs: &[(&[u32], &[u32], usize)] = &[
         (&[0, 0, 0, 0, 1, 1, 1, 1], &[0, 1, 2, 3, 0, 1, 2, 3], 0),
         (&[0; 4], &[4, 5, 6, 7], 2),
-        (&[0, 0, 1, 1], &[6, 7, 4, 5], 0),
-        (&[0, 1], &[8, 5], 0),
+        (&[0, 0, 1, 1, 1, 1], &[6, 7, 4, 5, 6, 7], 0),
+        (&[1, 0, 1, 0], &[8, 8, 9, 9], 2),
     ];
     dev.knobs.parse("ax8860_qsa:max_cores=2").unwrap();
     pb.device.knobs.parse("ax8860_qsa:max_cores=3").unwrap();

@@ -155,7 +155,7 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let use_conv = has_cache == 1 && fq == 0 && fbk == 0;
     let copy_tile = tune
         .copy_tile()
-        .min(blocks_ctx.max(1))
+        .min(blocks.max(1))
         .min((65_536 / (d_pad * bk_eb)).max(1));
     let base_params = [
         ("n_cores", n_cores),
@@ -281,14 +281,11 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     ];
     let mut written = U32_FORM.bytes(out_len) as f64;
     if let Some(bf) = bk_form {
-        let bk_read_blocks = (if copy_cache == 1 {
-            slots * blocks_ctx
-        } else {
-            0
-        }) + if scored { rows * blocks } else { 0 };
+        let bk_read_blocks = (if copy_cache == 1 { slots * blocks } else { 0 })
+            + if scored { rows * blocks } else { 0 };
         read_bytes.push(bf.bytes(bk_read_blocks * dim) as f64);
         let bk_write_blocks = if copy_cache == 1 {
-            slots * blocks_ctx
+            slots * blocks
         } else {
             hit_blocks
         };

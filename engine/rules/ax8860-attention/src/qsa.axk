@@ -31,6 +31,8 @@ cores n_cores
 
 let blocks = keys / compress
 let blocks_ctx = context / compress
+let bk_out_blks = blocks * (copy_cache == 1) + blocks_ctx * (copy_cache == 0)
+let upd_lim = bk_out_blks * compress
 let d_pad = div_ceil(dim, 16) * 16
 let r_pad = max(16, div_ceil(rotary, 16) * 16)
 let b_pad = max(16, div_ceil(blocks, 16) * 16)
@@ -76,9 +78,9 @@ if has_cache == 1 {
 output out s32[rows, picks]
 if has_cache == 1 {
     if fp32_bk == 1 {
-        output bk_out fp32[slots, blocks_ctx, dim]
+        output bk_out fp32[slots, bk_out_blks, dim]
     } else {
-        output bk_out bf16[slots, blocks_ctx, dim]
+        output bk_out bf16[slots, bk_out_blks, dim]
     }
 }
 
@@ -99,9 +101,10 @@ const slots_f = teng.fp32(1.0 * slots)
 const slots_m1_f = teng.fp32(1.0 * (slots - 1))
 const rows_f = teng.fp32(1.0 * rows)
 const keys_m1_f = teng.fp32(1.0 * (keys - 1))
-const context_f = teng.fp32(1.0 * context)
-const context_m1_f = teng.fp32(1.0 * (context - 1))
+const upd_lim_f = teng.fp32(1.0 * upd_lim)
+const upd_lim_m1_f = teng.fp32(1.0 * (upd_lim - 1))
 const blocks_ctx_f = teng.fp32(1.0 * blocks_ctx)
+const bk_out_blks_f = teng.fp32(1.0 * bk_out_blks)
 const k_blk_bytes_f = teng.fp32(1.0 * k_blk_bytes)
 const bk_blk_bytes_f = teng.fp32(1.0 * bk_blk_bytes)
 const topk_p1 = teng.fp32(1.0 * (block_topk + 1))
@@ -307,9 +310,9 @@ if has_cache == 1 {
     if copy_cache == 1 {
         if core == 0 {
             for s in 0..slots {
-                for bt in 0..div_ceil(blocks_ctx, copy_tile) {
+                for bt in 0..div_ceil(blocks, copy_tile) {
                     let b0 = bt * copy_tile
-                    let bn = min(copy_tile, blocks_ctx - b0)
+                    let bn = min(copy_tile, blocks - b0)
                     segment {
                         if fp32_bk == 1 {
                             buffer ctmp fp32[bn, d_pad]
@@ -394,8 +397,8 @@ if has_cache == 1 {
             sf = load slots_f
             sm1 = load slots_m1_f
             rf_n = load rows_f
-            kbf = load context_f
-            kbm1 = load context_m1_f
+            kbf = load upd_lim_f
+            kbm1 = load upd_lim_m1_f
             keep buffer kn_p1 fp32[1, d_pad]
             keep buffer sl_safe fp32[1, rows_pad]
             keep buffer blk_safe fp32[1, rows_pad]
@@ -534,7 +537,14 @@ if has_cache == 1 {
             buffer sc_f fp32[8, 1]
             u_lin[:] = teng.mul_add(u_sl, bcf, u_bl) on teng[0]
             u_k_off[:] = teng.mul(u_lin, kbb) on teng[0]
-            u_bk_off[:] = teng.mul(u_lin, bkb) on teng[0]
+            if copy_cache == 1 {
+                bobf = load bk_out_blks_f
+                buffer u_bk_lin fp32[1, rows_pad]
+                u_bk_lin[:] = teng.mul_add(u_sl, bobf, u_bl) on teng[0]
+                u_bk_off[:] = teng.mul(u_bk_lin, bkb) on teng[0]
+            } else {
+                u_bk_off[:] = teng.mul(u_lin, bkb) on teng[0]
+            }
             u_pos[:] = teng.mul(u_bl, rf) on teng[0]
             clear(sc_f, z0)
             sc_f[..1, :] = teng.min(u_cnt[:, ..1], one32) on teng[0]
@@ -642,7 +652,7 @@ for ri in 0..r_own {
         km1 = load keys_m1_f
         sf = load slots_f
         sm1 = load slots_m1_f
-        bcf = load blocks_ctx_f
+        bobf = load bk_out_blks_f
         nhuge = load neg_huge
         tk_p1 = load topk_p1
         pk_tbl = load pick_idx_words
@@ -719,7 +729,7 @@ for ri in 0..r_own {
         if has_cache == 1 {
             buffer sl_c fp32[1, 8]
             sl_c[:] = teng.min(r_slot, sm1) on teng[0]
-            row_bk_base[:] = teng.mul(sl_c, bcf) on teng[0]
+            row_bk_base[:] = teng.mul(sl_c, bobf) on teng[0]
         } else {
             clear(row_bk_base, z0)
             if ragged == 1 {
