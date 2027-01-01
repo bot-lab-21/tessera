@@ -9,18 +9,19 @@
 #define QK_SCALE_UP 0x5f800000u
 #define QK_SCALE_DN 0x1f800000u
 
-// Branchless OCP FP8 e4m3 to f32 decode (matching tessera_codegen).
+// Branchless OCP FP8 e4m3 to f32 decode (matching tessera_graph::scalar).
 static inline float qk_e4m3_to_f32(uchar b) {
     uint x = (uint)b;
     uint e = (x >> 3u) & 0x0fu;
     uint m = x & 7u;
     bool nan = (e == 15u) && (m == 7u);
-    uint sgn = nan ? 0u : ((x & 0x80u) << 24u);
+    uint sgn = (x & 0x80u) << 24u;
     uint norm = ((e + 120u) << 23u) | (m << 20u);
     uint sub = as_uint((float)m * 0.001953125f);
-    uint body = nan ? 0u : (e == 0u ? sub : norm);
+    uint body = nan ? 0x7fc00000u : (e == 0u ? sub : norm);
     return as_float(sgn | body);
 }
+// End qk_e4m3_to_f32.
 
 // Round-to-nearest-even f32 to bf16.
 static inline ushort qk_to_bf16(float x) {
