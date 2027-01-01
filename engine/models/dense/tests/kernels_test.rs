@@ -16,8 +16,8 @@ use tessera_run_device::testing::host;
 use tessera_testkit::tools::{
     CUDA_FLAGS, CUDA_SUFFIX_MIN, CacheConfig, CompileJob, HIPRTC_H, JobOutcome, ROCM_FLAGS,
     RunStats, Sha256, assemble_ptx, cache_config, compile_jobs, compiler_id, cuda_arch_groups,
-    cuda_sm, job_digest, known_digests, parse_cache_config, ptx_digest, read_cache, resolve_jobs,
-    run_jobs, sha256_hex, sha256_parts, tool_version,
+    cuda_sm, job_digest, known_digests, metal_sdk, parse_cache_config, ptx_digest, read_cache,
+    resolve_jobs, run_jobs, sha256_hex, sha256_parts, tool_version,
 };
 use tessera_testkit::{graphs, run, scratch, toolkit};
 use tessera_trace::DimName::{Context, Rows, Seqs};
@@ -382,6 +382,8 @@ fn metal_kernels_compile() {
     if !toolkit("metal") {
         return;
     }
+    let sdk = metal_sdk();
+    println!("metal: {sdk}");
     let spec = BackendSpec {
         backend: Backend::Metal,
         tag: "metal",
@@ -391,7 +393,7 @@ fn metal_kernels_compile() {
         group_cuda: false,
         version_cmd: ("xcrun", &["-sdk", "macosx", "metal", "--version"]),
         flags: METAL_FLAGS.into(),
-        header: None,
+        header: Some(&sdk),
     };
     compile_cmd(
         spec,

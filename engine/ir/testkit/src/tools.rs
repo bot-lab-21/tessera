@@ -382,6 +382,18 @@ pub fn compile_jobs() -> usize {
     resolve_jobs(env_var, fallback)
 }
 
+/// The macOS SDK version and its default Metal language version.
+pub fn metal_sdk() -> String {
+    let sdk = tool_version("xcrun", &["-sdk", "macosx", "--show-sdk-version"]);
+    let args = "-sdk macosx metal -x metal -E -dM /dev/null".split(' ');
+    let macros = tool_version("xcrun", &args.collect::<Vec<_>>());
+    let language = macros
+        .lines()
+        .find_map(|l| l.strip_prefix("#define __METAL_VERSION__ "))
+        .expect("metal defines __METAL_VERSION__");
+    format!("SDK {}, __METAL_VERSION__ {language}", sdk.trim())
+}
+
 /// Captures compiler version output for cache keying.
 pub fn tool_version(program: &str, args: &[&str]) -> String {
     let (ok, out) = run(program, args, Path::new("."));
