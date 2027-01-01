@@ -63,6 +63,11 @@ fn parses_quant_schemes() {
     assert_eq!(nv, Some(Scheme::NvFp4));
     let mixed = Some(Scheme::Mixed { block: None });
     assert_eq!(q(r#""quant_method":"compressed-tensors""#), mixed);
+    assert_eq!(q(r#""quant_method":"quark""#), mixed);
+    assert_eq!(
+        q(r#""quant_method":"quark","weight_block_size":[128,128]"#),
+        Some(Scheme::Mixed { block })
+    );
     let hf = |algo: &str| {
         Layout::parse_hf_quant(&format!(r#"{{"quantization":{algo}}}"#)).map(|q| q.scheme)
     };
@@ -110,8 +115,10 @@ fn pairs_quant_forms() {
             spec("wq.qscale_weight", "F32", &[1, 2], floats(&[0.5, 2.0])),
             spec("l0.q_proj.weight", "F8_E4M3", &[4, 64], mx8_c),
             spec("l0.q_proj.weight_scale", "U8", &[4, 2], mx8_s),
-            spec("l0.k_proj_blocks", "U8", &[4, 2, 16], mx4_c),
-            spec("l0.k_proj_scales", "U8", &[4, 2], mx4_s),
+            spec("l0.k_proj_blocks", "U8", &[4, 2, 16], mx4_c.clone()),
+            spec("l0.k_proj_scales", "U8", &[4, 2], mx4_s.clone()),
+            spec("l0.u_proj.weight", "U8", &[4, 32], mx4_c),
+            spec("l0.u_proj.weight_scale", "U8", &[4, 2], mx4_s),
             spec("l0.v_proj.weight_packed", "U8", &[4, 32], nv_c.clone()),
             spec("l0.v_proj.weight_scale", "F8_E4M3", &[4, 4], nv_s.clone()),
             spec("l0.v_proj.weight_scale_2", "F32", &[1], nv_h),
@@ -126,7 +133,9 @@ fn pairs_quant_forms() {
     let offer = crate::open(&dir, None).unwrap();
     let slices = offer.slices();
     let find = |n: &str| slices.iter().find(|s| s.name == n).unwrap().clone();
-    assert_eq!(slices.len(), 7);
+    assert_eq!(slices.len(), 8);
+    assert_eq!(find("l0.u_proj.weight").stored, Stored::Form(&block::MXFP4));
+    assert_eq!(offer.packed("l0.u_proj.weight").unwrap(), mxfp4_want);
     assert_eq!(
         offer.floats("wq.weight").unwrap(),
         [vec![0.5; 32], vec![2.0; 32]].concat()
@@ -159,11 +168,19 @@ fn pairs_quant_forms() {
     let df = |n: &str| offer.is_decoded_float(&format!("l0.{n}.weight"));
     let decoded = ["gate_proj", "q_proj", "v_proj", "norm"].map(df);
     assert_eq!(decoded, [true, false, false, false]);
-    // Direct `Quant::new` with `Scheme::MxFp4`.
+    // Direct `Quant::new` with `Scheme::MxFp4` and `"quark"` config.
     let shards = Shards::from_files(vec![File::open(&dir.join("model.safetensors")).unwrap()]);
     let mx4_fp8 = Quant::new(shards, Scheme::MxFp4);
     assert_eq!(mx4_fp8.packed("l0.k_proj.weight").unwrap(), mxfp4_want);
     assert_eq!(mx4_fp8.floats("l0.gate_proj.weight").unwrap(), want_fp8);
+    std::fs::write(
+        dir.join("config.json"),
+        r#"{"quantization_config":{"quant_method":"quark"}}"#,
+    )
+    .unwrap();
+    let quark = crate::open(&dir, None).unwrap();
+    assert_eq!(quark.packed("l0.u_proj.weight").unwrap(), mxfp4_want);
+    assert_eq!(quark.floats("l0.gate_proj.weight").unwrap(), want_fp8);
 }
 
 #[test]

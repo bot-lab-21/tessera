@@ -122,6 +122,9 @@ impl Layout {
             "compressed-tensors" => Some(Scheme::Mixed {
                 block: block_groups(obj),
             }),
+            "quark" => Some(Scheme::Mixed {
+                block: parse_block(obj.get("weight_block_size")),
+            }),
             _ => None,
         }?;
         Some(Self {
