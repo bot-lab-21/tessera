@@ -152,41 +152,6 @@ fn pack_and_dot_edges() {
 }
 
 #[test]
-fn mxfp4p_roundtrip() {
-    use crate::block::MXFP4;
-    use crate::mxfp4p::{MXFP4P, expert_bytes, repack_tensor};
-    let (ex, rows, cols) = (4usize, 6usize, 64usize);
-    let eb = expert_bytes(rows, cols);
-    let raw: Vec<u8> = (0..ex * eb).map(|i| ((i * 37 + 11) & 0xFF) as u8).collect();
-    let planar = repack_tensor(&raw, [ex, rows, cols]);
-    let blks = rows * (cols / 32);
-    for e in 0..ex {
-        let (src_q, src_s) = planar[e * eb..(e + 1) * eb].split_at(blks * 16);
-        let mut unpacked = vec![0u8; eb];
-        let (q_in, _) = src_q.as_chunks::<16>();
-        let (dst, _) = unpacked.as_chunks_mut::<17>();
-        for ((q, &s), blk) in q_in.iter().zip(src_s).zip(dst) {
-            blk[0] = s;
-            blk[1..].copy_from_slice(q);
-        }
-        assert_eq!(unpacked, raw[e * eb..(e + 1) * eb]);
-    }
-    let cut_raw = MXFP4.share(&raw, [ex, rows, cols], [2, 3]).unwrap();
-    let cut_p = MXFP4P.share(&planar, [ex, rows, cols], [2, 3]).unwrap();
-    assert_eq!(cut_p, repack_tensor(&cut_raw, [ex, 3, cols]));
-    let bad = MXFP4P.share(&planar[..eb], [1, rows, cols], [0, 3]);
-    let bad_c = MXFP4P.share(&planar, [ex * rows, cols, 1], [0, 32]);
-    let ok_s = MXFP4P.shares(&[4, 256, 2304], 2, 576) && !MXFP4P.shares(&[4, 256, 2304], 2, 560);
-    assert!(bad.is_none() && bad_c.is_none() && ok_s && !MXFP4P.packs() && MXFP4P.offset(0) == 0);
-    assert!(std::panic::catch_unwind(|| MXFP4P.unpack(&planar, 0)).is_err());
-    assert!(std::panic::catch_unwind(|| MXFP4P.unpack_all(&planar)).is_err());
-    assert!(std::panic::catch_unwind(|| MXFP4P.offset(32)).is_err());
-    assert!(std::panic::catch_unwind(|| MXFP4P.pack(&[0.0; 32])).is_err());
-    let flat2d = MXFP4P.pack_shape(&[rows, cols], &vec![0.25f32; rows * cols]);
-    assert_eq!(flat2d.len(), eb);
-}
-
-#[test]
 fn nvfp4p_and_w4a8p_roundtrip() {
     use crate::nvfp4p::{NVFP4P, from_blocks, tensor_scale};
     use crate::{block::NVFP4, w4a8p::W4A8P};

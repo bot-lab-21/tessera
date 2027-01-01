@@ -266,6 +266,9 @@ impl Share {
         }
         let step = self.whole.checked_mul(self.inner)?.max(1);
         let outer = total / step;
+        if self.axis == 1 && self.inner == 1 {
+            return form.share_shape(bytes, &[outer, self.whole], 1, [self.first, self.count]);
+        }
         form.share(
             bytes,
             [outer, self.whole, self.inner],
@@ -291,9 +294,41 @@ impl Share {
                 [self.first, self.count],
             );
         }
+        if self.axis == 1 && self.inner == 1 {
+            return form.share_shape(bytes, &[outer, self.whole], 1, [self.first, self.count]);
+        }
         form.share(
             bytes,
             [outer, self.whole, self.inner],
+            [self.first, self.count],
+        )
+    }
+
+    /// This rank's part of `bytes`, using `slot`'s axes when known.
+    pub fn slice_slot(
+        &self,
+        form: &dyn tessera_mem::form::Form,
+        bytes: &[u8],
+        slot: Slot,
+    ) -> Option<Vec<u8>> {
+        let (mut axes, dims) = self.whole_axes(slot)?;
+        if dims <= 1 {
+            return self.slice(form, bytes, slot.len);
+        }
+        if let Some([first0, count0, _]) = self.outer_axis {
+            let mid = form.share_shape(bytes, &axes[..dims], 0, [first0, count0])?;
+            axes[0] = count0;
+            return form.share_shape(
+                &mid,
+                &axes[..dims],
+                self.axis as usize,
+                [self.first, self.count],
+            );
+        }
+        form.share_shape(
+            bytes,
+            &axes[..dims],
+            self.axis as usize,
             [self.first, self.count],
         )
     }

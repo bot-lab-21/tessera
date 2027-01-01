@@ -63,8 +63,12 @@ impl Form for Mxfp4p {
         "mxfp4p"
     }
     fn shares(&self, shape: &[usize], axis: usize, count: usize) -> bool {
+        if !matches!(shape.len(), 2 | 3) || axis >= shape.len() {
+            return false;
+        }
+        let cols = shape[shape.len() - 1];
         let inner: usize = shape[axis + 1..].iter().product();
-        shape.len() == 3 && axis <= 2 && (count * inner).is_multiple_of(BLOCK)
+        cols.is_multiple_of(BLOCK) && (count * inner).is_multiple_of(BLOCK)
     }
     fn packs(&self) -> bool {
         false
@@ -101,26 +105,67 @@ impl Form for Mxfp4p {
         &self,
         bytes: &[u8],
         [outer, whole, inner]: [usize; 3],
-        [first, count]: [usize; 2],
+        slice: [usize; 2],
     ) -> Option<Vec<u8>> {
         // outer == 1 is ambiguous between axis-0 and 1-expert axis-1.
-        if outer <= 1 || !inner.is_multiple_of(BLOCK) || first + count > whole {
+        if outer <= 1 {
             return None;
         }
-        let kb = inner / BLOCK;
-        let (q_rb, s_rb) = (kb * CODE_BYTES, kb);
-        let src_eb = whole * (q_rb + s_rb);
-        let dst_eb = count * (q_rb + s_rb);
-        if bytes.len() != outer * src_eb {
+        self.share_shape(bytes, &[outer, whole, inner], 1, slice)
+    }
+    fn share_shape(
+        &self,
+        bytes: &[u8],
+        shape: &[usize],
+        axis: usize,
+        [first, count]: [usize; 2],
+    ) -> Option<Vec<u8>> {
+        let (experts, rows, cols, ax) = match *shape {
+            [r, c] if axis < 2 => (1, r, c, axis + 1),
+            [e, r, c] if axis < 3 => (e, r, c, axis),
+            _ => return None,
+        };
+        let &whole = shape.get(axis)?;
+        if !cols.is_multiple_of(BLOCK) || first.checked_add(count).is_none_or(|e| e > whole) {
             return None;
         }
-        let mut out = Vec::with_capacity(outer * dst_eb);
-        for e in 0..outer {
-            let (sq, ss) = bytes[e * src_eb..(e + 1) * src_eb].split_at(whole * q_rb);
-            out.extend_from_slice(&sq[first * q_rb..(first + count) * q_rb]);
-            out.extend_from_slice(&ss[first * s_rb..(first + count) * s_rb]);
+        let eb = expert_bytes(rows, cols);
+        if bytes.len() != experts.checked_mul(eb)? {
+            return None;
         }
-        Some(out)
+        match ax {
+            0 => Some(bytes[first * eb..(first + count) * eb].to_vec()),
+            1 => {
+                let kb = cols / BLOCK;
+                let (q_rb, s_rb) = (kb * CODE_BYTES, kb);
+                let mut out = Vec::with_capacity(experts * count * (q_rb + s_rb));
+                for e in 0..experts {
+                    let (sq, ss) = bytes[e * eb..(e + 1) * eb].split_at(rows * q_rb);
+                    out.extend_from_slice(&sq[first * q_rb..(first + count) * q_rb]);
+                    out.extend_from_slice(&ss[first * s_rb..(first + count) * s_rb]);
+                }
+                Some(out)
+            }
+            2 => {
+                if !first.is_multiple_of(BLOCK) || !count.is_multiple_of(BLOCK) {
+                    return None;
+                }
+                let (kb, fb, cb) = (cols / BLOCK, first / BLOCK, count / BLOCK);
+                let (q_rb, fq, cq) = (kb * CODE_BYTES, fb * CODE_BYTES, cb * CODE_BYTES);
+                let mut out = Vec::with_capacity(experts * expert_bytes(rows, count));
+                for e in 0..experts {
+                    let (sq, ss) = bytes[e * eb..(e + 1) * eb].split_at(rows * q_rb);
+                    for r in 0..rows {
+                        out.extend_from_slice(&sq[r * q_rb + fq..r * q_rb + fq + cq]);
+                    }
+                    for r in 0..rows {
+                        out.extend_from_slice(&ss[r * kb + fb..r * kb + fb + cb]);
+                    }
+                }
+                Some(out)
+            }
+            _ => None,
+        }
     }
     fn unpack(&self, _: &[u8], _: usize) -> f32 {
         panic!("mxfp4p requires per-expert shape; use unpack_expert")

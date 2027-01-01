@@ -93,3 +93,32 @@ fn schedule_declumps_comms() {
         [0, 1, 2, 4, 3, 5]
     );
 }
+
+#[test]
+fn slice_slot_mxfp4p() {
+    use crate::Share;
+    use tessera_mem::{form::Form, mxfp4p::MXFP4P};
+    let v: Vec<f32> = (0..1536).map(|i| (i % 19) as f32 * 0.25).collect();
+    let p2 = MXFP4P.pack_shape(&[6, 64], &v[..384]);
+    let p3 = MXFP4P.pack_shape(&[4, 6, 64], &v);
+    let slot = |sh: &[usize]| {
+        let mut s = Slot::floats(0, sh.iter().product());
+        (s.dims, s.shape) = crate::pack_shape(sh, s.len);
+        s
+    };
+    let s = |a, f, c, w, i, o| Share {
+        axis: a,
+        first: f,
+        count: c,
+        whole: w,
+        inner: i,
+        outer_axis: o,
+    };
+    let mid = MXFP4P.share_shape(&p3, &[4, 6, 64], 0, [1, 2]).unwrap();
+    let a = s(0, 2, 3, 6, 64, None).slice_slot(&MXFP4P, &p2, slot(&[3, 64]));
+    let b = s(1, 32, 32, 64, 1, None).slice_slot(&MXFP4P, &p2, slot(&[6, 32]));
+    let c = s(2, 32, 32, 64, 1, Some([1, 2, 4])).slice_slot(&MXFP4P, &p3, slot(&[2, 6, 32]));
+    assert_eq!(a, MXFP4P.share_shape(&p2, &[6, 64], 0, [2, 3]));
+    assert_eq!(b, MXFP4P.share_shape(&p2, &[6, 64], 1, [32, 32]));
+    assert_eq!(c, MXFP4P.share_shape(&mid, &[2, 6, 64], 2, [32, 32]));
+}

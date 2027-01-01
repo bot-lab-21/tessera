@@ -93,6 +93,24 @@ pub trait Form: Sync {
         Some(out)
     }
 
+    /// Slices `first..first + count` along `axis` of `shape`.
+    fn share_shape(
+        &self,
+        bytes: &[u8],
+        shape: &[usize],
+        axis: usize,
+        [first, count]: [usize; 2],
+    ) -> Option<Vec<u8>> {
+        let &whole = shape.get(axis)?;
+        let outer = shape[..axis]
+            .iter()
+            .try_fold(1usize, |a, &d| a.checked_mul(d))?;
+        let inner = shape[axis + 1..]
+            .iter()
+            .try_fold(1usize, |a, &d| a.checked_mul(d))?;
+        self.share(bytes, [outer, whole, inner], [first, count])
+    }
+
     /// Whether `count` parts along `axis` of `shape` share as bytes.
     fn shares(&self, shape: &[usize], axis: usize, count: usize) -> bool {
         let inner: usize = shape[axis + 1..].iter().product();

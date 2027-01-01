@@ -99,7 +99,7 @@ pub(crate) fn load_extra_packed<R: Run + ?Sized>(
             let data = match l.share {
                 Some(share) if !fits_slot(into, l.slot, &split[at]) => Cow::Owned(
                     share
-                        .slice(into, &split[at], l.slot.len)
+                        .slice_slot(into, &split[at], l.slot)
                         .ok_or_else(|| what("an uneven cut"))?,
                 ),
                 _ => Cow::Borrowed(&*split[at]),
@@ -171,7 +171,7 @@ pub(crate) fn parts<R: Run + ?Sized>(
         let data = match l.share {
             Some(share) if !fits_slot(into, l.slot, &split[at]) => Cow::Owned(
                 share
-                    .slice(into, &split[at], l.slot.len)
+                    .slice_slot(into, &split[at], l.slot)
                     .ok_or_else(|| what("an uneven cut"))?,
             ),
             _ => Cow::Borrowed(&*split[at]),

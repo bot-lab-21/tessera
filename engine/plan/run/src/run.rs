@@ -793,7 +793,7 @@ pub trait Run {
                         let form = form.name();
                         return Err(Error::WeightSize { weight, form });
                     }
-                    match share.slice(*form, bytes, slot.len) {
+                    match share.slice_slot(*form, bytes, slot) {
                         Some(part) => Some(part),
                         // Decoding into the same form would round it twice.
                         None if loaded.iter().any(|l| l.slot.form.name() == form.name()) => {
