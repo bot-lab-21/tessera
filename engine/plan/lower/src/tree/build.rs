@@ -153,7 +153,10 @@ impl<'a> Tree<'a> {
         let Some(e) = g.entries.get(entry) else {
             return Err(Unsupported::Entry(entry).into());
         };
-        if e.outputs.len() > 31 && !matches!(wants, Wants::ALL | Wants::NONE | Wants::EARLY) {
+        if e.outputs.len() > 31
+            && !matches!(wants, Wants::ALL | Wants::NONE | Wants::EARLY)
+            && (wants.0 & (1 << 30)) != 0
+        {
             return Err(Unsupported::Wants(entry).into());
         }
         let wanted = e.outputs.iter().enumerate().filter(|(i, _)| wants.has(*i));

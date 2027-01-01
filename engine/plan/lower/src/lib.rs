@@ -354,12 +354,10 @@ mod wants {
                 .enumerate()
                 .filter(|(_, o)| roles.contains(&o.role));
             let (n, bits) = at.fold((0, 0), |(n, bits), (i, _)| (n + 1, bits | 1 << i.min(30)));
-            // Wide entries take all or none, `upto` refuses the rest.
-            let some = outputs.len() > 31 && n > 0 && n < outputs.len();
             if outputs.len() > 31 && n == outputs.len() {
                 Self::ALL
             } else {
-                Self(if some { 1 } else { bits }, false)
+                Self(bits, false)
             }
         }
 
