@@ -400,7 +400,7 @@ if ragged == 0 {
                         g_lin[:] = teng.mul_add(ramp[:, s..+1], mgf, g_v) on teng[0]
                         clear(sc_f, zero)
                         sc_f[..1, :] = teng.mul(g_lin[:, ..1], gbb) on teng[0]
-                        to_s32(grp_off, sc_f, 8)
+                        to_s32_wide(grp_off, sc_f, 8)
                     }
                     when fire_i[0] {
                         segment {
@@ -587,7 +587,7 @@ for ri in 0..r_own {
                         g_lin[:] = teng.add(row_grp_base, ramp[:, g0..+1]) on teng[0]
                         clear(off_f, zero)
                         off_f[..1, :] = teng.mul(g_lin[:, ..1], gbb) on teng[0]
-                        to_s32(off_s, off_f, 8)
+                        to_s32_wide(off_s, off_f, 8)
                         if fp32_grp == 1 {
                             buffer g_hi fp32[live_g, dim]
                             let src_g = fp32[live_g, dim] at grp_in + off_s[0]

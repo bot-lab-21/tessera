@@ -1,8 +1,10 @@
 //! Compressed block sparse attention (`Op::Qsa`) indexer rule for the NPU.
 
-use crate::rope_util::{ROPE_COMMON_AXK, compile_tiered, swap_words, turn_words};
+use crate::rope_util::{
+    ROPE_COMMON_AXK, compile_tiered, core_split, exact_offset, swap_words, turn_words,
+};
 use tessera_ax8860_axk::{
-    AxKernel, Axk, Const, IDS_AXK, INT_MATH_AXK, KeptKernel, KeptOut, LACKS, fp32_flag, pick_cores,
+    AxKernel, Axk, Const, IDS_AXK, INT_MATH_AXK, KeptKernel, KeptOut, LACKS, fp32_flag,
 };
 use tessera_graph::Op;
 use tessera_lower::form::{U32_FORM, kv_read, plain};
@@ -22,9 +24,10 @@ const STEP: usize = 16;
 
 tessera_lower::knob_table! {
     kernel "ax8860_qsa" as QsaTune;
-    bk_tile = 16, knob 1..=128;
-    seg_blocks = 8, knob 1..=1024;
-    seg_picks = 4, knob 1..=1024;
+    bk_tile = 16, knob 1..=1024;
+    copy_tile = 64, knob 1..=1024;
+    score_tile = 128, knob 16..=1024;
+    seg_picks = 32, knob 1..=1024;
     seg_rows = 16, knob 1..=1024;
     core_rows = 4, knob 1..=1024;
     max_cores = 4, knob 1..=4;
@@ -131,20 +134,32 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         }
         None => (0usize, None, 1usize),
     };
+    let blocks = keys / compress;
+    let blocks_ctx = context / compress;
+    let (k_eb, bk_eb) = (2 + 2 * fk, 2 + 2 * fbk);
+    if has_cache == 1 {
+        let total = slots.checked_mul(blocks_ctx)?;
+        if !exact_offset(total, compress.checked_mul(dim)?.checked_mul(k_eb)?)
+            || !exact_offset(total, dim.checked_mul(bk_eb)?)
+        {
+            return None;
+        }
+    }
 
     let tune = QsaTune::at(&tree.knobs, plan_target(tree, rows));
-    let cores = if has_cache == 0 {
-        pick_cores(rows, tune.core_rows(), tune.max_cores())
-    } else {
-        1
-    };
-    let blocks = keys / compress;
+    let (active_cores, n_cores) = core_split(rows, tune.core_rows(), tune.max_cores());
     let d_pad = dim.next_multiple_of(STEP);
     let r_pad = rotary.next_multiple_of(STEP).max(STEP);
     let b_pad = blocks.next_multiple_of(STEP).max(STEP);
     let p_pad = picks.next_multiple_of(STEP);
+    let use_conv = has_cache == 1 && fq == 0 && fbk == 0;
+    let copy_tile = tune
+        .copy_tile()
+        .min(blocks_ctx.max(1))
+        .min((65_536 / (d_pad * bk_eb)).max(1));
     let base_params = [
-        ("n_cores", cores),
+        ("n_cores", n_cores),
+        ("active_cores", active_cores),
         ("ragged", usize::from(op.ragged)),
         ("has_cache", has_cache),
         ("slots", slots),
@@ -162,6 +177,7 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         ("fp32_k", fk),
         ("fp32_kn", fkn),
         ("fp32_bk", fbk),
+        ("copy_tile", copy_tile),
     ];
     let consts = [
         ("inv_dim", Const::Value(1.0 / dim as f32)),
@@ -185,14 +201,16 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     } else {
         1
     };
-    let max_sb = tune.seg_blocks().min(blocks.max(1));
+    let max_sg = (tune.score_tile().min(if use_conv { 128 } else { 1024 }) / STEP)
+        .max(1)
+        .min(b_pad / STEP);
     let max_sp = tune.seg_picks().min(block_topk.max(1));
     let max_sr = if has_cache == 1 {
         tune.seg_rows().min(rows)
     } else {
         1
     };
-    let (text, sb, [bt, sp, sr]) = compile_tiered(
+    let (text, sg, [bt, sp, sr]) = compile_tiered(
         &KERNEL,
         tree,
         &p0,
@@ -202,7 +220,7 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
             ("seg_picks", max_sp),
             ("seg_rows", max_sr),
         ],
-        ("seg_blocks", max_sb),
+        ("score_groups", max_sg),
     )?;
 
     let mut reads = vec![Read::Node(q), Read::Node(k), Read::Node(kn)];
@@ -226,7 +244,11 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
                     ("seg_picks", sp),
                     ("seg_rows", sr),
                 ]);
-                Some(KERNEL.largest_with(tree, &pc, &consts, "seg_blocks", sb)?.0)
+                Some(
+                    KERNEL
+                        .largest_with(tree, &pc, &consts, "score_groups", sg)?
+                        .0,
+                )
             } else {
                 None
             };
@@ -239,14 +261,49 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         None => (KeptOut::None, None),
     };
     let out_len = rows * picks;
-    let work = rows * blocks * heads * dim;
+    let hit_blocks = rows.min(slots * blocks);
+    let scored = blocks > block_topk;
+    let k_read_blocks = if has_cache == 1 {
+        hit_blocks
+    } else if scored {
+        slots * blocks
+    } else {
+        0
+    };
+    let mut read_bytes = vec![
+        if scored {
+            qf.bytes(rows * heads * dim) as f64
+        } else {
+            0.0
+        },
+        k_form.bytes(k_read_blocks * compress * dim) as f64,
+        knf.bytes(dim) as f64,
+    ];
+    let mut written = U32_FORM.bytes(out_len) as f64;
+    if let Some(bf) = bk_form {
+        let bk_read_blocks = (if copy_cache == 1 {
+            slots * blocks_ctx
+        } else {
+            0
+        }) + if scored { rows * blocks } else { 0 };
+        read_bytes.push(bf.bytes(bk_read_blocks * dim) as f64);
+        let bk_write_blocks = if copy_cache == 1 {
+            slots * blocks_ctx
+        } else {
+            hit_blocks
+        };
+        written += bf.bytes(bk_write_blocks * dim) as f64;
+    }
+    let work = (k_read_blocks * compress * dim
+        + if scored {
+            rows * blocks * heads * dim
+        } else {
+            0
+        })
+    .max(1);
     let load = Load {
         flight: BEAT_BYTES as f64,
-        reads: vec![
-            qf.bytes(rows * heads * dim) as f64,
-            k_form.bytes(slots * context * dim) as f64,
-            knf.bytes(dim) as f64,
-        ],
+        reads: read_bytes,
         trip: Ops {
             float: 16.0,
             loads: 1.0,
@@ -254,10 +311,10 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
             fresh: 1.0,
             ..Ops::default()
         },
-        trips: work.div_ceil(16 * cores) as f64,
+        trips: work.div_ceil(16 * active_cores) as f64,
         group: 1,
-        threads: cores,
-        written: U32_FORM.bytes(out_len) as f64,
+        threads: active_cores,
+        written,
         ..Load::default()
     };
     let base = AxKernel {

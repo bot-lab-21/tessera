@@ -1,6 +1,11 @@
-//! Unit tests for AX8860P kept-output kernel bindings.
+//! Unit tests for NPU kept-output kernel bindings and shared helpers.
 
-use tessera_ax8860_axk::{AxKernel, KeptKernel, KeptOut, fp32_flag, pick_cores};
+use npu_sim::exec::{Chip, Kernel as SimKernel, Memory};
+use npu_tinyc::compile::flatten;
+use tessera_ax8860_axk::testutil::model;
+use tessera_ax8860_axk::{
+    AxKernel, IDS_AXK, INT_MATH_AXK, KeptKernel, KeptOut, fp32_flag, pick_cores,
+};
 use tessera_lower::form::{BF16_FORM, F32_FORM, U32_FORM};
 use tessera_lower::{Arg, Extent, Keeping, Kernel, KernelRef, Load, Slot, Step};
 
@@ -80,4 +85,50 @@ fn kept_kernel_bindings() {
         pc_args,
         vec![buf(1), buf(2), buf(3), buf(10), buf(3), buf(2)]
     );
+}
+
+#[test]
+fn wide_s32_offsets() {
+    let src = "kernel wide_s32\ninput x fp32[8, 1]\noutput y s32[8]\nconst zero32 = teng.fp32(0.0)\ninclude \"ids.axk\"\ninclude \"int_math.axk\"\nsegment {\n    buffer xv fp32[8, 1]\n    buffer yv s32[8]\n    xv[:] = load x[:] on sdma[0]\n    to_s32_wide(yv, xv, 8)\n    y[:] = store yv[:] on sdma[1]\n}";
+    let read = |n: &str| match n {
+        "ids.axk" => Ok(IDS_AXK.to_string()),
+        "int_math.axk" => Ok(INT_MATH_AXK.to_string()),
+        _ => Err(n.to_string()),
+    };
+    let kernel = SimKernel::from_axmodel(&model(&flatten(src, &read, &[]).unwrap())).unwrap();
+    let values = [
+        0.0f32,
+        65_535.0,
+        65_536.0,
+        8_454_143.0,
+        8_454_144.0,
+        16_777_216.0,
+        ((1u32 << 31) - 65_536) as f32,
+        123_456.0,
+    ];
+    let mut mem = Memory::new();
+    let alloc = |m: &Memory, n| m.alloc(n, 4096, false).unwrap().0;
+    let (in_a, out_a, off_a) = (alloc(&mem, 32), alloc(&mem, 32), alloc(&mem, 32));
+    let raw: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
+    mem.write(in_a, &raw).unwrap();
+    let mut ptrs = [in_a, out_a].into_iter();
+    let mut args = Vec::new();
+    for r in kernel.inputs().iter().chain(kernel.outputs()) {
+        let p = if r.name.ends_with("_offset") {
+            off_a
+        } else {
+            ptrs.next().unwrap()
+        };
+        args.push(p);
+    }
+    Chip::default().run(&kernel, &args, &mut mem).unwrap();
+    let mut out = [0u8; 32];
+    mem.read(out_a, &mut out).unwrap();
+    let got: Vec<i32> = out
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|&b| i32::from_le_bytes(b))
+        .collect();
+    assert_eq!(got, values.map(|v| v as i32));
 }

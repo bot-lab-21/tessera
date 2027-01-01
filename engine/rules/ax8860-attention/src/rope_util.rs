@@ -3,6 +3,26 @@
 use tessera_ax8860_axk::{Axk, Const};
 use tessera_lower::Tree;
 
+/// Active cores in `1..=4` and launch core count.
+pub(crate) fn core_split(rows: usize, core_rows: usize, max_cores: usize) -> (usize, usize) {
+    let active = if rows >= core_rows {
+        rows.min(max_cores).clamp(1, 4)
+    } else {
+        1
+    };
+    let n_cores = if active > 1 { 4 } else { 1 };
+    (active, n_cores)
+}
+
+/// Checks if byte offsets fit exact fp32 integers.
+pub(crate) fn exact_offset(rows: usize, stride: usize) -> bool {
+    let Some(bytes) = rows.checked_mul(stride) else {
+        return false;
+    };
+    let odd = stride >> stride.trailing_zeros();
+    bytes <= i32::MAX as usize && rows.saturating_mul(odd) < (1 << 23)
+}
+
 /// Shared `.axk` RoPE trig and swap helpers (`include "rope_common.axk"`).
 pub(crate) const ROPE_COMMON_AXK: &str = include_str!("rope_common.axk");
 

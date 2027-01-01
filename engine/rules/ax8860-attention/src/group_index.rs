@@ -1,6 +1,6 @@
 //! Compressed group indexer (`Op::GroupIndex`) rule for the NPU.
 
-use crate::rope_util::{ROPE_COMMON_AXK, swap_words, turn_words};
+use crate::rope_util::{ROPE_COMMON_AXK, core_split, exact_offset, swap_words, turn_words};
 use tessera_ax8860_axk::{
     AxKernel, Axk, Const, IDS_AXK, INT_MATH_AXK, KeptKernel, KeptOut, LACKS, fp32_flag,
 };
@@ -29,26 +29,6 @@ tessera_lower::knob_table! {
     seg_expand = 8, knob 1..=1024;
     core_rows = 4, knob 1..=1024;
     max_cores = 4, knob 1..=4;
-}
-
-/// Active cores in `1..=4` and launch core count.
-fn core_split(rows: usize, tune: &GroupIndexTune) -> (usize, usize) {
-    let active = if rows >= tune.core_rows() {
-        rows.min(tune.max_cores()).clamp(1, 4)
-    } else {
-        1
-    };
-    let n_cores = if active > 1 { 4 } else { 1 };
-    (active, n_cores)
-}
-
-/// Checks if byte offsets fit exact fp32 integers.
-fn exact_offset(rows: usize, stride: usize) -> bool {
-    let Some(bytes) = rows.checked_mul(stride) else {
-        return false;
-    };
-    let odd = stride >> stride.trailing_zeros();
-    bytes <= i32::MAX as usize && rows.saturating_mul(odd) < (1 << 23)
 }
 
 /// Compiles `KERNEL` by halving `seg_picks`, `seg_expand`, and `products`.
@@ -150,7 +130,7 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         site.seqs * pick_rows
     };
     let tune = GroupIndexTune::at(&tree.knobs, plan_target(tree, total_pick));
-    let (active_cores, n_cores) = core_split(total_pick, &tune);
+    let (active_cores, n_cores) = core_split(total_pick, tune.core_rows(), tune.max_cores());
     let base = [
         ("n_cores", n_cores),
         ("active_cores", active_cores),

@@ -281,7 +281,7 @@ fn run_chk(g: &Graph, s: &Sz, d: &Device, w: &[Tensor], b: &mut Run, x: &[Tensor
     for i in (0..kp).chain([si, si + 1]).filter(|_| acc > 0) {
         let cut = cl[i].len() * acc / xr[si].shape[0];
         cl[i] = cl[i].pick([&[acc], &cl[i].shape[1..]].concat(), 0..cut);
-        if i < kp && kp == 4 {
+        if i < kp {
             let mut v = xr[i].floats().unwrap().to_vec();
             v[cut..].fill([f32::INFINITY, f32::NAN][i % 2]);
             xr[i] = Tensor::f32(xr[i].shape.clone(), v);
@@ -315,12 +315,12 @@ fn runs_rope_qsa_group() {
         };
         if w == 24 {
             assert!(!lo(&g, &[], &dev));
-            continue;
+        } else {
+            let mut pa = Parity::new(&g, if fwd { Pins::default() } else { bf16_pins() });
+            let mut x = pa.inputs(&[]);
+            x[1] = Tensor::u32(if fwd { vec![1, 4] } else { vec![4] }, vec![0, 7, 128, 300]);
+            assert!(pa.step(&[], &x, &["ax8860_rope_adj"]) < 5e-3);
         }
-        let mut pa = Parity::new(&g, if fwd { Pins::default() } else { bf16_pins() });
-        let mut x = pa.inputs(&[]);
-        x[1] = Tensor::u32(if fwd { vec![1, 4] } else { vec![4] }, vec![0, 7, 128, 300]);
-        assert!(pa.step(&[], &x, &["ax8860_rope_adj"]) < 5e-3);
     }
     let mut q = QsaIndex {
         seqs: 2,
@@ -328,24 +328,35 @@ fn runs_rope_qsa_group() {
         max_rows: Some(16),
         row_scale: 1,
         heads: 2,
-        dim: 24,
+        dim: 32,
         compress: 4,
-        budget: 8,
+        budget: 4,
         rotary: 8,
         theta: 1e4,
         eps: 1e-6,
         mrope: None,
         block_cache: true,
     };
-    let gq = pre(qsa_index(&q), 1, 4);
-    let wq = [Tensor::f32(vec![24], vec![0.25; 24])];
+    let (gq, mut bp) = (pre(qsa_index(&q), 1, 4), bf16_pins());
+    let wq = [Tensor::f32(vec![32], vec![0.25; 32])];
+    bp.kept = bp.activations;
+    let mut pb = Parity::new(&gq, bp);
     let (mut sq, mut bq) = (Parity::new(&gq, Pins::default()), Run::default());
-    let (mut x4, mut x2) = (sq.inputs(&s3(2, 4, 16)), sq.inputs(&s3(2, 2, 16)));
-    (x4[2], x4[3]) = (u32t(vec![0; 4]), u32t(vec![0, 1, 2, 3]));
-    run_chk(&gq, &s3(2, 4, 16), &dev, &wq, &mut bq, &x4, [2, 2, 2, 1]);
-    for (sl, ps) in [([0, 0], [2, 3]), ([1, 0], [0, 4])] {
-        (x2[2], x2[3]) = (u32t(sl.to_vec()), u32t(ps.to_vec()));
-        run_chk(&gq, &s3(2, 2, 16), &dev, &wq, &mut bq, &x2, [0; 4]);
+    let qr = ["ax8860_append", "ax8860_rope", "ax8860_qsa"];
+    let qs: &[(&[u32], &[u32], usize)] = &[
+        (&[0, 0, 0, 0, 1, 1, 1, 1], &[0, 1, 2, 3, 0, 1, 2, 3], 0),
+        (&[0; 4], &[4, 5, 6, 7], 2),
+        (&[0, 0, 1, 1], &[6, 7, 4, 5], 0),
+        (&[0, 1], &[8, 5], 0),
+    ];
+    dev.knobs.parse("ax8860_qsa:max_cores=2").unwrap();
+    pb.device.knobs.parse("ax8860_qsa:max_cores=3").unwrap();
+    for &(sl, ps, acc) in qs {
+        let (s, pk) = (s3(2, sl.len() as u64, 16), usize::from(acc > 0));
+        let mut x = sq.inputs(&s);
+        (x[2], x[3]) = (u32t(sl.to_vec()), u32t(ps.to_vec()));
+        run_chk(&gq, &s, &dev, &wq, &mut bq, &x, [acc, 2, 2, pk]);
+        assert_eq!(pb.step(&s, &x, &qr), 0.0);
     }
     (q.context, q.max_rows, q.budget, q.block_cache) = (12, None, 4, false);
     let (gqf, szf) = (qsa_index(&q), [(Seqs, 2), (Context, 12)]);
