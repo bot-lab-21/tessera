@@ -26,8 +26,10 @@ tessera_lower::knob_table! {
     kernel "ax8860_group_index" as GroupIndexTune;
     // Compressed group products scored per tile.
     products = 4, knob 1..=64;
-    // Instruction buffer size in kilobytes.
+    // Most kilobytes of OCM for a program.
     prog_kb = 1536, knob 1..=7089;
+    // Kilobytes for a program to try first.
+    least_kb = 360, knob 360..=7089;
     // Minimum rows to split across cores.
     core_rows = 4, knob 1..=1024;
     // Maximum cores for one launch.
@@ -94,14 +96,17 @@ fn compile_kernel(
     tree: &Tree,
     base: &[(&'static str, usize)],
     consts: &[(&'static str, Const)],
-    max_prods: usize,
+    [max_prods, least_kb]: [usize; 2],
     modes: &[usize],
 ) -> Option<&'static str> {
     for &outer in modes {
         let mut p = base.to_vec();
         p.push(("loop_outer", outer));
-        if let Some((text, _)) = KERNEL.largest_with(tree, &p, consts, "products", max_prods) {
-            return Some(text);
+        if let Some((text, products)) = KERNEL.largest_with(tree, &p, consts, "products", max_prods)
+        {
+            p.push(("products", products));
+            let small = KERNEL.least_with(tree, &p, consts, ("prog_kb", least_kb));
+            return Some(small.unwrap_or(text));
         }
     }
     None
@@ -244,7 +249,7 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     } else {
         &[0]
     };
-    let text = compile_kernel(tree, &base, &consts, max_prods, modes)?;
+    let text = compile_kernel(tree, &base, &consts, [max_prods, tune.least_kb()], modes)?;
     let commit_text = (keeping == Some(Keeping::Peeks)).then_some(text);
 
     let mut reads: Vec<Read> = site.reads.into_iter().map(Read::Node).collect();

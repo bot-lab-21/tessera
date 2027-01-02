@@ -139,4 +139,25 @@ impl Axk {
         }
         None
     }
+
+    /// Doubles `knob` from `least` while below `params`.
+    pub fn least_with(
+        &self,
+        tree: &Tree,
+        params: &[(&'static str, usize)],
+        consts: &Consts,
+        (knob, least): (&'static str, usize),
+    ) -> Option<&'static str> {
+        let mut params = params.to_vec();
+        let at = params.iter().position(|(name, _)| *name == knob)?;
+        let (mut value, most) = (least, params[at].1);
+        while value < most {
+            params[at].1 = value;
+            if let Some(text) = self.exact_with(tree, &params, consts) {
+                return Some(text);
+            }
+            value *= 2;
+        }
+        None
+    }
 }

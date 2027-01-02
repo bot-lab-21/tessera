@@ -32,8 +32,10 @@ tessera_lower::knob_table! {
     row_batch = 8, knob 1..=8;
     // Row groups processed per loop pass.
     groups_per_pass = 1, knob 1..=8;
-    // Instruction buffer size in kilobytes.
+    // Most kilobytes of OCM for a program.
     prog_kb = 1536, knob 256..=4096;
+    // Kilobytes for a program to try first.
+    least_kb = 360, knob 360..=4096;
     // Most keys of a row that one pass scores.
     span_keys = 262144, knob 512..=1048576;
     // Columns of the last sum of a count.
@@ -203,6 +205,8 @@ struct Site<'a> {
     active: usize,
     rows: usize,
     products: usize,
+    /// Kilobytes for a program to try first.
+    least_kb: usize,
     strides: Strides,
 }
 
@@ -242,8 +246,13 @@ impl Site<'_> {
             ("power_words", Const::Words(power_words())),
         ];
         let most = spans.keys.div_ceil(PRODUCT_KEYS).min(self.products);
-        let (text, _) =
+        let (text, products) =
             KERNEL.largest_with(self.tree, &params, &consts, "products", most.max(1))?;
+        // Joined kernels share the largest program size.
+        params.push(("products", products));
+        let least = ("prog_kb", self.least_kb);
+        let small = KERNEL.least_with(self.tree, &params, &consts, least);
+        let text = small.unwrap_or(text);
         let scratch = self.rows * spans.row_words();
         Some((text, passes, if wide { scratch } else { 0 }))
     }
@@ -466,6 +475,7 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         active,
         rows: total_rows,
         products: tune.products(),
+        least_kb: tune.least_kb(),
         strides,
     };
     let knobs = [tune.teng_units(), tune.row_batch(), tune.groups_per_pass()];
