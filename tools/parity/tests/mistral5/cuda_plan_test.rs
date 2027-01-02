@@ -165,7 +165,14 @@ fn k6_wide_plan() {
     let wide_wr = |p: &tessera_lower::Plan| {
         by_name(p, "cuda_wide_write_read_norm") + by_name(p, "cuda_wide_wr2_norm")
     };
-    assert_eq!(wide_wr(&p_pf), 92);
+    let wide_wr_mx8 = |p: &tessera_lower::Plan| {
+        by_name(p, "cuda_wide_wr_norm_mx8") + by_name(p, "cuda_wide_wr2_norm_mx8")
+    };
+    assert_eq!(wide_wr(&p_pf) + wide_wr_mx8(&p_pf), 92);
+    assert_eq!(wide_wr_mx8(&p_pf), 55);
+    assert_eq!(by_name(&p_pf, "cuda_wide_wr_norm_mx8"), 19);
+    assert_eq!(by_name(&p_pf, "cuda_wide_wr2_norm_mx8"), 36);
+    assert_eq!(by_name(&p_pf, "cuda_wide_read_norm_mx8"), 1);
     assert_eq!(by_name(&p_pf, "cuda_wide_write"), 0);
     assert!(by_name(&p_pf, "mix") <= 36);
     assert_eq!(by_name(&p_pf, "trellis_prep_rms"), 0);
@@ -173,6 +180,7 @@ fn k6_wide_plan() {
     assert_eq!(entry_count(&p_pf, "dtr_pre_m1f_16r"), 36);
     let p_dec = lower(&sh, 0, &[(Seqs, 1), (Rows, 1), (Context, 4096)], &dev).unwrap();
     assert_eq!(wide_wr(&p_dec), 92);
+    assert_eq!(wide_wr_mx8(&p_dec), 0);
     assert_eq!(by_name(&p_dec, "trellis_prep_rms"), 0);
 }
 

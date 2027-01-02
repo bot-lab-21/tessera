@@ -12,14 +12,20 @@ use tessera_lower::{
 };
 
 const KERNEL: &str = include_str!("wide_residual.cu");
-const MAX_STREAMS: usize = 8;
+pub(crate) const MAX_STREAMS: usize = 8;
 const THREADS: usize = 256;
 const WIDE_THREADS: usize = 512;
 const CACHE_SLOTS: usize = 3;
 const MAX_CACHE_SLOTS: usize = 8;
-const STREAM_MIN_BYTES: usize = 8 << 20;
+pub(crate) const STREAM_MIN_BYTES: usize = 8 << 20;
 
-tessera_device::device_module!(rocm_wr_source = Rocm("wide_residual.kernel", KERNEL));
+tessera_device::device_module!(
+    rocm_wr_source = Rocm(
+        "wide_residual.kernel",
+        KERNEL,
+        &[("wide_common.cuh", include_str!("wide_common.cuh"))]
+    )
+);
 
 knob_table! {
     kernel "wide_residual" as CudaTune;
@@ -53,25 +59,25 @@ fn dyn_smem2_for(threads: usize, cache_slots: usize, vec: usize) -> usize {
     (2 * cuda_cache_floats(threads, cache_slots, vec) + MAX_STREAMS * 4 + (threads / 32) * 2) * 4
 }
 
-fn wr_mask(flags: &[bool]) -> u16 {
+pub(crate) fn wr_mask(flags: &[bool]) -> u16 {
     flags
         .iter()
         .enumerate()
         .fold(0u16, |m, (i, &b)| m | (u16::from(b) << i))
 }
 
-fn wr_bit(mask: u16, bit: u8) -> bool {
+pub(crate) fn wr_bit(mask: u16, bit: u8) -> bool {
     ((mask >> bit) & 1) != 0
 }
 
-fn wr_bytes(mask: u16, bit: u8, elems: usize) -> f64 {
+pub(crate) fn wr_bytes(mask: u16, bit: u8, elems: usize) -> f64 {
     (elems * if wr_bit(mask, bit) { 2 } else { 4 }) as f64
 }
 
 #[derive(Clone, Copy, Debug)]
-struct WriteGate {
-    w_scale: f32,
-    max_forget: f32,
+pub(crate) struct WriteGate {
+    pub(crate) w_scale: f32,
+    pub(crate) max_forget: f32,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -485,15 +491,15 @@ fn valid_shape(shape: &[usize]) -> Option<(usize, usize, usize)> {
 }
 
 /// Matches `expand_lead(sigmoid(read_logit))` over `[.., S, D]`.
-struct WideReadMatch {
-    streams_in: T,
-    read_logit: T,
-    rows: usize,
-    streams: usize,
-    dim: usize,
+pub(crate) struct WideReadMatch {
+    pub(crate) streams_in: T,
+    pub(crate) read_logit: T,
+    pub(crate) rows: usize,
+    pub(crate) streams: usize,
+    pub(crate) dim: usize,
 }
 
-fn match_wide_read(tree: &Tree, at: T) -> Option<WideReadMatch> {
+pub(crate) fn match_wide_read(tree: &Tree, at: T) -> Option<WideReadMatch> {
     let n = tree.node(at);
     let Term::Op(Op::Mix(axis)) = n.term else {
         return None;
@@ -524,16 +530,16 @@ fn match_wide_read(tree: &Tree, at: T) -> Option<WideReadMatch> {
 }
 
 /// Matched wide-residual write operands and gate scalars.
-struct WideWriteMatch {
-    streams_in: T,
-    update: T,
-    write_logit: T,
-    retention_logit: T,
-    rows: usize,
-    streams: usize,
-    dim: usize,
-    w_scale: f32,
-    max_forget: f32,
+pub(crate) struct WideWriteMatch {
+    pub(crate) streams_in: T,
+    pub(crate) update: T,
+    pub(crate) write_logit: T,
+    pub(crate) retention_logit: T,
+    pub(crate) rows: usize,
+    pub(crate) streams: usize,
+    pub(crate) dim: usize,
+    pub(crate) w_scale: f32,
+    pub(crate) max_forget: f32,
 }
 
 fn peel_retention(tree: &Tree, t: T, streams: usize) -> Option<(T, f32)> {
@@ -609,7 +615,7 @@ fn peel_expanded_update(tree: &Tree, t: T, rank: usize, rows: usize, dim: usize)
     (tree.elements(u) == rows * dim && tree.node(u).shape.last() == Some(&dim)).then_some(u)
 }
 
-fn match_wide_write(tree: &Tree, at: T) -> Option<WideWriteMatch> {
+pub(crate) fn match_wide_write(tree: &Tree, at: T) -> Option<WideWriteMatch> {
     let end = tree.node(at);
     if end.term != Term::Stage(Stage::Add) {
         return None;
@@ -687,7 +693,12 @@ fn propose_wide_write<K: Kernel + 'static>(
     Some(vec![Draft::new(k, reads, wm.rows * wm.streams * wm.dim)])
 }
 
-fn prior_norm_read(tree: &Tree, at: T, mix_t: T, rm: &WideReadMatch) -> Option<(T, T, T, f32)> {
+pub(crate) fn prior_norm_read(
+    tree: &Tree,
+    at: T,
+    mix_t: T,
+    rm: &WideReadMatch,
+) -> Option<(T, T, T, f32)> {
     let dims = (rm.rows, rm.streams, rm.dim);
     tree.users(rm.streams_in)
         .iter()

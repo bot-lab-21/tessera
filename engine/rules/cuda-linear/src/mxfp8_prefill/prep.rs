@@ -5,7 +5,8 @@ use super::{
 };
 use tessera_device::form_bf16;
 use tessera_graph::{Act, Stage};
-use tessera_linear::{io::PrepSpec, match_mm_site};
+use tessera_linear::io::{PrepSpec, mx8_weight};
+use tessera_linear::{SiblingGroup, check_mm_base_with, match_mm_site, mxfp8_siblings};
 use tessera_lower::{Draft, Read, T, Term, Tree};
 
 fn match_clamp(tree: &Tree, t: T, lim: f32) -> Option<T> {
@@ -80,6 +81,82 @@ pub(super) fn swiglu_draft(tree: &Tree, s: &PrefillSite) -> Option<Draft> {
         [Read::Node(gate), Read::Node(up)],
         pre_len(m, k),
     ))
+}
+
+/// Folds wide-residual RMSNorm into TMA-swizzled MXFP8 prep.
+pub(super) fn wide_fold(
+    tree: &Tree,
+    x: T,
+    outer_at: T,
+    m: usize,
+    k: usize,
+    covered: &[T],
+) -> Option<Draft> {
+    let live = tree.outputs.iter().any(|(o, _)| *o == x) || tree.appends(x);
+    let skip = !live && tree.readers_of(x).iter().all(|u| covered.contains(u));
+    tessera_cuda_kernels::wide_norm_fold(tree, x, outer_at, (m, k, pre_len(m, k)), skip)
+}
+
+/// True when `t` feeds an epilogue `mxfp8_prefill` can fuse.
+fn has_prefill_fused_reader(tree: &Tree, t: T) -> bool {
+    if tree.root(t) || tree.node(t).form.name() != "f32" {
+        return false;
+    }
+    let users = tree.users(t);
+    let Some(&u) = users.first() else {
+        return false;
+    };
+    if users.iter().any(|&v| v != u) {
+        return false;
+    }
+    matches!(
+        tree.node(u).term,
+        Term::Stage(Stage::Add | Stage::Mul | Stage::Act(_))
+    )
+}
+
+/// Collects sibling MXFP8 matmuls, allowing unfused BF16 sigmoid readers.
+pub(super) fn prefill_siblings(tree: &Tree, at: T) -> Option<SiblingGroup> {
+    if let Some(hit) = mxfp8_siblings(tree, at, 16, 32, 0) {
+        return Some(hit);
+    }
+    let first = check_mm_base_with(tree, at, true, false)?.ok()?;
+    let planar = first.form.name() == "mxfp8p";
+    if (!planar && !mx8_weight(first.form))
+        || (planar && !first.k.is_multiple_of(256))
+        || first.x_mx8
+        || first.n < 16
+        || !first.n.is_multiple_of(16)
+        || !first.k.is_multiple_of(32)
+        || has_prefill_fused_reader(tree, at)
+    {
+        return None;
+    }
+    let y_form = tree.node(at).form.name();
+    let y_bf16 = y_form == "bf16";
+    if !y_bf16 && y_form != "f32" {
+        return None;
+    }
+    let want_c = tree.compute_at(at);
+    let key = (first.x, first.m, first.k, first.x_bf16, first.form.name());
+    let mut seen = Vec::new();
+    let mut group = vec![(at, first.w, first.n)];
+    let sibs = tree.users(first.x).iter().rev().copied().filter_map(|t| {
+        if t.0 >= at.0 || seen.contains(&t) {
+            return None;
+        }
+        seen.push(t);
+        let s = check_mm_base_with(tree, t, true, false)?.ok()?;
+        let same = (s.x, s.m, s.k, s.x_bf16, s.form.name()) == key && !s.x_mx8;
+        let shape_ok = s.n >= 16 && s.n.is_multiple_of(16);
+        let form_ok = tree.node(t).form.name() == y_form && tree.compute_at(t) == want_c;
+        let live_ok = !tree.outputs.iter().any(|(o, _)| *o == t)
+            && !tree.users(t).iter().any(|&u| u.0 > t.0 && u.0 < at.0)
+            && !has_prefill_fused_reader(tree, t);
+        (same && shape_ok && form_ok && live_ok).then_some((t, s.w, s.n))
+    });
+    group.extend(sibs);
+    (group.len() >= 2).then_some((first, group, y_bf16))
 }
 
 /// Fused TMA-swizzled prep chain paired with MXFP8 prefill matmul.

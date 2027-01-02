@@ -11,6 +11,7 @@ mod kit;
 mod route;
 mod topk;
 pub use hc_post::{hc_inject_i8g_fold, hc_norm_fold};
+pub use tessera_cuda_mhc::wide_norm_fold;
 
 use tessera_cuda_mhc as _;
 use tessera_cuda_smlp as _;

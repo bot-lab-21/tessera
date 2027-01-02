@@ -9,7 +9,6 @@ use tessera_device::{Backend, cuda_rule, f32_only, io_defs, needs};
 use tessera_graph::{DType, Op, Order, Select};
 use tessera_kernel_registry::names;
 use tessera_linear::io::x_accepts;
-use tessera_linear::mxfp8_siblings;
 use tessera_lower::form::Load as Stored;
 use tessera_lower::kernels::GatherRows;
 use tessera_lower::{
@@ -354,7 +353,7 @@ fn propose_128_multi(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     if tree.compute_at(at) != Compute::Bf16 {
         return None;
     }
-    let (first, mut group, y_bf16) = mxfp8_siblings(tree, at, 16, 32, 0)?;
+    let (first, mut group, y_bf16) = super::prep::prefill_siblings(tree, at)?;
     let split_32 = group.len() >= 5 && group.len() % 4 == 1;
     group.truncate(if split_32 { 3 } else { 4 });
     let (m, k, x, bf) = (first.m, first.k, first.x, first.x_bf16);
@@ -419,23 +418,34 @@ fn propose_128_multi(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         return Some(vec![prep, gather, attach(Draft::new(mm, reads, len))]);
     }
     let prep = make_prep_draft(x, m, k, bf, tune.evict, tune.prep_blk, flat);
-    if ks == 1 {
-        return Some(vec![prep, attach(Draft::new(mm, reads, len))]);
-    }
-    let red = CudaMxfp8MultiReduce {
-        count: count as u8,
-        m,
-        ns,
-        ks,
-        y_bf16,
-        min_blocks: tune.red_blk,
+    let covered: Vec<T> = group.iter().map(|&(t, _, _)| t).collect();
+    let fold = (flat == 0)
+        .then(|| super::prep::wide_fold(tree, x, at, m, k, &covered))
+        .flatten();
+    let tail = if ks == 1 {
+        vec![attach(Draft::new(mm, reads, len))]
+    } else {
+        let red = CudaMxfp8MultiReduce {
+            count: count as u8,
+            m,
+            ns,
+            ks,
+            y_bf16,
+            min_blocks: tune.red_blk,
+        };
+        vec![
+            Draft::new(mm, reads, ks * m * total_n),
+            attach(Draft::new(red, [Read::Draft(1)], len)),
+        ]
     };
-    let part = Draft::new(mm, reads, ks * m * total_n);
-    Some(vec![
-        prep,
-        part,
-        attach(Draft::new(red, [Read::Draft(1)], len)),
-    ])
+    let mut out: Vec<Draft> = std::iter::once(prep)
+        .chain(tail.clone())
+        .map(|d| d.choice(0))
+        .collect();
+    if let Some(wf) = fold {
+        out.extend(std::iter::once(wf).chain(tail).map(|d| d.choice(1)));
+    }
+    Some(out)
 }
 
 cuda_rule!("cuda_mm_mxfp8_128_multi", propose_128_multi);

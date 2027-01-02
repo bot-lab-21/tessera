@@ -3382,6 +3382,7 @@ name = "tessera-cuda-mhc"
 version = "0.1.0"
 dependencies = [
  "tessera-composites",
+ "tessera-cuda-linear",
  "tessera-device",
  "tessera-fused",
  "tessera-gpukit",

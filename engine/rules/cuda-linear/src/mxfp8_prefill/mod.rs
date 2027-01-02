@@ -908,7 +908,9 @@ fn mm_kernel(s: &PrefillSite, big: bool, ks: usize, epi: Option<&Epi>) -> CudaMx
 /// Each prep as its own launch, or in the producer.
 fn with_prep(tree: &Tree, s: &PrefillSite, rest: Vec<Draft>) -> Vec<Draft> {
     let dims = (s.b.m, s.b.k, pre_len(s.b.m, s.b.k));
-    let fold = hc_norm_fold(tree, s.b.x, dims).filter(|_| s.fold);
+    let fold = hc_norm_fold(tree, s.b.x, dims)
+        .or_else(|| prep::wide_fold(tree, s.b.x, s.mat, s.b.m, s.b.k, &[s.mat]))
+        .filter(|_| s.fold);
     let swiglu = prep::swiglu_draft(tree, s).filter(|_| s.swiglu_prep);
     let firsts = [Some(prep_draft(s)), fold, swiglu].into_iter().flatten();
     let way = |(c, first)| {

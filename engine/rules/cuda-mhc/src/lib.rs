@@ -7,9 +7,13 @@ mod mhc;
 mod mhc_post_rms;
 mod mm_bf16_narrow;
 mod norm_gate;
+mod wide_mx8;
 mod wide_residual;
 
+pub use wide_mx8::wide_norm_fold;
+
 tessera_lower::kernel_header!("cuda-mhc", "mhc_common.cuh");
+tessera_lower::kernel_header!("cuda-mhc", "wide_common.cuh");
 
 /// Shared 4-stream mHC CUDA device helpers header.
 pub const MHC_COMMON: &str = include_str!("mhc_common.cuh");
