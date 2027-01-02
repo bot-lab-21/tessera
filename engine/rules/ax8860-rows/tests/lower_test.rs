@@ -364,3 +364,23 @@ fn scales_rows() {
         assert!(pa.step(&[(Rows, 6)], &xs, &[ls]) < lim);
     }
 }
+
+#[test]
+fn balances_matrices() {
+    for (eps, pad) in [(0.25, true), (1e-6, false)] {
+        let m = model(&[(Hidden, 24), (Heads, 4)]);
+        let [x] = m.entry(EntryKind::Forward, [floats([Rows, Hidden])]);
+        let cells = x.slice(1, 8u64, 16u64);
+        let mut c = cells.reshape(vec![Rows.into(), Heads.into(), Heads.into()]);
+        c = c.softmax().shift(eps);
+        for _ in 0..5 {
+            c = c.permute(&[0, 2, 1]);
+            let e = c.slice(2, 0u64, 1u64).scale(0.0).shift(eps);
+            let wide = pad.then(|| c.concat(&e).unit_sum().slice(2, 0u64, Heads));
+            c = wide.unwrap_or_else(|| c.unit_sum());
+        }
+        let g = m.finish([(Logits, &c)]);
+        let knobs = ["ax8860_sinkhorn:tile=3", "ax8860_sinkhorn:core_rows=8"];
+        check(&g, &knobs, &[1, 8], &["ax8860_sinkhorn"]);
+    }
+}

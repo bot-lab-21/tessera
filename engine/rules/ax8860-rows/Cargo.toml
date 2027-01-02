@@ -8,6 +8,7 @@ description = "AX8860P row norm, elementwise, gather and argmax rules"
 
 [dependencies]
 tessera-ax8860-axk = { workspace = true }
+tessera-composites = { workspace = true }
 tessera-graph = { workspace = true }
 tessera-lower = { workspace = true }
 tessera-sites = { workspace = true }

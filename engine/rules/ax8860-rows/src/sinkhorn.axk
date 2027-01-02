@@ -1,0 +1,129 @@
+# Softmax of 4x4 matrices, then `steps` divisions by the sums of alternate axes.
+kernel sinkhorn
+
+param n_cores = 1 in [1, 4]
+param rows = 1
+# Width of an input row, and the first element of the matrix in it.
+param stride = 16
+param offset = 0
+param steps = 7
+# 1: each sum includes eps.
+param padded = 1 in [0, 1]
+param fp32_x = 1 in [0, 1]
+param fp32_out = 1 in [0, 1]
+# Matrices of one segment.
+param tile = 512
+
+cores n_cores
+
+let r_start = core * rows / cores
+let r_own = (core + 1) * rows / cores - r_start
+assert r_own > 0, "each core must own rows"
+assert offset + 16 <= stride, "the matrix must be in the row"
+
+if fp32_x == 1 {
+    input x fp32[rows, stride]
+} else {
+    input x bf16[rows, stride]
+}
+if fp32_out == 1 {
+    output out fp32[rows, 4, 4]
+} else {
+    output out bf16[rows, 4, 4]
+}
+
+include "constants"
+const unity32 = teng.fp32(1.0)
+const log2e = teng.fp32(1.4426950408889634)
+const exp2_table = teng.exp2_table()
+
+# Each element of the matrices has its own line, so a sum of an axis adds lines.
+def add_first_axis(s, k, pad) {
+    buffer t fp32[2, 4, pad]
+    t[0, :, :] = teng.add(k[0, :, :], k[1, :, :]) on teng[0]
+    t[1, :, :] = teng.add(k[2, :, :], k[3, :, :]) on teng[1]
+    s[:] = teng.add(t[0, :, :], t[1, :, :]) on teng[0]
+}
+
+def add_last_axis(s, k, pad) {
+    buffer t fp32[2, 4, pad]
+    t[0, :, :] = teng.add(k[:, 0, :], k[:, 1, :]) on teng[0]
+    t[1, :, :] = teng.add(k[:, 2, :], k[:, 3, :]) on teng[1]
+    s[:] = teng.add(t[0, :, :], t[1, :, :]) on teng[0]
+}
+
+def soft_shares(k, pad, eps) {
+    exp2 = load exp2_table
+    to_exp2 = load log2e
+    buffer t fp32[2, 4, pad]
+    buffer s fp32[4, pad]
+    t[0, :, :] = teng.max(k[:, 0, :], k[:, 1, :]) on teng[0]
+    t[1, :, :] = teng.max(k[:, 2, :], k[:, 3, :]) on teng[1]
+    s[:] = teng.max(t[0, :, :], t[1, :, :]) on teng[0]
+    for j in 0..4 {
+        k[:, j, :] = teng.sub(k[:, j, :], s) on teng[j]
+        k[:, j, :] = teng.exp2(exp2, k[:, j, :], to_exp2) on teng[j]
+    }
+    add_last_axis(s, k, pad)
+    for j in 0..4 {
+        k[:, j, :] = teng.div(k[:, j, :], s) on teng[j]
+        k[:, j, :] = teng.add(k[:, j, :], eps) on teng[j]
+    }
+}
+
+for part in 0..div_ceil(r_own, tile) {
+    let r0 = r_start + part * tile
+    let count = min(tile, r_start + r_own - r0)
+    let pad = div_ceil(count, 16) * 16
+    segment {
+        one32 = load unity32
+        eps_w = load eps
+        buffer k fp32[4, 4, pad]
+        if fp32_x == 1 {
+            for e in 0..16 {
+                k[e / 4, e % 4, ..count] = load x[r0..+count, offset + e] on sdma[e % 2]
+            }
+        } else {
+            buffer low bf16[4, 4, pad]
+            for e in 0..16 {
+                low[e / 4, e % 4, ..count] = load x[r0..+count, offset + e] on sdma[e % 2]
+            }
+            for i in 0..4 {
+                k[i, :, :] = teng.mul(low[i, :, :], one32) on teng[i]
+            }
+        }
+        soft_shares(k, pad, eps_w)
+        for step in 0..steps {
+            buffer s fp32[4, pad]
+            if step % 2 == 0 {
+                add_first_axis(s, k, pad)
+            } else {
+                add_last_axis(s, k, pad)
+            }
+            if padded == 1 {
+                s[:] = teng.add(s, eps_w) on teng[0]
+            }
+            for i in 0..4 {
+                if step % 2 == 0 {
+                    k[i, :, :] = teng.div(k[i, :, :], s) on teng[i]
+                } else {
+                    k[:, i, :] = teng.div(k[:, i, :], s) on teng[i]
+                }
+            }
+        }
+        # An odd number of steps leaves the matrix transposed.
+        if fp32_out == 1 {
+            for e in 0..16 {
+                out[r0..+count, e % 4, e / 4] = store k[e / 4, e % 4, ..count] on sdma[e % 2]
+            }
+        } else {
+            buffer low bf16[4, 4, pad]
+            for i in 0..4 {
+                low[i, :, :] = teng.mul(k[i, :, :], one32) on teng[i]
+            }
+            for e in 0..16 {
+                out[r0..+count, e % 4, e / 4] = store low[e / 4, e % 4, ..count] on sdma[e % 2]
+            }
+        }
+    }
+}

@@ -10,6 +10,7 @@ mod program;
 mod reduce;
 mod rows;
 mod scores;
+mod sinkhorn;
 mod view;
 
 /// Picks 1 or 4 Neutron cores from work and knobs.

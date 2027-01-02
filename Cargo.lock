@@ -2706,6 +2706,7 @@ version = "0.1.0"
 dependencies = [
  "tessera-ax8860-attention",
  "tessera-ax8860-axk",
+ "tessera-composites",
  "tessera-graph",
  "tessera-interp",
  "tessera-lower",
