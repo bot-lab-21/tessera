@@ -7,7 +7,9 @@ mod steps;
 pub mod testutil;
 mod time;
 
-pub use kernel::{AxKernel, KeptKernel, KeptOut, LACKS, LANES, fp32_flag, is_bf16, pick_cores};
+pub use kernel::{
+    AxKernel, CaseKernel, KeptKernel, KeptOut, LACKS, LANES, fp32_flag, is_bf16, pick_cores,
+};
 pub use source::{Axk, Const};
 pub use steps::{OCM_BYTES, Range, Steps, core_part, largest_tiles};
 pub use time::Passes;

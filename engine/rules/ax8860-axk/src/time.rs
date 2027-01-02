@@ -147,12 +147,29 @@ fn mean_cycles(parts: &[Part]) -> f64 {
 
 /// One thread with a step for each cycle of `parts`.
 pub(crate) fn load_parts(parts: &[Part]) -> Load {
+    load_cycles(mean_cycles(parts))
+}
+
+/// The mean time of texts that are equally frequent.
+pub(crate) fn load_cases(texts: &[&'static str]) -> Load {
+    let mut sum = 0.0;
+    for &text in texts {
+        sum += mean_cycles(&[Part {
+            text,
+            runs: vec![1],
+            passes: 1.into(),
+        }]);
+    }
+    load_cycles(sum / texts.len() as f64)
+}
+
+fn load_cycles(cycles: f64) -> Load {
     Load {
         threads: 1,
         group: 1,
         trips: 1.0,
         trip: Ops {
-            float: mean_cycles(parts),
+            float: cycles,
             ..Ops::default()
         },
         ..Load::default()

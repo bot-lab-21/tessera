@@ -1,7 +1,7 @@
 //! Writes rows into kept rows by slot and position.
 
 use crate::BEAT_BYTES;
-use tessera_ax8860_axk::{AxKernel, Axk, Const, LACKS, fp32_flag, pick_cores};
+use tessera_ax8860_axk::{AxKernel, Axk, CaseKernel, Const, LACKS, fp32_flag, pick_cores};
 use tessera_graph::Op;
 use tessera_lower::{Draft, T, Term, Tree, plan_target};
 
@@ -93,7 +93,13 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     ];
     let consts = [("byte_bf16", Const::Words(byte_bf16_words()))];
     let max_rows = wave.div_ceil(cores).min(tune.rows()).max(1);
-    let (text, _) = KERNEL.largest_with(tree, &params, &consts, "rows", max_rows)?;
+    let (text, rows) = KERNEL.largest_with(tree, &params, &consts, "rows", max_rows)?;
+    let mut timed = text;
+    if cores > 1 {
+        // Cores divide rows that are in order.
+        let more = [("rows", rows), ("divided", 1)];
+        timed = KERNEL.exact_with(tree, &[&params[..], &more].concat(), &consts)?;
+    }
     let kernel = AxKernel {
         name: "ax8860_append",
         text,
@@ -101,6 +107,10 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         work: len,
         reads: vec![x_form, ids[0], ids[1]],
         writes: vec![form],
+    };
+    let kernel = CaseKernel {
+        base: kernel,
+        cases: vec![timed],
     };
     Some(vec![Draft::new(kernel, [x, slots, positions], len)])
 }

@@ -5,7 +5,7 @@ use npu_sim::timing::{Costs, simulate};
 use npu_tinyc::compile::flatten;
 use tessera_ax8860_axk::testutil::{Board, model};
 use tessera_ax8860_axk::{
-    AxKernel, IDS_AXK, INT_MATH_AXK, KeptKernel, KeptOut, Passes, fp32_flag, pick_cores,
+    AxKernel, CaseKernel, IDS_AXK, INT_MATH_AXK, KeptKernel, KeptOut, Passes, fp32_flag, pick_cores,
 };
 use tessera_lower::form::{BF16_FORM, F32_FORM, U32_FORM};
 use tessera_lower::kernels::CopyBytes;
@@ -123,6 +123,24 @@ fn uneven_core_loops() {
     assert!(time(vec![1, 200].into()) < long / 10.0);
     let mean = time(Passes(vec![vec![200.0], vec![100.0]]));
     assert!((mean * 2.0 / (long + time(100.into())) - 1.0).abs() < 1e-6);
+}
+
+#[test]
+fn case_times() {
+    let copies = |n: usize| -> &'static str {
+        let text = format!(
+            "kernel copies\ninput x s32[8]\noutput y s32[8]\nfor i in 0..{n} {{\n    segment {{\n        buffer v s32[8]\n        v[:] = load x[:] on sdma[0]\n        y[:] = store v[:] on sdma[1]\n    }}\n}}"
+        );
+        Box::leak(text.into_boxed_str())
+    };
+    let time = |cases: Vec<&'static str>| {
+        let base = kept("both", 1, KeptOut::None, 1).base;
+        CaseKernel { base, cases }.load(1).unwrap().trip.float
+    };
+    let (short, long) = (time(vec![copies(1)]), time(vec![copies(9)]));
+    assert!(long > short * 2.0);
+    let mean = time(vec![copies(1), copies(9)]);
+    assert!((mean * 2.0 / (short + long) - 1.0).abs() < 1e-9);
 }
 
 #[test]

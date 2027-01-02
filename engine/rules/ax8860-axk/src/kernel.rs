@@ -1,6 +1,6 @@
 //! The launch that every `.axk` kernel shares.
 
-use crate::time::{Part, Passes, load_parts};
+use crate::time::{Part, Passes, load_cases, load_parts};
 use tessera_lower::form::Load as Stored;
 use tessera_lower::{
     Backend, GUESS, Keeping, Kernel, KernelRef, Lanes, Launch, Load, Needs, Shape, Source, Step,
@@ -46,6 +46,28 @@ pub struct AxKernel {
     pub work: usize,
     pub reads: Vec<&'static dyn Stored>,
     pub writes: Vec<&'static dyn Stored>,
+}
+
+/// An [`AxKernel`] with branches that the data selects.
+#[derive(Clone, Debug, Kernel)]
+#[launch(
+    name = self.base.name,
+    sizes = self.base.sizes.clone(),
+    work = self.base.work,
+    guess = GUESS * 0.2,
+    shape = Shape::grid((1, 1), 1),
+    needs = ax_needs(),
+    accepts = accepts(&self.base, input, form),
+    emits = emits(&self.base, form),
+    emits_at = emits_at(&self.base, output, form),
+    source = Source::only(Backend::Ax8860, self.base.text, self.base.name),
+    launches = case_launches,
+    load = case_load,
+)]
+pub struct CaseKernel {
+    pub base: AxKernel,
+    /// A text for the time of each case.
+    pub cases: Vec<&'static str>,
 }
 
 /// How a [`KeptKernel`] binds kept-state outputs at launch.
@@ -113,6 +135,10 @@ fn launches(k: &AxKernel, step: &Step) -> Vec<Launch> {
     }]
 }
 
+fn case_launches(k: &CaseKernel, step: &Step) -> Vec<Launch> {
+    launches(&k.base, step)
+}
+
 fn kept_launches(k: &KeptKernel, step: &Step) -> Vec<Launch> {
     let used = k.base.reads.len().saturating_sub(k.skip_tail);
     let mut args = Vec::with_capacity(used + k.base.writes.len());
@@ -163,6 +189,10 @@ fn load(k: &AxKernel, _: usize) -> Option<Load> {
         runs: vec![1],
         passes: 1.into(),
     }]))
+}
+
+fn case_load(k: &CaseKernel, _: usize) -> Option<Load> {
+    Some(load_cases(&k.cases))
 }
 
 fn kept_load(k: &KeptKernel, _: usize) -> Option<Load> {

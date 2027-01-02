@@ -14,6 +14,8 @@ param direct_one = 0 in [0, 1]
 param rows = 64
 # Pairs per chunk for order check.
 param check_rows = 256
+# 1 always divides the rows between cores, for the time only.
+param divided = 0 in [0, 1]
 
 cores n_cores
 
@@ -616,13 +618,18 @@ for wave in 0..waves {
             }
             let c_start = w_start + core * w_len / cores
             let c_own = w_start + (core + 1) * w_len / cores - c_start
-            when s32[1] of run_par {
-                write_range(c_start, c_own)
-            }
-            if core == 0 {
-                when s32[1] of run_seq {
-                    write_range(w_start, w_len)
+            if divided == 0 {
+                when s32[1] of run_par {
+                    write_range(c_start, c_own)
                 }
+                if core == 0 {
+                    when s32[1] of run_seq {
+                        write_range(w_start, w_len)
+                    }
+                }
+            }
+            if divided == 1 {
+                write_range(c_start, c_own)
             }
         }
     }
