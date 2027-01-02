@@ -177,7 +177,7 @@ fn known_chips_stream() {
     assert_eq!(ax.name(), ax8860p().name);
     assert_eq!(
         (val(&*ax, "cache"), val(&*ax, "tile"), val(&*ax, "floor")),
-        (1.92e6, 40.0e12, 4.0e-5)
+        (1.92e6, 40.0e12, 3.0e-6)
     );
     assert_eq!((val(&*ax2, "read"), val(&*ax2, "tile")), (408e9, 80e12));
     let m4_pro = generic("metal", "apple9", "metal Apple M4 Pro", 20, 2.73e11, 32768).unwrap();

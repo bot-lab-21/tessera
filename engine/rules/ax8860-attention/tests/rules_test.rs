@@ -659,6 +659,12 @@ fn runs_rope_tail() {
         let mut p = Parity::new(&g, pins);
         let _ = (m == 1).then(|| p.device.kept = kept::named("ring").unwrap());
         let (sz, want) = ([(Rows, 1), (Context, 16)], format!("ax8860_{wk}"));
+        // The separate kernels can be faster.
+        for part in ["rms_norm", "norm_rope_tail", "append"] {
+            if part != wk {
+                p.device = p.device.without(format!("ax8860_{part}"));
+            }
+        }
         let pl = lower(&g, 0, &sz[..1 + usize::from(m > 0)], &p.device).unwrap();
         assert!(pl.steps.iter().any(|s| s.kernel.name() == want));
         let (p0, p1) = ([0, 1, 2, 3, 4, 5, 6, 0], [0, 1, 2, 3, 4, 5, 6, 7]);

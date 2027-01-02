@@ -15,6 +15,8 @@ fn check(g: &Graph, f: (&str, f32), r: &[&str], o: (bool, &str), ms: &[u64], ids
     let mut p = Parity::new(g, pins.pin("before*", BF16_FORM).pin("after*", BF16_FORM));
     p.scale_weights(f.1);
     p.device = p.device.ranked(vec![0; 4]).as_rank(1);
+    // The experts kernel calculates the sums.
+    p.device = p.device.without("ax8860_mix");
     if !o.1.is_empty() {
         p.device.knobs.parse(o.1).unwrap();
     }

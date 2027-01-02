@@ -118,8 +118,8 @@ fn arc_b70_fit() -> Fit {
 fn ax8860p_fit() -> Fit {
     /// A step, or the wait for one line.
     const CYCLE: f64 = 1e-9;
-    /// A queued task on 4 cores.
-    const LAUNCH: f64 = 4.0e-5;
+    /// One more kernel in a launch that runs many.
+    const LAUNCH: f64 = 3.0e-6;
     const CORES: f64 = 4.0;
     /// Flops a second of the matrix units.
     const TILE: f64 = 40.0e12;
