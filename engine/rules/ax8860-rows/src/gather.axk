@@ -2,6 +2,7 @@
 kernel gather
 
 param n_cores = 1 in [1, 4]
+param active_cores = 1 in 1..=4
 param rows = 1
 param table_rows = 65536
 param width = 4096
@@ -9,12 +10,15 @@ param fp32_table = 0 in [0, 1]
 param fp32_results = 1 in [0, 1]
 # Rows of one job. A list needs full beats.
 param group = 8 in 8..=1024 step 8
+# Ring buffers in OCM for load/store overlap.
+param bufs = 128 in 1..=256
 # Jobs of one segment on a core.
 param tile = 8
 
 cores n_cores
+assert active_cores <= cores, "active_cores exceeds cores"
 assert width * (2 + 2 * fp32_table) % 32 == 0, "a table row needs full beats"
-assert div_ceil(rows, group) >= cores, "each core must have a job"
+assert div_ceil(rows, group) >= active_cores, "each active core must have a job"
 
 if fp32_table == 1 {
     input table fp32[table_rows, width]
@@ -30,52 +34,81 @@ if fp32_results == 1 {
 
 const one = teng.fp32(1.0)
 
-# A selection reads a full list. Only the first rows are stored.
-def run_jobs(picked, results, order, start, end) {
+# Batched gather: loads a batch of `slots` groups across both SDMAs, then stores them.
+def run_jobs(picked, results, order, start, end, slots) {
     let n = div_ceil(end - start, group)
-    c = load one
-    for g in 0..n {
-        let count = min(group, end - start - group * g)
-        picked[g][:] = load table[order[group * g..+group], :] on sdma[g % 2]
-        if fp32_table != fp32_results {
-            results[g][..count, :] = teng.mul(picked[g][..count, :], c) on teng[g % 4]
+    if fp32_table != fp32_results {
+        c = load one
+        for base in 0..div_ceil(n, slots) {
+            let g0 = base * slots
+            let cnt = min(slots, n - g0)
+            for i in 0..cnt {
+                let g = g0 + i
+                let count = min(group, end - start - group * g)
+                picked[i][:] = load table[order[group * g..+group], :] on sdma[i % 2]
+                results[i][..count, :] = teng.mul(picked[i][..count, :], c) on teng[i % 4]
+            }
+            for i in 0..cnt {
+                let g = g0 + i
+                let count = min(group, end - start - group * g)
+                out[start + group * g..+count, :] = store results[i][..count, :] on sdma[i % 2]
+            }
         }
-    }
-    for g in 0..n {
-        let count = min(group, end - start - group * g)
-        out[start + group * g..+count, :] = store results[g][..count, :] on sdma[g % 2]
+    } else {
+        for base in 0..div_ceil(n, slots) {
+            let g0 = base * slots
+            let cnt = min(slots, n - g0)
+            for i in 0..cnt {
+                let g = g0 + i
+                picked[i][:] = load table[order[group * g..+group], :] on sdma[i % 2]
+            }
+            for i in 0..cnt {
+                let g = g0 + i
+                let count = min(group, end - start - group * g)
+                out[start + group * g..+count, :] = store picked[i][..count, :] on sdma[i % 2]
+            }
+        }
     }
 }
 
 let jobs = div_ceil(rows, group)
-let first = core * jobs / cores
-let own = (core + 1) * jobs / cores - first
+let first = min(core, active_cores) * jobs / active_cores
+let own = min(core + 1, active_cores) * jobs / active_cores - first
 
-for block in 0..div_ceil(own, tile) {
+if own == 0 {
     segment {
-        let start = (first + block * tile) * group
-        let n = min(tile, own - block * tile)
-        let end = min(rows, start + n * group)
-        buffer order s32[n * group]
-        order[..end - start] = load ids[start..end]
-        for i in end - start..n * group {
-            order[i..+1] = load ids[end - 1..end]
-        }
-        if fp32_table == 1 {
-            buffer picked[n] fp32[group, width]
-            if fp32_results == 1 {
-                run_jobs(picked, picked, order, start, end)
-            } else {
-                buffer results[n] bf16[group, width]
-                run_jobs(picked, results, order, start, end)
+        c = load one
+        buffer dummy fp32[1, 16]
+        dummy[:] = teng.min(c, c) on teng[0]
+    }
+} else {
+    for block in 0..div_ceil(own, tile) {
+        segment {
+            let start = (first + block * tile) * group
+            let n = min(tile, own - block * tile)
+            let end = min(rows, start + n * group)
+            let slots = min(bufs, n)
+            buffer order s32[n * group]
+            order[..end - start] = load ids[start..end]
+            for i in end - start..n * group {
+                order[i..+1] = load ids[end - 1..end]
             }
-        } else {
-            buffer picked[n] bf16[group, width]
-            if fp32_results == 0 {
-                run_jobs(picked, picked, order, start, end)
+            if fp32_table == 1 {
+                buffer picked[slots] fp32[group, width]
+                if fp32_results == 1 {
+                    run_jobs(picked, picked, order, start, end, slots)
+                } else {
+                    buffer results[slots] bf16[group, width]
+                    run_jobs(picked, results, order, start, end, slots)
+                }
             } else {
-                buffer results[n] fp32[group, width]
-                run_jobs(picked, results, order, start, end)
+                buffer picked[slots] bf16[group, width]
+                if fp32_results == 0 {
+                    run_jobs(picked, picked, order, start, end, slots)
+                } else {
+                    buffer results[slots] fp32[group, width]
+                    run_jobs(picked, results, order, start, end, slots)
+                }
             }
         }
     }

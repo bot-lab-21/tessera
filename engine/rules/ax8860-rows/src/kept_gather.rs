@@ -1,12 +1,12 @@
 //! Kept-table gather lowering rule for the NPU.
 
-use tessera_ax8860_axk::{AxKernel, Axk, Const, IDS_AXK, INT_MATH_AXK, LACKS, fp32_flag};
+use tessera_ax8860_axk::{AxKernel, Axk, Const, INT_MATH_AXK, LACKS, fp32_flag};
 use tessera_graph::{Op, Select};
 use tessera_lower::{Draft, T, Term, Tree, plan_target};
 
 static KERNEL: Axk = Axk::including(
     include_str!("kept_gather.axk"),
-    &[("ids.axk", IDS_AXK), ("int_math.axk", INT_MATH_AXK)],
+    &[("int_math.axk", INT_MATH_AXK)],
 );
 
 /// Feature tile alignment for vector operations.
@@ -37,7 +37,20 @@ fn slot_offsets(slots: usize, slot_bytes: usize) -> Vec<i32> {
     words
 }
 
+fn byte_bf16_words() -> Vec<i32> {
+    let mut words = Vec::with_capacity(128);
+    for i in 0..128usize {
+        let lo = (((2 * i) as f32).to_bits() >> 16) as u16;
+        let hi = (((2 * i + 1) as f32).to_bits() >> 16) as u16;
+        words.push((u32::from(lo) | (u32::from(hi) << 16)) as i32);
+    }
+    words
+}
+
 fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
+    if tree.lanes != 16 {
+        return None;
+    }
     let node = tree.node(at);
     if node.term != Term::Op(Op::Select(Select::Gather)) {
         return None;
@@ -103,6 +116,7 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let consts = [
         ("slots_f", Const::Value(slots as f32)),
         ("slot_offs", Const::Words(slot_offsets(slots, slot_bytes))),
+        ("byte_bf16", Const::Words(byte_bf16_words())),
     ];
     let mut tile_f = tune
         .tile_f()

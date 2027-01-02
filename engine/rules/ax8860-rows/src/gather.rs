@@ -15,13 +15,20 @@ tessera_lower::knob_table! {
     kernel "ax8860_gather" as GatherTune;
     // Lists of 8 ids in one job.
     lists = 1, knob 1..=128;
+    // Batched ring buffers in OCM for dual-SDMA load and store.
+    bufs = 128, knob 1..=256;
     // Cycles to select one row, with its address.
     row_cycles = 290, knob 1..=65_536;
     // Cycles that pay for the launch of 4 cores.
-    core_cycles = 16_000, knob 0..=u32::MAX as u64;
+    core_cycles = 4_000, knob 0..=u32::MAX as u64;
+    // Maximum cores for one launch.
+    max_cores = 4, knob 1..=4;
 }
 
 fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
+    if tree.lanes != 16 {
+        return None;
+    }
     let node = tree.node(at);
     if node.term != Term::Op(Op::Select(Select::Gather)) {
         return None;
@@ -43,12 +50,17 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let cycles = rows * row_beats.max(tune.row_cycles()) / SDMA_UNITS;
     let group = LIST_STEP * tune.lists();
     let jobs = rows.div_ceil(group);
-    let cores = match jobs >= 4 && cycles >= tune.core_cycles() {
-        true => 4,
-        false => 1,
+    let max_c = tune.max_cores().clamp(1, 4);
+    let active = if max_c > 1 && jobs >= max_c && cycles >= tune.core_cycles() {
+        max_c
+    } else {
+        1
     };
-    let params = [
+    let cores = if active > 1 { 4 } else { 1 };
+    let own = jobs.div_ceil(active);
+    let base = [
         ("n_cores", cores),
+        ("active_cores", active),
         ("rows", rows),
         ("table_rows", table_rows),
         ("width", width),
@@ -56,7 +68,18 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         ("fp32_results", usize::from(!to_bf16)),
         ("group", group),
     ];
-    let (text, _) = KERNEL.largest(tree, &params, "tile", jobs.div_ceil(cores))?;
+    let mut bufs = tune.bufs().min(own).max(1);
+    let text = loop {
+        let params = [&base[..], &[("bufs", bufs)]].concat();
+        if let Some((text, _)) = KERNEL.largest(tree, &params, "tile", own) {
+            break text;
+        }
+        if bufs > 1 {
+            bufs /= 2;
+        } else {
+            return None;
+        }
+    };
     let len = rows * width;
     let kernel = AxKernel {
         name: "ax8860_gather",

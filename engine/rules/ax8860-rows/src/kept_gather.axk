@@ -16,7 +16,6 @@ param fp32_out = 0 in [0, 1]
 
 cores n_cores
 
-include "ids.axk"
 include "int_math.axk"
 include "constants"
 
@@ -46,6 +45,15 @@ if fp32_out == 1 {
 
 const unity32 = teng.fp32(1.0)
 const zero32 = teng.fp32(0.0)
+const byte_1 = teng.fp32(256.0)
+const byte_2 = teng.fp32(65536.0)
+
+def to_digits(digits, raw_ids, count) {
+    buffer tbl s32[128]
+    tbl[:] = load byte_bf16 on sdma[1]
+    let dst = fp4[16 * count] of digits
+    dst[:] = teng.lookup(u8[512] of tbl, u8[4 * count] of raw_ids) on teng[0]
+}
 
 # Validate slot ids, clamp out-of-range ids to slot 0, and resolve slot offsets.
 segment {

@@ -2,6 +2,7 @@
 kernel argmax
 
 param n_cores = 1 in [1, 4]
+param coop = 0 in [0, 1]
 param rows = 1
 param width = 1024
 param k = 1
@@ -10,8 +11,12 @@ param whole_width = 1024
 param fp32_rows = 0 in [0, 1]
 # A row has chunks of 16 << folds values.
 param folds = 6 in 0..=18
-# Rows in OCM at one time.
+# Rows in OCM at one time for k > 1.
 param ahead = 3 in 1..=1024
+# Chunks per streaming tile on a core for k == 1.
+param tile_c = 128 in 8..=1024 step 8
+# Streaming buffer depth in OCM for k == 1.
+param bufs = 2 in 1..=4
 # Rows of one segment on a core.
 param tile = 1
 
@@ -19,13 +24,26 @@ cores n_cores
 let units = 4
 let narrow_row = (width < 16)
 let chunk = 16 << folds
+let elem_bytes = 2 + 2 * fp32_rows
 let full = width / chunk * (narrow_row == 0) + (narrow_row == 1)
 # The last chunk repeats until each unit has full beats.
 let chunks = div_ceil(max(width, 16), chunk * 16) * 16
 let own = chunks / units
-let places = max(chunks, chunk)
 
-assert rows >= cores, "each core must have a row"
+let total_chunks = div_ceil(width, chunk)
+let c_c0 = core * total_chunks / cores
+let c_c1 = (core + 1) * total_chunks / cores
+let span_start = coop * c_c0 * chunk
+let span_end = coop * min(width, c_c1 * chunk) + (1 - coop) * width
+let span_w = span_end - span_start
+let full_c = span_w / chunk * (narrow_row == 0)
+let rem = (span_w - full_c * chunk) * (narrow_row == 0)
+let live_c = full_c + (rem > 0)
+let s_chunks = max(16, div_ceil(live_c, 16) * 16)
+let places = max(max(chunks, chunk), max(s_chunks, coop * 32))
+
+assert coop == 1 || rows >= cores, "each core must have a row"
+assert coop == 0 || (k == 1 && n_cores == 4 && narrow_row == 0 && full_c >= 1), "invalid coop"
 assert width >= 1 && k >= 1, "width and k must be positive"
 assert narrow_row == 1 || full > 0, "a chunk must fit in a row"
 # FP32 has 24 bits for a position and `whole`.
@@ -38,6 +56,9 @@ if fp32_rows == 1 {
     input x bf16[rows, width]
 }
 output out s32[rows * k]
+if coop == 1 {
+    output work fp32[rows, 2, 32]
+}
 
 const unity = teng.fp32(1.0)
 const zero32 = teng.fp32(0.0)
@@ -55,7 +76,10 @@ const negative_slope = teng.fp32(-170141183460469231731687303715884105728.0)
 # Half of 2^127; * 4 overflows to +inf for the winning chunk and -inf for others.
 const limit = teng.fp32(85070591730234615865843651857942052864.0)
 const chunk_size = teng.fp32(1.0 * chunk)
+const elem_bytes_f = teng.fp32(1.0 * elem_bytes)
 const last_start = teng.fp32(1.0 * max(0, width - chunk))
+const last_span_start = teng.fp32(1.0 * max(0, span_w - chunk))
+const span_start_f = teng.fp32(1.0 * span_start)
 const last_idx = teng.fp32(1.0 * (width - 1))
 const first_f = teng.fp32(1.0 * first_id)
 const whole_f = teng.fp32(1.0 * whole_width)
@@ -65,15 +89,20 @@ const shrink = teng.fp32(0.0000152587890625)
 const round_down = teng.fp32(-0.49999237060546875)
 # 2^23 + 2^16 keeps a small negative sum above 2^23.
 const whole = teng.fp32(8454144.0)
+const inv_e_hi = teng.fp32(1.0 * elem_bytes / 65536.0)
+const bias_e_hi = teng.fp32(-0.5 + 0.5 * elem_bytes / 65536.0)
+const per_e_hi_f = teng.fp32(1.0 * (65536 / elem_bytes))
 # FP32 bits of 0.0 to 7.0
 const first_places = sdma.words(0, 1065353216, 1073741824, 1077936128, 1082130432, 1084227584, 1086324736, 1088421888)
+# Lane 0 is +inf, lanes 1..8 are -inf.
+const lane0_hi = sdma.words(2139095040, -8388608, -8388608, -8388608, -8388608, -8388608, -8388608, -8388608)
 
-def grow_ramp(ramp, offsets, n, step) {
-    if n < places {
-        let m = min(n, places - n)
+def grow_ramp(ramp, offsets, n, step, cap) {
+    if n < cap {
+        let m = min(n, cap - n)
         ramp[:, n..+m] = teng.add(ramp[:, ..m], offsets[step]) on teng[0]
         offsets[step + 1][:] = teng.add(offsets[step], offsets[step]) on teng[0]
-        grow_ramp(ramp, offsets, 2 * n, step + 1)
+        grow_ramp(ramp, offsets, 2 * n, step + 1, cap)
     }
 }
 
@@ -150,6 +179,306 @@ def pack_ids(found, start, total) {
     let packed = bf16[lines] of ids
     packed[:] = dau.pack((bf16[lines, 16] of halves)[:, ..1])
     out[start..+total] = store ids[..total]
+}
+
+# Converts element offset `e_idx` (in 0..span_w-chunk) to exact s32 byte offset `e_idx * elem_bytes`.
+def elem_byte_off(off_s32, halves, e_idx, big, eb, zero, unit) {
+    let max_off = max(0, span_w - chunk) * elem_bytes
+    if max_off < 65536 {
+        halves[..1, ..1] = teng.mul_add(e_idx, eb, big) on teng[unit]
+        halves[1..2, ..1] = teng.add(big, zero) on teng[unit]
+    } else {
+        if max_off < 8323072 {
+            small = load shrink
+            less = load round_down
+            buffer b_off fp32[1, 1]
+            b_off[:] = teng.mul(e_idx, eb) on teng[unit]
+            halves[..1, ..1] = teng.add(b_off, big) on teng[unit]
+            halves[1..2, ..1] = teng.mul_add(b_off, small, less) on teng[unit]
+            halves[1..2, ..1] = teng.add(halves[1..2, ..1], big) on teng[unit]
+        } else {
+            ie = load inv_e_hi
+            be = load bias_e_hi
+            pe = load per_e_hi_f
+            buffer hi_int fp32[1, 1]
+            buffer lo_e fp32[1, 1]
+            halves[1..2, ..1] = teng.mul_add(e_idx, ie, be) on teng[unit]
+            halves[1..2, ..1] = teng.add(halves[1..2, ..1], big) on teng[unit]
+            hi_int[:] = teng.sub(halves[1..2, ..1], big) on teng[unit]
+            lo_e[:] = teng.mul(hi_int, pe) on teng[unit]
+            lo_e[:] = teng.sub(e_idx, lo_e) on teng[unit]
+            halves[..1, ..1] = teng.mul_add(lo_e, eb, big) on teng[unit]
+        }
+    }
+    let packed = bf16[16] of off_s32
+    packed[:] = dau.pack((bf16[16, 16] of halves)[:, ..1])
+}
+
+# Reduces `un` chunks starting at 8-aligned `u0` of `v_tile` into `peaks[c0+u0..+un]` on `teng[u]`.
+def reduce_span(peaks, v_tile, f_buf, wide, two, one, c0, u0, un, u) {
+    if un > 0 {
+        let mine = v_tile[u0..+un, :]
+        if fp32_rows == 1 {
+            if chunk > 16 {
+                f_buf[u][..un, :] = teng.max(mine[:, ..chunk / 2], mine[:, chunk / 2..]) on teng[u]
+                fold_columns(f_buf[u][..un, :], chunk / 2, u)
+                let n_g = div_ceil(un, 8)
+                for i in 0..n_g {
+                    let at = i * 8
+                    let gn = min(8, un - at)
+                    if gn >= 2 {
+                        peaks[c0 + u0 + at..+gn, :] = teng.row_max(f_buf[u][at..+gn, ..16]) on teng[u]
+                    } else {
+                        two[:] = teng.row_max(fp32[2, 8] of f_buf[u][at..+1, ..16]) on teng[u]
+                        peaks[c0 + u0 + at..+1, :] = teng.max(two[..1, :], two[1.., :]) on teng[u]
+                    }
+                }
+            } else {
+                let n_g = div_ceil(un, 8)
+                for i in 0..n_g {
+                    let g0 = u0 + i * 8
+                    let gn = min(8, u0 + un - g0)
+                    if gn >= 2 {
+                        peaks[c0 + g0..+gn, :] = teng.row_max(v_tile[g0..+gn, :]) on teng[u]
+                    } else {
+                        two[:] = teng.row_max(fp32[2, 8] of v_tile[g0..+1, :]) on teng[u]
+                        peaks[c0 + g0..+1, :] = teng.max(two[..1, :], two[1.., :]) on teng[u]
+                    }
+                }
+            }
+        } else {
+            if chunk > 16 {
+                f_buf[u][..un, :] = teng.max(mine[:, ..chunk / 2], mine[:, chunk / 2..]) on teng[u]
+                fold_columns(f_buf[u][..un, :], chunk / 2, u)
+                wide[u][..un, :] = teng.mul(f_buf[u][..un, ..16], one) on teng[u]
+            } else {
+                wide[u][..un, :] = teng.mul(mine, one) on teng[u]
+            }
+            let n_g = div_ceil(un, 8)
+            for i in 0..n_g {
+                let at = i * 8
+                let gn = min(8, un - at)
+                if gn >= 2 {
+                    peaks[c0 + u0 + at..+gn, :] = teng.row_max(wide[u][at..+gn, :]) on teng[u]
+                } else {
+                    two[:] = teng.row_max(fp32[2, 8] of wide[u][at..+1, :]) on teng[u]
+                    peaks[c0 + u0 + at..+1, :] = teng.max(two[..1, :], two[1.., :]) on teng[u]
+                }
+            }
+        }
+    }
+}
+
+# Reduces `cn` chunks in `v_tile` into `peaks[c0..+cn]` across 4 TENG units.
+def reduce_tile(peaks, v_tile, f_buf, wide, two, one, c0, cn) {
+    if cn % 16 == 0 && cn < 32 {
+        let own_u = cn / units
+        for u in 0..units {
+            reduce_span(peaks, v_tile, f_buf, wide, two, one, c0, u * own_u, own_u, u)
+        }
+    } else {
+        let groups = div_ceil(cn, 8)
+        for u in 0..units {
+            let g0 = (groups * u / units) * 8
+            let g1 = min(cn, (groups * (u + 1) / units) * 8)
+            reduce_span(peaks, v_tile, f_buf, wide, two, one, c0, g0, g1 - g0, u)
+        }
+    }
+}
+
+# Loads `cn` chunks starting at `c0` into `v_slot` with overlapping tail.
+def load_tile(v_slot, r, c0, cn, t_chunks) {
+    let full_in = min(cn, max(0, full_c - c0))
+    let half_c = div_ceil(full_in, 2)
+    if fp32_rows == 1 {
+        let flat = fp32[1, t_chunks * chunk] of v_slot
+        if full_in > 0 {
+            flat[:, ..half_c * chunk] = load x[r..+1, span_start + c0 * chunk..+(half_c * chunk)] on sdma[0]
+            if half_c < full_in {
+                flat[:, half_c * chunk..full_in * chunk] = load x[r..+1, span_start + (c0 + half_c) * chunk..+((full_in - half_c) * chunk)] on sdma[1]
+            }
+        }
+        for i in full_in..cn {
+            flat[:, i * chunk..+chunk] = load x[r..+1, span_end - chunk..span_end] on sdma[i % 2]
+        }
+    } else {
+        let flat = bf16[1, t_chunks * chunk] of v_slot
+        if full_in > 0 {
+            flat[:, ..half_c * chunk] = load x[r..+1, span_start + c0 * chunk..+(half_c * chunk)] on sdma[0]
+            if half_c < full_in {
+                flat[:, half_c * chunk..full_in * chunk] = load x[r..+1, span_start + (c0 + half_c) * chunk..+((full_in - half_c) * chunk)] on sdma[1]
+            }
+        }
+        for i in full_in..cn {
+            flat[:, i * chunk..+chunk] = load x[r..+1, span_end - chunk..span_end] on sdma[i % 2]
+        }
+    }
+}
+
+# Scans row `r` over `[span_start, span_end)` into `peaks` for k == 1.
+def scan_row_one(peaks, v_buf, f_buf, wide, two, one, most, neg_inf, r, t_chunks, n_bufs, slot_base) {
+    let n_tiles = div_ceil(s_chunks, t_chunks)
+    for t in 0..n_tiles {
+        let c0 = t * t_chunks
+        let cn = min(t_chunks, s_chunks - c0)
+        let slot = (slot_base + t) % n_bufs
+        load_tile(v_buf[slot], r, c0, cn, t_chunks)
+        reduce_tile(peaks, v_buf[slot], f_buf, wide, two, one, c0, cn)
+    }
+    peaks[:] = teng.max(peaks, neg_inf) on teng[0]
+    peaks[:] = teng.min(peaks, most) on teng[0]
+}
+
+# Single-winner extraction for k == 1 via one dynamic chunk load.
+def pick_one(place_out, best_out, peaks, ramp, one, zero, most, steep, neg_inf, size, eb, big, r, unit) {
+    buffer two fp32[2, 1]
+    buffer key fp32[1, s_chunks]
+    buffer near fp32[1, chunk]
+    buffer from fp32[1, 1]
+    buffer win_start fp32[1, 1]
+    buffer win_f fp32[1, chunk]
+    buffer col fp32[1, 1]
+    buffer halves fp32[16, 8]
+    buffer off_s32 s32[8]
+    last_s = load last_span_start
+    s_start = load span_start_f
+    two[:] = teng.row_max(fp32[2, s_chunks / 2] of peaks) on teng[unit]
+    best_out[:] = teng.max(two[..1, :], two[1.., :]) on teng[unit]
+    place_of(from, key, two, fp32[1, s_chunks] of peaks, best_out, ramp, steep, s_chunks, unit)
+    win_start[:] = teng.mul_min(from, size, last_s) on teng[unit]
+    win_start[:] = teng.max(win_start, zero) on teng[unit]
+    if span_w == chunk {
+        if fp32_rows == 1 {
+            win_f[:] = load x[r..+1, span_start..+chunk] on sdma[0]
+        } else {
+            buffer win_lo bf16[1, chunk]
+            win_lo[:] = load x[r..+1, span_start..+chunk] on sdma[0]
+            win_f[:] = teng.mul(win_lo, one) on teng[unit]
+        }
+    } else {
+        elem_byte_off(off_s32, halves, win_start, big, eb, zero, unit)
+        if fp32_rows == 1 {
+            let x_win = fp32[rows, width] at x + off_s32[..1]
+            win_f[:] = load x_win[r..+1, span_start..+chunk] on sdma[0]
+        } else {
+            buffer win_lo bf16[1, chunk]
+            let x_win = bf16[rows, width] at x + off_s32[..1]
+            win_lo[:] = load x_win[r..+1, span_start..+chunk] on sdma[0]
+            win_f[:] = teng.mul(win_lo, one) on teng[unit]
+        }
+    }
+    win_f[:] = teng.max(win_f, neg_inf) on teng[unit]
+    win_f[:] = teng.min(win_f, most) on teng[unit]
+    place_of(col, near, two, win_f, best_out, ramp, steep, chunk, unit)
+    place_out[:] = teng.add(win_start, col) on teng[unit]
+    if coop == 1 && span_start > 0 {
+        place_out[:] = teng.add(place_out, s_start) on teng[unit]
+    }
+}
+
+def run_span_one(start, count) {
+    one = load unity
+    zero32_r = load zero32
+    four = load four32
+    most = load f_most
+    steep = load slope
+    down = load negative_slope
+    size = load chunk_size
+    eb = load elem_bytes_f
+    big = load whole
+    first_v = load first_f
+    whole_v = load whole_f
+    begin = load first_places
+    eight = load ramp_step
+    let t_chunks = min(tile_c, s_chunks)
+    let n_tiles = div_ceil(s_chunks, t_chunks)
+    let n_bufs = min(bufs, count * n_tiles)
+    let f_rows = div_ceil(div_ceil(t_chunks, 8), units) * 8
+    buffer neg_inf fp32[1, 1]
+    neg_inf[:] = teng.mul(down, four) on teng[0]
+    buffer ramp fp32[1, places]
+    buffer offsets[24] fp32[1, 1]
+    buffer peaks fp32[s_chunks, 1]
+    buffer two fp32[2, 1]
+    buffer places_all fp32[count, 8]
+    buffer bests fp32[count, 8]
+    ramp[:, ..8] = teng.mul(fp32[1, 8] of begin, one) on teng[0]
+    offsets[0][:] = teng.mul(eight, one) on teng[0]
+    grow_ramp(ramp, offsets, 8, 0, places)
+    if fp32_rows == 1 {
+        buffer v_buf[n_bufs] fp32[t_chunks, chunk]
+        buffer f_buf[units] fp32[f_rows, max(16, chunk / 2)]
+        buffer w_dummy[units] fp32[1, 16]
+        for r in 0..count {
+            let unit = r % units
+            scan_row_one(peaks, v_buf, f_buf, w_dummy, two, one, most, neg_inf, start + r, t_chunks, n_bufs, r * n_tiles)
+            pick_one(places_all[r..+1, ..1], bests[r..+1, ..1], peaks, ramp, one, zero32_r, most, steep, neg_inf, size, eb, big, start + r, unit)
+        }
+    } else {
+        buffer v_buf[n_bufs] bf16[t_chunks, chunk]
+        buffer f_buf[units] bf16[f_rows, max(16, chunk / 2)]
+        buffer wide[units] fp32[f_rows, 16]
+        for r in 0..count {
+            let unit = r % units
+            scan_row_one(peaks, v_buf, f_buf, wide, two, one, most, neg_inf, start + r, t_chunks, n_bufs, r * n_tiles)
+            pick_one(places_all[r..+1, ..1], bests[r..+1, ..1], peaks, ramp, one, zero32_r, most, steep, neg_inf, size, eb, big, start + r, unit)
+        }
+    }
+    if coop == 1 {
+        buffer w_val fp32[1, 8]
+        buffer w_idx fp32[1, 8]
+        l0 = load lane0_hi
+        for r in 0..count {
+            w_val[:] = teng.min(bests[r..+1, ..1], fp32[1, 8] of l0) on teng[0]
+            w_idx[:] = teng.add(places_all[r..+1, ..1], zero32_r) on teng[0]
+            work[r..+1, 0, core * 8..+8] = store w_val on sdma[0]
+            work[r..+1, 1, core * 8..+8] = store w_idx on sdma[1]
+        }
+    } else {
+        buffer found fp32[count, 8]
+        finish_all(found[..count, ..1], places_all[..count, ..1], bests[..count, ..1], first_v, whole_v, one, zero32_r, steep, count)
+        pack_ids(found, start, count)
+    }
+}
+
+def merge_coop_one() {
+    one = load unity
+    zero = load zero32
+    steep = load slope
+    first_v = load first_f
+    whole_v = load whole_f
+    begin = load first_places
+    eight = load ramp_step
+    buffer ramp fp32[1, 32]
+    buffer offsets[24] fp32[1, 1]
+    buffer vals fp32[1, 32]
+    buffer idxs fp32[1, 32]
+    buffer key fp32[1, 32]
+    buffer sel fp32[1, 32]
+    buffer two fp32[2, 1]
+    buffer win_c fp32[1, 1]
+    buffer places_all fp32[rows, 8]
+    buffer bests fp32[rows, 8]
+    buffer found fp32[rows, 8]
+    ramp[:, ..8] = teng.mul(fp32[1, 8] of begin, one) on teng[0]
+    offsets[0][:] = teng.mul(eight, one) on teng[0]
+    grow_ramp(ramp, offsets, 8, 0, 32)
+    for r in 0..rows {
+        vals[:] = load work[r..+1, 0, :] on sdma[0]
+        idxs[:] = load work[r..+1, 1, :] on sdma[1]
+        two[:] = teng.row_max(fp32[2, 16] of vals) on teng[0]
+        bests[r..+1, ..1] = teng.max(two[..1, :], two[1.., :]) on teng[0]
+        place_of(win_c, key, two, vals, bests[r..+1, ..1], ramp, steep, 32, 0)
+        sel[:] = teng.sub(ramp, win_c) on teng[0]
+        sel[:] = teng.mul(sel, sel) on teng[0]
+        sel[:] = teng.sub(one, sel) on teng[0]
+        sel[:] = teng.max(sel, zero) on teng[0]
+        sel[:] = teng.mul(sel, idxs) on teng[0]
+        two[:] = teng.sum(fp32[2, 16] of sel) on teng[0]
+        places_all[r..+1, ..1] = teng.add(two[..1, :], two[1.., :]) on teng[0]
+    }
+    finish_all(found[..rows, ..1], places_all[..rows, ..1], bests[..rows, ..1], first_v, whole_v, one, zero, steep, rows)
+    pack_ids(found, 0, rows)
 }
 
 # Loads a row into `v`, which has one line.
@@ -251,37 +580,24 @@ def run_rows(v, f, y, start, count) {
     buffer found fp32[total, 8]
     ramp[:, ..8] = teng.mul(fp32[1, 8] of begin, one) on teng[0]
     offsets[0][:] = teng.mul(eight, one) on teng[0]
-    grow_ramp(ramp, offsets, 8, 0)
-    if k > 1 {
-        neg_two = load neg_two32
-        buffer c_start fp32[chunks, 1]
-        c_start[:] = teng.mul_min(fp32[chunks, 1] of ramp[:, ..chunks], size, last) on teng[0]
-        for r in 0..count {
-            let slot = r % ahead
-            let unit = r % units
-            if fp32_rows == 1 {
-                load_row(fp32[1, chunks * chunk] of v[slot], start + r)
-            } else {
-                load_row(bf16[1, chunks * chunk] of v[slot], start + r)
-            }
-            for ki in 0..k {
-                let idx = r * k + ki
-                find_row(places_all[idx..+1, ..1], bests[idx..+1, ..1], v[slot], f, y, wide, ramp, one, four, most, steep, down, top, size, last, unit)
-                if ki + 1 < k {
-                    mask_winner(v[slot], places_all[idx..+1, ..1], c_start, ramp, one, zero, neg_two, steep, four)
-                }
-            }
+    grow_ramp(ramp, offsets, 8, 0, places)
+    neg_two = load neg_two32
+    buffer c_start fp32[chunks, 1]
+    c_start[:] = teng.mul_min(fp32[chunks, 1] of ramp[:, ..chunks], size, last) on teng[0]
+    for r in 0..count {
+        let slot = r % ahead
+        let unit = r % units
+        if fp32_rows == 1 {
+            load_row(fp32[1, chunks * chunk] of v[slot], start + r)
+        } else {
+            load_row(bf16[1, chunks * chunk] of v[slot], start + r)
         }
-    } else {
-        for r in 0..count {
-            let slot = r % ahead
-            let unit = r % units
-            if fp32_rows == 1 {
-                load_row(fp32[1, chunks * chunk] of v[slot], start + r)
-            } else {
-                load_row(bf16[1, chunks * chunk] of v[slot], start + r)
+        for ki in 0..k {
+            let idx = r * k + ki
+            find_row(places_all[idx..+1, ..1], bests[idx..+1, ..1], v[slot], f, y, wide, ramp, one, four, most, steep, down, top, size, last, unit)
+            if ki + 1 < k {
+                mask_winner(v[slot], places_all[idx..+1, ..1], c_start, ramp, one, zero, neg_two, steep, four)
             }
-            find_row(places_all[r..+1, ..1], bests[r..+1, ..1], v[slot], f, y, wide, ramp, one, four, most, steep, down, top, size, last, unit)
         }
     }
     finish_all(found[..total, ..1], places_all[..total, ..1], bests[..total, ..1], first_v, whole_v, one, zero, steep, total)
@@ -338,27 +654,42 @@ def run_narrow(start, count) {
     pack_ids(found, start * k, total)
 }
 
-let first = core * rows / cores
-let own_rows = (core + 1) * rows / cores - first
-
-for block in 0..div_ceil(own_rows, tile) {
+if coop == 1 {
     segment {
-        let start = first + block * tile
-        let count = min(tile, own_rows - block * tile)
-        if narrow_row == 1 {
-            run_narrow(start, count)
-        } else {
-            let slots = min(ahead, count)
-            if fp32_rows == 1 {
-                buffer v[slots] fp32[chunks, chunk]
-                buffer f[units] fp32[own, max(16, chunk / 2)]
-                buffer y[units] fp32[own, chunk]
-                run_rows(v, f, y, start, count)
+        run_span_one(0, rows)
+    }
+    segment {
+        exchange
+        if core == 0 {
+            merge_coop_one()
+        }
+    }
+} else {
+    let first = core * rows / cores
+    let own_rows = (core + 1) * rows / cores - first
+    for block in 0..div_ceil(own_rows, tile) {
+        segment {
+            let start = first + block * tile
+            let count = min(tile, own_rows - block * tile)
+            if narrow_row == 1 {
+                run_narrow(start, count)
             } else {
-                buffer v[slots] bf16[chunks, chunk]
-                buffer f[units] bf16[own, max(16, chunk / 2)]
-                buffer y[units] bf16[own, chunk]
-                run_rows(v, f, y, start, count)
+                if k == 1 {
+                    run_span_one(start, count)
+                } else {
+                    let slots = min(ahead, count)
+                    if fp32_rows == 1 {
+                        buffer v[slots] fp32[chunks, chunk]
+                        buffer f[units] fp32[own, max(16, chunk / 2)]
+                        buffer y[units] fp32[own, chunk]
+                        run_rows(v, f, y, start, count)
+                    } else {
+                        buffer v[slots] bf16[chunks, chunk]
+                        buffer f[units] bf16[own, max(16, chunk / 2)]
+                        buffer y[units] bf16[own, chunk]
+                        run_rows(v, f, y, start, count)
+                    }
+                }
             }
         }
     }
