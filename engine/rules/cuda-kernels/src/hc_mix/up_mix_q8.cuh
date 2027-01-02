@@ -30,7 +30,11 @@ TESSERA_FN uint4 hc_pack_mma8(float4 v0, float4 v1) {
 }
 
 TESSERA_FN float hc_sig(float x) {
-#if defined(TESSERA_CUDA)
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
+    float t;
+    asm("tanh.approx.f32 %0, %1;" : "=f"(t) : "f"(x * 0.5f));
+    return fmaf(0.5f, t, 0.5f);
+#elif defined(TESSERA_CUDA)
     float e, r;
     asm("ex2.approx.ftz.f32 %0, %1;" : "=f"(e) : "f"(-x * 1.4426950408889634f));
     asm("rcp.approx.ftz.f32 %0, %1;" : "=f"(r) : "f"(1.0f + e));

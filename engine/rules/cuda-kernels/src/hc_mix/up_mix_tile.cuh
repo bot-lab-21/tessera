@@ -224,28 +224,72 @@ TESSERA_FN void hut_body(
         }
     };
 
+#if HCM_RECOMPUTE_HN
+    constexpr u32 GW = HCM_GAIN_BF16 ? (HUT_CT / 2u) : HUT_CT;
+    u32 gv[4][GW];
+    auto load_gain = [&]() {
+#pragma unroll
+        for (u32 h = 0u; h < 4u; h++) {
+            u64 go = u64(h) * hidden + col;
+            if constexpr (HCM_GAIN_BF16) {
+                const u16* gp = static_cast<const u16*>(gain_p) + go;
+                if constexpr (HUT_CT == 4u) {
+                    uint2 u = __ldg(reinterpret_cast<const uint2*>(gp));
+                    gv[h][0] = u.x;
+                    gv[h][1] = u.y;
+                } else {
+                    gv[h][0] = __ldg(reinterpret_cast<const u32*>(gp));
+                }
+            } else {
+                const float* gp = static_cast<const float*>(gain_p) + go;
+                if constexpr (HUT_CT == 4u) {
+                    float4 u = __ldg(reinterpret_cast<const float4*>(gp));
+                    gv[h][0] = __float_as_uint(u.x);
+                    gv[h][1] = __float_as_uint(u.y);
+                    gv[h][2] = __float_as_uint(u.z);
+                    gv[h][3] = __float_as_uint(u.w);
+                } else {
+                    float2 u = __ldg(reinterpret_cast<const float2*>(gp));
+                    gv[h][0] = __float_as_uint(u.x);
+                    gv[h][1] = __float_as_uint(u.y);
+                }
+            }
+        }
+    };
+#endif
+
     float acc[4u * HUT_AC][HUT_NB][4] = {};
     auto mma_stage = [&](const hut_stage& st) {
         u32 la_row = lane & 15u, la_half = lane >> 4u, lb_half = (lane >> 3u) & 1u;
         u32 lb_row = wm * HUT_WR + (lane & 7u) + (HUT_NB == 2u ? (lane >> 4u) << 3u : 0u);
+#if HCM_TILE_CP
+        u32 b[2][HUT_NB][2], f[2][4];
+        auto ld_b = [&](u32 ks, u32 sb) {
+            hc_ld_rows(b[sb], &st.x[lb_row][hut_word(lb_row, (ks << 1u) | lb_half)]);
+        };
+        auto ld_a = [&](u32 ks, u32 a, u32 sf) {
+            u32 ar = (a / HUT_AC) * HUT_N + wn * HUT_WC + ((a % HUT_AC) << 4u) + la_row;
+            mma::ldmatrix_x4(f[sf], &st.w[ar][hut_word(ar, (ks << 1u) | la_half)]);
+        };
+        ld_b(0u, 0u);
+        ld_a(0u, 0u, 0u);
+#pragma unroll
+        for (u32 ks = 0u; ks < HUT_KS / 16u; ks++) {
+            u32 sb = ks & 1u;
+            if (ks + 1u < HUT_KS / 16u) ld_b(ks + 1u, sb ^ 1u);
+#pragma unroll
+            for (u32 a = 0u; a < 4u * HUT_AC; a++) {
+                if (a + 1u < 4u * HUT_AC) ld_a(ks, a + 1u, (a + 1u) & 1u);
+                else if (ks + 1u < HUT_KS / 16u) ld_a(ks + 1u, 0u, 0u);
+#pragma unroll
+                for (u32 n = 0u; n < HUT_NB; n++) mma::mma_staged_m16n8k16(acc[a][n], f[a & 1u], b[sb][n]);
+            }
+        }
+#else
 #pragma unroll
         for (u32 ks = 0u; ks < HUT_KS / 16u; ks++) {
             u32 b[HUT_NB][2];
             hc_ld_rows(b, &st.x[lb_row][hut_word(lb_row, (ks << 1u) | lb_half)]);
-#if HCM_TILE_CP
-            u32 f[2][4];
-            auto ld_a = [&](u32 a, u32 sf) {
-                u32 ar = (a / HUT_AC) * HUT_N + wn * HUT_WC + ((a % HUT_AC) << 4u) + la_row;
-                mma::ldmatrix_x4(f[sf], &st.w[ar][hut_word(ar, (ks << 1u) | la_half)]);
-            };
-            ld_a(0u, 0u);
-#pragma unroll
-            for (u32 a = 0u; a < 4u * HUT_AC; a++) {
-                if (a + 1u < 4u * HUT_AC) ld_a(a + 1u, (a + 1u) & 1u);
-#pragma unroll
-                for (u32 n = 0u; n < HUT_NB; n++) mma::mma_staged_m16n8k16(acc[a][n], f[a & 1u], b[n]);
-            }
-#else
 #pragma unroll
             for (u32 a = 0u; a < 4u * HUT_AC; a++) {
                 u32 ar = (a / HUT_AC) * HUT_N + wn * HUT_WC + ((a % HUT_AC) << 4u) + la_row, f[4];
@@ -253,8 +297,8 @@ TESSERA_FN void hut_body(
 #pragma unroll
                 for (u32 n = 0u; n < HUT_NB; n++) mma::mma_staged_m16n8k16(acc[a][n], f, b[n]);
             }
-#endif
         }
+#endif
     };
 
     constexpr bool USE_CP = HCM_TILE_CP != 0 && HUT_DB;
@@ -290,6 +334,9 @@ TESSERA_FN void hut_body(
                 load_x(s + 1u);
             }
         } else {
+#if HCM_RECOMPUTE_HN
+            load_gain();
+#endif
 #pragma unroll
             for (u32 r = 0u; r < HUT_RA; r++) load_hn(r);
         }
@@ -305,37 +352,6 @@ TESSERA_FN void hut_body(
     constexpr u32 READY = HUT_RA > HCM_HN_FLIGHT ? HUT_RA : HCM_HN_FLIGHT;
 #pragma unroll
     for (u32 r = HUT_RA; r < READY && r < HUT_RT; r++) load_hn(r);
-#if HCM_RECOMPUTE_HN
-    constexpr u32 GW = HCM_GAIN_BF16 ? (HUT_CT / 2u) : HUT_CT;
-    u32 gv[4][GW];
-#pragma unroll
-    for (u32 h = 0u; h < 4u; h++) {
-        u64 go = u64(h) * hidden + col;
-        if constexpr (HCM_GAIN_BF16) {
-            const u16* gp = static_cast<const u16*>(gain_p) + go;
-            if constexpr (HUT_CT == 4u) {
-                uint2 u = __ldg(reinterpret_cast<const uint2*>(gp));
-                gv[h][0] = u.x;
-                gv[h][1] = u.y;
-            } else {
-                gv[h][0] = __ldg(reinterpret_cast<const u32*>(gp));
-            }
-        } else {
-            const float* gp = static_cast<const float*>(gain_p) + go;
-            if constexpr (HUT_CT == 4u) {
-                float4 u = __ldg(reinterpret_cast<const float4*>(gp));
-                gv[h][0] = __float_as_uint(u.x);
-                gv[h][1] = __float_as_uint(u.y);
-                gv[h][2] = __float_as_uint(u.z);
-                gv[h][3] = __float_as_uint(u.w);
-            } else {
-                float2 u = __ldg(reinterpret_cast<const float2*>(gp));
-                gv[h][0] = __float_as_uint(u.x);
-                gv[h][1] = __float_as_uint(u.y);
-            }
-        }
-    }
-#endif
 #pragma unroll
     for (u32 r = 0u; r < HUT_RT; r++) {
         u32 row = row_of(r);
