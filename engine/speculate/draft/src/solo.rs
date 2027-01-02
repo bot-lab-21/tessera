@@ -835,7 +835,6 @@ fn run_solo_inner<D: SoloDraft>(
             );
             let (pick_rows, pick_rules) = plan.pick_rows(0);
             let armed = need_taps
-                && target.rank().is_none()
                 && target.runner().supports_overlap()
                 && (sampling || has_spec || guided.is_none())
                 && drafter.prep_overlap(target, &state, start, verify.len())?;

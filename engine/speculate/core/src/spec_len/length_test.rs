@@ -140,3 +140,47 @@ fn prose_skip_recovery() {
     }
     assert!(spec.rate(1) > 0.90 && spec.choose(None, 7, 0) == 7);
 }
+
+#[test]
+fn batch_skip_regime() {
+    let mut sp = SpecLen::adaptive(7, CostModel::dflash())
+        .with_block_draft()
+        .with_fine_levels()
+        .with_allow_zero();
+    for _ in 0..4 {
+        sp.observe_verify(1, 7.0);
+        sp.observe_verify(8, 10.0);
+    }
+    sp.observe_draft(2.0);
+    sp.observe_draft(2.0);
+    (0..5).for_each(|_| {
+        sp.observe_verify(8, 45.0);
+    });
+    assert!(sp.verify_ms(1) > 15.0 && sp.choose(None, 7, 0) > 0);
+    let (mut solo, mut hit, n) = (
+        SkipState::default(),
+        SkipState::default(),
+        sp.skip_cfg().zero_streak,
+    );
+    for _ in 0..n {
+        solo.step(SkipEvent::NegEv(true));
+        solo.step(SkipEvent::Verified(&sp, 7, 1, 0));
+        hit.step(SkipEvent::NegEv(true));
+        hit.step(SkipEvent::Verified(&sp, 7, 1, 1));
+    }
+    assert_eq!(solo.step(SkipEvent::Ready(&sp, 7)), DraftAction::Skip);
+    assert_eq!(hit.step(SkipEvent::Ready(&sp, 7)), DraftAction::Run);
+    (0..24).for_each(|_| sp.observe(4, 0, None));
+    assert_eq!(sp.choose(None, 7, 0), 0);
+    let mut st = SkipState::default();
+    assert_eq!(st.step(SkipEvent::ReadyBatch(&sp, 7)), DraftAction::Run);
+    (0..n).for_each(|_| _ = st.step(SkipEvent::VerifiedBatch(&sp, 7, 0, 0)));
+    assert_eq!(st.step(SkipEvent::ReadyBatch(&sp, 7)), DraftAction::Skip);
+    for _ in 0..=sp.skip_cfg().min {
+        if st.step(SkipEvent::ReadyBatch(&sp, 7)) == DraftAction::Probe {
+            st.step(SkipEvent::VerifiedBatch(&sp, 7, 1, 1));
+            break;
+        }
+    }
+    assert_eq!(st.step(SkipEvent::ReadyBatch(&sp, 7)), DraftAction::Run);
+}

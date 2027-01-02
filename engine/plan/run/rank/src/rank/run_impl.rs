@@ -468,6 +468,12 @@ impl<T: Transport> Run for Rank<T> {
         self.runner.run().supports_overlap()
             && (self.transport.ranks() <= 1 || self.grid_read().is_some_and(|g| g.capturable()))
     }
+    fn has_isolated_comm(&self) -> bool {
+        self.transport.ranks() <= 1
+            || self
+                .grid_read()
+                .is_some_and(|g| g.capturable() && !g.is_shared())
+    }
     fwd_run!(mut set_lane(lane: u8) -> ());
     fwd_run!(mut record_lane(lane: u8, slot: usize) -> Result<(), Error>);
     fwd_run!(mut wait_lane(lane: u8, slot: usize) -> Result<(), Error>);

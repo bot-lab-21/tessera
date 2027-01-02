@@ -12,11 +12,9 @@ const PRIOR: f64 = 0.8;
 const MARGIN: f64 = 0.03;
 const OUTLIER_RESEED: u8 = 3;
 
-/// Online 4-state EKF latency model for verify + draft steps.
+/// Per-regime 4-state EKF latency state.
 #[derive(Clone, Debug, PartialEq)]
-pub struct StepCost {
-    experts: f64,
-    top_k: f64,
+struct EkfState {
     x: [f64; 4],
     p: [[f64; 4]; 4],
     draft_jump: f64,
@@ -26,36 +24,12 @@ pub struct StepCost {
     outlier_ms: f64,
 }
 
-impl StepCost {
-    /// Seeds step-latency EKF from `(base_ms, per_row_ms, draft_ms)` and MoE shape.
-    pub fn new(seed: (f64, f64, f64), moe: Option<(usize, usize)>) -> Self {
-        let (base_ms, per_row_ms, draft_ms) = seed;
-        let moe = moe.filter(|&(e, k)| e > 0 && k > 0 && k < e);
-        let (experts, top_k, x, p) = match moe {
-            Some((e, k)) => (
-                e as f64,
-                k as f64,
-                [
-                    base_ms.max(1.0),
-                    (per_row_ms / (k as f64 * 0.78)).max(0.05),
-                    (per_row_ms * 0.16).max(0.5),
-                    1.0,
-                ],
-                init_p(true),
-            ),
-            None => (
-                0.0,
-                0.0,
-                [base_ms.max(1.0), 0.0, per_row_ms.max(0.1), 1.0],
-                init_p(false),
-            ),
-        };
+impl EkfState {
+    fn from_seed(x: [f64; 4], moe: bool, draft_jump: f64) -> Self {
         Self {
-            experts,
-            top_k,
             x,
-            p,
-            draft_jump: draft_ms.max(0.0),
+            p: init_p(moe),
+            draft_jump: draft_jump.max(0.0),
             n: 0,
             prev_ms: None,
             outliers: 0,
@@ -63,51 +37,15 @@ impl StepCost {
         }
     }
 
-    /// Expected distinct MoE experts touched by `n` tokens.
-    pub fn experts(&self, n: f64) -> f64 {
-        if self.experts <= 0.0 || self.top_k <= 0.0 {
-            return 0.0;
-        }
-        let p = (self.top_k / self.experts).min(1.0);
-        self.experts * (1.0 - (1.0 - p).powf(n.max(0.0)))
-    }
-
-    /// Predicted step latency in milliseconds for `raw_rows` verify rows.
-    pub fn cost(&self, raw_rows: usize) -> f64 {
-        self.cost_for(raw_rows, true)
-    }
-
-    /// Predicted step latency in milliseconds, with or without drafter overhead.
-    pub fn cost_for(&self, raw_rows: usize, any_draft: bool) -> f64 {
+    fn cost_for(&self, experts: f64, top_k: f64, raw_rows: usize, any_draft: bool) -> f64 {
         let r = raw_rows as f64;
         let t = row_bucket(raw_rows) as f64;
         let [base, pe, pt, d] = self.x;
         let jump = if any_draft { self.draft_jump } else { 0.0 };
-        (base + jump + pe * self.experts(d * r) + pt * t).max(1.0)
+        (base + jump + pe * touched_experts(experts, top_k, d * r) + pt * t).max(1.0)
     }
 
-    /// Marginal MoE expert latency of one extra distinct row.
-    pub fn marginal_moe_ms(&self, raw_rows: usize) -> f64 {
-        let [_, pe, _, d] = self.x;
-        if pe <= 0.0 || self.experts <= 0.0 || self.top_k <= 0.0 {
-            return 0.0;
-        }
-        let r = raw_rows as f64;
-        pe * (self.experts(d * (r + 1.0)) - self.experts(d * r)).max(0.0)
-    }
-
-    /// Smooth marginal latency of one extra row at `raw_rows`.
-    pub fn marginal_row_ms(&self, raw_rows: usize) -> f64 {
-        self.marginal_moe_ms(raw_rows) + self.x[2]
-    }
-
-    /// Number of accepted timing observations.
-    pub fn observations(&self) -> u64 {
-        self.n
-    }
-
-    /// Updates the additive draft-step latency jump (`T_draft + T_peek_commit`).
-    pub fn observe_draft_jump(&mut self, ms: f64) {
+    fn observe_draft(&mut self, ms: f64) {
         if ms.is_finite() && (0.0..=10_000.0).contains(&ms) {
             self.draft_jump = if self.draft_jump > 0.0 {
                 0.8 * self.draft_jump + 0.2 * ms
@@ -117,16 +55,11 @@ impl StepCost {
         }
     }
 
-    /// Updates EKF from one steady decode step with draft.
-    pub fn observe(&mut self, raw_rows: usize, ms: f64) {
-        self.observe_for(raw_rows, ms, true);
-    }
-
-    /// Updates EKF from one steady step, noting whether draft ran.
-    pub fn observe_for(&mut self, raw_rows: usize, ms: f64, any_draft: bool) {
+    fn observe_for(&mut self, experts: f64, top_k: f64, raw_rows: usize, ms: f64, any_draft: bool) {
         if !ms.is_finite() || ms <= 0.0 || ms > 10_000.0 {
             return;
         }
+        let moe = experts > 0.0 && top_k > 0.0;
         if self.n == 0 {
             let Some(prev) = self.prev_ms else {
                 self.prev_ms = Some(ms);
@@ -136,7 +69,7 @@ impl StepCost {
                 self.prev_ms = Some(ms);
                 return;
             }
-            let pred = self.cost_for(raw_rows, any_draft);
+            let pred = self.cost_for(experts, top_k, raw_rows, any_draft);
             if ms < 0.5 * pred || ms > 2.0 * pred {
                 let scale = (ms / pred).clamp(0.05, 20.0);
                 self.x[0] = (self.x[0] * scale).max(1.0);
@@ -147,7 +80,7 @@ impl StepCost {
                 }
             }
         }
-        let mut pred = self.cost_for(raw_rows, any_draft);
+        let mut pred = self.cost_for(experts, top_k, raw_rows, any_draft);
         if self.n > 0 && (ms <= 0.5 * pred || ms >= 2.0 * pred + 20.0) {
             let steady =
                 self.outliers > 0 && ms >= 0.5 * self.outlier_ms && ms <= 2.0 * self.outlier_ms;
@@ -164,23 +97,22 @@ impl StepCost {
             self.x[0] = (self.x[0] * scale).max(1.0);
             self.x[1] *= scale;
             self.x[2] *= scale;
-            let init = init_p(self.experts > 0.0 && self.top_k > 0.0);
+            let init = init_p(moe);
             for (i, (p_row, init_row)) in self.p.iter_mut().zip(init).enumerate() {
                 p_row[i] = p_row[i].max(init_row[i]);
             }
             self.outliers = 0;
-            pred = self.cost_for(raw_rows, any_draft);
+            pred = self.cost_for(experts, top_k, raw_rows, any_draft);
         } else {
             self.outliers = 0;
         }
         self.n += 1;
         let r = raw_rows as f64;
         let t = row_bucket(raw_rows) as f64;
-        let moe = self.experts > 0.0 && self.top_k > 0.0;
-        let touched = self.experts(self.x[3] * r);
+        let touched = touched_experts(experts, top_k, self.x[3] * r);
         let slope = if moe {
-            let q = (self.top_k / self.experts).min(1.0);
-            (self.experts - touched) * r * -(-q).ln_1p()
+            let q = (top_k / experts).min(1.0);
+            (experts - touched) * r * -(-q).ln_1p()
         } else {
             0.0
         };
@@ -226,6 +158,167 @@ impl StepCost {
                 self.p[i][j] = sym;
                 self.p[j][i] = sym;
             }
+        }
+    }
+}
+
+fn touched_experts(experts: f64, top_k: f64, n: f64) -> f64 {
+    if experts <= 0.0 || top_k <= 0.0 {
+        return 0.0;
+    }
+    let p = (top_k / experts).min(1.0);
+    experts * (1.0 - (1.0 - p).powf(n.max(0.0)))
+}
+
+/// Online 4-state EKF latency model for verify + draft steps.
+#[derive(Clone, Debug, PartialEq)]
+pub struct StepCost {
+    experts: f64,
+    top_k: f64,
+    regime_cut: usize,
+    low: EkfState,
+    high: Option<EkfState>,
+}
+
+impl StepCost {
+    /// Seeds step-latency EKF from `(base_ms, per_row_ms, draft_ms)` and MoE shape.
+    pub fn new(seed: (f64, f64, f64), moe: Option<(usize, usize)>) -> Self {
+        let (base_ms, per_row_ms, draft_ms) = seed;
+        let moe = moe.filter(|&(e, k)| e > 0 && k > 0 && k < e);
+        let (experts, top_k, x, has_moe) = match moe {
+            Some((e, k)) => (
+                e as f64,
+                k as f64,
+                [
+                    base_ms.max(1.0),
+                    (per_row_ms / (k as f64 * 0.78)).max(0.05),
+                    (per_row_ms * 0.16).max(0.5),
+                    1.0,
+                ],
+                true,
+            ),
+            None => (
+                0.0,
+                0.0,
+                [base_ms.max(1.0), 0.0, per_row_ms.max(0.1), 1.0],
+                false,
+            ),
+        };
+        Self {
+            experts,
+            top_k,
+            regime_cut: 0,
+            low: EkfState::from_seed(x, has_moe, draft_ms),
+            high: None,
+        }
+    }
+
+    /// Updates the row threshold splitting low and high graph regimes.
+    pub fn set_regime_cut(&mut self, cut: usize) {
+        if self.regime_cut != cut {
+            self.regime_cut = cut;
+            self.high = None;
+        }
+    }
+
+    /// Row threshold splitting low and high graph regimes (`0` off).
+    pub fn regime_cut(&self) -> usize {
+        self.regime_cut
+    }
+
+    fn has_moe(&self) -> bool {
+        self.experts > 0.0 && self.top_k > 0.0
+    }
+
+    fn is_high(&self, raw_rows: usize) -> bool {
+        self.regime_cut > 0 && raw_rows >= self.regime_cut
+    }
+
+    fn regime_for(&self, raw_rows: usize) -> &EkfState {
+        if self.is_high(raw_rows)
+            && let Some(hi) = &self.high
+            && hi.n > 0
+        {
+            return hi;
+        }
+        &self.low
+    }
+
+    fn high_mut(&mut self) -> &mut EkfState {
+        let (x, moe, jump) = (self.low.x, self.has_moe(), self.low.draft_jump);
+        self.high
+            .get_or_insert_with(|| EkfState::from_seed(x, moe, jump))
+    }
+
+    /// Expected distinct MoE experts touched by `n` tokens.
+    pub fn experts(&self, n: f64) -> f64 {
+        touched_experts(self.experts, self.top_k, n)
+    }
+
+    /// Predicted step latency in milliseconds for `raw_rows` verify rows.
+    pub fn cost(&self, raw_rows: usize) -> f64 {
+        self.cost_for(raw_rows, true)
+    }
+
+    /// Predicted step latency in milliseconds, with or without drafter overhead.
+    pub fn cost_for(&self, raw_rows: usize, any_draft: bool) -> f64 {
+        self.regime_for(raw_rows)
+            .cost_for(self.experts, self.top_k, raw_rows, any_draft)
+    }
+
+    /// Marginal MoE expert latency of one extra distinct row.
+    pub fn marginal_moe_ms(&self, raw_rows: usize) -> f64 {
+        let [_, pe, _, d] = self.regime_for(raw_rows).x;
+        if pe <= 0.0 || !self.has_moe() {
+            return 0.0;
+        }
+        let r = raw_rows as f64;
+        pe * (self.experts(d * (r + 1.0)) - self.experts(d * r)).max(0.0)
+    }
+
+    /// Smooth marginal latency of one extra row at `raw_rows`.
+    pub fn marginal_row_ms(&self, raw_rows: usize) -> f64 {
+        self.marginal_moe_ms(raw_rows) + self.regime_for(raw_rows).x[2]
+    }
+
+    /// Number of accepted timing observations.
+    pub fn observations(&self) -> u64 {
+        self.low.n + self.high.as_ref().map_or(0, |h| h.n)
+    }
+
+    /// Updates the additive draft-step latency jump (`T_draft + T_peek_commit`).
+    pub fn observe_draft_jump(&mut self, ms: f64) {
+        self.low.observe_draft(ms);
+        if let Some(hi) = &mut self.high
+            && hi.n == 0
+        {
+            hi.observe_draft(ms);
+        }
+    }
+
+    /// Updates the draft-step latency jump for `raw_rows`'s graph regime.
+    pub fn observe_draft_at(&mut self, raw_rows: usize, ms: f64) {
+        if self.is_high(raw_rows) {
+            self.high_mut().observe_draft(ms);
+        } else {
+            self.low.observe_draft(ms);
+        }
+    }
+
+    /// Updates EKF from one steady decode step with draft.
+    pub fn observe(&mut self, raw_rows: usize, ms: f64) {
+        self.observe_for(raw_rows, ms, true);
+    }
+
+    /// Updates EKF from one steady step, noting whether draft ran.
+    pub fn observe_for(&mut self, raw_rows: usize, ms: f64, any_draft: bool) {
+        let (experts, top_k) = (self.experts, self.top_k);
+        if self.is_high(raw_rows) {
+            self.high_mut()
+                .observe_for(experts, top_k, raw_rows, ms, any_draft);
+        } else {
+            self.low
+                .observe_for(experts, top_k, raw_rows, ms, any_draft);
         }
     }
 }
@@ -452,9 +545,24 @@ impl BatchAdaptive {
         self.cost.observe_for(raw_rows, ms, any_draft);
     }
 
+    /// Sets the row threshold splitting low and high graph regimes.
+    pub fn set_regime_cut(&mut self, cut: usize) {
+        self.cost.set_regime_cut(cut);
+    }
+
+    /// Row threshold splitting low and high graph regimes (`0` off).
+    pub fn regime_cut(&self) -> usize {
+        self.cost.regime_cut()
+    }
+
     /// Records measured draft-step overhead (`T_draft + T_peek_commit`).
     pub fn observe_draft_jump(&mut self, ms: f64) {
         self.cost.observe_draft_jump(ms);
+    }
+
+    /// Records draft-step overhead for `raw_rows`'s graph regime.
+    pub fn observe_draft_at(&mut self, raw_rows: usize, ms: f64) {
+        self.cost.observe_draft_at(raw_rows, ms);
     }
 
     /// Predicted DFlash verify + draft latency in milliseconds for `raw_rows`.
@@ -637,7 +745,8 @@ impl BatchAdaptive {
                 0.0
             };
             rows += 1;
-            if step < rem_total && !moe_active && !compact_row(rows) {
+            let at_cut = self.cost.regime_cut() > 0 && rows + 1 == self.cost.regime_cut();
+            if step < rem_total && !moe_active && !compact_row(rows) && !at_cut {
                 continue;
             }
             let any_draft = self.sunk_draft || rows > min_rows;
@@ -783,13 +892,18 @@ fn batch_conds(
     items
         .iter()
         .map(|&(rates, spec, avail, lp)| {
-            let lps = lp?;
+            if lp.is_none() && !spec.allow_zero() {
+                return None;
+            }
             Some(
                 (1..=avail)
                     .map(|j| {
                         let mr = adaptive.mode_rate(rates, j);
-                        let prev = (j >= 2).then(|| lps.get(j - 2).copied()).flatten();
-                        spec.cond_at(j, lps.get(j - 1).copied(), prev, mr)
+                        let cur = lp.and_then(|s| s.get(j - 1).copied());
+                        let prev = (j >= 2)
+                            .then(|| lp.and_then(|s| s.get(j - 2).copied()))
+                            .flatten();
+                        spec.cond_at(j, cur, prev, mr)
                     })
                     .collect(),
             )

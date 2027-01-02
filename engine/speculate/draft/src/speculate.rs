@@ -155,20 +155,6 @@ impl DraftCore {
         self.resize_kv_pool_with(target_pages, Ok(()))
     }
 
-    pub(crate) fn ensure_solo_pool(&mut self, ctx: usize) -> Result<(), Error> {
-        if !self.managed_pool
-            && self.slots == 1
-            && let Some(lanes) = &self.lanes
-            && lanes.pages() < self.max_pool_pages
-        {
-            let need = ctx.div_ceil(lanes.page);
-            if need > lanes.pages() {
-                self.resize_kv_pool((lanes.pages() * 2).max(need).min(self.max_pool_pages))?;
-            }
-        }
-        Ok(())
-    }
-
     #[cfg(test)]
     pub(crate) fn exec_entry(
         &mut self,

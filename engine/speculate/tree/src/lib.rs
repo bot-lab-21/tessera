@@ -2,6 +2,8 @@
 
 pub mod builder;
 pub mod eval;
+pub mod suffix_index;
+pub mod suffix_num;
 pub mod topology;
 pub mod verify;
 
@@ -9,6 +11,8 @@ pub use builder::{
     LogitsDraft, MarkovStep, build_gumbel, build_logits, build_logits_at, build_markov,
     build_markov_at, build_markov_gumbel,
 };
+pub use suffix_index::{AGREE_PROBE, SamMatch, SuffixIndex, take_cont};
+pub use suffix_num::propose_raw;
 pub use topology::{SpecTree, parents_from_meta};
 pub use verify::{
     ResidualTree, SampledVerify, TreeVerify, verify_direct, verify_greedy, verify_gumbel,

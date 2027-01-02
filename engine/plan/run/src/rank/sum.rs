@@ -183,6 +183,10 @@ pub trait Sum {
     fn capturable(&self) -> bool {
         false
     }
+    /// Whether another runner shares this collective channel.
+    fn is_shared(&self) -> bool {
+        false
+    }
     /// Whether its traffic shares the host bus with host copies.
     fn shares_bus(&self) -> bool {
         false

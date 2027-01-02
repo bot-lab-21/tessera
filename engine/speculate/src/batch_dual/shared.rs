@@ -468,6 +468,7 @@ pub struct DualCfg {
     pub(crate) spec_sync: bool,
     pub adaptive: BatchAdaptive,
     pub(crate) moe: Option<(usize, usize)>,
+    pub(crate) ranked: bool,
     pub pending_timing: Option<(u32, f64)>,
     pub tap_width: usize,
     pub prefill_order: usize,
@@ -498,6 +499,11 @@ impl DualCfg {
 
     pub(crate) fn of_target(spec_len: SpecLen, target: &dyn Hooks) -> Self {
         let mut cfg = Self::of(spec_len, target.moe_shape());
+        cfg.ranked = target.rank().is_some();
+        if cfg.ranked {
+            cfg.adaptive
+                .set_regime_cut(target.knob("ranks", "own_rows").unwrap_or(64));
+        }
         cfg.prefill_order = target.knob("batch", "prefill_order").unwrap_or(0).min(2);
         cfg
     }
@@ -510,6 +516,7 @@ impl DualCfg {
             spec_sync: true,
             adaptive,
             moe,
+            ranked: false,
             pending_timing: None,
             tap_width: 0,
             prefill_order: 0,
@@ -532,15 +539,24 @@ impl DualCfg {
         if let Some(o) = knob("batch", "prefill_order") {
             self.prefill_order = o.min(2);
         }
+        if self.ranked {
+            self.adaptive
+                .set_regime_cut(knob("ranks", "own_rows").unwrap_or(64));
+        }
         self.interleave = Box::new(Cooldown::from_knobs(knob));
         self.spec_sync = true;
     }
 
     pub(crate) fn apply_spec_len(&mut self, spec_len: SpecLen) {
-        let (tokens, sunk) = (self.adaptive.tokens().clone(), self.adaptive.sunk_draft());
+        let (tokens, sunk, cut) = (
+            self.adaptive.tokens().clone(),
+            self.adaptive.sunk_draft(),
+            self.adaptive.regime_cut(),
+        );
         self.adaptive = init_adaptive(&spec_len, self.moe);
         self.adaptive.set_tokens(tokens);
         self.adaptive.set_sunk_draft(sunk);
+        self.adaptive.set_regime_cut(cut);
         self.spec_len = spec_len;
     }
 }
@@ -568,7 +584,7 @@ pub fn apply_round_timing<S>(
     if let Some((rows, step_ms, dm, any_draft)) = crate::spec_len::StepTiming::unpack_batch(tag, ms)
     {
         if let Some(dm) = dm {
-            cfg.adaptive.observe_draft_jump(dm);
+            cfg.adaptive.observe_draft_at(rows, dm);
         }
         cfg.adaptive.observe_step_for(rows, step_ms, any_draft);
         return;

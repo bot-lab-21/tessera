@@ -105,4 +105,28 @@ fn served_spec_knobs() {
         assert!(core.residual_verify);
     });
     assert!(super::tuned::is_live_spec("chain_max_batch"));
+    assert!(super::tuned::is_live_spec("batch_zero_skip"));
+}
+
+#[test]
+fn suffix_room_multi() {
+    use tessera_engine_hooks::{Request, sample::Sampler};
+    let g = stepper::<Norm, Swiglu>(&Config::toy(2, 512));
+    let mut recipe = Recipe::default();
+    recipe.shape.parse("warm:per_slot_cap=16").unwrap();
+    recipe.shape.parse("spec:suffix_max=128").unwrap();
+    let settings = Settings::default();
+    let mut engine = open_engine(&g, &weights(&g, &mut Noise(3)), 512, &recipe, &settings);
+    let core = BatchCore::new(&mut engine, 2, 512, false);
+    let req = Request {
+        tokens: vec![1, 2],
+        max_tokens: 512,
+        ..Request::default()
+    };
+    let sampler = Sampler::of(&req);
+    let seq = super::ActiveSeq::fresh(0, req, None, vec![1, 2], (2, 1), sampler);
+    assert_eq!(core.target.knob("warm", "per_slot_cap"), Some(16));
+    assert!(core.suffix_room(&seq, 1) >= 128);
+    assert!(core.suffix_room(&seq, 2) >= 128);
+    assert_eq!(core.suffix_room(&seq, 64), 7);
 }

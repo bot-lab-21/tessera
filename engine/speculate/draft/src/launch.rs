@@ -128,6 +128,8 @@ impl crate::Drafter {
             | (u64::from(self.has_logits) << 3)
             | (u64::from(self.attend_tree) << 4)
             | (u64::from(self.wide_cached) << 5)
+            | (u64::from(self.supports_overlap()) << 6)
+            | (u64::from(self.has_isolated_comm()) << 7)
             | (self.selector_k.map_or(0, |k| k as u64 + 1) << 8)
             | ((self.wide_block.unwrap_or(0) as u64) << 16)
             | ((self.wide_k.unwrap_or(0) as u64) << 24)
@@ -396,6 +398,33 @@ pub(crate) fn sync_prep<T>(
 }
 
 pub(crate) use tessera_speculate_core::follow::agree_runner_prep;
+
+/// Agrees on optional rank-local prep across ranks.
+pub(crate) fn agree_optional_prep<T>(
+    runner: &mut dyn Run,
+    res: Result<Option<T>, Error>,
+) -> Result<Option<T>, Error> {
+    if runner.plan().ranks <= 1 {
+        return match res {
+            Err(Error::Run(r)) if r.is_oom() => Ok(None),
+            other => other,
+        };
+    }
+    let code = match &res {
+        Ok(Some(_)) => 2u64,
+        Ok(None) => 1,
+        Err(Error::Run(r)) if r.is_oom() => 1,
+        Err(_) => 0,
+    };
+    match runner.agree_range(code)?.0 {
+        2 => Ok(res.expect("agreed some")),
+        1 => Ok(None),
+        _ => match res {
+            Err(e) if !matches!(&e, Error::Run(r) if r.is_oom()) => Err(e),
+            _ => Err(Error::RowPlace),
+        },
+    }
+}
 
 /// Agrees on drafter preparation via `target` when ranked, else `runner`.
 pub(crate) fn agree_draft_prep<T>(
@@ -717,7 +746,7 @@ impl DraftCore {
         }
     }
 
-    fn ensure_solo_pool_with(
+    pub(crate) fn ensure_solo_pool_with(
         &mut self,
         sync: &mut SyncFn<'_>,
         sizes: &[(DimName, u64)],
@@ -931,7 +960,9 @@ impl crate::Drafter {
                 | (u64::from(self.has_ctx_pre()) << 4)
                 | (u64::from(self.has_logits) << 5)
                 | (u64::from(self.has_markov) << 6)
-                | (u64::from(self.has_conf) << 7);
+                | (u64::from(self.has_conf) << 7)
+                | (u64::from(self.supports_overlap()) << 8)
+                | (u64::from(self.has_isolated_comm()) << 9);
             let mut w = tessera_engine_comm::Writer(Vec::with_capacity(200));
             w.u64(limit as u64);
             self.core.solo_sig(&mut w);

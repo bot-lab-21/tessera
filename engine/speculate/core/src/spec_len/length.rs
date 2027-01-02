@@ -197,6 +197,10 @@ impl SkipCooldown {
 
     /// Chooses whether to run, skip, or probe before drafting.
     pub fn decide(&mut self, spec: &SpecLen, avail: usize) -> DraftAction {
+        self.decide_mode(spec, avail, false)
+    }
+
+    fn decide_mode(&mut self, spec: &SpecLen, avail: usize, batch: bool) -> DraftAction {
         if !spec.is_adaptive() || !spec.allow_zero() || avail == 0 {
             self.reset();
             return DraftAction::Run;
@@ -212,7 +216,7 @@ impl SkipCooldown {
             self.wake_grace -= 1;
             return DraftAction::Run;
         }
-        if spec.choose(None, avail, 0) == 0 {
+        if !batch && spec.choose(None, avail, 0) == 0 {
             let smin = spec.skip.min;
             self.arm(smin, smin.saturating_sub(1), 0);
             return DraftAction::Skip;
@@ -228,6 +232,18 @@ impl SkipCooldown {
         action: DraftAction,
         verified_k: usize,
         accepted: usize,
+    ) {
+        self.on_step_mode(spec, avail, action, verified_k, accepted, false);
+    }
+
+    fn on_step_mode(
+        &mut self,
+        spec: &SpecLen,
+        avail: usize,
+        action: DraftAction,
+        verified_k: usize,
+        accepted: usize,
+        batch: bool,
     ) {
         if !spec.is_adaptive() || !spec.allow_zero() || avail == 0 {
             self.reset();
@@ -251,8 +267,11 @@ impl SkipCooldown {
         }
         if verified_k == 0 {
             self.arm(self.cooldown, self.cooldown.max(smin), 0);
-        } else if accepted > 0 && spec.choose(None, avail, 0) > 0 {
+        } else if accepted > 0 && (batch || spec.choose(None, avail, 0) > 0) {
             self.reset();
+            if batch {
+                self.wake_grace = 2;
+            }
         } else if accepted > 0 && spec.probe_beats_zero(verified_k, accepted) {
             self.reset();
             self.wake_grace = 2;
@@ -272,12 +291,18 @@ impl SkipCooldown {
 pub enum SkipEvent<'a> {
     /// The drafter can run with `avail` drafts.
     Ready(&'a SpecLen, usize),
+    /// Multi-slot batch drafter ready without solo auto-skip.
+    ReadyBatch(&'a SpecLen, usize),
     /// The drafter skips this round.
     Hold,
     /// Verify result: spec, avail, verified drafts, accepted.
     Verified(&'a SpecLen, usize, usize, usize),
+    /// Multi-slot verify result: spec, avail, verified drafts, accepted.
+    VerifiedBatch(&'a SpecLen, usize, usize, usize),
     /// Batch allocation gave zero drafts when true.
     Throttle(bool),
+    /// Ex-ante draft EV lost to zero drafts when true.
+    NegEv(bool),
 }
 
 /// Skip cooldown, last action and batch throttle of one stream.
@@ -286,6 +311,7 @@ pub struct SkipState {
     cooldown: SkipCooldown,
     action: DraftAction,
     throttled: bool,
+    neg_ev: bool,
 }
 
 impl SkipState {
@@ -293,21 +319,40 @@ impl SkipState {
     pub fn step(&mut self, event: SkipEvent<'_>) -> DraftAction {
         match event {
             SkipEvent::Ready(spec, avail) => self.action = self.cooldown.decide(spec, avail),
-            SkipEvent::Hold => (self.action, self.throttled) = (DraftAction::Skip, false),
-            SkipEvent::Throttle(zero) => self.throttled = zero,
-            SkipEvent::Verified(_, _, k, _)
-                if std::mem::take(&mut self.throttled)
-                    && k == 0
-                    && self.action == DraftAction::Run =>
-            {
-                self.cooldown.clear_zero_streak();
+            SkipEvent::ReadyBatch(spec, avail) => {
+                self.action = self.cooldown.decide_mode(spec, avail, true);
             }
+            SkipEvent::Hold => {
+                (self.action, self.throttled, self.neg_ev) = (DraftAction::Skip, false, false);
+            }
+            SkipEvent::Throttle(zero) => self.throttled = zero,
+            SkipEvent::NegEv(neg) => self.neg_ev = neg,
             SkipEvent::Verified(spec, avail, k, acc) => {
-                self.cooldown
-                    .on_step_result(spec, avail, self.action, k, acc);
+                self.on_verified(spec, avail, k, acc, false);
+            }
+            SkipEvent::VerifiedBatch(spec, avail, k, acc) => {
+                self.on_verified(spec, avail, k, acc, true);
             }
         }
         self.action
+    }
+
+    fn on_verified(&mut self, spec: &SpecLen, avail: usize, k: usize, acc: usize, batch: bool) {
+        let (thr, neg) = (
+            std::mem::take(&mut self.throttled),
+            std::mem::take(&mut self.neg_ev),
+        );
+        if thr && k == 0 && self.action == DraftAction::Run {
+            self.cooldown.clear_zero_streak();
+        } else {
+            let eff_k = if self.action == DraftAction::Run && neg && acc == 0 {
+                0
+            } else {
+                k
+            };
+            self.cooldown
+                .on_step_mode(spec, avail, self.action, eff_k, acc, batch);
+        }
     }
 
     /// The action of the last step.
@@ -476,6 +521,8 @@ impl DFlashState {
             self.last_lp = None;
             return None;
         }
+        let neg = self.spec.allow_zero() && self.spec.choose(lp.as_deref(), avail, 0) == 0;
+        self.skip.step(SkipEvent::NegEv(neg));
         let k = self
             .spec
             .choose_for(self.skip.action(), lp.as_deref(), avail, drafts.len());

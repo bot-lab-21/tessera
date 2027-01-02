@@ -572,6 +572,9 @@ impl Sum for SharedSum {
     fwd_sum!(inner; pdl reduce_scatter(op: SliceOp) -> Result<bool, Error>);
     fwd_sum!(inner; pdl gather_rows(op: SliceOp) -> Result<bool, Error>);
     fwd_sum!(inner; ref capturable() -> bool);
+    fn is_shared(&self) -> bool {
+        Rc::strong_count(&self.inner) > 1
+    }
     fwd_sum!(inner; mut pause() -> Result<(), Error>);
     fwd_sum!(inner; mut check() -> Result<(), Error>);
     fwd_sum!(inner; mut timing(on: bool) -> ());

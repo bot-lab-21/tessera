@@ -262,6 +262,50 @@ pub fn tp_overlap_and_layout() {
     };
     let (l, f) = ranks(open, |r| r.1, |r| r.1);
     assert!(!l.0 && !f.0 && l.1 && f.1);
+    // Isolated vs shared capturable grid agreement across ranks.
+    struct CapSum;
+    impl Sum for CapSum {
+        fn sum(&mut self, _: u64, _: u64, _: usize, _: DType) -> Result<(), RunError> {
+            Ok(())
+        }
+        fn capturable(&self) -> bool {
+            true
+        }
+    }
+    let open_iso = |rank, s: tessera_engine::comm::Sockets, c: tessera_engine::comm::Sockets| {
+        let o = (&dense, &settings);
+        let d_iso = Drafter::open_ranked(
+            dg.clone(),
+            64,
+            4,
+            0,
+            o,
+            two_place(false),
+            Box::new(s),
+            Some(Box::new(CapSum)),
+        )
+        .unwrap();
+        let [g0, _g1] = Drafter::share_sum(Box::new(CapSum));
+        let grid: Box<dyn Sum> = if rank == 0 { Box::new(CapSum) } else { g0 };
+        let bad = Drafter::open_ranked(
+            dg.clone(),
+            64,
+            4,
+            0,
+            o,
+            two_place(false),
+            Box::new(c),
+            Some(grid),
+        );
+        (
+            d_iso.has_isolated_comm(),
+            d_iso.prep_crosses(),
+            bad.is_err(),
+        )
+    };
+    let (il, ir) = ranks(open_iso, |r| *r, |r| *r);
+    assert_eq!((il, ir), ((true, false, true), (true, false, true)));
+    super::tp_rank_abort::check_ranked_tap_overlap();
     // Sampled BatchDFlash prefill agrees taps on non-fast-greedy path.
     let opts = (&dense, &dense, &settings);
     let (got, f) = ranks(

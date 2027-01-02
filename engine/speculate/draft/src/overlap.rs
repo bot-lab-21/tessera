@@ -1,6 +1,8 @@
 //! Side-stream context KV overlap for solo DFlash speculative decoding.
 
-use crate::launch::{PackedTap, agree_runner_prep, pack_tap_jobs_at, sync_prep_with};
+use crate::launch::{
+    PackedTap, agree_optional_prep, agree_runner_prep, pack_tap_jobs_at, sync_prep_with,
+};
 use crate::speculate::{D2dCopy, DraftCore, Drafter, TapJob, VARY};
 use tessera_engine_hooks::gumbel::GumbelKey;
 use tessera_engine_hooks::{Error, Hooks, TapsIn, context_bucket};
@@ -52,6 +54,19 @@ impl DraftCore {
     }
 }
 
+/// Overlap channel isolation mode for side-lane `ctx_pre`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OverlapChannel {
+    /// Side-lane overlap is unavailable for this drafter.
+    Disabled,
+    /// Single-rank side-lane overlap.
+    SingleRank,
+    /// Multi-rank overlap over an isolated comm channel.
+    Isolated,
+    /// Multi-rank overlap sharing a capturable grid with target.
+    SharedSafe,
+}
+
 /// Prepared Entry-2 (`ctx_pre`) launch awaiting target's tap-ready event.
 #[derive(Clone, Copy)]
 pub(crate) struct OverlapPrep {
@@ -59,6 +74,7 @@ pub(crate) struct OverlapPrep {
     n_steps: usize,
     n_rows: usize,
     filled: usize,
+    crosses: bool,
 }
 
 /// Async side-lane state for one `Drafter`.
@@ -87,14 +103,32 @@ impl Drafter {
         self.core.graph.entries.len() >= 3
     }
 
+    /// Whether this drafter owns an isolated ranked comm channel.
+    pub fn has_isolated_comm(&self) -> bool {
+        self.core.runner.has_isolated_comm()
+    }
+
+    /// Active side-lane overlap channel mode for `ctx_pre`.
+    pub fn overlap_channel(&self) -> OverlapChannel {
+        if !self.has_ctx_pre()
+            || !self.core.runner.supports_overlap()
+            || self.ttt.active()
+            || self.beam.enabled()
+        {
+            return OverlapChannel::Disabled;
+        }
+        if self.core.runner.plan().ranks <= 1 {
+            OverlapChannel::SingleRank
+        } else if self.core.runner.has_isolated_comm() {
+            OverlapChannel::Isolated
+        } else {
+            OverlapChannel::SharedSafe
+        }
+    }
+
     /// Whether this drafter can overlap `ctx_pre` on a side lane.
     pub fn supports_overlap(&self) -> bool {
-        self.has_ctx_pre()
-            && self.core.runner.supports_overlap()
-            && self.comm.is_none()
-            && self.core.runner.plan().ranks <= 1
-            && !self.ttt.active()
-            && !self.beam.enabled()
+        self.overlap_channel() != OverlapChannel::Disabled
     }
 
     /// Waits on lane 0 for any in-flight overlapped `ctx_pre` work.
@@ -127,7 +161,13 @@ impl Drafter {
             n_steps: 1,
             n_rows,
             filled,
+            crosses: false,
         });
+    }
+
+    /// Whether the prepared `ctx_pre` plan contains crossing collectives.
+    pub fn prep_crosses(&self) -> bool {
+        self.overlap.prep.is_some_and(|p| p.crosses)
     }
 
     #[cfg(test)]
@@ -413,20 +453,32 @@ impl Drafter {
 
     /// Prepares Entry-2 (`ctx_pre`) inputs for batched slots before verify.
     pub fn prepare_ctx_pre_batch(&mut self, spans: &[(u32, usize, usize)]) -> Result<bool, Error> {
-        if !self.supports_overlap() || spans.is_empty() || spans.len() > self.core.slots {
+        if !self.supports_overlap() {
             return Ok(false);
         }
         let eff_ctx = self.core.effective_ctx();
-        let (mut total_rows, mut max_end) = (0usize, 0usize);
-        for &(slot, d_start, n_rows) in spans {
-            if n_rows == 0 || slot as usize >= self.core.slots || d_start + n_rows > eff_ctx {
+        let max_rows = self.core.context.max(self.core.slots * self.max_block());
+        let (mut valid, mut total_rows, mut max_end) = (
+            !spans.is_empty() && spans.len() <= self.core.slots,
+            0usize,
+            0usize,
+        );
+        if valid {
+            for &(slot, d_start, n_rows) in spans {
+                if n_rows == 0 || slot as usize >= self.core.slots || d_start + n_rows > eff_ctx {
+                    valid = false;
+                    break;
+                }
+                total_rows += n_rows;
+                max_end = max_end.max(d_start + n_rows);
+            }
+            valid &= total_rows <= max_rows;
+        }
+        if self.core.runner.plan().ranks > 1 {
+            if self.core.runner.agree_range(u64::from(valid))?.0 == 0 {
                 return Ok(false);
             }
-            total_rows += n_rows;
-            max_end = max_end.max(d_start + n_rows);
-        }
-        let max_rows = self.core.context.max(self.core.slots * self.max_block());
-        if total_rows > max_rows {
+        } else if !valid {
             return Ok(false);
         }
         let filled = if spans.len() == 1 && total_rows <= self.overlap_rows() {
@@ -435,55 +487,66 @@ impl Drafter {
             Self::tap_bucket(self.block, total_rows, max_rows)
         };
         self.drain_overlap()?;
-        self.core.ensure_solo_pool(max_end)?;
         let sizes = self.ctx_pre_sizes_rows(filled, max_end);
-        let (plan, bound) = self.core.plans.wanting_shared(
-            &self.core.graph,
-            2,
-            Wants::NONE,
-            &sizes,
-            &VARY,
-            &self.core.device,
-        )?;
-        let (inputs, n_steps, table) = (plan.inputs.clone(), plan.steps.len(), plan.table);
-        match self.core.runner.replan_shared(plan) {
+        match self.core.ensure_solo_pool_with(&mut None, &sizes) {
             Ok(()) => {}
-            Err(e) if e.is_oom() => return Ok(false),
-            Err(e) => return Err(e.into()),
+            Err(Error::Run(r)) if r.is_oom() => return Ok(false),
+            Err(e) => return Err(e),
         }
-        if let (Some(table), Some(lanes)) = (table, self.core.lanes.as_mut()) {
-            for (offset, bytes) in lanes.take_dirty() {
-                self.core
-                    .runner
-                    .held_mut()
-                    .upload_at(table, offset, &bytes)?;
+        let mut replanned = false;
+        let prep = (|| -> Result<Option<OverlapPrep>, Error> {
+            let (plan, bound) = self.core.plans.wanting_shared(
+                &self.core.graph,
+                2,
+                Wants::NONE,
+                &sizes,
+                &VARY,
+                &self.core.device,
+            )?;
+            let (inputs, n_steps, table) = (plan.inputs.clone(), plan.steps.len(), plan.table);
+            let crosses = plan.steps.iter().any(|s| s.kernel.crosses());
+            replanned = true;
+            self.core.runner.replan_shared(plan)?;
+            if let (Some(table), Some(lanes)) = (table, self.core.lanes.as_mut()) {
+                for (offset, bytes) in lanes.take_dirty() {
+                    self.core
+                        .runner
+                        .held_mut()
+                        .upload_at(table, offset, &bytes)?;
+                }
             }
+            self.core.runner.bind_all(&bound);
+            if inputs.len() != 3 {
+                return Err(RunError::InputCount.into());
+            }
+            let (mut kv_pos, mut kv_slots) =
+                (Vec::with_capacity(filled), Vec::with_capacity(filled));
+            for &(slot, d_start, n_rows) in spans {
+                kv_pos.extend((d_start..d_start + n_rows).map(|p| p as u32));
+                kv_slots.extend(std::iter::repeat_n(slot, n_rows));
+            }
+            let &(last_slot, last_start, last_n) = spans.last().expect("non-empty spans");
+            kv_pos.resize(filled, (last_start + last_n - 1) as u32);
+            kv_slots.resize(filled, last_slot);
+            self.core
+                .runner
+                .write(inputs[1], Tensor::u32(vec![filled], kv_pos).view())?;
+            self.core
+                .runner
+                .write(inputs[2], Tensor::u32(vec![filled], kv_slots).view())?;
+            Ok(Some(OverlapPrep {
+                tap_slot: inputs[0],
+                n_steps,
+                n_rows: total_rows,
+                filled,
+                crosses,
+            }))
+        })();
+        if prep.is_err() && !replanned {
+            let _ = self.core.runner.abort_replan();
         }
-        self.core.runner.bind_all(&bound);
-        if inputs.len() != 3 {
-            return Err(RunError::InputCount.into());
-        }
-        let (mut kv_pos, mut kv_slots) = (Vec::with_capacity(filled), Vec::with_capacity(filled));
-        for &(slot, d_start, n_rows) in spans {
-            kv_pos.extend((d_start..d_start + n_rows).map(|p| p as u32));
-            kv_slots.extend(std::iter::repeat_n(slot, n_rows));
-        }
-        let &(last_slot, last_start, last_n) = spans.last().expect("non-empty spans");
-        kv_pos.resize(filled, (last_start + last_n - 1) as u32);
-        kv_slots.resize(filled, last_slot);
-        self.core
-            .runner
-            .write(inputs[1], Tensor::u32(vec![filled], kv_pos).view())?;
-        self.core
-            .runner
-            .write(inputs[2], Tensor::u32(vec![filled], kv_slots).view())?;
-        self.overlap.prep = Some(OverlapPrep {
-            tap_slot: inputs[0],
-            n_steps,
-            n_rows: total_rows,
-            filled,
-        });
-        Ok(true)
+        self.overlap.prep = agree_optional_prep(&mut *self.core.runner, prep)?;
+        Ok(self.overlap.prep.is_some())
     }
 
     /// Prepares Entry-2 (`ctx_pre`) inputs before target verify launches.
@@ -493,8 +556,16 @@ impl Drafter {
         d_start: usize,
         n_rows: usize,
     ) -> Result<bool, Error> {
+        if !self.supports_overlap() {
+            return Ok(false);
+        }
         let cap = self.overlap_rows();
-        if n_rows > cap || d_start + cap > self.core.effective_ctx() {
+        let ok = n_rows <= cap && d_start + cap <= self.core.effective_ctx();
+        if self.core.runner.plan().ranks > 1 {
+            if self.core.runner.agree_range(u64::from(ok))?.0 == 0 {
+                return Ok(false);
+            }
+        } else if !ok {
             return Ok(false);
         }
         self.prepare_ctx_pre_batch(&[(slot, d_start, n_rows)])

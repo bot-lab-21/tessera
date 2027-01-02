@@ -2,7 +2,6 @@
 
 mod policy;
 mod prog;
-mod sam;
 #[cfg(test)]
 mod suffix_test;
 
@@ -10,24 +9,20 @@ use crate::adaptive::BatchAdaptive;
 use crate::spec_len::{BatchSkip, SkipEvent, SpecLen};
 pub use policy::{DEFAULT_WIDE_CONF, DFlashSuffix, MtpPolicy};
 pub use prog::ProgVocab;
-use sam::{SamMatch, SuffixSam, take_cont};
 use std::sync::Arc;
 use tessera_engine_comm::{Reader, Writer};
 use tessera_engine_hooks::{Error, TapsBuf};
 use tessera_run::Run;
+use tessera_speculate_tree::{AGREE_PROBE, SamMatch, SuffixIndex, propose_raw, take_cont};
 
 /// Initial cold-start suffix extension length.
 const PROBE_K: usize = 3;
-
 /// Tie-break window cap for default suffix mode (`max_k <= 15`).
 const MAX_NEEDLE: usize = 16;
-
 /// Match length unlocking high-M proposals above default cap.
 const HIGH_M_NEEDLE: usize = 8;
-
 /// Intermediate cap while warming up high-M suffix runs.
 const WARM_HIGH_CAP: usize = 32;
-
 /// Local edit-recovery window around the copy cursor.
 const CURSOR_WINDOW: usize = 64;
 
@@ -97,141 +92,8 @@ impl SuffixCfg {
         max_k > 0 && Self::DEFAULT_PROG
     }
 
-    /// Encodes suffix thresholds for rank broadcast.
-    pub fn encode(self, w: &mut Writer) {
-        let ext = [
-            self.min_len as u64,
-            self.max_k as u64,
-            self.bypass_min as u64,
-            self.self_gap as u64,
-            u64::from(self.prog),
-        ];
-        let len = if self.prog != Self::default_prog(self.max_k) {
-            5
-        } else if self.self_gap != Self::DEFAULT_SELF_GAP {
-            4
-        } else if self.bypass_min != Self::default_bypass(self.max_k) {
-            3
-        } else {
-            2
-        };
-        w.u64s(&ext[..len]);
-    }
-
-    /// Encodes batch policy header, suffix thresholds, and runtime flags.
-    pub fn encode_batch(
-        self,
-        w: &mut Writer,
-        head: [usize; 6],
-        verify_flags: usize,
-        draft_temp_cap_milli: usize,
-        draft_off: bool,
-        prefill_rows: usize,
-    ) {
-        let [a, b, c, d, e, f] = head;
-        let def = Self::default_bypass(self.max_k);
-        let ext = [
-            a,
-            b,
-            c,
-            d,
-            e,
-            f,
-            self.min_len,
-            self.max_k,
-            verify_flags,
-            self.bypass_min,
-            draft_temp_cap_milli,
-            usize::from(draft_off),
-            prefill_rows,
-            self.self_gap,
-            usize::from(self.prog),
-        ]
-        .map(|v| v as u64);
-        let len = if self.prog != Self::default_prog(self.max_k) {
-            15
-        } else if self.self_gap != Self::DEFAULT_SELF_GAP {
-            14
-        } else if prefill_rows != 0 {
-            13
-        } else if draft_off {
-            12
-        } else if draft_temp_cap_milli != 0 {
-            11
-        } else if self.bypass_min != def {
-            10
-        } else if verify_flags != 0 {
-            9
-        } else {
-            8
-        };
-        w.u64s(&ext[..len]);
-    }
-
-    /// Decodes batch policy header, suffix thresholds, and runtime flags.
-    pub fn decode_batch(r: &mut Reader) -> Option<([usize; 6], Self, usize, usize, bool, usize)> {
-        let raw = r.u64s()?;
-        let [a, b, c, d, e, f, min_len, max_k] = <[u64; 8]>::try_from(raw.get(..8)?)
-            .ok()?
-            .map(|v| v as usize);
-        if !(8..=15).contains(&raw.len()) {
-            return None;
-        }
-        let get = |i: usize, def: usize| raw.get(i).map_or(def, |&v| v as usize);
-        let verify_flags = get(8, 0);
-        let bypass_min = get(9, Self::default_bypass(max_k));
-        let draft_temp_cap_milli = get(10, 0);
-        let draft_off = get(11, 0) != 0;
-        let prefill_rows = get(12, 0);
-        let self_gap = get(13, Self::DEFAULT_SELF_GAP);
-        let prog_raw = get(14, usize::from(Self::default_prog(max_k)));
-        if self_gap > 8 || prog_raw > 1 {
-            return None;
-        }
-        Some((
-            [a, b, c, d, e, f],
-            Self {
-                min_len,
-                max_k,
-                bypass_min,
-                self_gap,
-                prog: prog_raw != 0,
-            },
-            verify_flags,
-            draft_temp_cap_milli,
-            draft_off,
-            prefill_rows,
-        ))
-    }
-
-    /// Decodes suffix thresholds sent by rank 0.
-    pub fn decode(r: &mut Reader) -> Option<Self> {
-        let w = r.u64s()?;
-        let (min_len, max_k, bypass_min, self_gap, prog_raw) = match *w.as_slice() {
-            [a, b] => (
-                a as usize,
-                b as usize,
-                Self::default_bypass(b as usize),
-                Self::DEFAULT_SELF_GAP,
-                usize::from(Self::default_prog(b as usize)),
-            ),
-            [a, b, c] => (
-                a as usize,
-                b as usize,
-                c as usize,
-                Self::DEFAULT_SELF_GAP,
-                usize::from(Self::default_prog(b as usize)),
-            ),
-            [a, b, c, d] => (
-                a as usize,
-                b as usize,
-                c as usize,
-                d as usize,
-                usize::from(Self::default_prog(b as usize)),
-            ),
-            [a, b, c, d, e] => (a as usize, b as usize, c as usize, d as usize, e as usize),
-            _ => return None,
-        };
+    fn decode_fields(v: [usize; 5]) -> Option<Self> {
+        let [min_len, max_k, bypass_min, self_gap, prog_raw] = v;
         if self_gap > 8 || prog_raw > 1 {
             return None;
         }
@@ -242,6 +104,108 @@ impl SuffixCfg {
             self_gap,
             prog: prog_raw != 0,
         })
+    }
+
+    /// Encodes suffix thresholds for rank broadcast.
+    pub fn encode(self, w: &mut Writer) {
+        let ext = [
+            self.min_len,
+            self.max_k,
+            self.bypass_min,
+            self.self_gap,
+            usize::from(self.prog),
+        ]
+        .map(|v| v as u64);
+        let trim = [
+            self.prog != Self::default_prog(self.max_k),
+            self.self_gap != Self::DEFAULT_SELF_GAP,
+            self.bypass_min != Self::default_bypass(self.max_k),
+        ];
+        w.u64s(&ext[..trim.iter().position(|&x| x).map_or(2, |i| 5 - i)]);
+    }
+
+    /// Encodes batch policy header, suffix thresholds, and runtime flags.
+    pub fn encode_batch(
+        self,
+        w: &mut Writer,
+        [a, b, c, d, e, f]: [usize; 6],
+        vflags: usize,
+        temp_milli: usize,
+        draft_off: bool,
+        pf_rows: usize,
+    ) {
+        let ext = [
+            a,
+            b,
+            c,
+            d,
+            e,
+            f,
+            self.min_len,
+            self.max_k,
+            vflags,
+            self.bypass_min,
+            temp_milli,
+            usize::from(draft_off),
+            pf_rows,
+            self.self_gap,
+            usize::from(self.prog),
+        ]
+        .map(|v| v as u64);
+        let trim = [
+            self.prog != Self::default_prog(self.max_k),
+            self.self_gap != Self::DEFAULT_SELF_GAP,
+            pf_rows != 0,
+            draft_off,
+            temp_milli != 0,
+            self.bypass_min != Self::default_bypass(self.max_k),
+            vflags != 0,
+        ];
+        w.u64s(&ext[..trim.iter().position(|&x| x).map_or(8, |i| 15 - i)]);
+    }
+
+    /// Decodes batch policy header, suffix thresholds, and runtime flags.
+    pub fn decode_batch(r: &mut Reader) -> Option<([usize; 6], Self, usize, usize, bool, usize)> {
+        let raw = r.u64s()?;
+        if !(8..=15).contains(&raw.len()) {
+            return None;
+        }
+        let [a, b, c, d, e, f, min_len, max_k] = <[u64; 8]>::try_from(raw.get(..8)?)
+            .ok()?
+            .map(|v| v as usize);
+        let get = |i, def| raw.get(i).map_or(def, |&v| v as usize);
+        let cfg = Self::decode_fields([
+            min_len,
+            max_k,
+            get(9, Self::default_bypass(max_k)),
+            get(13, Self::DEFAULT_SELF_GAP),
+            get(14, usize::from(Self::default_prog(max_k))),
+        ])?;
+        Some((
+            [a, b, c, d, e, f],
+            cfg,
+            get(8, 0),
+            get(10, 0),
+            get(11, 0) != 0,
+            get(12, 0),
+        ))
+    }
+
+    /// Decodes suffix thresholds sent by rank 0.
+    pub fn decode(r: &mut Reader) -> Option<Self> {
+        let w = r.u64s()?;
+        if !(2..=5).contains(&w.len()) {
+            return None;
+        }
+        let (min_len, max_k) = (w[0] as usize, w[1] as usize);
+        let get = |i, def| w.get(i).map_or(def, |&v| v as usize);
+        Self::decode_fields([
+            min_len,
+            max_k,
+            get(2, Self::default_bypass(max_k)),
+            get(3, Self::DEFAULT_SELF_GAP),
+            get(4, usize::from(Self::default_prog(max_k))),
+        ])
     }
 }
 
@@ -262,7 +226,7 @@ impl Default for SuffixCfg {
 pub struct SuffixState {
     cfg: SuffixCfg,
     prompt_len: usize,
-    sam: SuffixSam,
+    sam: SuffixIndex,
     indexed: usize,
     k_cap: usize,
     streak: u16,
@@ -273,6 +237,8 @@ pub struct SuffixState {
     acc_ema: f32,
     cursor_offset: Option<usize>,
     pending_offset: Option<usize>,
+    pending_pos: Option<usize>,
+    pending_reanchored: bool,
     prog_vocab: Option<Arc<ProgVocab>>,
 }
 
@@ -282,7 +248,7 @@ impl SuffixState {
         let mut st = Self {
             cfg,
             prompt_len: history.len(),
-            sam: SuffixSam::new(),
+            sam: SuffixIndex::new(),
             k_cap: PROBE_K.min(cfg.max_k),
             acc_ema: 0.85,
             ..Self::default()
@@ -297,14 +263,14 @@ impl SuffixState {
         self
     }
 
-    /// Replaces the read-only digit vocabulary for progression bypass.
-    pub fn set_prog_vocab(&mut self, vocab: Option<Arc<ProgVocab>>) {
-        self.prog_vocab = vocab;
-    }
-
     /// Current number of automaton states stored.
     pub fn table_len(&self) -> usize {
-        self.sam.len()
+        self.sam.table_len()
+    }
+
+    /// Estimated host RAM bytes held by the suffix index.
+    pub fn memory_bytes(&self) -> usize {
+        self.sam.memory_bytes()
     }
 
     /// Whether the sequence is in a hot copy streak.
@@ -318,6 +284,21 @@ impl SuffixState {
         (self.k_cap, self.acc_ema, self.streak, self.cooldown)
     }
 
+    fn clear_pending(&mut self) {
+        self.pending_offset = None;
+        self.pending_pos = None;
+        self.pending_reanchored = false;
+    }
+
+    fn record_pending(&mut self, nt: usize, pos: usize, reanchored: bool) {
+        self.pending_offset = nt.checked_sub(pos + 1);
+        self.pending_pos = Some(pos);
+        self.pending_reanchored = reanchored;
+        if reanchored && self.sam.has_anchor() {
+            self.k_cap = self.k_cap.max(self.sam.anchor_k().min(self.cfg.max_k));
+        }
+    }
+
     /// Indexes newly appended tokens in `history` in O(1) amortized time.
     fn sync(&mut self, history: &[u32]) {
         if !self.cfg.on() {
@@ -325,13 +306,12 @@ impl SuffixState {
         }
         if history.len() < self.indexed {
             self.sam.clear();
-            self.indexed = 0;
-            self.cursor_offset = None;
-            self.pending_offset = None;
+            (self.indexed, self.cursor_offset) = (0, None);
+            self.clear_pending();
         }
         for (pos, &tok) in history.iter().enumerate().skip(self.indexed) {
             if let Ok(p) = u32::try_from(pos) {
-                self.sam.extend(tok, p);
+                self.sam.extend(tok, p, self.prompt_len);
             }
         }
         self.indexed = history.len();
@@ -339,32 +319,20 @@ impl SuffixState {
 
     fn match_at(
         &self,
-        history: &[u32],
-        extra: &[u32],
-        pos: usize,
-        min_len: usize,
-        max_needle: usize,
+        (h, e): (&[u32], &[u32]),
+        (pos, min_len, max_n): (usize, usize, usize),
     ) -> usize {
-        let nh = history.len();
-        let nt = nh + extra.len();
-        let need = if pos < self.prompt_len {
-            min_len
-        } else {
-            min_len + self.cfg.self_gap
-        };
+        let (nh, nt) = (h.len(), h.len() + e.len());
+        let need = min_len + usize::from(pos >= self.prompt_len) * self.cfg.self_gap;
         if pos >= nh || pos + 1 >= nt || pos + 1 < need {
             return 0;
         }
-        let lim = max_needle.max(need).min(pos + 1).min(nt - 1);
+        let lim = max_n.max(need).min(pos + 1).min(nt - 1);
         let mut matched = 0usize;
         while matched < lim {
             let idx = nt - 1 - matched;
-            let tok = if idx < nh {
-                history[idx]
-            } else {
-                extra[idx - nh]
-            };
-            if history[pos - matched] != tok {
+            let tok = h.get(idx).copied().unwrap_or_else(|| e[idx - nh]);
+            if h[pos - matched] != tok {
                 break;
             }
             matched += 1;
@@ -372,46 +340,62 @@ impl SuffixState {
         if matched >= need { matched } else { 0 }
     }
 
+    fn try_reanchor(&mut self, h: &[u32], e: &[u32], min_len: usize) -> Option<(usize, usize)> {
+        if self.cooldown == 0 || !self.sam.has_anchor() || self.cfg.max_k <= SuffixCfg::DEFAULT_MAX
+        {
+            return None;
+        }
+        let pos = self.sam.find_anchor(h, e, self.prompt_len)?;
+        let cap = (h.len() + e.len()).saturating_sub(1);
+        let m = self.match_at((h, e), (pos, min_len, cap));
+        (m >= min_len).then(|| {
+            self.cooldown = 0;
+            (m, pos)
+        })
+    }
+
     /// Finds longest match and template agreement metadata.
-    fn find_pos(&self, history: &[u32], extra: &[u32], min_len: usize) -> Option<SamMatch> {
-        let nh = history.len();
-        let nt = nh + extra.len();
+    fn find_pos(&self, history: &[u32], extra: &[u32], min_len: usize) -> Option<(SamMatch, bool)> {
+        let (nh, nt) = (history.len(), history.len() + extra.len());
         if nt <= min_len {
             return None;
         }
         let tie_cap = (self.cfg.max_k <= SuffixCfg::DEFAULT_MAX).then_some(MAX_NEEDLE.max(min_len));
         let cursor_cap = tie_cap.unwrap_or(nt - 1);
-        let mut best: Option<SamMatch> = None;
+        let (mut best, mut reanch): (Option<SamMatch>, bool) = (None, false);
+        let mk = |len, pos| SamMatch {
+            len,
+            pos,
+            alt_pos: None,
+            occ: 1,
+            agree: 0,
+        };
         if let Some(off) = self.cursor_offset
             && let Some(exp) = (nt - 1).checked_sub(off)
         {
-            let m = self.match_at(history, extra, exp, min_len, cursor_cap);
+            let m = self.match_at((history, extra), (exp, min_len, cursor_cap));
             if m > 0 {
-                best = Some(SamMatch {
-                    len: m,
-                    pos: exp,
-                    alt_pos: None,
-                    occ: 1,
-                    agree: 0,
-                });
+                best = Some(mk(m, exp));
             } else if nh > 0 {
                 let last = extra.last().copied().unwrap_or_else(|| history[nh - 1]);
                 let lo = exp.saturating_sub(CURSOR_WINDOW);
                 let hi = exp.saturating_add(CURSOR_WINDOW).min(nh - 1);
                 for pos in lo..=hi {
                     if pos != exp && history[pos] == last {
-                        let m = self.match_at(history, extra, pos, min_len, cursor_cap);
+                        let m = self.match_at((history, extra), (pos, min_len, cursor_cap));
                         if m > best.map_or(0, |b| b.len) {
-                            best = Some(SamMatch {
-                                len: m,
-                                pos,
-                                alt_pos: None,
-                                occ: 1,
-                                agree: 0,
-                            });
+                            best = Some(mk(m, pos));
                         }
                     }
                 }
+            }
+        }
+        if best.is_none()
+            && let Some(pos) = self.sam.find_anchor(history, extra, self.prompt_len)
+        {
+            let m = self.match_at((history, extra), (pos, min_len, cursor_cap));
+            if m >= min_len {
+                (best, reanch) = (Some(mk(m, pos)), true);
             }
         }
         let cur_len = best.map_or(0, |b| b.len);
@@ -425,9 +409,9 @@ impl SuffixState {
             )
             && hit.len > cur_len
         {
-            best = Some(hit);
+            (best, reanch) = (Some(hit), false);
         }
-        best.filter(|b| b.len >= min_len)
+        best.filter(|b| b.len >= min_len).map(|b| (b, reanch))
     }
 
     /// Guards repeating template variable slots and bounds deterministic spans.
@@ -438,7 +422,7 @@ impl SuffixState {
             if hit.agree == 0 {
                 return None;
             }
-            if self.streak < 2 && hit.agree < sam::AGREE_PROBE {
+            if self.streak < 2 && hit.agree < AGREE_PROBE {
                 return Some((cap.min(hit.agree), true));
             }
             return Some((cap, hit.agree >= 2));
@@ -510,7 +494,7 @@ impl SuffixState {
         let c_floor = if matched_len >= HIGH_M_NEEDLE {
             0.94f64
         } else {
-            0.86f64
+            0.86
         }
         .min(p_hi);
         let (mut e, mut s) = (1.0f64, 1.0f64);
@@ -528,6 +512,14 @@ impl SuffixState {
         Self::budget_extra(spec, base_k, (e, s, spec.draft_ms(base_k)), cap, p)
     }
 
+    fn p_hi(&self) -> f64 {
+        if self.cfg.max_k > SuffixCfg::DEFAULT_MAX {
+            0.995
+        } else {
+            0.96
+        }
+    }
+
     fn prog_p(&self, p_hi: f64) -> f64 {
         if self.is_hot() && self.misses == 0 {
             p_hi
@@ -536,6 +528,55 @@ impl SuffixState {
         } else {
             f64::from(self.acc_ema).clamp(0.55, 0.96)
         }
+    }
+
+    fn take_exact(
+        &self,
+        (h, e): (&[u32], &[u32]),
+        hit: SamMatch,
+        min_len: usize,
+        k: usize,
+    ) -> Vec<u32> {
+        let cfg = (self.prompt_len, min_len, self.cfg.self_gap);
+        if hit.alt_pos.is_none()
+            && let Some(rp) = self.sam.exact_rename(h, e, hit.pos, cfg)
+        {
+            return self.sam.take_renamed(h, e, &rp, k);
+        }
+        take_cont(h, e, hit.pos, k)
+    }
+
+    fn run_prog(&self, h: &[u32], e: &[u32], budget: impl FnOnce() -> usize) -> Option<Vec<u32>> {
+        if !self.cfg.prog {
+            return None;
+        }
+        if let Some(vocab) = self.prog_vocab.as_deref() {
+            prog::propose(h, e, vocab, budget)
+        } else {
+            propose_raw(h, e, self.cfg.min_len, budget)
+        }
+    }
+
+    fn reanchor_cap(&self, limit: usize) -> usize {
+        self.sam
+            .anchor_k()
+            .max(self.k_cap)
+            .min(self.cfg.max_k)
+            .min(limit)
+    }
+
+    fn push_stitch(
+        &mut self,
+        drafts: &mut Vec<u32>,
+        ext: &[u32],
+        add_exp: f64,
+    ) -> Option<(usize, f64)> {
+        if ext.is_empty() {
+            return None;
+        }
+        self.suf_k = ext.len();
+        drafts.extend_from_slice(ext);
+        Some((self.suf_k, add_exp))
     }
 
     /// Mode A: proposes zero-GPU suffix drafts bypassing DFlash launch.
@@ -547,14 +588,23 @@ impl SuffixState {
         limit: usize,
     ) -> Option<Vec<u32>> {
         self.sync(history);
-        if !self.cfg.on() || self.cooldown > 0 || limit == 0 {
+        if !self.cfg.on() || limit == 0 {
             return None;
         }
-        let p_hi = if self.cfg.max_k > SuffixCfg::DEFAULT_MAX {
-            0.995
-        } else {
-            0.96
-        };
+        let (p_hi, nt) = (self.p_hi(), history.len() + tail.len());
+        let b0 = |cap, p| Self::budget_extra(spec, 0, (1.0, 1.0, 0.0), cap, p);
+        if self.cooldown > 0 {
+            let (_, pos) = self.try_reanchor(history, tail, self.cfg.min_len.max(5))?;
+            let k = b0(
+                self.reanchor_cap(limit),
+                f64::from(self.acc_ema).clamp(0.60, p_hi),
+            );
+            if k > 0 {
+                self.record_pending(nt, pos, true);
+                return Some(take_cont(history, tail, pos, k));
+            }
+            return None;
+        }
         let sam_params = if self.is_hot() {
             Some((
                 self.cfg.min_len.max(5),
@@ -562,41 +612,44 @@ impl SuffixState {
                 f64::from(self.acc_ema).clamp(0.55, p_hi),
             ))
         } else if self.cfg.bypass_min > 0 {
-            let need = self
-                .cfg
-                .min_len
-                .max(self.cfg.bypass_min)
-                .saturating_add(usize::from(self.misses).saturating_mul(2));
+            let need = self.cfg.min_len.max(self.cfg.bypass_min) + usize::from(self.misses) * 2;
             Some((need, true, f64::from(self.acc_ema).clamp(0.50, 0.85)))
         } else {
             None
         };
-        if let Some((min_len, cold_bypass, base_p)) = sam_params
-            && let Some(hit) = self.find_pos(history, tail, min_len)
-            && let Some((cap, agreed)) =
-                self.template_gate(hit, self.high_m_cap(hit.len, limit, cold_bypass, false))
-        {
-            let p = if agreed {
-                base_p.max(0.95).min(p_hi)
-            } else {
-                base_p
-            };
-            let k = Self::budget_extra(spec, 0, (1.0, 1.0, 0.0), cap, p);
-            if k > 0 {
-                self.pending_offset = Some(history.len() + tail.len() - 1 - hit.pos);
-                return Some(take_cont(history, tail, hit.pos, k));
+        if let Some((min_len, cold_bypass, base_p)) = sam_params {
+            if let Some((hit, reanch)) = self.find_pos(history, tail, min_len) {
+                if let Some((cap, agreed)) =
+                    self.template_gate(hit, self.high_m_cap(hit.len, limit, cold_bypass, false))
+                {
+                    let p = if agreed {
+                        base_p.max(0.95).min(p_hi)
+                    } else {
+                        base_p
+                    };
+                    let k = b0(cap, p);
+                    if k > 0 {
+                        self.record_pending(nt, hit.pos, reanch);
+                        return Some(self.take_exact((history, tail), hit, min_len, k));
+                    }
+                }
+            } else if let Some(rp) =
+                self.sam
+                    .find_renamed(history, tail, (self.prompt_len, min_len, self.cfg.self_gap))
+            {
+                let k = b0(
+                    self.high_m_cap(rp.matched_len, limit, cold_bypass, false),
+                    base_p,
+                );
+                let out = self.sam.take_renamed(history, tail, &rp, k);
+                if !out.is_empty() {
+                    self.record_pending(nt, rp.pos, false);
+                    return Some(out);
+                }
             }
         }
-        if self.cfg.prog
-            && let Some(vocab) = self.prog_vocab.as_deref()
-        {
-            let cap = limit.min(self.cfg.max_k);
-            let p = self.prog_p(p_hi);
-            return prog::propose(history, tail, vocab, || {
-                Self::budget_extra(spec, 0, (1.0, 1.0, 0.0), cap, p)
-            });
-        }
-        None
+        let (cap, p) = (limit.min(self.cfg.max_k), self.prog_p(p_hi));
+        self.run_prog(history, tail, || b0(cap, p))
     }
 
     /// Mode B: appends cost-gated suffix tail onto DFlash `drafts`.
@@ -607,17 +660,12 @@ impl SuffixState {
         (spec, lp, limit): (&SpecLen, Option<&[f32]>, usize),
     ) -> bool {
         let base_k = drafts.len();
-        self.stitch_with(
-            (history, tail),
-            drafts,
-            limit,
-            |st, matched_len, max_extra, p_pair| {
-                (
-                    st.budget_stitch_corrob(spec, (base_k, matched_len), lp, max_extra, p_pair),
-                    0.0,
-                )
-            },
-        )
+        self.stitch_with((history, tail), drafts, limit, |st, m, max_e, pp| {
+            (
+                st.budget_stitch_corrob(spec, (base_k, m), lp, max_e, pp),
+                0.0,
+            )
+        })
         .is_some()
     }
 
@@ -632,8 +680,8 @@ impl SuffixState {
         let surv = (1..=drafts.len()).fold(1.0f64, |s, j| {
             s * spec.cond(j, lp.and_then(|a| a.get(j - 1).copied()))
         });
-        self.stitch_with((history, tail), drafts, limit, |_, _, max_extra, (p, _)| {
-            adaptive.budget_stitch_ext(batch_rows, batch_exp, surv, p, max_extra)
+        self.stitch_with((history, tail), drafts, limit, |_, _, max_e, (p, _)| {
+            adaptive.budget_stitch_ext(batch_rows, batch_exp, surv, p, max_e)
         })
     }
 
@@ -645,30 +693,16 @@ impl SuffixState {
         budget: impl Fn(&Self, usize, usize, (f64, f64)) -> (usize, f64),
     ) -> Option<(usize, f64)> {
         self.sync(history);
-        self.mtp_k = drafts.len();
-        self.suf_k = 0;
+        (self.mtp_k, self.suf_k) = (drafts.len(), 0);
         if !self.cfg.on() || drafts.is_empty() {
-            return None;
-        }
-        if self.cooldown > 0 {
-            self.cooldown -= 1;
             return None;
         }
         let room = limit.saturating_sub(drafts.len());
         if self.k_cap == 0 || room == 0 {
+            self.cooldown = self.cooldown.saturating_sub(1);
             return None;
         }
-        let p_hi = if self.cfg.max_k > SuffixCfg::DEFAULT_MAX {
-            0.995
-        } else {
-            0.96
-        };
-        let base_p = if self.is_hot() {
-            f64::from(self.acc_ema).clamp(0.60, p_hi)
-        } else {
-            f64::from(self.acc_ema).clamp(0.55, 0.85)
-        };
-        let min_len = self.cfg.min_len + usize::from(self.misses > 0);
+        let (p_hi, min_len) = (self.p_hi(), self.cfg.min_len + usize::from(self.misses > 0));
         let mut needle = Vec::new();
         let extra: &[u32] = if tail.is_empty() {
             drafts
@@ -678,45 +712,66 @@ impl SuffixState {
             needle.extend_from_slice(drafts);
             &needle
         };
-        if let Some(hit) = self.find_pos(history, extra, min_len)
-            && let Some((max_extra, agreed)) =
-                self.template_gate(hit, self.high_m_cap(hit.len, room, false, true))
-        {
-            let p = if agreed {
-                base_p.max(0.95).min(p_hi)
-            } else if hit.len >= HIGH_M_NEEDLE {
-                base_p.max(0.90).min(p_hi)
-            } else {
-                base_p
+        let nt = history.len() + extra.len();
+        if self.cooldown > 0 {
+            let Some((len, pos)) = self.try_reanchor(history, extra, min_len) else {
+                self.cooldown -= 1;
+                return None;
             };
-            let (ext_k, add_exp) = budget(self, hit.len, max_extra, (p, p_hi));
-            if ext_k > 0 {
-                let ext = take_cont(history, extra, hit.pos, ext_k);
-                self.pending_offset = Some(history.len() + extra.len() - 1 - hit.pos);
-                self.suf_k = ext.len();
-                drafts.extend_from_slice(&ext);
-                return Some((self.suf_k, add_exp));
+            let p = f64::from(self.acc_ema).clamp(0.60, p_hi);
+            let (ext_k, add_exp) = budget(self, len, self.reanchor_cap(room), (p, p_hi));
+            if ext_k == 0 {
+                return None;
             }
+            let ext = take_cont(history, extra, pos, ext_k);
+            self.record_pending(nt, pos, true);
+            return self.push_stitch(drafts, &ext, add_exp);
         }
-        if self.cfg.prog
-            && let Some(vocab) = self.prog_vocab.as_deref()
-        {
-            let prog_p = self.prog_p(p_hi);
-            let mut add_exp = 0.0;
-            let ext = prog::propose(history, extra, vocab, || {
-                let (k, exp) = budget(self, 0, room.min(self.cfg.max_k), (prog_p, p_hi));
-                add_exp = exp;
-                k
-            });
-            if let Some(ext) = ext
-                && !ext.is_empty()
+        let base_p = if self.is_hot() {
+            f64::from(self.acc_ema).clamp(0.60, p_hi)
+        } else {
+            f64::from(self.acc_ema).clamp(0.55, 0.85)
+        };
+        if let Some((hit, reanch)) = self.find_pos(history, extra, min_len) {
+            if let Some((max_e, agreed)) =
+                self.template_gate(hit, self.high_m_cap(hit.len, room, false, true))
             {
-                self.suf_k = ext.len();
-                drafts.extend_from_slice(&ext);
-                return Some((self.suf_k, add_exp));
+                let p = if agreed {
+                    base_p.max(0.95).min(p_hi)
+                } else if hit.len >= HIGH_M_NEEDLE {
+                    base_p.max(0.90).min(p_hi)
+                } else {
+                    base_p
+                };
+                let (ext_k, add_exp) = budget(self, hit.len, max_e, (p, p_hi));
+                if ext_k > 0 {
+                    let ext = self.take_exact((history, extra), hit, min_len, ext_k);
+                    self.record_pending(nt, hit.pos, reanch);
+                    return self.push_stitch(drafts, &ext, add_exp);
+                }
+            }
+        } else if let Some(rp) = self.sam.find_renamed(
+            history,
+            extra,
+            (self.prompt_len, min_len, self.cfg.self_gap),
+        ) {
+            let max_e = self.high_m_cap(rp.matched_len, room, false, true);
+            let (ext_k, add_exp) = budget(self, rp.matched_len, max_e, (base_p, p_hi));
+            if ext_k > 0 {
+                let ext = self.sam.take_renamed(history, extra, &rp, ext_k);
+                if !ext.is_empty() {
+                    self.record_pending(nt, rp.pos, false);
+                    return self.push_stitch(drafts, &ext, add_exp);
+                }
             }
         }
-        None
+        let (prog_p, mut add_exp) = (self.prog_p(p_hi), 0.0);
+        let ext = self.run_prog(history, extra, || {
+            let (k, exp) = budget(self, 0, room.min(self.cfg.max_k), (prog_p, p_hi));
+            add_exp = exp;
+            k
+        })?;
+        self.push_stitch(drafts, &ext, add_exp)
     }
 
     /// Mode A for `BatchDFlash`: bypasses GPU draft and stages taps.
@@ -752,26 +807,24 @@ impl SuffixState {
             return None;
         }
         let min_len = self.cfg.min_len.max(5);
-        let hit = self.find_pos(history, &[], min_len)?;
+        let (hit, reanch) = self.find_pos(history, &[], min_len)?;
         let (cap, _) = self.template_gate(hit, self.high_m_cap(hit.len, limit, false, false))?;
         if cap == 0 {
             return None;
         }
-        self.pending_offset = Some(history.len() - 1 - hit.pos);
-        Some(take_cont(history, &[], hit.pos, cap))
+        self.record_pending(history.len(), hit.pos, reanch);
+        Some(self.take_exact((history, &[]), hit, min_len, cap))
     }
 
     /// Records a committed direct suffix round of `len` drafts.
     pub fn set_direct(&mut self, len: usize) {
-        self.mtp_k = 0;
-        self.suf_k = len;
+        (self.mtp_k, self.suf_k) = (0, len);
     }
 
     /// Extends MTP `drafts` with suffix tokens up to `limit`.
     pub fn extend(&mut self, history: &[u32], drafts: &mut Vec<u32>, limit: usize) -> bool {
         self.sync(history);
-        self.mtp_k = drafts.len();
-        self.suf_k = 0;
+        (self.mtp_k, self.suf_k) = (drafts.len(), 0);
         if !self.cfg.on() {
             return false;
         }
@@ -780,11 +833,11 @@ impl SuffixState {
             return false;
         }
         let room = limit.saturating_sub(drafts.len());
+        let min_len = self.cfg.min_len + usize::from(self.misses > 0);
         if self.k_cap == 0 || room == 0 {
             return false;
         }
-        let min_len = self.cfg.min_len + usize::from(self.misses > 0);
-        let Some(hit) = self.find_pos(history, drafts, min_len) else {
+        let Some((hit, reanch)) = self.find_pos(history, drafts, min_len) else {
             return false;
         };
         let Some((cap, _)) = self.template_gate(hit, self.high_m_cap(hit.len, room, false, true))
@@ -794,11 +847,9 @@ impl SuffixState {
         if cap == 0 {
             return false;
         }
-        let ext = take_cont(history, drafts, hit.pos, cap);
-        self.pending_offset = Some(history.len() + drafts.len() - 1 - hit.pos);
-        self.suf_k = ext.len();
-        drafts.extend_from_slice(&ext);
-        true
+        let ext = self.take_exact((history, drafts), hit, min_len, cap);
+        self.record_pending(history.len() + drafts.len(), hit.pos, reanch);
+        self.push_stitch(drafts, &ext, 0.0).is_some()
     }
 
     /// Trims optional suffix drafts from `drafts` before preempting.
@@ -807,9 +858,8 @@ impl SuffixState {
             return false;
         }
         drafts.truncate(self.mtp_k);
-        self.suf_k = 0;
-        self.streak = 0;
-        self.pending_offset = None;
+        (self.suf_k, self.streak) = (0, 0);
+        self.clear_pending();
         true
     }
 
@@ -839,10 +889,8 @@ impl SuffixState {
 
     /// Clears pending round counters while keeping adaptation across pause.
     pub fn reset_round(&mut self) {
-        self.mtp_k = 0;
-        self.suf_k = 0;
-        self.streak = 0;
-        self.pending_offset = None;
+        (self.mtp_k, self.suf_k, self.streak) = (0, 0, 0);
+        self.clear_pending();
     }
 
     fn update_ema(&mut self, accepted: usize, denom: usize) {
@@ -858,27 +906,53 @@ impl SuffixState {
     }
 
     fn grow_cap(&mut self, accepted: usize, sk: usize, probe: usize) {
-        if self.cfg.max_k > SuffixCfg::DEFAULT_MAX {
-            if accepted * 4 >= sk * 3 {
-                self.k_cap = self
-                    .k_cap
-                    .max(accepted)
-                    .saturating_mul(2)
-                    .min(self.cfg.max_k);
-            } else if accepted * 2 < sk {
-                self.k_cap = (accepted + 4).max(probe).min(self.k_cap);
-            } else {
-                self.k_cap = (self.k_cap + 4).max(accepted + 4).min(self.cfg.max_k);
-            }
+        if self.cfg.max_k > SuffixCfg::DEFAULT_MAX && accepted * 2 < sk {
+            self.k_cap = (accepted + 4).max(probe).min(self.k_cap);
+            return;
+        }
+        let next = if self.cfg.max_k > SuffixCfg::DEFAULT_MAX && accepted * 4 >= sk * 3 {
+            self.k_cap.max(accepted).saturating_mul(2)
         } else {
-            self.k_cap = (self.k_cap + 4).max(accepted + 4).min(self.cfg.max_k);
+            (self.k_cap + 4).max(accepted + 4)
+        };
+        self.k_cap = next.min(self.cfg.max_k);
+    }
+
+    fn on_hit(
+        &mut self,
+        acc: usize,
+        sk: usize,
+        probe: usize,
+        pend: (Option<usize>, Option<usize>),
+    ) {
+        (self.streak, self.misses) = (self.streak.saturating_add(1), 0);
+        self.cursor_offset = pend.0.or(self.cursor_offset);
+        if let Some(p) = pend.1 {
+            self.sam.note_copy(p + acc, acc, self.prompt_len);
+        }
+        self.grow_cap(acc, sk, probe);
+    }
+
+    fn on_miss(&mut self, probe: usize, shift: u16, reanchored: bool) {
+        let prev_streak = self.streak;
+        (self.streak, self.misses, self.k_cap) = (0, self.misses.saturating_add(1), probe);
+        self.cooldown = if prev_streak >= 2 { 1 } else { 1u16 << shift };
+        if reanchored || self.misses >= 4 {
+            self.sam.decay_anchor();
+        }
+        if self.misses >= 4 {
+            self.cursor_offset = None;
         }
     }
 
     /// Updates suffix state and returns MTP `(k, accepted)`.
     pub fn observe(&mut self, k: usize, accepted: usize) -> (usize, usize) {
         let (mk, sk) = (self.mtp_k, self.suf_k);
-        let pending = self.pending_offset.take();
+        let (pending, pos, reanch) = (
+            self.pending_offset.take(),
+            self.pending_pos.take(),
+            std::mem::take(&mut self.pending_reanchored),
+        );
         (self.mtp_k, self.suf_k) = (0, 0);
         if !self.cfg.on() || sk == 0 {
             return (k, accepted);
@@ -887,24 +961,13 @@ impl SuffixState {
         if mk == 0 {
             self.update_ema(accepted, sk);
             if accepted >= 3 {
-                (self.streak, self.misses) = (self.streak.saturating_add(1), 0);
-                self.cursor_offset = pending.or(self.cursor_offset);
-                self.grow_cap(accepted, sk, probe);
+                self.on_hit(accepted, sk, probe, (pending, pos));
             } else if accepted >= 1 {
                 (self.streak, self.misses) = (0, self.misses.saturating_sub(1));
                 self.cursor_offset = pending.or(self.cursor_offset);
                 self.k_cap = probe.max(accepted + 2).min(self.k_cap);
             } else {
-                let prev_streak = self.streak;
-                (self.streak, self.misses, self.k_cap) = (0, self.misses.saturating_add(1), probe);
-                self.cooldown = if prev_streak >= 2 {
-                    1
-                } else {
-                    1u16 << self.misses.saturating_sub(1).min(3)
-                };
-                if self.misses >= 4 {
-                    self.cursor_offset = None;
-                }
+                self.on_miss(probe, self.misses.min(3), reanch);
             }
             return (0, 0);
         }
@@ -913,24 +976,13 @@ impl SuffixState {
             self.update_ema(suf_acc, sk);
         }
         if suf_acc >= 2 {
-            (self.streak, self.misses) = (self.streak.saturating_add(1), 0);
-            self.cursor_offset = pending.or(self.cursor_offset);
-            self.grow_cap(suf_acc, sk, probe);
+            self.on_hit(suf_acc, sk, probe, (pending, pos));
         } else if suf_acc == 1 {
             (self.streak, self.misses) = (0, self.misses.saturating_sub(1));
             self.k_cap = (self.k_cap / 2).max(probe).min(self.cfg.max_k);
             self.cursor_offset = pending.or(self.cursor_offset);
         } else if accepted >= mk {
-            let prev_streak = self.streak;
-            (self.streak, self.misses, self.k_cap) = (0, self.misses.saturating_add(1), probe);
-            self.cooldown = if prev_streak >= 2 {
-                1
-            } else {
-                1u16 << self.misses.min(4)
-            };
-            if self.misses >= 4 {
-                self.cursor_offset = None;
-            }
+            self.on_miss(probe, self.misses.saturating_add(1).min(4), reanch);
         } else {
             self.streak = 0;
         }

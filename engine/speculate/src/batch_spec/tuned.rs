@@ -67,6 +67,7 @@ tessera_lower::knob_table! {
     skip_min = 4, knob 1..=64;
     skip_max = 16, knob 1..=256;
     zero_streak = 5, knob 1..=64;
+    batch_zero_skip = 1, knob 0..=1;
     dual_dwell = 8, knob 1..=256;
     dual_margin = 80, knob 0..=1000;
 }

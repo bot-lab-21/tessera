@@ -238,13 +238,18 @@ fn rank_drop_shared_reclaim() {
             self.0.set(self.0.get() + 1);
             Ok(())
         }
+        fn capturable(&self) -> bool {
+            true
+        }
     }
     let (gb10, reclaims, s) = (
         Platform::preset("cuda", "sm_121").unwrap(),
         Rc::new(Cell::new(0)),
         Some(0x1000),
     );
+    assert!(!TrackSum(reclaims.clone()).is_shared());
     let mut many = SharedSum::share::<65>(Box::new(TrackSum(reclaims.clone())));
+    assert!(many[0].is_shared() && many[64].is_shared());
     assert_eq!((many[0].rs_scratch(64), many[64].rs_scratch(64)), (s, s));
     assert!(many[0].supports_rs_add_norm(16, 6144, DType::Bf16));
     assert!(!many[0].supports_rs_add_norm(2048, 6144, DType::Bf16));
@@ -252,7 +257,27 @@ fn rank_drop_shared_reclaim() {
     assert_eq!(reclaims.get(), 0);
     many[64].reclaim_scratch().unwrap();
     assert_eq!(reclaims.get(), 1);
+    let p2 = |t| {
+        let mut dev = MockDev::default();
+        dev.platform = gb10.clone();
+        dev.name = "mock";
+        dev.base.plan = Arc::new(Plan {
+            ranks: 2,
+            ..Plan::default()
+        });
+        Rank::with_runner(Box::new(dev), t).unwrap()
+    };
+    let iso = p2(Scripted::quiet(2))
+        .with_grid(Some(Box::new(TrackSum(reclaims.clone()))))
+        .unwrap();
+    assert!(iso.has_isolated_comm());
     for (fail, expect) in [(0, 2), (FAIL_FINISH, 2)] {
+        let [a, b] = SharedSum::share::<2>(Box::new(TrackSum(reclaims.clone())));
+        assert!(a.is_shared() && b.is_shared());
+        let sh = p2(Scripted::quiet(2)).with_grid(Some(a)).unwrap();
+        assert!(!sh.has_isolated_comm());
+        drop(sh);
+        assert!(!b.is_shared());
         let [a, mut b] = SharedSum::share::<2>(Box::new(TrackSum(reclaims.clone())));
         assert_eq!((a.rs_scratch(64), b.rs_scratch(64)), (s, s));
         let flags = Arc::new(AtomicU8::new(fail));

@@ -687,3 +687,35 @@ fn cold_timing_guard() {
     assert!(multi_cold > 0);
     assert!(b2.cfg.adaptive.cost_observations() > 0);
 }
+
+#[test]
+fn regime_split_c64() {
+    use tessera_speculate_core::adaptive::{BatchAdaptive, SlotAsk};
+    let mut ctl = BatchAdaptive::new(7, (12.0, 0.5, 1.5), Some((384, 6)));
+    ctl.set_regime_cut(64);
+    for _ in 0..30 {
+        for r in [4, 8, 16, 32] {
+            ctl.observe_step_for(r, 11.2 + 0.12 * r as f64, true);
+        }
+        ctl.observe_draft_at(64, 2.5);
+        for (r, d) in [(64, false), (128, true), (192, true), (256, true)] {
+            let j = if d { 2.5 } else { 0.0 };
+            ctl.observe_step_for(r, 36.0 + j + 0.12 * r as f64, d);
+        }
+    }
+    let (lo, h64, h192) = (
+        ctl.step_cost(16),
+        ctl.step_cost_for(64, false),
+        ctl.step_cost_for(192, true),
+    );
+    assert!(lo < 18.0 && (h64 - 43.7).abs() < 6.0 && (h192 - 61.5).abs() < 8.0);
+    let (s, p70) = (ctl.new_slot(), [0.7025; 7]);
+    let ask = || SlotAsk {
+        rates: &s,
+        avail: 7,
+        cond: Some(&p70),
+    };
+    let asks: Vec<_> = (0..64).map(|_| ask()).collect();
+    let ks = ctl.alloc_drafts((0, 0, 0.0), &asks);
+    assert!(ks.iter().all(|&k| k >= 2), "c64 false skip: {ks:?}");
+}

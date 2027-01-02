@@ -38,6 +38,7 @@ pub use mtp_headless::{
     BatchDrafts, draft_batch_headless, flush_mtp, run_first_batch, split_tail_dual, warm_batch_ple,
     warm_solo_ple,
 };
+pub use overlap::OverlapChannel;
 pub use peak::draft_peak_total;
 pub use solo_pool::{PagedPool, SoloPool};
 pub use speculate::{Drafter, TapJob};

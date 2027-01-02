@@ -119,6 +119,7 @@ const LIVE_SPEC: &[&str] = &[
     "skip_min",
     "skip_max",
     "zero_streak",
+    "batch_zero_skip",
 ];
 
 /// Whether `spec:<name>` applies live without relowering.

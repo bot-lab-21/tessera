@@ -243,3 +243,40 @@ pub(crate) fn unpacked<R: Run + ?Sized>(
     }
     Ok(())
 }
+
+/// The slots of `weight` among `weights`.
+pub(crate) fn loaded_of(
+    weights: &[tessera_lower::Loaded],
+    weight: u32,
+) -> Vec<tessera_lower::Loaded> {
+    weights
+        .iter()
+        .filter(|l| l.weight == weight)
+        .copied()
+        .collect()
+}
+
+/// Whether `slot` holds `dtype` values as they are.
+pub(crate) fn plain(slot: Slot, dtype: tessera_mem::DType) -> bool {
+    slot.form.block() == 1 && dtype == slot.form.dtype() && slot.form.bytes(1) == dtype.bytes()
+}
+
+/// `data` packed into `l`'s slot, failing past its bytes.
+pub(crate) fn pack_checked(
+    weight: u32,
+    l: &tessera_lower::Loaded,
+    data: &tessera_mem::View,
+) -> Result<Vec<u8>, Error> {
+    let (axes, dims) = l.slot.axes();
+    let packed = l.slot.form.pack_shape(&axes[..dims], &data.to_f32()?);
+    let form = l.slot.form.name();
+    (packed.len() <= l.bytes())
+        .then_some(packed)
+        .ok_or(Error::WeightSize { weight, form })
+}
+
+/// Float data for a weight split into file parts.
+pub(crate) fn split_floats(weight: u32) -> Error {
+    let (form, why) = ("floats", "a split weight takes its file");
+    Error::WeightParts { weight, form, why }
+}

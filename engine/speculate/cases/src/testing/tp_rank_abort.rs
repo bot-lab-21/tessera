@@ -244,3 +244,126 @@ pub fn tp_ctrl_abort_edges() {
     );
     assert!(fit_err, "{lead_err:?}");
 }
+
+pub(crate) fn check_ranked_tap_overlap() {
+    use std::ops::Range;
+    use tessera_graph::DType;
+    use tessera_lower::kernels::{AllGather, Map, MapStage};
+    use tessera_lower::{Home, KernelRef, Op, Plan, Selected, Slot, Val, assign, schedule};
+    use tessera_run::slice::{OVERLAP_EV_TAPS, run_with_taps, tap_split_for};
+    use tessera_run::testing::{op, value as fval};
+    use tessera_run::{Base, Run};
+    struct Tr(Base, bool, Vec<String>);
+    impl Run for Tr {
+        fn base(&self) -> &Base {
+            &self.0
+        }
+        fn base_mut(&mut self) -> &mut Base {
+            &mut self.0
+        }
+        fn replan(&mut self, _: &Plan) -> Result<(), RunError> {
+            Ok(())
+        }
+        fn submit(&mut self, s: Range<usize>) -> Result<(), RunError> {
+            self.2.push(format!("sub:{}..{}", s.start, s.end));
+            Ok(())
+        }
+        fn queue(&mut self, s: Range<usize>) -> Result<(), RunError> {
+            self.2.push(format!("q:{}..{}", s.start, s.end));
+            Ok(())
+        }
+        fn supports_overlap(&self) -> bool {
+            true
+        }
+        fn has_isolated_comm(&self) -> bool {
+            self.1
+        }
+        fn record_lane(&mut self, l: u8, ev: usize) -> Result<(), RunError> {
+            self.2.push(format!("rec:{l}:{ev}"));
+            Ok(())
+        }
+        fn address(&self, _: Slot) -> Option<u64> {
+            Some(0x2000)
+        }
+        fn repeat(&mut self, _: usize, _: usize) -> Result<f64, RunError> {
+            Ok(0.0)
+        }
+        fn device(&self) -> String {
+            "trace".into()
+        }
+    }
+    let mk = |cross: bool, post: bool| {
+        let sc = |x| KernelRef::new(Map::plain(vec![MapStage::Scale(x)]));
+        let mo = |k, s: &str, r, w| Op {
+            rule: "m",
+            site: Some(s.into()),
+            ..op(k, r, w)
+        };
+        let mut ops = vec![
+            mo(sc(2.0), "layer.39.tap", vec![Val(0)], Val(1)),
+            mo(sc(0.5), "tail.head", vec![Val(1)], Val(2)),
+        ];
+        let mut vals = vec![
+            fval(16, Home::Input(0)),
+            fval(16, Home::Temp),
+            fval(16, Home::Temp),
+        ];
+        let mut last = 2u32;
+        if cross {
+            let ag = KernelRef::new(AllGather {
+                len: 16,
+                rows: 1,
+                wire: DType::F32,
+                bf16: false,
+                widths: Vec::new(),
+            });
+            vals.push(fval(16, Home::Temp));
+            ops.push(mo(ag, "tail.ag", vec![Val(last)], Val(3)));
+            last = 3;
+        }
+        if post {
+            vals.push(fval(16, Home::Temp));
+            ops.push(mo(sc(1.0), "tail.sample", vec![Val(last)], Val(last + 1)));
+            last += 1;
+        }
+        let sel = Selected {
+            values: vals,
+            ops,
+            inputs: vec![Val(0)],
+            outputs: vec![(Val(1), vec![16]), (Val(last), vec![16])],
+            ..Selected::default()
+        };
+        let mut p = assign(&sel, &schedule(&sel));
+        p.ranks = 2;
+        p
+    };
+    let go = |p: Plan, iso: bool| {
+        let slot = p.outputs[0].slot;
+        let mut r = Tr(Base::default(), iso, Vec::new());
+        r.0.plan = std::sync::Arc::new(p);
+        let hit = std::cell::RefCell::new(Vec::new());
+        run_with_taps(&mut r, Some(slot), |a, b| -> Result<(), RunError> {
+            hit.borrow_mut().push((a, b));
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(*hit.borrow(), vec![(0x2000, 4)]);
+        r.2
+    };
+    let (pf, pt, pl) = (mk(true, true), mk(true, false), mk(false, true));
+    let ev = format!("rec:0:{OVERLAP_EV_TAPS}");
+    assert_eq!(tap_split_for(&pf, pf.outputs[0].slot, true), Some(1));
+    assert_eq!(tap_split_for(&pf, pf.outputs[0].slot, false), Some(3));
+    assert_eq!(
+        go(pf.clone(), true),
+        vec!["q:0..1".into(), ev.clone(), "sub:1..4".into()]
+    );
+    assert_eq!(
+        go(pf, false),
+        vec!["q:0..3".into(), ev.clone(), "sub:3..4".into()]
+    );
+    assert_eq!(tap_split_for(&pt, pt.outputs[0].slot, false), Some(3));
+    assert_eq!(go(pt, false), vec!["sub:0..3".into(), ev.clone()]);
+    assert_eq!(tap_split_for(&pl, pl.outputs[0].slot, false), Some(1));
+    assert_eq!(go(pl, false), vec!["q:0..1".into(), ev, "sub:1..3".into()]);
+}

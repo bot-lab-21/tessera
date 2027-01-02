@@ -435,6 +435,22 @@ pub fn tap_split(plan: &Plan, slot: Slot) -> Option<usize> {
     (split > fwd.start && split < fwd.end).then_some(split)
 }
 
+/// Tap overlap split index safe for `plan`'s comm isolation.
+pub fn tap_split_for(plan: &Plan, slot: Slot, isolated_comm: bool) -> Option<usize> {
+    let mid = tap_split(plan, slot)?;
+    if plan.ranks <= 1 || isolated_comm {
+        return Some(mid);
+    }
+    let fwd = plan.forward();
+    match plan.steps[mid..fwd.end]
+        .iter()
+        .rposition(|s| s.kernel.crosses())
+    {
+        Some(rel) => Some(mid + rel + 1),
+        None => Some(mid),
+    }
+}
+
 /// Runs `runner.plan().forward()`, firing `on_taps(addr, elem_bytes)` once `tap_slot` is ready.
 pub fn run_with_taps<E: From<Error>>(
     runner: &mut dyn Run,
@@ -442,11 +458,12 @@ pub fn run_with_taps<E: From<Error>>(
     mut on_taps: impl FnMut(u64, usize) -> Result<(), E>,
 ) -> Result<(), E> {
     let fwd = runner.plan().forward();
+    let isolated = runner.has_isolated_comm();
     let split = tap_slot
         .filter(|s| matches!(s.form.name(), "f32" | "bf16") && runner.supports_overlap())
         .and_then(|s| {
             Some((
-                tap_split(runner.plan(), s)?,
+                tap_split_for(runner.plan(), s, isolated)?,
                 runner.address(s)?,
                 s.form.bytes(1),
             ))
@@ -455,6 +472,12 @@ pub fn run_with_taps<E: From<Error>>(
         runner.submit(fwd)?;
         return Ok(());
     };
+    if mid >= fwd.end {
+        runner.submit(fwd)?;
+        runner.record_lane(0, OVERLAP_EV_TAPS)?;
+        on_taps(addr, elem)?;
+        return Ok(());
+    }
     runner.queue(fwd.start..mid)?;
     runner.record_lane(0, OVERLAP_EV_TAPS)?;
     let cb = on_taps(addr, elem);

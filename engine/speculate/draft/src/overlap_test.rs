@@ -219,6 +219,22 @@ fn ctx_pre_batch_parity() {
     }
     let fb = [j(0, 9, 8, 6, &s0[..2 * tw]), j(2, 12, 9, 7, &s1[..2 * tw])];
     batch_eq(&mut r, &mut o, &fb, w);
+    assert_eq!(
+        (o.overlap_channel(), o.has_isolated_comm(), o.prep_crosses()),
+        (crate::OverlapChannel::Disabled, true, false)
+    );
+    let oom = tessera_run::Error::OverBudget {
+        planned: 2,
+        budget: 1,
+    };
+    assert_eq!(
+        crate::launch::agree_optional_prep(&mut *o.core.runner, Ok(Some(7usize))).unwrap(),
+        Some(7)
+    );
+    assert_eq!(
+        crate::launch::agree_optional_prep::<usize>(&mut *o.core.runner, Err(oom.into())).unwrap(),
+        None
+    );
 }
 
 #[test]

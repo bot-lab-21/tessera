@@ -121,12 +121,42 @@ impl BatchSkip {
         target: &dyn Run,
         span: (usize, usize, usize),
     ) -> Result<Option<(usize, bool)>, Error> {
+        self.stage_next_mode(
+            spec,
+            avail,
+            (old_d_pos, fits, false),
+            raw_taps,
+            cached_host,
+            stage,
+            target,
+            span,
+        )
+    }
+
+    /// Stages taps for next draft with optional multi-slot cooldown policy.
+    #[allow(clippy::too_many_arguments)]
+    pub fn stage_next_mode(
+        &mut self,
+        spec: &SpecLen,
+        avail: usize,
+        (old_d_pos, fits, batch): (usize, bool, bool),
+        raw_taps: &TapsBuf,
+        cached_host: &mut Option<Vec<f32>>,
+        stage: &mut dyn Run,
+        target: &dyn Run,
+        span: (usize, usize, usize),
+    ) -> Result<Option<(usize, bool)>, Error> {
         if !fits || avail == 0 {
             self.state.step(SkipEvent::Hold);
             self.staged.release(stage);
             return Ok(None);
         }
-        if self.state.step(SkipEvent::Ready(spec, avail)) == DraftAction::Skip {
+        let ready = if batch {
+            SkipEvent::ReadyBatch(spec, avail)
+        } else {
+            SkipEvent::Ready(spec, avail)
+        };
+        if self.state.step(ready) == DraftAction::Skip {
             self.buffer_taps(stage, target, raw_taps, cached_host, span)?;
             return Ok(None);
         }

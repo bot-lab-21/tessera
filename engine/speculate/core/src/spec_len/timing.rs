@@ -47,22 +47,22 @@ struct TimedSample {
 }
 
 impl TimedSample {
-    fn observe(&mut self, ms: f64, tick: u32) -> bool {
+    fn observe(&mut self, ms: f64, tick: u32) -> (bool, bool) {
         if !ms.is_finite() || ms <= 0.0 || ms > MAX_VALID_MS {
-            return false;
+            return (false, false);
         }
         if self.count == 0 {
             (self.prev_ms, self.count, self.outliers) = (ms, 1, 0);
-            return false;
+            return (false, false);
         }
         if self.count == 1 {
             if ms >= 0.5 * self.prev_ms && ms <= 2.0 * self.prev_ms {
                 (self.ewma, self.prev_ms) = (self.prev_ms.min(ms), ms);
                 (self.count, self.last_tick, self.outliers) = (2, tick, 0);
-                return true;
+                return (true, false);
             }
             self.prev_ms = ms;
-            return false;
+            return (false, false);
         }
         if ms > 1.5 * self.ewma + 5.0 || ms < 0.5 * self.ewma {
             let steady = self.outliers > 0 && ms >= 0.5 * self.prev_ms && ms <= 2.0 * self.prev_ms;
@@ -73,17 +73,18 @@ impl TimedSample {
             };
             self.prev_ms = ms;
             if self.outliers < OUTLIER_RESEED {
-                return false;
+                return (false, false);
             }
+            let regime = ms >= 2.5 * self.ewma || ms <= 0.4 * self.ewma;
             (self.ewma, self.outliers, self.last_tick) = (ms, 0, tick);
             self.count = self.count.saturating_add(1);
-            return true;
+            return (true, regime);
         }
         let cap = 0.25 * self.ewma;
         self.ewma += EWMA_ALPHA * (ms - self.ewma).clamp(-cap, cap);
         (self.prev_ms, self.outliers, self.last_tick) = (ms, 0, tick);
         self.count = self.count.saturating_add(1);
-        true
+        (true, false)
     }
 
     fn value(&self) -> Option<f64> {
@@ -221,17 +222,25 @@ impl StepTiming {
         let Some(idx) = (rows > 0).then(|| verify_slot(row_bucket(rows))).flatten() else {
             return false;
         };
-        if !self.verify[idx].observe(ms, self.tick.saturating_add(1)) {
+        let (updated, reseeded) = self.verify[idx].observe(ms, self.tick.saturating_add(1));
+        if !updated {
             return false;
         }
         self.tick = self.tick.saturating_add(1);
+        if reseeded {
+            for r in 1..VERIFY_SLOTS {
+                if r != idx {
+                    self.verify[r] = TimedSample::default();
+                }
+            }
+        }
         self.evict_stale();
         true
     }
 
     /// Records one measured drafter launch duration in ms.
     pub fn observe_draft(&mut self, ms: f64) -> bool {
-        self.draft.observe(ms, self.tick)
+        self.draft.observe(ms, self.tick).0
     }
 
     /// Monotonic measured verify latency EWMA for `rows`, if warmed.

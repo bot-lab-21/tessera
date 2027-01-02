@@ -1,5 +1,7 @@
 //! Work every backend's plan runner does.
-use crate::weights::{fits_slot, fits_whole, load_extra_packed, parts};
+use crate::weights::{
+    fits_slot, fits_whole, load_extra_packed, loaded_of, pack_checked, parts, plain, split_floats,
+};
 use crate::{
     Backed, CacheTrim, Error, HostPool, SavedKv, TapStageOp, TapStageOut, held::Held,
     kernels::Pending, slice::filed,
@@ -13,7 +15,7 @@ use tessera_graph::DimName;
 use tessera_lower::{
     Arg, Extent, Knobs, Launch, Launching, Loaded, Plan, Precision, Shape, Slot, Weight,
 };
-use tessera_mem::{DType, Move, PageCopy, Tensor, View, copy};
+use tessera_mem::{Move, PageCopy, Tensor, View, copy};
 use tessera_profile::Profile;
 pub use tessera_profile::overrides::{Outcome, Reload};
 /// State every runner keeps: a plan, its buffers and sizes.
@@ -242,32 +244,6 @@ impl Base {
         dims.dedup();
         dims
     }
-}
-/// The slots of `weight` among `weights`.
-fn loaded_of(weights: &[Loaded], weight: u32) -> Vec<Loaded> {
-    weights
-        .iter()
-        .filter(|l| l.weight == weight)
-        .copied()
-        .collect()
-}
-/// Whether `slot` holds `dtype` values as they are.
-fn plain(slot: Slot, dtype: DType) -> bool {
-    slot.form.block() == 1 && dtype == slot.form.dtype() && slot.form.bytes(1) == dtype.bytes()
-}
-/// `data` packed into `l`'s slot, failing past its bytes.
-fn pack_checked(weight: u32, l: &Loaded, data: &View) -> Result<Vec<u8>, Error> {
-    let (axes, dims) = l.slot.axes();
-    let packed = l.slot.form.pack_shape(&axes[..dims], &data.to_f32()?);
-    let form = l.slot.form.name();
-    (packed.len() <= l.bytes())
-        .then_some(packed)
-        .ok_or(Error::WeightSize { weight, form })
-}
-/// Float data for a weight split into file parts.
-fn split_floats(weight: u32) -> Error {
-    let (form, why) = ("floats", "a split weight takes its file");
-    Error::WeightParts { weight, form, why }
 }
 /// Groups and threads for a line of `count` threads.
 pub fn line(count: usize) -> (usize, usize) {
@@ -628,6 +604,10 @@ pub trait Run {
     fn supports_overlap(&self) -> bool {
         false
     }
+    /// Whether ranked collectives use an isolated comm channel.
+    fn has_isolated_comm(&self) -> bool {
+        self.plan().ranks <= 1
+    }
     /// Selects the active GPU lane on this thread.
     fn set_lane(&mut self, _lane: u8) {}
     /// Records sync event `slot` on `lane`.
@@ -727,9 +707,13 @@ pub trait Run {
         (0, 0)
     }
     /// The hardware as asked, with its table row.
-    fn platform(&self) -> Platform;
+    fn platform(&self) -> Platform {
+        Platform::default()
+    }
     /// How the hardware's tiles round.
-    fn precision(&self) -> Precision;
+    fn precision(&self) -> Precision {
+        Precision::EXACT
+    }
     /// This rank's part of weight `weight`, if it is split.
     fn share<'a>(&self, weight: u32, data: View<'a>) -> Result<View<'a>, Error> {
         crate::slice::shared(self.plan(), weight, data)
@@ -936,8 +920,7 @@ pub trait Run {
                 self.write(l.slot, cut.clone())?;
                 continue;
             }
-            let packed = pack_checked(weight, &l, &cut)?;
-            self.upload_weight(weight, l.slot, &packed)?;
+            self.upload_weight(weight, l.slot, &pack_checked(weight, &l, &cut)?)?;
         }
         for l in loaded_of(&self.base().extra_weights, weight) {
             if l.part.is_some() {
@@ -946,8 +929,8 @@ pub trait Run {
             if l.slot.len != data.len() {
                 return Err(Error::WeightLen(weight));
             }
-            let packed = pack_checked(weight, &l, &data)?;
-            self.upload_held_weight(weight, None, l.slot, l.bytes(), &packed)?;
+            let p = pack_checked(weight, &l, &data)?;
+            self.upload_held_weight(weight, None, l.slot, l.bytes(), &p)?;
         }
         Ok(())
     }
@@ -991,7 +974,8 @@ pub trait Run {
     /// Runs step by step. Returns each step's seconds.
     fn run_timed(&mut self, inputs: &[View]) -> Result<Vec<f64>, Error> {
         self.feed(inputs)?;
-        let n = self.plan().steps.len();
-        (0..n).map(|i| self.repeat(i, 1)).collect()
+        (0..self.plan().steps.len())
+            .map(|i| self.repeat(i, 1))
+            .collect()
     }
 }

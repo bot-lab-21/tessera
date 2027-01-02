@@ -520,8 +520,13 @@ impl<'a> GuidedRound for Round<'a, DFlash<'a>> {
             self.stage_skipped_taps(idx, old_start, raw_taps, cached_host, (off, commit))?;
             return Ok(None);
         }
+        let batch = self.active.len() > 1;
         let item = &mut self.active[idx];
-        let verified = SkipEvent::Verified(&item.spec, avail, spec_n, spec_acc);
+        let verified = if batch {
+            SkipEvent::VerifiedBatch(&item.spec, avail, spec_n, spec_acc)
+        } else {
+            SkipEvent::Verified(&item.spec, avail, spec_n, spec_acc)
+        };
         item.d.skip.state.step(verified);
         let (d_new, fits) = self.sync_d_base(idx, old_start);
         let fits = fits && !self.core.draft_off;
@@ -533,10 +538,10 @@ impl<'a> GuidedRound for Round<'a, DFlash<'a>> {
             return Ok(None);
         }
         let item = &mut self.active[idx];
-        let staged = item.d.skip.stage_next(
+        let staged = item.d.skip.stage_next_mode(
             &item.spec,
             avail,
-            (old_start - item.d.d_base, fits),
+            (old_start - item.d.d_base, fits, batch),
             raw_taps,
             cached_host,
             self.draft.drafter.runner_mut(),
