@@ -23,6 +23,7 @@ tessera_lower::knob_table! {
     row_group = 1, knob 0..=1;
     row_parts = 2, knob 1..=4;
     k2_gen_min_blocks, knob 1..=3, unset;
+    fuse_mix = 1, knob 0..=1;
     k2_max_rows_per_expert = 9, chip "sm_121";
     evict = 1, rows 1..=4, chip "sm_121";
     k2_min_blocks = 2, rows 1..=4, chip "sm_121";

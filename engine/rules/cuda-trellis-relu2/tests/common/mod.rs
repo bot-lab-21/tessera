@@ -267,3 +267,26 @@ pub fn rel_l2(a: &[f32], b: &[f32]) -> f32 {
     let d: Vec<f32> = a.iter().zip(b).map(|(x, y)| x - y).collect();
     l2(&d) / l2(b)
 }
+
+/// Replaces the partial output of `g` with a direct `Op::Mix(1)`.
+pub fn with_direct_mix(mut g: Graph, act_w: bool) -> Graph {
+    let part = g.entries[0].outputs[0].node;
+    let [rows, picks, width] = &g.nodes[part.0 as usize].ty.shape.0[..] else {
+        panic!("a partial has three axes");
+    };
+    let gty = TensorType::new(vec![rows.clone(), picks.clone()], DType::F32);
+    let mty = TensorType::new(vec![rows.clone(), width.clone()], DType::F32);
+    let role = Role::Logits;
+    g.entries[0].inputs.push(Port {
+        role,
+        ty: gty.clone(),
+    });
+    let mut w = push_node(&mut g, Op::Input { entry: 0, port: 2 }, vec![], gty.clone());
+    if act_w {
+        w = push_node(&mut g, Op::Row(Row(vec![Stage::Scale(1.0)])), vec![w], gty);
+    }
+    let node = push_node(&mut g, Op::Mix(1), vec![part, w], mty);
+    g.nodes[node.0 as usize].numerics = Some(Numerics::default());
+    g.entries[0].outputs[0] = Output { node, role };
+    g
+}

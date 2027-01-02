@@ -581,14 +581,13 @@ R2_DEC_UP_K2(r2c_dec_up2_k2_gen, true)
 template <bool DUAL>
 static __device__ __forceinline__ bool r2_dn_setup(
     const u32* meta, const u8* down_w, void* out, u32 total_rows, u32 out_dim, u32 ffn, u32 count,
-    u32 first, u32 dk2, u32 flags, u32& ob0, bool& has1, u32& slot, r2_dec_slot& ds) {
+    u32 first, u32 dk2, u32 flags, u32& ob0, bool& has1, u32& slot, r2_dec_slot& ds R2_MIX_P) {
     u32 n_ob = out_dim >> 7u;
     if constexpr (!DUAL) { ob0 = blockIdx.x; has1 = false; }
     else { ob0 = blockIdx.x << 1u; has1 = (ob0 + 1u) < n_ob; }
     if (ob0 >= n_ob) return false;
     slot = blockIdx.y;
     u32 tid = threadIdx.x, lane = tid & 31u, j = tid >> 5u;
-    bool out_bf16 = (flags & R2_OUT_BF16) != 0u;
     if ((flags & R2_GROUPED) != 0u) {
         if (slot >= meta[0]) return false;
         u32 max_t = r2_max_t(total_rows, count, flags);
@@ -596,7 +595,7 @@ static __device__ __forceinline__ bool r2_dn_setup(
         u32 b = td[0], off = td[1], nr = td[2];
         if (nr == 0u) return false;
         if (b >= count) {
-            if (j < nr) r2_dn_zero<DUAL>(out, meta[1u + 3u * max_t + off + j], out_dim, ob0, has1, lane, out_bf16);
+            if (j < nr) r2_dn_off<DUAL>(out, meta[1u + 3u * max_t + off + j], out_dim, ob0, has1, lane, flags R2_MIX_A);
             return false;
         }
         ds.b = b; ds.raw = b; ds.row0 = off; ds.nr = nr;
@@ -605,7 +604,7 @@ static __device__ __forceinline__ bool r2_dn_setup(
         if (slot >= total_rows) return false;
         u32 raw = meta[slot];
         if (raw < first || raw - first >= count) {
-            if (j == 0u) r2_dn_zero<DUAL>(out, slot, out_dim, ob0, has1, lane, out_bf16);
+            if (j == 0u) r2_dn_off<DUAL>(out, slot, out_dim, ob0, has1, lane, flags R2_MIX_A);
             return false;
         }
         u32 b = raw - first;
@@ -632,14 +631,6 @@ static __device__ __forceinline__ void r2_dn_mma(
         u32 fb[2] = {b2.x, b2.y};
         trellis::mma_m16n8k16(acc[0], fa, fb);
     }
-}
-
-static __device__ __forceinline__ void r2_dn_epi_row(
-    const float sm_out[8][128], const void* down_sv, const void* signs_out, void* out, u32 out_dim,
-    u32 flags, u32 rid, u32 ob, u32 raw, u32 j, u32 lane) {
-    float v[4];
-    trellis::load4(&sm_out[j][lane << 2u], v);
-    r2_dn_epi(v, down_sv, signs_out, out, out_dim, flags, rid, ob, raw, lane);
 }
 
 static __device__ __forceinline__ u32 r2_dn_rid(
@@ -700,7 +691,7 @@ template <u32 K2, u32 BOOK, bool DUAL, u32 WT_WORDS, u32 BTAB_W, u32 WT_BUFS = 2
 static __device__ __forceinline__ void r2_dn_body(
     const u32* down_btab, const u32* meta, const u8* down_w, const u8* mat, const void* down_sv,
     const void* signs_out, void* out, u32 total_rows, u32 out_dim, u32 ffn, u32 count, u32 flags,
-    u32 ob0, bool has1, u32 slot, u32 raw, u32 nr, r2_dec_smem<WT_WORDS, BTAB_W, WT_BUFS>& sm) {
+    u32 ob0, bool has1, u32 slot, u32 raw, u32 nr, r2_dec_smem<WT_WORDS, BTAB_W, WT_BUFS>& sm R2_MIX_P) {
     constexpr u32 TB = 16u * K2;
     u32 tid = threadIdx.x, lane = tid & 31u, j = tid >> 5u, chunks = ffn >> 7u;
     u32 bslot = r2_btab_words(flags), bm = r2_bm_eff(flags, nr), bwords = bm << 6u;
@@ -739,7 +730,8 @@ static __device__ __forceinline__ void r2_dn_body(
         r2_stage_acc(acc, nr, j, lane, sm.out[0]);
         if (j < nr) {
             u32 rid = r2_dn_rid(meta, total_rows, count, flags, slot, j);
-            r2_dn_epi_row(sm.out[0], down_sv, signs_out, out, out_dim, flags, rid, ob0, raw, j, lane);
+            r2_dn_finish<false>(sm.out, down_sv, signs_out, out, out_dim, flags, rid, ob0, false,
+                                raw, j, lane R2_MIX_A);
         }
     } else {
         u32 ob1 = ob0 + 1u;
@@ -795,10 +787,8 @@ static __device__ __forceinline__ void r2_dn_body(
         prim::block_sync();
         if (j < nr) {
             u32 rid = r2_dn_rid(meta, total_rows, count, flags, slot, j);
-            r2_dn_epi_row(sm.out[0], down_sv, signs_out, out, out_dim, flags, rid, ob0, raw, j, lane);
-            if (has1) {
-                r2_dn_epi_row(sm.out[1], down_sv, signs_out, out, out_dim, flags, rid, ob1, raw, j, lane);
-            }
+            r2_dn_finish<true>(sm.out, down_sv, signs_out, out, out_dim, flags, rid, ob0, has1,
+                               raw, j, lane R2_MIX_A);
         }
     }
 }
@@ -817,26 +807,26 @@ template <bool DUAL, u32 BTAB_W = 1024u, u32 WT_BUFS = 2u> struct r2_dec_dn_run 
     u32 dk2, u32 dbook, u32 flags
 
 #define R2_DEC_DN_FAST(NAME, K2, BOOK, DUAL, WT_WORDS, BTAB_W, WT_BUFS, BLK)                       \
-    extern "C" __global__ __launch_bounds__(R2_THREADS, BLK) void R2_ENTRY(NAME)(R2_DEC_DN_ARGS) {           \
+    extern "C" __global__ __launch_bounds__(R2_THREADS, BLK) void R2_DN_ENTRY(NAME)(R2_DN_HEAD R2_DEC_DN_ARGS) { \
         TESSERA_PDL(); (void)dk2; (void)dbook;                                                     \
         __shared__ r2_dec_smem<WT_WORDS, BTAB_W, WT_BUFS> sm;                                      \
         u32 ob0, slot; bool has1; r2_dec_slot ds;                                                  \
         if (!r2_dn_setup<DUAL>(meta, down_w, out, total_rows, out_dim, ffn, count, first, K2,      \
-                               flags, ob0, has1, slot, ds)) return;                                \
+                               flags, ob0, has1, slot, ds R2_MIX_A)) return;                       \
         r2_dn_body<K2, BOOK, DUAL, WT_WORDS, BTAB_W, WT_BUFS>(                                     \
             down_btab, meta, down_w, ds.mat, down_sv, signs_out, out, total_rows, out_dim, ffn,    \
-            count, flags, ob0, has1, slot, ds.raw, ds.nr, sm);                                     \
+            count, flags, ob0, has1, slot, ds.raw, ds.nr, sm R2_MIX_A);                            \
     }
 
 #define R2_DEC_DN_DISP(NAME, DUAL, DISP, BTAB_W, WT_BUFS, BLK)                                     \
-    extern "C" __global__ __launch_bounds__(R2_THREADS, BLK) void R2_ENTRY(NAME)(R2_DEC_DN_ARGS) {           \
+    extern "C" __global__ __launch_bounds__(R2_THREADS, BLK) void R2_DN_ENTRY(NAME)(R2_DN_HEAD R2_DEC_DN_ARGS) { \
         TESSERA_PDL(); __shared__ r2_dec_smem<R2_K2_WT, BTAB_W, WT_BUFS> sm;                       \
         u32 ob0, slot; bool has1; r2_dec_slot ds;                                                  \
         if (!r2_dn_setup<DUAL>(meta, down_w, out, total_rows, out_dim, ffn, count, first, dk2,     \
-                               flags, ob0, has1, slot, ds)) return;                                \
+                               flags, ob0, has1, slot, ds R2_MIX_A)) return;                       \
         DISP<r2_dec_dn_run<DUAL, BTAB_W, WT_BUFS>::at>(                                            \
             ds.ek, dbook, down_btab, meta, down_w, ds.mat, down_sv, signs_out, out, total_rows,    \
-            out_dim, ffn, count, flags, ob0, has1, slot, ds.raw, ds.nr, sm);                       \
+            out_dim, ffn, count, flags, ob0, has1, slot, ds.raw, ds.nr, sm R2_MIX_A);              \
     }
 #define R2_DEC_DN_GEN(NAME, DUAL) R2_DEC_DN_DISP(NAME, DUAL, r2_dispatch, 1024u, 2u, R2_DEC_GEN_BLK)
 #define R2_DEC_DN_K2(NAME, DUAL)                                                                   \
@@ -866,14 +856,17 @@ static __device__ __forceinline__ void r2_dn_prefetch(
 }
 
 extern "C" __global__ __launch_bounds__(R2_THREADS / R2_DN_SPLIT_N, R2_DEC_K2_GEN_BLK)
-void R2_ENTRY(R2_DN_SPLIT_SYM)(float* part, u32* cnt, R2_DEC_DN_ARGS) {
+void R2_DN_ENTRY(R2_DN_SPLIT_SYM)(float* part, u32* cnt, R2_SPLIT_MIX R2_DEC_DN_ARGS) {
     TESSERA_PDL();
     constexpr u32 K2 = R2_ONLY_K2, TB = 16u * K2, split = R2_DN_SPLIT_N, book = trellis::BOOK_PMUL1X_F16;
     u32 slot = blockIdx.y, ob = blockIdx.x / split, tid = threadIdx.x, lane = tid & 31u;
     u32 j = (blockIdx.x % split) * (8u / split) + (tid >> 5u);
     u32 raw = meta[slot];
+#if R2_DEC_MIX
+    void* pick_buf = part;
+#endif
     if (raw < first || raw - first >= count) {
-        if (j == 0u) r2_dn_zero<false>(out, slot, out_dim, ob, false, lane, flags & R2_OUT_BF16);
+        if (j == 0u) r2_split_off(out, total_rows, slot, out_dim, ob, lane, flags R2_MIX_A);
         return;
     }
     u32 b = raw - first, ek;
@@ -928,7 +921,7 @@ void R2_ENTRY(R2_DN_SPLIT_SYM)(float* part, u32* cnt, R2_DEC_DN_ARGS) {
     __syncwarp();
     float4 t = trellis::ld_cg_f4(row + lane * 4u);
     float v[4] = {t.x, t.y, t.z, t.w};
-    r2_dn_epi(v, down_sv, signs_out, out, out_dim, flags, slot, ob, b, lane);
+    r2_split_epi(v, down_sv, signs_out, out, total_rows, out_dim, flags, slot, ob, b, lane R2_MIX_A);
 }
 #elif !defined(R2_ONLY_K2_GEN)
 #if !defined(R2_ONLY_KIND) || R2_ONLY_KIND == 2

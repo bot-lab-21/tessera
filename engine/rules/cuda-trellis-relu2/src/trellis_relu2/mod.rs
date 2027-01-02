@@ -1,9 +1,13 @@
 //! Fused CUDA decode 2-projection ReLU^2 rotated trellis MoE.
 
+mod down;
 mod tune;
 
 use crate::relu2::{Scales, group_draft, match_relu2_chain, whole_experts};
-use tessera_cuda_rocm_trellis::{dtr_needs, parse_rows, parse_trellis, prefill_min_rows};
+use down::Relu2DecDown;
+use tessera_cuda_rocm_trellis::{
+    dtr_needs, match_mix, parse_rows, parse_trellis, prefill_min_rows,
+};
 use tessera_cuda_trellis_moe::relu2_defers;
 use tessera_device::io::{BLOCK, THREADS, x_accepts};
 use tessera_device::trellis_form::{global_experts, is_k2_form, max_tiles, meta_len};
@@ -27,34 +31,36 @@ pub(crate) const DEC_LOCAL: &[(&str, &str)] = &[
 /// The row-set layout header.
 pub(crate) const ROWSET: (&str, &str) = ("rowset.cuh", include_str!("rowset.cuh"));
 const ROWS: &str = include_str!("rows.cu");
-const DEC_BM: usize = 8;
+pub(super) const DEC_BM: usize = 8;
 /// A row chunk's words: 128 activations, then their live map.
 const ROW_REC: usize = 132;
 /// Output columns a thread block of the row kernel finishes.
-const ROW_SPAN: usize = 2048;
+pub(super) const ROW_SPAN: usize = 2048;
 
 const DEC_UP_K2_SMEM_12K: usize = (1024 + 2 * 1024) * 4;
 const DEC_UP_K2_SMEM: usize = (2048 + 2 * 1024) * 4;
 const DEC_UP2_K2_SMEM: usize = (2048 + 4 * 1024) * 4;
 const DEC_UP_K3_SMEM: usize = (1024 + 2 * 1536) * 4 + 48;
 const DEC_UP_GEN_SMEM: usize = (1024 + 2 * 2048) * 4 + 48;
-const DEC_DN_K2_SMEM: usize = (2 * 1024 + 1024) * 4;
-const DEC_DN2_K2_SMEM: usize = (4 * 1024 + 2048) * 4;
-const DEC_DN_K3_SMEM: usize = (2 * 1536 + 2 * 512) * 4 + 32;
-const DEC_DN_GEN_SMEM: usize = (2 * 2048 + 2 * 512) * 4 + 32;
+pub(super) const DEC_DN_K2_SMEM: usize = (2 * 1024 + 1024) * 4;
+pub(super) const DEC_DN2_K2_SMEM: usize = (4 * 1024 + 2048) * 4;
+pub(super) const DEC_DN_K3_SMEM: usize = (2 * 1536 + 2 * 512) * 4 + 32;
+pub(super) const DEC_DN_GEN_SMEM: usize = (2 * 2048 + 2 * 512) * 4 + 32;
 
-const R2_GROUPED: u32 = 1 << 0;
+pub(super) const R2_GROUPED: u32 = 1 << 0;
 const R2_X_BF16: u32 = 1 << 1;
 const R2_HAS_SIGNS_IN: u32 = 1 << 2;
 const R2_SIGNS_IN_BF16: u32 = 1 << 3;
 const R2_X_ROUND_BF16: u32 = 1 << 4;
-const R2_BM4: u32 = 1 << 8;
-const R2_ROW_DOWN: u32 = 1 << 11;
+pub(super) const R2_BM4: u32 = 1 << 8;
+pub(super) const R2_ROW_DOWN: u32 = 1 << 11;
 const R2_ROW_ALL: u32 = 1 << 12;
 
-const R2_HAS_SIGNS_OUT: u32 = 1 << 1;
-const R2_SIGNS_OUT_BF16: u32 = 1 << 2;
-const R2_OUT_BF16: u32 = 1 << 3;
+pub(super) const R2_HAS_SIGNS_OUT: u32 = 1 << 1;
+pub(super) const R2_SIGNS_OUT_BF16: u32 = 1 << 2;
+pub(super) const R2_OUT_BF16: u32 = 1 << 3;
+pub(super) const R2_MIX_W_BF16: u32 = 1 << 6;
+const R2_DOWN_Y_BF16: u32 = 1 << 7;
 
 tessera_device::device_module!(
     pub(crate) moe_relu2_source,
@@ -67,7 +73,7 @@ tessera_device::device_module!(
 
 tessera_device::device_module!(
     row_source,
-    row_source_with = Cuda("moe_relu2_rows.kernel", ROWS, DEC_LOCAL)
+    pub(super) row_source_with = Cuda("moe_relu2_rows.kernel", ROWS, DEC_LOCAL)
 );
 
 use tune::DecodeRelu2Tune;
@@ -166,7 +172,7 @@ pub(crate) fn down_site(tree: &Tree, at: T) -> Option<(Coded, Vec<T>, [u32; 2], 
     Some((down, reads, [0, book], true))
 }
 
-fn btab_words(flags: u32, bm: usize) -> usize {
+pub(super) fn btab_words(flags: u32, bm: usize) -> usize {
     if (flags & R2_ROW_DOWN) != 0 {
         ROW_REC
     } else if (flags & R2_GROUPED) == 0 {
@@ -203,14 +209,14 @@ fn read_min_blocks(tune: &DecodeRelu2Tune, book: u32, k2: u32) -> Option<usize> 
 }
 
 #[derive(Clone, Copy, Debug, Hash)]
-struct DecOpts {
-    k2: u32,
-    book: u32,
+pub(super) struct DecOpts {
+    pub(super) k2: u32,
+    pub(super) book: u32,
     evict: Option<usize>,
     min_blocks: Option<usize>,
 }
 
-fn push_tune_defs(defs: &mut Vec<(&'static str, usize)>, opts: DecOpts) {
+pub(super) fn push_tune_defs(defs: &mut Vec<(&'static str, usize)>, opts: DecOpts) {
     let spec_k2 = is_k2_form(opts.k2, opts.book) && matches!(opts.k2, 3 | 4 | 5 | 6 | 8 | 10 | 12);
     if spec_k2 {
         defs.extend([
@@ -231,11 +237,11 @@ fn push_tune_defs(defs: &mut Vec<(&'static str, usize)>, opts: DecOpts) {
     }
 }
 
-fn elem_bytes(bf16: bool) -> usize {
+pub(super) fn elem_bytes(bf16: bool) -> usize {
     if bf16 { 2 } else { 4 }
 }
 
-fn ids_read_bytes(grouped: bool, total_rows: usize, count: usize, bm: usize) -> f64 {
+pub(super) fn ids_read_bytes(grouped: bool, total_rows: usize, count: usize, bm: usize) -> f64 {
     let words = if grouped {
         meta_len(total_rows, count, bm)
     } else {
@@ -244,7 +250,12 @@ fn ids_read_bytes(grouped: bool, total_rows: usize, count: usize, bm: usize) -> 
     (4 * words) as f64
 }
 
-fn grid_launch(args: Vec<Arg>, across: usize, down: usize, threads: usize) -> Vec<Launch> {
+pub(super) fn grid_launch(
+    args: Vec<Arg>,
+    across: usize,
+    down: usize,
+    threads: usize,
+) -> Vec<Launch> {
     vec![Launch {
         args,
         shape: Shape::Grid {
@@ -255,7 +266,7 @@ fn grid_launch(args: Vec<Arg>, across: usize, down: usize, threads: usize) -> Ve
     }]
 }
 
-fn apply_r2_trip(factor: f64, load: &mut Load) {
+pub(super) fn apply_r2_trip(factor: f64, load: &mut Load) {
     load.trip.fresh = 1.0;
     load.trip.shared = factor * 2.0;
     load.trip.held = 64.0;
@@ -279,26 +290,7 @@ const UP2_NAMES: [&str; 7] = [
     "r2c_dec_up2_gen",
     "r2c_dec_up2_k2_gen",
 ];
-const DN1_NAMES: [&str; 7] = [
-    "r2c_dec_dn1_k2_mul1",
-    "r2c_dec_dn1_k3_mul1",
-    "r2c_dec_dn1_k4_mul1",
-    "r2c_dec_dn1_k3_pmcgx",
-    "r2c_dec_dn1_k4_pmcgx",
-    "r2c_dec_dn1_gen",
-    "r2c_dec_dn1_k2_gen",
-];
-const DN2_NAMES: [&str; 7] = [
-    "r2c_dec_dn2_k2_mul1",
-    "r2c_dec_dn2_k3_mul1",
-    "r2c_dec_dn2_k4_mul1",
-    "r2c_dec_dn2_k3_pmcgx",
-    "r2c_dec_dn2_k4_pmcgx",
-    "r2c_dec_dn2_gen",
-    "r2c_dec_dn2_k2_gen",
-];
-
-fn dec_entry(
+pub(super) fn dec_entry(
     book: u32,
     k2: u32,
     names: &[&'static str; 7],
@@ -318,7 +310,7 @@ fn dec_entry(
     (names[idx], false, smem)
 }
 
-fn k2_gen_smem(k2: u32, dual: bool) -> usize {
+pub(super) fn k2_gen_smem(k2: u32, dual: bool) -> usize {
     if matches!(k2, 8 | 10 | 12) {
         return (1024 + 2 * 256 * k2 as usize) * 4;
     }
@@ -372,13 +364,13 @@ fn dec_up_source(k: &Relu2DecUp) -> Source {
 
 /// Shared token, width, expert, and slot dimensions for decode stages.
 #[derive(Clone, Copy, Debug, Hash)]
-struct DecDims {
-    rows: usize,
-    total_rows: usize,
-    ffn: usize,
-    count: usize,
-    max_slots: usize,
-    active_slots: usize,
+pub(super) struct DecDims {
+    pub(super) rows: usize,
+    pub(super) total_rows: usize,
+    pub(super) ffn: usize,
+    pub(super) count: usize,
+    pub(super) max_slots: usize,
+    pub(super) active_slots: usize,
 }
 
 /// Fused decode rotated trellis up projection, ReLU^2, and down prep.
@@ -519,201 +511,31 @@ fn dec_up_load(k: &Relu2DecUp, _: usize) -> Option<Load> {
     Some(load)
 }
 
-/// Threads of a down block.
-fn dn_threads(k: &Relu2DecDown) -> usize {
-    THREADS * k.parts / k.split_n
-}
-
-fn dec_dn_entry(k: &Relu2DecDown) -> (&'static str, bool, usize) {
-    if (k.flags & R2_ROW_DOWN) != 0 {
-        return ("r2c_row_dn", false, 4 * ROW_SPAN * k.parts);
-    }
-    if k.split_n > 1 {
-        let entry = if k.opts.k2 == 4 {
-            "r2c_dec_dn_split_k2"
-        } else {
-            "r2c_dec_dn_split_k3"
-        };
-        return (entry, true, 0);
-    }
-    let names = if k.dual_ob { &DN2_NAMES } else { &DN1_NAMES };
-    let k2_smem = if k.dual_ob {
-        DEC_DN2_K2_SMEM
-    } else {
-        DEC_DN_K2_SMEM
-    };
-    let gen_smem = if is_k2_form(k.opts.k2, k.opts.book) {
-        k2_gen_smem(k.opts.k2, k.dual_ob)
-    } else {
-        DEC_DN_GEN_SMEM
-    };
-    dec_entry(
-        k.opts.book,
-        k.opts.k2,
-        names,
-        [k2_smem, DEC_DN_K3_SMEM, gen_smem],
-    )
-}
-
-fn dec_dn_source(k: &Relu2DecDown) -> Source {
-    let (entry, k2_gen, _) = dec_dn_entry(k);
-    if (k.flags & R2_ROW_DOWN) != 0 {
-        let defs = [
-            ("R2_ROW_BOOK", k.opts.book as usize),
-            ("R2_ROW_PARTS", k.parts),
-        ];
-        return row_source_with(
-            k.scales.entry(entry),
-            defs.into_iter().chain(k.scales.def()),
-        );
-    }
-    let mut defs = vec![("R2_ONLY_KIND", if k.dual_ob { 3 } else { 2 })];
-    if k.split_n > 1 {
-        defs.push(("R2_DN_SPLIT_N", k.split_n));
-    }
-    if k2_gen {
-        defs.push(("R2_ONLY_K2_GEN", 1));
-    }
-    push_tune_defs(&mut defs, k.opts);
-    defs.extend(k.scales.def());
-    moe_relu2_source_with(k.scales.entry(entry), defs)
-}
-
-/// Fused decode rotated trellis down projection with direct output store.
-#[derive(Clone, Copy, Debug, Kernel)]
-#[launch(
-    name = "picked_trellis_r2_dec_down",
-    order = Order::PerConfig,
-    source = dec_dn_source(self),
-    launches = dec_dn_launches,
-    load = dec_dn_load,
-    load_key = tessera_lower::load_key((
-        self.dims,
-        (self.out_dim, self.dual_ob, self.split_n, self.flags, self.down_form.name(), self.opts, self.scales, self.parts),
-    )),
-    sizes = [self.dims.rows, self.out_dim, self.dims.ffn],
-    work = self.dims.max_slots * self.out_dim * self.dims.ffn,
-    accepts = dec_dn_accepts,
-    emits = dec_dn_emits,
-    needs = tessera_lower::Needs { group_threads: dn_threads(self), ..dtr_needs(dec_dn_entry(self).2) },
-    unproven, pdl,
-)]
-struct Relu2DecDown {
-    dims: DecDims,
-    out_dim: usize,
-    first: usize,
-    sv_first: usize,
-    dual_ob: bool,
-    split_n: usize,
-    parts: usize,
-    flags: u32,
-    opts: DecOpts,
-    scales: Scales,
-    down_form: &'static dyn Stored,
-}
-
-fn dec_dn_accepts(k: &Relu2DecDown, input: usize, form: &dyn Stored) -> bool {
-    let has_sg = (k.flags & R2_HAS_SIGNS_OUT) != 0;
-    match input {
-        0 => form.name() == "f32",
-        3 => k.scales.accepts(0, form),
-        1 => form.name() == "u32",
-        2 => form.name() == k.down_form.name(),
-        4 if has_sg => x_accepts((k.flags & R2_SIGNS_OUT_BF16) != 0, form),
-        _ => false,
-    }
-}
-
-fn dec_dn_emits(k: &Relu2DecDown, form: &dyn Stored) -> bool {
-    x_accepts((k.flags & R2_OUT_BF16) != 0, form)
-}
-
-fn dec_dn_across(k: &Relu2DecDown) -> usize {
-    let n_ob = k.out_dim / BLOCK;
-    if (k.flags & R2_ROW_DOWN) != 0 {
-        k.out_dim.div_ceil(ROW_SPAN)
-    } else if k.dual_ob {
-        n_ob.div_ceil(2)
-    } else {
-        n_ob
-    }
-}
-
-fn dec_dn_launches(k: &Relu2DecDown, step: &Step) -> Vec<Launch> {
-    let has_sg = (k.flags & R2_HAS_SIGNS_OUT) != 0;
-    let across = dec_dn_across(k);
-    let mut args = Vec::new();
-    if k.split_n > 1 {
-        args.extend([step.out_at(1), step.out_at(2)]);
-    }
-    args.extend([
-        step.read(0),
-        step.read(1),
-        step.read(2),
-        Arg::at(step.reads[3], k.sv_first * k.out_dim),
-        step.read(if has_sg { 4 } else { 0 }),
-        step.out(),
-        Arg::count(k.dims.total_rows),
-        Arg::count(k.out_dim),
-        Arg::count(k.dims.ffn),
-        Arg::count(k.dims.count),
-        Arg::count(k.first),
-        Arg::value(&k.opts.k2),
-        Arg::value(&k.opts.book),
-        Arg::value(&k.flags),
-    ]);
-    grid_launch(args, across * k.split_n, k.dims.max_slots, dn_threads(k))
-}
-
-fn dec_dn_load(k: &Relu2DecDown, _: usize) -> Option<Load> {
-    let across = dec_dn_across(k);
-    let grouped = (k.flags & R2_GROUPED) != 0;
-    let bm = if (k.flags & R2_BM4) != 0 { 4 } else { DEC_BM };
-    let chunks = k.dims.ffn / BLOCK;
-    let slots = k.dims.active_slots;
-    let y_elem = elem_bytes((k.flags & R2_OUT_BF16) != 0);
-    let mut reads = vec![
-        k.down_form.bytes(slots * k.out_dim * k.dims.ffn) as f64,
-        (4 * slots * chunks * btab_words(k.flags, bm)) as f64,
-        ids_read_bytes(grouped, k.dims.total_rows, k.dims.count, bm),
-        k.scales.bytes(0, slots * k.out_dim),
-    ];
-    if (k.flags & R2_HAS_SIGNS_OUT) != 0 {
-        reads.push((elem_bytes((k.flags & R2_SIGNS_OUT_BF16) != 0) * k.out_dim) as f64);
-    }
-    let scratch = if k.split_n > 1 {
-        let bytes = (4 * k.dims.total_rows * k.out_dim) as f64;
-        reads.push(bytes);
-        bytes
-    } else {
-        0.0
-    };
-    let mut load = Load {
-        threads: across * slots * THREADS * k.parts,
-        group: dn_threads(k),
-        trips: chunks as f64,
-        reads,
-        written: (y_elem * k.dims.total_rows * k.out_dim) as f64 + scratch,
-        flight: 1024.0,
-        group_bytes: dec_dn_entry(k).2 as f64,
-        ..Load::default()
-    };
-    apply_r2_trip(if k.dual_ob { 1.5 } else { 1.0 }, &mut load);
-    Some(load)
-}
-
 /// Fuses decode rotated trellis 2-projection ReLU^2 MoE stages.
 fn propose_relu2_decode(tree: &Tree, at: T) -> Option<Vec<Draft>> {
-    let m = match_relu2_chain(tree, at, false)?;
-    let target = crate::plan_target(tree, m.x_rows);
+    let mix = match_mix(tree, at);
+    let m = match_relu2_chain(tree, mix.as_ref().map_or(at, |mx| mx.down_at), false)?;
+    if let Some(mx) = &mix
+        && (m.row_in || (m.down.n, m.down.rows) != (mx.out_dim, mx.rows * mx.k_top))
+    {
+        return None;
+    }
+    let out_rows = mix.as_ref().map_or(m.x_rows, |mx| mx.rows);
+    let target = crate::plan_target(tree, out_rows);
     let tune = DecodeRelu2Tune::at(&tree.knobs, target);
+    if mix.is_some() && tune.fuse_mix() == 0 {
+        return None;
+    }
     let k2_plain = m.clamp_bits == 0
         && (is_k2_form(m.uk2, m.ubook) || is_k2_form(m.dk2, m.dbook))
         && m.up.repeat > 1;
     let ex = global_experts(tree, m.down_reads[1], m.down.count);
     // A larger row chain goes to the dense row reader.
     if !decode_allows(tree, &m, target)
-        || (!m.row_in && k2_plain && relu2_defers(tree, m.x_rows, m.total_rows, ex))
+        || (mix.is_none()
+            && !m.row_in
+            && k2_plain
+            && relu2_defers(tree, m.x_rows, m.total_rows, ex))
     {
         return None;
     }
@@ -756,12 +578,18 @@ fn propose_relu2_decode(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         base_up_flags |=
             R2_HAS_SIGNS_IN | flag(sg_bf16, R2_SIGNS_IN_BF16) | flag(m.up.x_bf16, R2_X_ROUND_BF16);
     }
+    let (mix_k, out_bf16, out_len) = match &mix {
+        Some(mx) => (mx.k_top as u16, mx.out_bf16, mx.rows * m.down.n),
+        None => (0, m.down.y_bf16, m.total_rows * m.down.n),
+    };
     let base_down_flags = flag(m.down.post == 1, R2_HAS_SIGNS_OUT)
         | flag(m.down.post == 1 && m.down.o_bf16, R2_SIGNS_OUT_BF16)
-        | flag(m.down.y_bf16, R2_OUT_BF16);
+        | flag(out_bf16, R2_OUT_BF16)
+        | flag(mix.as_ref().is_some_and(|mx| mx.w_bf16), R2_MIX_W_BF16)
+        | flag(mix.is_some() && m.down.y_bf16, R2_DOWN_Y_BF16);
 
     let chunks = m.up.n / BLOCK;
-    let out_len = m.total_rows * m.down.n;
+    let raw_len = m.total_rows.checked_mul(m.down.n)?;
     let slots_of = |on: bool| {
         if on {
             max_tiles(m.total_rows, m.down.count, bm)
@@ -932,7 +760,11 @@ fn propose_relu2_decode(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         if m.down.post == 1 {
             down_reads.push(Read::Node(m.down_reads[5]));
         }
+        if let Some(mx) = &mix {
+            down_reads.push(Read::Node(mx.w_t));
+        }
         let dn_dims = DecDims {
+            rows: out_rows,
             ffn: m.down.k,
             max_slots: dn_slots,
             active_slots: dn_active,
@@ -956,12 +788,22 @@ fn propose_relu2_decode(tree: &Tree, at: T) -> Option<Vec<Draft>> {
                     min_blocks: dn_min_blocks,
                 },
                 down_form: m.down.form,
+                mix_k,
             },
             down_reads,
             out_len,
         );
-        if dn_split > 1 {
-            dn_draft = dn_draft.scratch(out_len).counters(out_len / BLOCK);
+        if dn_split > 1 || mix_k > 0 {
+            let scratch_len = if dn_split == 1 && m.down.y_bf16 {
+                raw_len.div_ceil(2)
+            } else {
+                raw_len
+            };
+            let cnt_rows =
+                usize::from(dn_split > 1) * m.total_rows + usize::from(mix_k > 0) * out_rows;
+            let dn_cnt = cnt_rows.checked_mul(m.down.n / BLOCK)?;
+            u32::try_from(dn_cnt).ok()?;
+            dn_draft = dn_draft.scratch(scratch_len).counters(dn_cnt);
         }
         if multi {
             dn_draft = dn_draft.choice(way);

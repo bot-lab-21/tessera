@@ -3,7 +3,9 @@
 mod common;
 mod decode;
 
-use common::{R2Cfg, cuda_runner, defines, entry_of, ergo_moe_graph, l2, r2_device, r2_knobs};
+use common::{
+    R2Cfg, cuda_runner, defines, entry_of, ergo_moe_graph, l2, r2_device, r2_knobs, with_direct_mix,
+};
 use common::{rel_l2, shard4};
 use decode::{DN, GRP, PF_UP, R2_DEC, R2_PF, UP, pack_trellis, run_pair, step_flags};
 use tessera_cuda_trellis_relu2 as _;
@@ -85,6 +87,14 @@ fn rows_lower() {
         assert_eq!(entry_of(&plan, DN), "r2c_row_dn", "rank {rank}");
         assert_eq!(find_step(&plan, DN).kernel.sizes()[1..], [8192, 1024]);
     }
+    // Row-form down keeps direct Op::Mix unfused.
+    let gmix = with_direct_mix(ergo_moe_graph(row_cfg(R2Cfg::ergo())), false);
+    let pmix = low(
+        &gmix,
+        4,
+        &r2_device(&gb10(), [K4, ROWS], true, Compute::Bf16, 1, 0),
+    );
+    assert!(names(&pmix).contains(&"mix") && entry_of(&pmix, DN) == "r2c_row_dn");
 }
 
 /// A rotated down keeps its kernels.

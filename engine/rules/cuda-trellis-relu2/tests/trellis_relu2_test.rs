@@ -3,15 +3,17 @@
 mod common;
 mod decode;
 
-use common::{R2Cfg, cuda_runner, defines, entry_of, ergo_moe_graph, l2, r2_device, r2_knobs};
-use common::{rel_l2, shard4};
+use common::{
+    R2Cfg, cuda_runner, defines, entry_of, ergo_moe_graph, l2, r2_device, r2_knobs, rel_l2, shard4,
+    with_direct_mix,
+};
 use decode::{DN, GRP, PF_UP, R2_DEC, R2_PF, UP, pack_trellis, run_pair, step_flags};
 use tessera_cuda_trellis_relu2::RELU2_COMMON;
 use tessera_device::{Backend, flatten_local};
-use tessera_graph::{Graph, NodeId, Op, Stage};
+use tessera_graph::{Graph, NodeId, Op, Order, Stage};
 use tessera_graph_passes::MoeShard;
 use tessera_interp::Tensor;
-use tessera_lower::form::named;
+use tessera_lower::form::{BF16_FORM, F32_FORM, named};
 use tessera_lower::{Compute, Device, Plan, Platform, Weight};
 use tessera_rule_cases::testing::cuda::find_step;
 use tessera_rule_cases::testing::trellis::{fill_f32, gb10, gpu_platform, layer_scope, low};
@@ -858,4 +860,140 @@ fn sm120_k3_cutoff() {
     assert!(names(&low(&g, 32, &dev)).contains(&UP));
     assert!(names(&low(&g, 48, &dev)).contains(&PF_UP));
     assert!(names(&low(&g, 64, &dev)).contains(&PF_UP));
+}
+
+fn mix_dev(pl: &Platform, form: &str, dts: u8, sc: [&str; 4]) -> Device {
+    let mut d = r2d(pl, [form; 2], false);
+    let dt = |b| if dts & b != 0 { BF16_FORM } else { F32_FORM };
+    (d.pins.activations, d.pins.outputs) = (dt(1), dt(4));
+    let it = SCALES.into_iter().zip(sc);
+    d.pins = it.fold(d.pins, |p, (n, f)| p.pin(n, named(f).unwrap()));
+    d
+}
+
+#[test]
+fn dec_mix_fuse_plan() {
+    let (gb, k3m) = (gb10(), "trellis_k3_mul1_f16");
+    let g_fw = with_direct_mix(capped(5632, 768, 512, 10), false);
+    let g_bw = with_direct_mix(capped(5632, 768, 512, 10), true);
+    let (d_fl, d_bf) = (mix_dev(&gb, k3m, 4, PACKED), mix_dev(&gb, k3m, 7, PACKED));
+    let also = |p: &Plan| [find_step(p, DN).also[0].len, find_step(p, DN).also[1].len];
+    let hm = |p: &Plan| names(p).contains(&"mix");
+    for r in [1u64, 2, 4, 8, 16, 32] {
+        let (p, pb, u) = (low(&g_fw, r, &d_fl), low(&g_bw, r, &d_bf), r as usize);
+        let dn = find_step(&p, DN);
+        assert!(!hm(&p) && p.order() == Order::PerConfig && dn.launches().len() == 1);
+        assert!(entry_of(&p, DN) == "r2s2_m_r2c_dec_dn1_k2_gen" && also(&p) == [u * 56320, u * 44]);
+        assert!(defines(&p, DN).contains(&"#define R2_DEC_MIX 1") && dn.kernel.emits(BF16_FORM));
+        assert!(dn.kernel.accepts(dn.reads.len() - 1, F32_FORM) && also(&pb)[0] == u * 28160);
+        assert!(step_flags(&pb, DN) & 0xC8 == 0xC8);
+    }
+    #[rustfmt::skip]
+    let forms = ["trellis_k2_mul1_f16", k3m, "trellis_k4_mul1_f16", "trellis_k5_mul1_f16",
+        "trellis_k6_mul1_f16", "trellis_k2_pmul1x_f16", K3_HALF, K2];
+    for f in forms {
+        for sc in [["f32"; 4], PACKED, MIXED] {
+            let mut d = mix_dev(&gb, f, 7, sc);
+            assert!(!hm(&low(&g_fw, 4, &d)), "{f}");
+            d.knobs = r2_knobs(R2_DEC, &[("dual_ob_min_rows", 1)]);
+            assert!(entry_of(&low(&g_fw, 4, &d), DN).contains("m_r2c_dec_dn2_"));
+        }
+    }
+    let mut ds = r2_device(&gb, [k3m; 2], true, Compute::Bf16, 4, 0);
+    ds.pins = d_bf.pins.clone();
+    let sh = |m| !hm(&low(&shard4(&g_fw, m), 4, &ds));
+    assert!(sh(MoeShard::Ep) && sh(MoeShard::Tp));
+    let g_nano = with_direct_mix(capped(768, 4096, 512, 10), false);
+    let p_sp = low(&g_nano, 1, &mix_dev(&rtx6000(), K3_HALF, 4, PACKED));
+    assert!(!hm(&p_sp) && entry_of(&p_sp, DN) == "r2s2_m_r2c_dec_dn_split_k3");
+    assert_eq!(also(&p_sp), [7680, 66]);
+    let mut off = d_fl.clone();
+    off.knobs = r2_knobs(R2_DEC, &[("fuse_mix", 0)]);
+    let p0 = low(&g_fw, 4, &off);
+    assert!(hm(&p0) && !defines(&p0, DN).contains(&"#define R2_DEC_MIX 1"));
+    let g1 = with_direct_mix(capped(256, 256, 8, 1), false);
+    let mut g2 = g_fw.clone();
+    let mut out = g2.entries[0].outputs[0].clone();
+    out.node = g2.nodes[out.node.0 as usize].args[0];
+    g2.entries[0].outputs.push(out);
+    assert!(hm(&low(&g1, 4, &d_fl)) && hm(&low(&g2, 4, &d_fl)));
+}
+
+#[test]
+fn dec_mix_cuda_parity() {
+    let Some((set, pl)) = cuda_runner(false) else {
+        return;
+    };
+    let (k3m, f32s) = ("trellis_k3_mul1_f16", ["f32"; 4]);
+    let (all, fl): (&[usize], &[usize]) = (&[1, 2, 4, 8, 16, 32], &[1, 2, 4, 8, 16]);
+    #[rustfmt::skip]
+    let ovs: [&[(&str, u64)]; 4] = [&[], &[("group_min_rows", 16)], &[("dual_ob_min_rows", 1)], &[("dn_split_n_log2", 3)]];
+    #[rustfmt::skip]
+    type MixCase = (&'static str, [&'static str; 4], [usize; 5], u8, &'static [usize], usize, &'static [u8]);
+    #[rustfmt::skip]
+    let cases: &[MixCase] = &[
+        ("trellis_k2_mul1_f16", f32s, [4, 8, 4, 256, 256], 0, all, 0, &[0]),
+        (k3m, PACKED, [6, 16, 8, 256, 256], 4, all, 0, &[0]),
+        ("trellis_k4_mul1_f16", MIXED, [8, 16, 10, 256, 256], 5, all, 0, &[0]),
+        ("trellis_k5_mul1_f16", PACKED, [10, 16, 10, 256, 256], 7, all, 0, &[0]),
+        ("trellis_k6_mul1_f16", f32s, [12, 8, 4, 256, 256], 3, all, 0, &[0]),
+        ("trellis_k2_pmul1x_f16", PACKED, [4, 8, 4, 256, 256], 4, all, 0, &[0]),
+        (K3_HALF, MIXED, [6, 16, 10, 256, 256], 7, all, 0, &[0]),
+        (k3m, PACKED, [6, 8, 4, 256, 256], 7, &[4], 1, &[0]),
+        (k3m, PACKED, [6, 8, 4, 256, 256], 4, &[1, 4], 2, &[0]),
+        (K3_HALF, PACKED, [6, 8, 4, 256, 256], 4, &[1], 3, &[0, 2]),
+        (K3_HALF, PACKED, [6, 8, 4, 256, 256], 7, &[1], 3, &[1, 2]),
+        (k3m, PACKED, [6, 8, 1, 256, 256], 4, &[2], 0, &[0]),
+        (k3m, PACKED, [6, 8, 6, 256, 256], 4, &[1, 4], 0, &[1, 2, 3]),
+        (k3m, PACKED, [6, 8, 6, 256, 256], 7, &[4], 2, &[1, 2, 3]),
+        (k3m, PACKED, [6, 48, 10, 5632, 768], 4, fl, 0, &[0]),
+        (k3m, PACKED, [6, 48, 10, 5632, 768], 7, fl, 0, &[0]),
+    ];
+    for &(form, sc, [k2, e, tk, h, f], dts, rs, ov, modes) in cases {
+        let mut rng = Noise(0xDEC1_0000 + k2 as u64 * 97 + h as u64 + dts as u64);
+        let base = capped(h as u64, f as u64, e as u64, tk as u64);
+        let g = with_direct_mix(base, dts & 2 != 0);
+        let wf = named(form).unwrap();
+        let signs = Tensor::f32(vec![h], [1.0, -1.0].repeat(h / 2));
+        let pack = |r, c, rng: &mut Noise| Weight::Packed(wf, pack_trellis(e, r, c, k2, rng));
+        let mut pk = vec![(1u32, pack(h, f, &mut rng)), (4, pack(f, h, &mut rng))];
+        for (i, nm, w) in [(2, sc[0], h), (3, sc[1], f), (5, sc[2], f), (6, sc[3], h)] {
+            let fm = named(nm).unwrap();
+            let vs: Vec<f32> = (0..e * w).map(|_| 0.04 + rng.draw() * 0.01).collect();
+            pk.push((i, Weight::Packed(fm, fm.pack(&vs))));
+        }
+        let mut d_on = mix_dev(&pl, form, dts, sc);
+        d_on.knobs = r2_knobs(R2_DEC, ovs[ov]);
+        let mut d_off = d_on.clone();
+        d_off.knobs.set(&format!("{R2_DEC}:fuse_mix"), 0).unwrap();
+        let grid = modes.iter().flat_map(|&m| rs.iter().map(move |&r| (m, r)));
+        for (mode, rows) in grid {
+            let id = |i: usize| match mode {
+                1 => e as u32 + 5,
+                2 if i.is_multiple_of(3) => e as u32 + 3,
+                2 => (i % e) as u32,
+                3 => 0,
+                _ => ((i * 7 + i / tk) % e) as u32,
+            };
+            let iv = Tensor::u32(vec![rows, tk], (0..rows * tk).map(id).collect());
+            let x = rng.scaled(&[rows, h], false, 0.5);
+            let ins = [x, iv, rng.scaled(&[rows, tk], false, 0.5)];
+            let eval = |p: Plan| {
+                let mut r = open(p, &set).unwrap();
+                let _ = [0, 7].map(|i| r.load(i, signs.view()).unwrap());
+                pk.iter().for_each(|(i, w)| r.load_weight(*i, w).unwrap());
+                let vs: Vec<_> = ins.iter().map(Tensor::view).collect();
+                let a = r.run(&vs).unwrap()[0].floats().unwrap().to_vec();
+                assert_eq!(bits(&a), bits(r.run(&vs).unwrap()[0].floats().unwrap()));
+                a
+            };
+            let (p_on, p_off) = (low(&g, rows as u64, &d_on), low(&g, rows as u64, &d_off));
+            assert!((tk == 1) == names(&p_on).contains(&"mix") && names(&p_off).contains(&"mix"));
+            let (got, want) = (eval(p_on), eval(p_off));
+            let z = mode == 1 && got.iter().all(|&v| v == 0.0);
+            let d = mode != 1 && max_abs_diff(&got, &want) <= 1e-3 && rel_l2(&got, &want) < 1e-3;
+            let ok = z || (d && cosine_f32(&got, &want) > 0.9999 && l2(&want) > 0.0);
+            assert!(got.iter().all(|v| v.is_finite()) && ok);
+        }
+    }
 }
