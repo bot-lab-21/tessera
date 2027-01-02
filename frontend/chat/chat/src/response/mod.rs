@@ -76,6 +76,7 @@ pub struct ResponseParser {
     tool_prompt: Option<String>,
     thinking_off: Option<[String; 2]>,
     thinking_off_budget: Option<u32>,
+    control_thinking_close: bool,
     arg_types: Arc<ArgTypes>,
 }
 
@@ -113,6 +114,11 @@ impl ResponseParser {
     /// Whether this parser defines a thinking block.
     pub fn supports_thinking(&self) -> bool {
         self.thinking.is_some()
+    }
+
+    /// Whether the thinking closer is one control token.
+    pub fn control_thinking_close(&self) -> bool {
+        self.control_thinking_close
     }
 
     /// Prompt end that skips thinking, and a thinking budget.
@@ -285,4 +291,9 @@ pub(super) fn collect_events(events: Vec<ResponseEvent>) -> ParsedResponse {
         }
     }
     out
+}
+
+/// Parses streamed events into a full reply.
+pub fn parse_events(events: Vec<ResponseEvent>) -> ParsedResponse {
+    collect_events(events)
 }

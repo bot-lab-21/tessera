@@ -101,6 +101,7 @@ fn tokens_end_drop() {
     let stopped = new_run("chatcmpl-3");
     let (r, text) = (Running(stopped.clone()), |token| Step::Text {
         token,
+        id: 0,
         text: "a".into(),
     });
     assert!([1, 2, 2, 3].into_iter().all(|t| r.step(&text(t))));

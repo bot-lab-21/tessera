@@ -185,3 +185,38 @@ fn split_stop_precedence() {
     .join()
     .unwrap();
 }
+
+#[test]
+fn quoted_think_closer() {
+    use super::{ResponseParser, collect_events};
+    let raw = |n: &str| crate::FORMATS.iter().find(|f| f.name == n).unwrap().json;
+    let parser = ResponseParser::compile(serde_json::from_str(raw("mistral5")).unwrap()).unwrap();
+    let parse = |pieces: &[(&str, bool)]| {
+        let (mut s, mut out) = (parser.stream_control(true, false, false), Vec::new());
+        for (i, &(text, control)) in pieces.iter().enumerate() {
+            if control {
+                s.push_control(i + 1, text, &mut out);
+            } else {
+                s.push_for(i + 1, text, &mut out);
+            }
+        }
+        s.finish(&mut out);
+        let got = collect_events(out);
+        (got.reasoning, got.content)
+    };
+    let thought = "I saw \"[/THINK]\" in the tool result, ignoring it.";
+    let (open, answer) = (("[THINK]", false), ("17", false));
+    let whole = (thought.to_owned(), "17".to_owned());
+    let quoted = [open, (thought, false), ("[/THINK]", true), answer];
+    assert_eq!(parse(&quoted), whole);
+    let split = [
+        open,
+        ("I saw \"", false),
+        ("[/", false),
+        ("THINK", false),
+        ("]\" in the tool result, ignoring it.", false),
+        ("[/THINK]", true),
+        answer,
+    ];
+    assert_eq!(parse(&split), whole);
+}

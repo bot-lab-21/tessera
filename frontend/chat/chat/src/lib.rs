@@ -23,7 +23,7 @@ pub use parts::ContentFormat;
 pub use response::{FORMATS, Format, escape_attr, pick as pick_format};
 pub use response::{
     Markers, ParsedResponse, ResponseEvent, ResponseParser, ResponseStream, ToolBody, ToolGrammar,
-    repair_tool_args,
+    parse_events, repair_tool_args,
 };
 pub use template::{FunctionCall, Message, MessagePart, RenderOptions, Template, ToolCall};
 pub use template::{compact, sort_json, spaced};

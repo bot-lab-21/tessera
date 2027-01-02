@@ -1,14 +1,17 @@
 //! Completions and chat completions, whole or streamed.
 
-use crate::echo::{EchoPrompt, StepErr, format_logprobs, parse_logprobs, parse_prompt_lp};
+use crate::echo::{EchoPrompt, format_logprobs, parse_logprobs, parse_prompt_lp};
+mod format;
 pub(crate) use crate::echo::{insert_spec, next_step, step_refusal};
 use crate::http::{Body, Peer, Request, Response};
 use crate::wire::{self, Chat, Common, Completion, Prompt, Refusal, ResponseFormat, bad, refuse};
 use crate::{CancelGuard, Fed, Model, Slot, Usage, recv_step, take_meta, with_model};
+use format::object;
+pub(crate) use format::{format_args, format_call, next_call_id};
 use serde_json::{Map, Value, json};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
-use tessera_chat::{ResponseEvent, ResponseParser, ToolCall};
+use tessera_chat::{ParsedResponse, ResponseEvent, ResponseParser, ToolCall};
 use tessera_engine::{Ask, Cancel};
 use tessera_tasks::api::{Finish, Params, Refused, Step, StepLogprob, ToolChoice, ToolSpec};
 
@@ -50,6 +53,7 @@ struct Parsing {
     tool_specs: Vec<ToolSpec>,
     allowed_tools: Vec<String>,
     forced_prefix: String,
+    control_close: Vec<u32>,
     thinking_budget: Option<u32>,
 }
 
@@ -88,38 +92,6 @@ fn fresh_id(kind: Kind) -> (String, &'static str) {
     };
     let n = NEXT.fetch_add(1, Ordering::Relaxed);
     (format!("{prefix}-{:x}{n:x}", wire::now()), route)
-}
-
-/// Generates a fresh tool-call id unique within this process.
-pub(crate) fn next_call_id() -> String {
-    wire::next_id("call")
-}
-
-/// A tool-call id unique within this process.
-fn call_id(call: &ToolCall) -> String {
-    call.id.clone().unwrap_or_else(next_call_id)
-}
-
-/// Serializes tool call arguments into a JSON string.
-pub(crate) fn format_args(arguments: &Value) -> String {
-    match arguments {
-        Value::String(s) => s.clone(),
-        other => serde_json::to_string(other).unwrap_or_else(|_| "{}".into()),
-    }
-}
-
-/// Formats one tool call in OpenAI's JSON shape.
-fn format_call(call: &ToolCall, index: Option<usize>) -> Value {
-    let args = format_args(&call.function.arguments);
-    let mut obj = json!({
-        "id": call_id(call),
-        "type": call.kind,
-        "function": {"name": call.function.name, "arguments": args},
-    });
-    if let Some(i) = index {
-        obj["index"] = json!(i);
-    }
-    obj
 }
 
 /// The tokens asked for, or the room the context leaves.
@@ -369,7 +341,7 @@ fn chat(model: &Model, request: &Request, ctx: (Option<Ask>, Cancel)) -> Result<
     if has_tools && parser.as_ref().is_none_or(|p| !p.supports_tools()) {
         return Err(bad("this model does not support tool calling", "tools"));
     }
-    let (mut prompt, images, thinking_budget) = crate::render(
+    let (mut prompt, images, thinking_budget, think_on) = crate::render(
         model,
         c.messages,
         (allow_tools, guided),
@@ -384,6 +356,11 @@ fn chat(model: &Model, request: &Request, ctx: (Option<Ask>, Cancel)) -> Result<
         .encode_chat(&prompt)
         .map_err(|e| bad(e.to_string(), "messages"))?;
     c.common.max_tokens = c.max_completion_tokens.or(c.common.max_tokens);
+    let control_close = if think_on {
+        crate::control_close_ids(model.tokens.as_ref(), parser.as_ref())
+    } else {
+        Vec::new()
+    };
     let parsing = Parsing {
         parser,
         tools: has_tools,
@@ -395,6 +372,7 @@ fn chat(model: &Model, request: &Request, ctx: (Option<Ask>, Cancel)) -> Result<
         tool_specs,
         allowed_tools,
         forced_prefix,
+        control_close,
         thinking_budget,
     };
     start(
@@ -409,20 +387,13 @@ fn chat(model: &Model, request: &Request, ctx: (Option<Ask>, Cancel)) -> Result<
 }
 
 impl Started {
-    fn object(&self) -> &'static str {
-        match (self.kind, self.stream) {
-            (Kind::Text, _) => "text_completion",
-            (Kind::Chat, false) => "chat.completion",
-            (Kind::Chat, true) => "chat.completion.chunk",
-        }
-    }
-
     /// One choice: whole text, or a piece of a stream.
     fn choice(
         &self,
         text: &str,
         end: Option<Finish>,
         logprobs: &[StepLogprob],
+        parsed: ParsedResponse,
     ) -> Result<Value, Refusal> {
         let reason = end.map(|f| finish(f, false));
         let lp = format_logprobs(self.kind, self.logprobs, self.token_ids, logprobs);
@@ -430,7 +401,7 @@ impl Started {
             (Kind::Text, _) => {
                 Ok(json!({"index": 0, "text": text, "logprobs": lp, "finish_reason": reason}))
             }
-            (Kind::Chat, false) => self.chat_choice(text, end, lp),
+            (Kind::Chat, false) => self.chat_choice(text, end, lp, parsed),
             (Kind::Chat, true) => {
                 let delta = match text.is_empty() {
                     true => json!({}),
@@ -450,6 +421,7 @@ impl Started {
         text: &str,
         end: Option<Finish>,
         logprobs: Value,
+        parsed: ParsedResponse,
     ) -> Result<Value, Refusal> {
         let Some(parser) = &self.parsing.parser else {
             return Ok(json!({
@@ -460,13 +432,17 @@ impl Started {
             }));
         };
         let p = &self.parsing;
-        let parsed = parser.parse_in(
-            text,
-            p.tools,
-            p.thinking,
-            p.content,
-            end == Some(Finish::Stop),
-        );
+        let parsed = if p.control_close.is_empty() {
+            parser.parse_in(
+                text,
+                p.tools,
+                p.thinking,
+                p.content,
+                end == Some(Finish::Stop),
+            )
+        } else {
+            parsed
+        };
         let limit = match self.parsing.parallel_tools {
             true => parsed.tool_calls.len(),
             false => 1.min(parsed.tool_calls.len()),
@@ -503,7 +479,7 @@ impl Started {
     fn body(&self, choices: Value, usage: Option<&Usage>) -> Value {
         let mut body = json!({
             "id": self.id,
-            "object": self.object(),
+            "object": object(self.kind, self.stream),
             "created": wire::now(),
             "model": self.model,
             "choices": choices,
@@ -531,8 +507,8 @@ impl Started {
             };
         }
         let p = &self.parsing;
-        let flags = (p.tools, p.thinking, p.content);
-        let (text, finish, usage, logprobs) = match collect_steps(
+        let flags = (p.control_close.as_slice(), p.tools, p.thinking, p.content);
+        let (text, finish, usage, logprobs, parsed) = match collect_steps(
             &self.steps,
             peer,
             p.parser.as_ref(),
@@ -542,7 +518,7 @@ impl Started {
             Ok(got) => got,
             Err(err) => return step_refusal(err).into(),
         };
-        let choice = match self.choice(&text, Some(finish), &logprobs) {
+        let choice = match self.choice(&text, Some(finish), &logprobs, parsed) {
             Ok(choice) => choice,
             Err(refused) => return refused.into(),
         };
@@ -605,7 +581,12 @@ impl Started {
             } else {
                 std::mem::take(&mut step_lp)
             };
-            let mut choice = match self.choice(&text, end.as_ref().map(|(f, _)| *f), &chunk_lps) {
+            let mut choice = match self.choice(
+                &text,
+                end.as_ref().map(|(f, _)| *f),
+                &chunk_lps,
+                ParsedResponse::default(),
+            ) {
                 Ok(choice) => choice,
                 Err(refused) => return self.done(out, Some(refused.body())),
             };
@@ -653,7 +634,11 @@ impl Started {
         };
         let p = &self.parsing;
         let check = |name: &str, n| drop_call(&p.tool_choice, &p.allowed_tools, name, n);
-        let mut stream = parser.stream_with(p.tools, p.thinking, p.content);
+        let mut stream = if p.control_close.is_empty() {
+            parser.stream_with(p.tools, p.thinking, p.content)
+        } else {
+            parser.stream_control(p.tools, p.thinking, p.content)
+        };
         let mut fed = Fed::default();
         let mut pending_content: Vec<String> = Vec::new();
         let mut calls = 0usize;
@@ -661,7 +646,7 @@ impl Started {
         let mut suppress_call = false;
         let mut seen = 0usize;
         if !p.forced_prefix.is_empty() {
-            fed.feed(&mut stream, Some(0), &p.forced_prefix, None);
+            fed.feed(&mut stream, Some(0), &p.forced_prefix, None, false);
         }
         let mut step_lp: Vec<StepLogprob> = Vec::new();
         let mut spec = None;
@@ -672,8 +657,8 @@ impl Started {
             if let Step::Error { message, retryable } = step {
                 return self.done(out, Some(step_refusal(Some((message, retryable))).body()));
             }
-            let (tok, text, end) = next_step(step, &mut seen);
-            fed.feed(&mut stream, tok, &text, end.map(|e| e.0));
+            let (tok, text, end, control) = next_step(step, &mut seen, &p.control_close);
+            fed.feed(&mut stream, tok, &text, end.map(|e| e.0), control);
             for event in fed.events.drain(..) {
                 let delta = match event {
                     ResponseEvent::Content(s) => {
@@ -950,24 +935,31 @@ pub(crate) fn chat_completions(slot: &Slot, request: &Request) -> Response {
     }
 }
 
-/// Drains `steps` into text, finish, usage and logprobs.
+/// Drains `steps` into text, finish, usage, logprobs and reply.
 pub(crate) fn collect_steps(
     steps: &mpsc::Receiver<Step>,
     peer: &Peer,
     parser: Option<&ResponseParser>,
-    (tools, thinking, content): (bool, bool, bool),
+    (control_close, tools, thinking, content): (&[u32], bool, bool, bool),
     forced_prefix: &str,
-) -> Result<(String, Finish, Usage, Vec<StepLogprob>), StepErr> {
+) -> Result<(String, Finish, Usage, Vec<StepLogprob>, ParsedResponse), crate::echo::StepErr> {
     let mut text = forced_prefix.to_string();
-    let mut stream = parser.map(|p| p.stream_with(tools, thinking, content));
+    let mut stream = parser.map(|p| {
+        if control_close.is_empty() {
+            p.stream_with(tools, thinking, content)
+        } else {
+            p.stream_control(tools, thinking, content)
+        }
+    });
     let mut fed = Fed::default();
+    let mut events = Vec::new();
     let mut seen = 0usize;
     let mut logprobs = Vec::new();
     let mut spec = None;
     if !forced_prefix.is_empty()
         && let Some(s) = &mut stream
     {
-        fed.feed(s, Some(0), forced_prefix, None);
+        fed.feed(s, Some(0), forced_prefix, None, false);
         fed.events.clear();
     }
     while let Some(step) = recv_step(steps, || peer.disconnected()) {
@@ -977,22 +969,27 @@ pub(crate) fn collect_steps(
         if let Step::Error { message, retryable } = step {
             return Err(Some((message, retryable)));
         }
-        let (tok, piece, end) = next_step(step, &mut seen);
+        let (tok, piece, end, control) = next_step(step, &mut seen, control_close);
         if let Some(s) = &mut stream {
             fed.events.clear();
-            fed.feed(s, tok, &piece, end.map(|e| e.0));
+            fed.feed(s, tok, &piece, end.map(|e| e.0), control);
+            events.append(&mut fed.events);
         }
         text += &piece;
         if let Some((finish, tokens, cached)) = end {
+            let mut parsed = tessera_chat::parse_events(events);
             if finish == Finish::Stop
                 && stream
                     .as_ref()
                     .is_some_and(|s| s.unclosed_initial_thinking())
             {
                 fed.reasoning = 0;
+                if let Some(p) = parser {
+                    parsed = p.parse_in(&text, tools, false, content, false);
+                }
             }
             let usage = (tokens, fed.reasoning.min(tokens), cached, spec);
-            return Ok((text, finish, usage, logprobs));
+            return Ok((text, finish, usage, logprobs, parsed));
         }
     }
     Err(None)

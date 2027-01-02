@@ -245,7 +245,12 @@ pub enum Step {
     /// A token, and the text it lets out, maybe none.
     Token { id: u32, text: String },
     /// Buffered text released from an earlier generated token.
-    Text { token: usize, text: String },
+    Text {
+        token: usize,
+        /// Vocabulary id of the token that released this text.
+        id: u32,
+        text: String,
+    },
     /// The stop string that cut the answer, sent before `Done`.
     Stopped(String),
     /// The last text, the reason, and the token count.

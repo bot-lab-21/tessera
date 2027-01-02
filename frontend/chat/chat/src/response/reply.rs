@@ -1,6 +1,7 @@
 //! The incremental parser for one assistant reply.
 
 pub(super) mod atem;
+mod provenance;
 
 use super::ResponseEvent;
 use super::ResponseParser;
@@ -73,6 +74,7 @@ struct TokenSpan {
     start: usize,
     end: usize,
     counted: bool,
+    control: bool,
 }
 
 /// Incremental state machine for one assistant reply.
@@ -104,6 +106,8 @@ pub struct ResponseStream<'a> {
     last_counted: bool,
     /// Buffered token byte ranges in `buf`.
     spans: Vec<TokenSpan>,
+    /// Whether pieces carry control-token provenance.
+    provenance: bool,
     /// Flags any malformed or unemitted tool-call block during single-shot checks.
     pub(super) bad_call: Option<CallCheck>,
 }
@@ -127,37 +131,7 @@ impl<'a> ResponseStream<'a> {
 
     /// Feeds decoded text tagged with its monotonic `token` id.
     pub fn push_for(&mut self, token: usize, piece: &str, out: &mut Vec<ResponseEvent>) {
-        if self.mode == Mode::Closed {
-            return;
-        }
-        let start = self.buf.len();
-        self.buf.push_str(piece);
-        if token == self.last_token {
-            if let Some(last) = self.spans.last_mut()
-                && last.token == token
-            {
-                last.end = self.buf.len();
-            } else {
-                self.spans.push(TokenSpan {
-                    token,
-                    start,
-                    end: self.buf.len(),
-                    counted: self.last_counted,
-                });
-            }
-        } else {
-            self.last_token = token;
-            self.last_counted = false;
-            self.spans.push(TokenSpan {
-                token,
-                start,
-                end: self.buf.len(),
-                counted: false,
-            });
-        }
-        if !piece.is_empty() {
-            self.drain(out, false);
-        }
+        self.push_span(token, piece, false, out);
     }
 
     /// Flushes remaining buffered text when generation ends.
@@ -440,7 +414,11 @@ impl<'a> ResponseStream<'a> {
         };
         if self.opening {
             let from = spec.open.min_close_offset(&self.buf);
-            let close = spec.close.find_from_for(&self.buf, from, eof);
+            let close = if reasoning {
+                self.close_hit_from(spec, from, eof)
+            } else {
+                spec.close.find_from_for(&self.buf, from, eof)
+            };
             let close_safe = if eof {
                 self.buf.len()
             } else {
@@ -494,7 +472,11 @@ impl<'a> ResponseStream<'a> {
                 ResponseEvent::Content(s)
             }
         };
-        let close = spec.close.find_for(&self.buf, eof);
+        let close = if reasoning {
+            self.close_hit(spec, eof)
+        } else {
+            spec.close.find_for(&self.buf, eof)
+        };
         let close_safe = if eof {
             self.buf.len()
         } else {
@@ -993,6 +975,7 @@ impl ResponseParser {
             last_token: 0,
             last_counted: true,
             spans: Vec::new(),
+            provenance: false,
             bad_call: None,
         }
     }

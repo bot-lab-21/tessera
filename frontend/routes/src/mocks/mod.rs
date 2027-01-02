@@ -21,7 +21,7 @@ use tessera_chat::ResponseParser;
 use tessera_engine::progress::Open;
 use tessera_engine::turns::{Rules, Turns};
 use tessera_tasks::api::{Chat, Generator, Info};
-pub use tokens::MockTokens;
+pub use tokens::{HfTokens, MockTokens};
 /// Seating rules with no memory budget.
 pub const RULES: Rules = Rules {
     budget: None,

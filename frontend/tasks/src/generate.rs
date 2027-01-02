@@ -644,6 +644,8 @@ struct Answer {
     spool: Spool,
     stops: Stops,
     tokens: usize,
+    /// Vocabulary id of each generated token.
+    ids: Vec<u32>,
     /// The first run's kept prompt rows.
     cached: usize,
     /// Whether the loop guard started a later run.
@@ -676,6 +678,7 @@ impl Answer {
             spool,
             stops: Stops::new(params.stop),
             tokens: 0,
+            ids: Vec::new(),
             cached: 0,
             resumed: false,
             ended: false,
@@ -818,6 +821,7 @@ impl Answer {
     /// One answer token to the sink. False ends the run.
     fn token(&mut self, id: u32) -> bool {
         self.tokens += 1;
+        self.ids.push(id);
         let (tokens, mut lp) = (self.tokens, self.pending_lp.take());
         let (tok, dec) = (
             &self.generate.tokenizer,
@@ -867,7 +871,11 @@ impl Answer {
         {
             return false;
         }
-        (self.sink)(Step::Text { token, text })
+        (self.sink)(Step::Text {
+            token,
+            id: self.ids[token - 1],
+            text,
+        })
     }
 
     /// The guard's tokens, up to `max_tokens` and the budget.

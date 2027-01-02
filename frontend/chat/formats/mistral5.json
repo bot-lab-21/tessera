@@ -13,7 +13,8 @@
     "thinking": {
       "open": "[THINK]",
       "close": "[/THINK]",
-      "content": "text"
+      "content": "text",
+      "control_close": true
     },
     "content": {
       "close": "</s>",
