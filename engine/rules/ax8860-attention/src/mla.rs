@@ -148,7 +148,13 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let row_cores = pick_cores(batch, tune.core_rows(), tune.max_cores());
     let want_row = tune.by_row() != 0 && row_cores > 1;
     let consts = [("scale", Const::Value(a.scale))];
-    let max_prods = seen.div_ceil(PRODUCT_KEYS).min(tune.products());
+    // Each row reads only its window of the kept keys.
+    let near = if window == 0 || a.picked {
+        seen
+    } else {
+        seen.min(window + PRODUCT_KEYS)
+    };
+    let max_prods = near.div_ceil(PRODUCT_KEYS).min(tune.products());
     let compile_mode = |nc: usize, br: usize| {
         let params = [
             ("n_cores", nc),

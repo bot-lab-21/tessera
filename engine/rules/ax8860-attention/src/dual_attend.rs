@@ -212,7 +212,9 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let row_cores = pick_cores(total_rows, tune.core_rows(), tune.max_cores());
     let want_row = tune.by_row() != 0 && row_cores > 1;
     let consts = [("scale", Const::Value(cfg.scale))];
-    let max_prods = swa_keys.div_ceil(PRODUCT_KEYS).min(tune.products()).max(1);
+    // Each row reads only its window of the kept keys.
+    let near = swa_keys.min(window.saturating_add(PRODUCT_KEYS));
+    let max_prods = near.div_ceil(PRODUCT_KEYS).min(tune.products()).max(1);
     let max_pick = topk
         .max(1)
         .div_ceil(PRODUCT_KEYS)

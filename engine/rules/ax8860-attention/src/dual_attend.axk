@@ -87,6 +87,7 @@ include "attend_common.axk"
 include "int_math.axk"
 const next_span = teng.fp32(span)
 const win_back = teng.fp32(1.0 * (window - 1))
+const win_reach = teng.fp32(1.0 * (window + span - 1))
 const slots_f = teng.fp32(1.0 * slots)
 const slots_m1 = teng.fp32(1.0 * (slots - 1))
 const pos_lim_f = teng.fp32(1.0 * comp_ctx * (ring_swa == 1) + 1.0 * swa_keys * (ring_swa == 0))
@@ -193,13 +194,15 @@ for pass in 0..div_ceil(row_own, q_tile) {
     let count = min(q_tile, row_start + row_own - from_row)
     let lines = count * own_lines
     let all = div_ceil(count, 8) * 8
-    let numbers = div_ceil(max(max(span, slots), total_rows), 128) * 128
+    let blocks = max(div_ceil(swa_keys, span), 2)
+    let numbers = div_ceil(max(max(max(span, slots), total_rows), blocks), 128) * 128
     let ring_all = all * ring_swa + (1 - ring_swa)
     segment {
         keep buffer queries bf16[count, own_lines, dim]
         keep buffer at_row fp32[2 * all, 1]
         keep buffer row_ok fp32[count, 1]
-        keep buffer left fp32[2, all]
+        keep buffer reads fp32[slots * blocks, 1]
+        keep buffer firsts fp32[blocks, 1]
         keep buffer far fp32[slots, all]
         keep buffer used fp32[slots, 1]
         keep buffer number fp32[1, numbers]
@@ -208,7 +211,6 @@ for pass in 0..div_ceil(row_own, q_tile) {
         keep buffer values fp32[lines, dim]
         keep buffer pos_mod fp32[ring_all, 1]
         keep buffer pos_lim fp32[ring_all, 1]
-        keep buffer p_rel fp32[ring_all, 1]
         for r in 0..count {
             fetch(queries[r, ..own, :], q[from_row + r, start..+own, :], fp32_q, r % 2)
             for h in own..own_lines {
@@ -260,6 +262,11 @@ for pass in 0..div_ceil(row_own, q_tile) {
             clear(row_ok, one32)
         }
         find_slots(far, used, fp32[slots, 1] of number[0, ..slots], fp32[1, all] of at_row[..all, :], slots, all)
+        if ring_swa == 1 {
+            find_blocks(reads, firsts, fp32[blocks, 1] of number[0, ..blocks], fp32[1, all] of pos_mod, far, blocks, slots, all, 1, 1)
+        } else {
+            find_blocks(reads, firsts, fp32[blocks, 1] of number[0, ..blocks], fp32[1, all] of at_row[all.., :], far, blocks, slots, all, 1, 0)
+        }
         init_sinks(best, weight, count)
         clear(values, zero)
     }
@@ -269,7 +276,7 @@ for pass in 0..div_ceil(row_own, q_tile) {
             let first = block * span
             let some = min(span, div_ceil(swa_keys - first, 128) * 128)
             let parts = div_ceil(some, most_inputs)
-            when s32[1] of used[s, :] {
+            when s32[1] of reads[s * blocks + block, :] {
                 segment {
                     one = load one_scale
                     eye = load identity
@@ -279,20 +286,13 @@ for pass in 0..div_ceil(row_own, q_tile) {
                     one32 = load unity32
                     zero = load zero32
                     slope = load steep
-                    step = load next_span
                     wb = load win_back
-                    if block == 0 {
-                        for i in 0..2 {
-                            left[i..+1, :] = teng.add(fp32[1, all] of at_row[all.., :], far[s..+1, :]) on teng[3]
-                        }
-                        if ring_swa == 1 {
-                            p_rel[:] = teng.mul(pos_mod, one32) on teng[3]
-                        }
+                    buffer place fp32[all, 1]
+                    if ring_swa == 1 {
+                        place[:] = teng.sub(pos_mod, firsts[block..+1, :]) on teng[3]
                     } else {
-                        left[:] = teng.sub(left, step) on teng[3]
-                        if ring_swa == 1 {
-                            p_rel[:] = teng.sub(p_rel, step) on teng[3]
-                        }
+                        place[:] = teng.add(at_row[all.., :], fp32[all, 1] of far[s, :]) on teng[3]
+                        place[:] = teng.sub(place, firsts[block..+1, :]) on teng[3]
                     }
                     buffer seen fp32[count, some]
                     buffer row_pen fp32[count, 1]
@@ -303,7 +303,7 @@ for pass in 0..div_ceil(row_own, q_tile) {
                         buffer diff fp32[count, some]
                         buffer wrap fp32[count, some]
                         buffer lim fp32[all, 1]
-                        diff[:] = teng.sub(p_rel[..count, :], number[:, ..some]) on teng[3]
+                        diff[:] = teng.sub(place[..count, :], number[:, ..some]) on teng[3]
                         wrap[:] = teng.min(diff, zero) on teng[3]
                         wrap[:] = teng.max(wrap, m_one) on teng[3]
                         diff[:] = teng.mul_add(wrap, n_ring, diff) on teng[3]
@@ -322,10 +322,10 @@ for pass in 0..div_ceil(row_own, q_tile) {
                         }
                     } else {
                         buffer seen_lo fp32[count, some]
-                        seen[:] = teng.sub(fp32[count, 1] of left[0, ..count], number[:, ..some]) on teng[3]
+                        seen[:] = teng.sub(place[..count, :], number[:, ..some]) on teng[3]
                         seen[:] = teng.min(seen, zero) on teng[3]
                         seen[:] = teng.mul(seen, slope) on teng[3]
-                        seen_lo[:] = teng.sub(number[:, ..some], fp32[count, 1] of left[0, ..count]) on teng[3]
+                        seen_lo[:] = teng.sub(number[:, ..some], place[..count, :]) on teng[3]
                         seen_lo[:] = teng.add(seen_lo, wb) on teng[3]
                         seen_lo[:] = teng.min(seen_lo, zero) on teng[3]
                         seen[:] = teng.mul_add(seen_lo, slope, seen) on teng[3]
@@ -356,7 +356,6 @@ for pass in 0..div_ceil(row_own, q_tile) {
                         }
                     }
                     sv_merge_mqa(best, weight, values, shares, columns, top, total, exp2, to_exp2, one, one32, lines, some, parts)
-                    advance_used(used, left, step, one32, zero, s)
                 }
             }
         }
