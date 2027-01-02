@@ -11,13 +11,13 @@ use tessera_lower::{
 
 const ZSKIP_META: [(&str, &str, usize, u32, usize); 3] = [
     ("ds41_pmx4_dmix_zskip", "ds41_pmx4_dmix_zskip_w4", 8, 8, 128),
-    ("ds41_pmx4_dgrp_zskip", "ds41_pmx4_dgrp_zskip_w4", 9, 8, 128),
+    ("ds41_pmx4_dgrp_zskip", "ds41_pmx4_dgrp_zskip_w4", 9, 5, 128),
     ("ds41_pmx4_zskip_red", "ds41_pmx4_zskip_red_w4", 10, 8, 128),
 ];
 
 const fn zskip_smem(mode: u8, x_bf16: bool) -> usize {
     match mode {
-        0 => 3088,
+        0 => 3072,
         1 => {
             if x_bf16 {
                 5712

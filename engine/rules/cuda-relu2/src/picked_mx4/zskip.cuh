@@ -1,7 +1,7 @@
 // FP32-accumulated zero-skipping MXFP4 down-mix kernels over mxfp4_kn.
 
 #if defined(TESSERA_CUDA)
-#if !defined(PMX4_KIND) || PMX4_KIND == 9 || PMX4_KIND == 10
+#if !defined(PMX4_KIND) || PMX4_KIND == 10
 namespace {
 
 static __device__ __forceinline__ u32 pmx4_zskip_e2m1_h1(u32 b) {
@@ -28,7 +28,7 @@ static __device__ __forceinline__ u32 pmx4_zskip_e2m1_h1(u32 b) {
 #define PMX4_ZSKIP_DGRP_BLK PMX4_BLK
 #else
 #define PMX4_ZSKIP_BLK 8u
-#define PMX4_ZSKIP_DGRP_BLK 8u
+#define PMX4_ZSKIP_DGRP_BLK 5u
 #endif
 
 namespace {
@@ -63,12 +63,8 @@ static __device__ __forceinline__ float4 pmx4_ld_x4_f32(const float* xp) {
 }
 #endif
 
-static __device__ __forceinline__ u32 pmx4_map_pos4(u32 idx, u32 c1, u32 c2, u32 c3) {
-    return (idx < c1) ? idx : (idx < c2) ? (128u + idx - c1) : (idx < c3) ? (256u + idx - c2) : (384u + idx - c3);
-}
-
-#if !defined(PMX4_KIND) || PMX4_KIND == 8 || PMX4_KIND == 9
-// FP32 pre-scale before FMA across 8 output columns.
+#if !defined(PMX4_KIND) || PMX4_KIND == 8
+// Pre-scale in FP32 before FMA across 8 columns.
 static __device__ __forceinline__ void pmx4_zskip_fma8(
     u32 h0, u32 h1, u32 h2, u32 h3, uint2 sc_v, float xk, float acc[8]) {
     u32 hs[4] = {h0, h1, h2, h3};
@@ -81,9 +77,6 @@ static __device__ __forceinline__ void pmx4_zskip_fma8(
     }
 }
 
-#endif
-
-#if !defined(PMX4_KIND) || PMX4_KIND == 8
 static __device__ __forceinline__ uint2 pmx4_ld_q2_sel(
     const u32* q_p0, u32 d1, bool fast_vec2) {
     if (fast_vec2) return pmx4_ld2(q_p0);
@@ -110,7 +103,6 @@ struct Dmix4WSmem {
 #endif
         __align__(16) float red[3][16][16];
     } u;
-    u32 n_nz[4];
 };
 #endif
 
@@ -128,6 +120,56 @@ struct Dgrp4WSmem {
     u16 nz_k[512];
     u8 nz_rm[512];
 };
+
+// Pre-scale in FP32 across 8 columns and active rows.
+template <u32 MAX_NR>
+static __device__ __forceinline__ void pmx4_zskip_dgrp_fma8(
+    u32 q, uint2 sc_v, u32 rm, u32 k_rel, const mma::x_t (&smx)[4][512], float acc[MAX_NR][8]) {
+    u32 h0, h1, h2, h3;
+    pmx4_e2m1_h4(q, h0, h1, h2, h3);
+    float w0 = mma::f16_to_f32(h0 & 0xFFFFu) * pmx4_e8m0(sc_v.x & 0xFFu);
+    float w1 = mma::f16_to_f32(h0 >> 16u) * pmx4_e8m0((sc_v.x >> 8u) & 0xFFu);
+    float w2 = mma::f16_to_f32(h1 & 0xFFFFu) * pmx4_e8m0((sc_v.x >> 16u) & 0xFFu);
+    float w3 = mma::f16_to_f32(h1 >> 16u) * pmx4_e8m0(sc_v.x >> 24u);
+    float w4 = mma::f16_to_f32(h2 & 0xFFFFu) * pmx4_e8m0(sc_v.y & 0xFFu);
+    float w5 = mma::f16_to_f32(h2 >> 16u) * pmx4_e8m0((sc_v.y >> 8u) & 0xFFu);
+    float w6 = mma::f16_to_f32(h3 & 0xFFFFu) * pmx4_e8m0((sc_v.y >> 16u) & 0xFFu);
+    float w7 = mma::f16_to_f32(h3 >> 16u) * pmx4_e8m0(sc_v.y >> 24u);
+    if constexpr (MAX_NR == 1u) {
+#if defined(X_BF16)
+        float xk = __uint_as_float(u32(smx[0][k_rel]) << 16u);
+#else
+        float xk = smx[0][k_rel];
+#endif
+        acc[0][0] = fmaf(w0, xk, acc[0][0]);
+        acc[0][1] = fmaf(w1, xk, acc[0][1]);
+        acc[0][2] = fmaf(w2, xk, acc[0][2]);
+        acc[0][3] = fmaf(w3, xk, acc[0][3]);
+        acc[0][4] = fmaf(w4, xk, acc[0][4]);
+        acc[0][5] = fmaf(w5, xk, acc[0][5]);
+        acc[0][6] = fmaf(w6, xk, acc[0][6]);
+        acc[0][7] = fmaf(w7, xk, acc[0][7]);
+    } else {
+#pragma unroll
+        for (u32 r = 0u; r < MAX_NR; r++) {
+            if (rm & (1u << r)) {
+#if defined(X_BF16)
+                float xk = __uint_as_float(u32(smx[r][k_rel]) << 16u);
+#else
+                float xk = smx[r][k_rel];
+#endif
+                acc[r][0] = fmaf(w0, xk, acc[r][0]);
+                acc[r][1] = fmaf(w1, xk, acc[r][1]);
+                acc[r][2] = fmaf(w2, xk, acc[r][2]);
+                acc[r][3] = fmaf(w3, xk, acc[r][3]);
+                acc[r][4] = fmaf(w4, xk, acc[r][4]);
+                acc[r][5] = fmaf(w5, xk, acc[r][5]);
+                acc[r][6] = fmaf(w6, xk, acc[r][6]);
+                acc[r][7] = fmaf(w7, xk, acc[r][7]);
+            }
+        }
+    }
+}
 
 template <u32 MAX_NR>
 static __device__ __forceinline__ void pmx4_zskip_dgrp_4w(
@@ -173,7 +215,11 @@ static __device__ __forceinline__ void pmx4_zskip_dgrp_4w(
             u32 prev = __shfl_up_sync(0xFFFFFFFFu, inc, off);
             if (lane >= off) inc += prev;
         }
-        u32 w_cnt = __shfl_sync(0xFFFFFFFFu, inc, 31u), w_base = warp << 7u;
+        u32 e0 = __shfl_sync(0xFFFFFFFFu, inc, 7u);
+        u32 e1 = __shfl_sync(0xFFFFFFFFu, inc, 15u);
+        u32 e2 = __shfl_sync(0xFFFFFFFFu, inc, 23u);
+        u32 e3 = __shfl_sync(0xFFFFFFFFu, inc, 31u);
+        u32 w_base = warp << 7u;
         if (cnt != 0u) {
             u32 pos = w_base + (inc - cnt);
 #pragma unroll
@@ -187,65 +233,62 @@ static __device__ __forceinline__ void pmx4_zskip_dgrp_4w(
             }
         }
         __syncwarp();
-        // Sum fixed 128-K sub-chunk in peer-independent ascending order.
-        if (w_cnt != 0u) {
+        // Overlap 8-deep DRAM weight loads over ascending 128-K chunks.
+        if (e3 != 0u) {
             const u32* q_chunk = sm.q_exp + (u64(kb0) << 5u) * u64(n_words) + u64(safe_cw);
-            u32 rkb_cur = 0xFFFFFFFFu;
-            uint2 sc_cur_v = make_uint2(0u, 0u);
-            u32 q_pf0 = pmx4_ld1(q_chunk + u64(sm.nz_k[w_base]) * u64(n_words));
-            u32 q_pf1 = (w_cnt > 1u) ? pmx4_ld1(q_chunk + u64(sm.nz_k[w_base + 1u]) * u64(n_words)) : 0u;
+            const u8* s_base = sm.s_exp + (u64(safe_cw) << 3u);
+            u32 b0 = warp << 2u;
+            uint2 sc0 = (e0 > 0u && b0 < n_kb) ? pmx4_ld2(s_base + u64(kb0 + b0) * u64(n))
+                                               : make_uint2(0u, 0u);
+            uint2 sc1 = (e1 > e0 && b0 + 1u < n_kb) ? pmx4_ld2(s_base + u64(kb0 + b0 + 1u) * u64(n))
+                                                    : make_uint2(0u, 0u);
+            uint2 sc2 = (e2 > e1 && b0 + 2u < n_kb) ? pmx4_ld2(s_base + u64(kb0 + b0 + 2u) * u64(n))
+                                                    : make_uint2(0u, 0u);
+            uint2 sc3 = (e3 > e2 && b0 + 3u < n_kb) ? pmx4_ld2(s_base + u64(kb0 + b0 + 3u) * u64(n))
+                                                    : make_uint2(0u, 0u);
+            u32 e_pk = e0 | (e1 << 8u) | (e2 << 16u);
+            u32 q0 = pmx4_ld1(q_chunk + u64(sm.nz_k[w_base + 0u]) * u64(n_words));
+            u32 q1 = (e3 > 1u) ? pmx4_ld1(q_chunk + u64(sm.nz_k[w_base + 1u]) * u64(n_words)) : 0u;
+            u32 q2 = (e3 > 2u) ? pmx4_ld1(q_chunk + u64(sm.nz_k[w_base + 2u]) * u64(n_words)) : 0u;
+            u32 q3 = (e3 > 3u) ? pmx4_ld1(q_chunk + u64(sm.nz_k[w_base + 3u]) * u64(n_words)) : 0u;
+            u32 q4 = (e3 > 4u) ? pmx4_ld1(q_chunk + u64(sm.nz_k[w_base + 4u]) * u64(n_words)) : 0u;
+            u32 q5 = (e3 > 5u) ? pmx4_ld1(q_chunk + u64(sm.nz_k[w_base + 5u]) * u64(n_words)) : 0u;
+            u32 q6 = (e3 > 6u) ? pmx4_ld1(q_chunk + u64(sm.nz_k[w_base + 6u]) * u64(n_words)) : 0u;
+            u32 q7 = (e3 > 7u) ? pmx4_ld1(q_chunk + u64(sm.nz_k[w_base + 7u]) * u64(n_words)) : 0u;
+
+            auto do_one = [&](u32 idx, u32 qv) {
+                u32 p = w_base + idx;
+                u32 c0 = e_pk & 0xFFu, c1 = (e_pk >> 8u) & 0xFFu, c2 = (e_pk >> 16u) & 0xFFu;
+                uint2 sv = (idx < c1) ? ((idx < c0) ? sc0 : sc1) : ((idx < c2) ? sc2 : sc3);
+                u32 k_rel = u32(sm.nz_k[p]);
+                u32 rm = (MAX_NR == 1u) ? 1u : u32(sm.nz_rm[p]);
+                pmx4_zskip_dgrp_fma8<MAX_NR>(qv, sv, rm, k_rel, sm.u.x, acc);
+            };
+            auto step8 = [&](u32 idx, u32& qr) {
+                u32 qv = qr;
+                if (idx + 8u < e3) qr = pmx4_ld1(q_chunk + u64(sm.nz_k[w_base + idx + 8u]) * u64(n_words));
+                do_one(idx, qv);
+            };
+
+            u32 idx = 0u;
 #pragma unroll 1
-            for (u32 idx = 0u; idx < w_cnt; idx++) {
-                u32 p_cur = w_base + idx, k_rel = u32(sm.nz_k[p_cur]), rkb = k_rel >> 5u;
-                u32 rm = (MAX_NR == 1u) ? 1u : u32(sm.nz_rm[p_cur]);
-                if (rkb != rkb_cur) {
-                    rkb_cur = rkb;
-                    sc_cur_v = pmx4_ld2(sm.s_exp + u64(kb0 + rkb) * u64(n) + (u64(safe_cw) << 3u));
-                }
-                u32 q = q_pf0; q_pf0 = q_pf1;
-                if (idx + 2u < w_cnt) q_pf1 = pmx4_ld1(q_chunk + u64(sm.nz_k[p_cur + 2u]) * u64(n_words));
-                float xk0 = 0.0f;
-#if defined(X_BF16)
-                u32 xk01 = 0u, xk23 = 0u;
-                if constexpr (MAX_NR == 1u) {
-                    xk0 = __uint_as_float(u32(sm.u.x[0][k_rel]) << 16u);
-                } else {
-                    if (rm & 1u) xk01 |= u32(sm.u.x[0][k_rel]);
-                    if constexpr (MAX_NR >= 2u) { if (rm & 2u) xk01 |= (u32(sm.u.x[1][k_rel]) << 16u); }
-                    if constexpr (MAX_NR >= 4u) {
-                        if (rm & 4u) xk23 |= u32(sm.u.x[2][k_rel]);
-                        if (rm & 8u) xk23 |= (u32(sm.u.x[3][k_rel]) << 16u);
-                    }
-                }
-#else
-                if constexpr (MAX_NR == 1u) xk0 = sm.u.x[0][k_rel];
-#endif
-#pragma unroll
-                for (u32 j = 0u; j < 4u; j++) {
-                    u32 hj = pmx4_zskip_e2m1_h1((q >> (j << 3u)) & 0xFFu);
-                    u32 scw = (j < 2u) ? sc_cur_v.x : sc_cur_v.y, sh = (j & 1u) << 4u;
-                    float wa = mma::f16_to_f32(hj & 0xFFFFu) * pmx4_e8m0((scw >> sh) & 0xFFu);
-                    float wb = mma::f16_to_f32(hj >> 16u) * pmx4_e8m0((scw >> (sh + 8u)) & 0xFFu);
-                    if constexpr (MAX_NR == 1u) {
-                        acc[0][j * 2u] = fmaf(wa, xk0, acc[0][j * 2u]);
-                        acc[0][j * 2u + 1u] = fmaf(wb, xk0, acc[0][j * 2u + 1u]);
-                    } else {
-#pragma unroll
-                        for (u32 r = 0u; r < MAX_NR; r++) {
-                            if (rm & (1u << r)) {
-#if defined(X_BF16)
-                                u32 xp = (r < 2u) ? xk01 : xk23;
-                                float xk = __uint_as_float(((r & 1u) ? (xp & 0xFFFF0000u) : (xp << 16u)));
-#else
-                                float xk = sm.u.x[r][k_rel];
-#endif
-                                acc[r][j * 2u] = fmaf(wa, xk, acc[r][j * 2u]);
-                                acc[r][j * 2u + 1u] = fmaf(wb, xk, acc[r][j * 2u + 1u]);
-                            }
-                        }
-                    }
-                }
+            for (; idx + 7u < e3; idx += 8u) {
+                step8(idx + 0u, q0);
+                step8(idx + 1u, q1);
+                step8(idx + 2u, q2);
+                step8(idx + 3u, q3);
+                step8(idx + 4u, q4);
+                step8(idx + 5u, q5);
+                step8(idx + 6u, q6);
+                step8(idx + 7u, q7);
             }
+            if (idx + 0u < e3) do_one(idx + 0u, q0);
+            if (idx + 1u < e3) do_one(idx + 1u, q1);
+            if (idx + 2u < e3) do_one(idx + 2u, q2);
+            if (idx + 3u < e3) do_one(idx + 3u, q3);
+            if (idx + 4u < e3) do_one(idx + 4u, q4);
+            if (idx + 5u < e3) do_one(idx + 5u, q5);
+            if (idx + 6u < e3) do_one(idx + 6u, q6);
         }
         __syncwarp();
     }
@@ -279,7 +322,7 @@ static __device__ __forceinline__ void pmx4_zskip_dgrp_4w(
 }  // namespace
 
 #if !defined(PMX4_KIND) || PMX4_KIND == 8
-// Split-K dynamic zero-skipping MXFP4 down kernel (4-warp, 8-subwarp 512-K chunking).
+// Split-K dynamic zero-skipping MXFP4 down kernel (4-warp, 8 fixed-64K subwarps).
 extern "C" __global__ __launch_bounds__(PMX4_ZSKIP_THREADS, PMX4_ZSKIP_BLK) void
 ds41_pmx4_dmix_zskip_w4(const mma::x_t* __restrict__ x, const u8* __restrict__ w_kn,
                         const u32* __restrict__ ids, const void* __restrict__ gates,
@@ -314,7 +357,9 @@ ds41_pmx4_dmix_zskip_w4(const mma::x_t* __restrict__ x, const u8* __restrict__ w
 
     const u32* q_exp_c0 = q_exp + u64(scw0);
     const u8* s_exp_c0 = s_exp + (u64(scw0) << 3u);
-    u32 k_off = tid << 2u;
+    u32 smask = (lane < 16u) ? 0x0000FFFFu : 0xFFFF0000u;
+    u32 sw_lane0 = lane & 16u;
+    u32 k_off = tid << 2u, sw_base = sw << 6u;
     float acc[16] = {};
 
 #pragma unroll 1
@@ -338,13 +383,14 @@ ds41_pmx4_dmix_zskip_w4(const mma::x_t* __restrict__ x, const u8* __restrict__ w
 #endif
         u32 scan = cnt;
 #pragma unroll
-        for (u32 off = 1u; off < 32u; off <<= 1u) {
-            u32 prev = __shfl_up_sync(0xFFFFFFFFu, scan, off);
-            if (lane >= off) scan += prev;
+        for (u32 off = 1u; off < 16u; off <<= 1u) {
+            u32 prev = __shfl_up_sync(smask, scan, off, 16);
+            if (col16 >= off) scan += prev;
         }
-        if (lane == 31u) sm.n_nz[warp] = scan;
+        u32 e0 = __shfl_sync(smask, scan, sw_lane0 | 7u);
+        u32 e1 = __shfl_sync(smask, scan, sw_lane0 | 15u);
         if (cnt != 0u) {
-            u32 pos = (warp << 7u) + (scan - cnt);
+            u32 pos = sw_base + (scan - cnt);
 #if defined(X_BF16)
             u32 b0 = v2.x & 0xFFFFu, b1 = v2.x >> 16u, b2 = v2.y & 0xFFFFu, b3 = v2.y >> 16u;
             if ((b0 & 0x7FFFu) != 0u) sm.u.nz[pos++] = ((k_off + 0u) << 16u) | b0;
@@ -358,59 +404,65 @@ ds41_pmx4_dmix_zskip_w4(const mma::x_t* __restrict__ x, const u8* __restrict__ w
             push_f(0u, f0.x); push_f(1u, f0.y); push_f(2u, f0.z); push_f(3u, f0.w);
 #endif
         }
-        prim::block_sync();
-        u32 c1 = sm.n_nz[0], c2 = c1 + sm.n_nz[1], c3 = c2 + sm.n_nz[2], total_nz = c3 + sm.n_nz[3];
-        if (sw < total_nz) {
+        __syncwarp(smask);
+        if (e1 != 0u) {
             const u32* q_chunk0 = q_exp_c0 + (u64(kb0) << 5u) * u64(n_words);
+            u32 b0 = sw << 1u;
+            uint4 sc0 = (e0 > 0u && b0 < n_kb)
+                            ? pmx4_ld_sc4_sel(s_exp_c0 + u64(kb0 + b0) * u64(n), d1, fast_sc4)
+                            : make_uint4(0u, 0u, 0u, 0u);
+            uint4 sc1 = (e1 > e0 && b0 + 1u < n_kb)
+                            ? pmx4_ld_sc4_sel(s_exp_c0 + u64(kb0 + b0 + 1u) * u64(n), d1, fast_sc4)
+                            : make_uint4(0u, 0u, 0u, 0u);
             auto get_k = [&](u32 i) -> u32 {
-                u32 p = pmx4_map_pos4(i, c1, c2, c3);
 #if defined(X_BF16)
-                return sm.u.nz[p] >> 16u;
+                return sm.u.nz[sw_base + i] >> 16u;
 #else
-                return u32(sm.u.f.nz_k[p]);
+                return u32(sm.u.f.nz_k[sw_base + i]);
 #endif
             };
-            uint2 q_pf0 = pmx4_ld_q2_sel(q_chunk0 + u64(get_k(sw)) * u64(n_words), d1, fast_vec2);
-            uint2 q_pf1 = make_uint2(0u, 0u);
-            if (sw + 8u < total_nz) {
-                q_pf1 = pmx4_ld_q2_sel(
-                    q_chunk0 + u64(get_k(sw + 8u)) * u64(n_words), d1, fast_vec2);
-            }
-            u32 rkb_cur = 0xFFu;
-            uint4 sc_v = make_uint4(0u, 0u, 0u, 0u);
-
-#pragma unroll 1
-            for (u32 idx = sw; idx < total_nz; idx += 8u) {
-                u32 p_cur = pmx4_map_pos4(idx, c1, c2, c3);
+            auto do_one = [&](u32 idx, uint2 qv) {
 #if defined(X_BF16)
-                u32 packed = sm.u.nz[p_cur];
-                u32 k_rel = packed >> 16u;
-                float xk = __uint_as_float((packed & 0xFFFFu) << 16u);
+                float xk = __uint_as_float((sm.u.nz[sw_base + idx] & 0xFFFFu) << 16u);
 #else
-                u32 k_rel = u32(sm.u.f.nz_k[p_cur]);
-                float xk = sm.u.f.nz_x[p_cur];
+                float xk = sm.u.f.nz_x[sw_base + idx];
 #endif
-                u32 rkb = k_rel >> 5u;
-                if (rkb != rkb_cur) {
-                    rkb_cur = rkb;
-                    sc_v = pmx4_ld_sc4_sel(s_exp_c0 + u64(kb0 + rkb) * u64(n), d1, fast_sc4);
-                }
-                uint2 q = q_pf0;
-                q_pf0 = q_pf1;
-                if (idx + 16u < total_nz) {
-                    q_pf1 = pmx4_ld_q2_sel(
-                        q_chunk0 + u64(get_k(idx + 16u)) * u64(n_words), d1, fast_vec2);
-                }
+                uint4 sv = (idx < e0) ? sc0 : sc1;
                 u32 h0, h1, h2, h3;
-                pmx4_e2m1_h4(q.x, h0, h1, h2, h3);
-                pmx4_zskip_fma8(h0, h1, h2, h3, make_uint2(sc_v.x, sc_v.y), xk, &acc[0]);
-                pmx4_e2m1_h4(q.y, h0, h1, h2, h3);
-                pmx4_zskip_fma8(h0, h1, h2, h3, make_uint2(sc_v.z, sc_v.w), xk, &acc[8]);
+                pmx4_e2m1_h4(qv.x, h0, h1, h2, h3);
+                pmx4_zskip_fma8(h0, h1, h2, h3, make_uint2(sv.x, sv.y), xk, &acc[0]);
+                pmx4_e2m1_h4(qv.y, h0, h1, h2, h3);
+                pmx4_zskip_fma8(h0, h1, h2, h3, make_uint2(sv.z, sv.w), xk, &acc[8]);
+            };
+            uint2 q0 = pmx4_ld_q2_sel(q_chunk0 + u64(get_k(0u)) * u64(n_words), d1, fast_vec2);
+            uint2 q1 = (e1 > 1u) ? pmx4_ld_q2_sel(q_chunk0 + u64(get_k(1u)) * u64(n_words), d1, fast_vec2)
+                                 : make_uint2(0u, 0u);
+            uint2 q2 = (e1 > 2u) ? pmx4_ld_q2_sel(q_chunk0 + u64(get_k(2u)) * u64(n_words), d1, fast_vec2)
+                                 : make_uint2(0u, 0u);
+            uint2 q3 = (e1 > 3u) ? pmx4_ld_q2_sel(q_chunk0 + u64(get_k(3u)) * u64(n_words), d1, fast_vec2)
+                                 : make_uint2(0u, 0u);
+            auto step4 = [&](u32 idx, uint2& qr) {
+                uint2 qv = qr;
+                if (idx + 4u < e1)
+                    qr = pmx4_ld_q2_sel(q_chunk0 + u64(get_k(idx + 4u)) * u64(n_words), d1, fast_vec2);
+                do_one(idx, qv);
+            };
+            u32 idx = 0u;
+#pragma unroll 1
+            for (; idx + 3u < e1; idx += 4u) {
+                step4(idx + 0u, q0);
+                step4(idx + 1u, q1);
+                step4(idx + 2u, q2);
+                step4(idx + 3u, q3);
             }
+            if (idx + 0u < e1) do_one(idx + 0u, q0);
+            if (idx + 1u < e1) do_one(idx + 1u, q1);
+            if (idx + 2u < e1) do_one(idx + 2u, q2);
         }
-        prim::block_sync();
+        __syncwarp(smask);
     }
 
+    prim::block_sync();
 #pragma unroll
     for (u32 j = 0u; j < 16u; j++) acc[j] += __shfl_xor_sync(0xFFFFFFFFu, acc[j], 16u);
     if (warp > 0u && lane < 16u) {
@@ -468,6 +520,7 @@ ds41_pmx4_dgrp_zskip_w4(const mma::x_t* __restrict__ x, const u8* __restrict__ w
     prim::block_sync();
     if (nr == 1u) pmx4_zskip_dgrp_4w<1u>(x, part, sm, 1u, n, k, ks, tid);
     else if (nr == 2u) pmx4_zskip_dgrp_4w<2u>(x, part, sm, 2u, n, k, ks, tid);
+    else if (nr == 3u) pmx4_zskip_dgrp_4w<3u>(x, part, sm, 3u, n, k, ks, tid);
     else pmx4_zskip_dgrp_4w<4u>(x, part, sm, nr, n, k, ks, tid);
 }
 #endif
