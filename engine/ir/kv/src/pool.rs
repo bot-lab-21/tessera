@@ -108,6 +108,8 @@ pub struct Stats {
     pub active: usize,
     /// Rows live runs may grow to.
     pub worst: usize,
+    /// Rows in pages only retained runs hold.
+    pub idle: usize,
     pub live_runs: usize,
     pub kept_runs: usize,
 }
@@ -256,6 +258,7 @@ impl Pool {
         let mut stats = Stats {
             size: self.live.len() * self.page,
             active: self.active * self.page,
+            idle: self.reclaimable * self.page,
             ..Stats::default()
         };
         for run in self.slots.iter().filter_map(|s| s.run.as_ref()) {

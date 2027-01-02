@@ -25,6 +25,7 @@ tessera_engine_settings::declare_registry!(KV = "kv");
 tessera_engine_settings::declare_metric!(SIZE in KV = Gauge "vllm:kv_cache_size_tokens", "Rows in the kept-row pool.");
 tessera_engine_settings::declare_metric!(ACTIVE in KV = Gauge "vllm:kv_active_tokens", "Rows in pages live answers hold.");
 tessera_engine_settings::declare_metric!(WORST in KV = Gauge "tessera:kv_worst_tokens", "Rows live answers may grow to.");
+tessera_engine_settings::declare_metric!(IDLE in KV = Gauge "tessera:kv_reclaimable_tokens", "Rows only finished answers hold.");
 tessera_engine_settings::declare_metric!(LIVE in KV = Gauge "tessera:kv_live_runs", "Answers that hold kept rows.");
 tessera_engine_settings::declare_metric!(RETAINED in KV = Gauge "tessera:kv_kept_runs", "Finished answers whose rows stay.");
 tessera_engine_settings::declare_metric!(HITS in KV = Counter "tessera:kv_hits_total", "Prompts that started on kept rows.");
@@ -263,7 +264,7 @@ pub struct Kept {
     pub(crate) pending_deferred: Vec<u32>,
     hits: u64,
     misses: u64,
-    gauges: [GaugeSlot; 5],
+    gauges: [GaugeSlot; 6],
 }
 
 impl Kept {
@@ -302,7 +303,7 @@ impl Kept {
             pending_deferred: Vec::new(),
             hits: 0,
             misses: 0,
-            gauges: [&*SIZE, &*ACTIVE, &*WORST, &*LIVE, &*RETAINED].map(GaugeSlot::new),
+            gauges: [&*SIZE, &*ACTIVE, &*WORST, &*IDLE, &*LIVE, &*RETAINED].map(GaugeSlot::new),
         }
     }
 
@@ -703,7 +704,7 @@ impl Kept {
     /// Sets the pool's gauges.
     pub fn publish(&self) {
         let s = self.pool.stats();
-        let vals = [s.size, s.active, s.worst, s.live_runs, s.kept_runs];
+        let vals = [s.size, s.active, s.worst, s.idle, s.live_runs, s.kept_runs];
         for (g, v) in self.gauges.iter().zip(vals) {
             g.set(v);
         }

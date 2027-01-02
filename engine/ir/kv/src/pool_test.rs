@@ -15,7 +15,7 @@ fn admission_snapshot_and_oldest() {
     assert_eq!((s.size, s.active, s.worst), (8, 2, 6));
     p.retain(a).unwrap();
     let s = p.stats();
-    assert_eq!((s.live_runs, s.kept_runs, s.active), (0, 1, 0));
+    assert_eq!((s.live_runs, s.kept_runs, s.active, s.idle), (0, 1, 0, 2));
     p.release(a).unwrap();
     p.reserve(T, 1, 8).unwrap();
 
