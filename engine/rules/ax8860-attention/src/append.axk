@@ -1,6 +1,7 @@
 # kept[slots[r] * context + pos] = x[r]. The last of equal rows stays.
 kernel append
 
+param n_cores = 1 in [1, 4]
 param batch = 1
 param width = 1024
 param slots = 8
@@ -10,6 +11,10 @@ param fp32_rows = 0 in [0, 1]
 param fp32_kept = 0 in [0, 1]
 # Rows of one segment.
 param rows = 64
+# Pairs per chunk for order check.
+param check_rows = 256
+
+cores n_cores
 
 let total = slots * context
 assert total <= 1 << 23, "a row number must be exact in fp32"
@@ -30,35 +35,37 @@ if fp32_kept == 1 {
 include "ids.axk"
 const slot_rows = teng.fp32(context)
 const unity32 = teng.fp32(1.0)
+const zero32 = teng.fp32(0.0)
 # The low 16 bits of `whole + n` are `n`.
 const whole = teng.fp32(12582912.0)
 const middle = teng.fp32(-32767.5)
 const down_16 = teng.fp32(1.0 / 65536)
 const up_16 = teng.fp32(-65536.0)
 if ring == 1 {
-    const zero32 = teng.fp32(0.0)
     const cap_m1 = teng.fp32(1.0 * (context - 1))
     const inv_cap = teng.fp32(1.0 / context)
     const cap_shift = teng.fp32(0.5 - 0.5 / context)
     const slots_lim = teng.fp32(1.0 * slots)
     const last_slot = teng.fp32(1.0 * (slots - 1))
-    const next_128 = teng.fp32(128.0)
+    const step_8 = teng.fp32(8.0)
     const byte_3 = teng.fp32(16777216.0)
+    const ramp_init = sdma.words(1065353216, 1073741824, 1077936128, 1082130432, 1084227584, 1086324736, 1088421888, 1090519040)
 }
 
 def join(list, halves) {
     list[:] = dau.pack(halves[:, ..1])
 }
 
-def to_values_u32(values, src, count) {
-    buffer digits bf16[count, 4]
-    to_digits(digits, src, count)
-    f1 = load byte_1
-    f2 = load byte_2
-    f3 = load byte_3
-    values[:] = teng.mul_add(digits[:, 1..2], f1, digits[:, ..1]) on teng[0]
-    values[:] = teng.mul_add(digits[:, 2..3], f2, values) on teng[0]
-    values[:] = teng.mul_add(digits[:, 3..4], f3, values) on teng[0]
+def to_s32_list(list, number, all, base, center, down, up) {
+    buffer high fp32[all, 1]
+    buffer low fp32[all, 1]
+    buffer parts fp32[all, 2]
+    high[:] = teng.add(number, center) on teng[0]
+    parts[:, 1..2] = teng.mul_add(high, down, base) on teng[0]
+    high[:] = teng.sub(parts[:, 1..2], base) on teng[0]
+    low[:] = teng.mul_add(high, up, number) on teng[0]
+    parts[:, ..1] = teng.add(low, base) on teng[0]
+    join(bf16[2 * all] of list, bf16[2 * all, 2] of parts)
 }
 
 def fill(data, first, count, all) {
@@ -68,127 +75,295 @@ def fill(data, first, count, all) {
     }
 }
 
-for block in 0..div_ceil(batch, rows) {
-    let first = block * rows
-    let count = min(rows, batch - first)
-    # A list has a multiple of 8 rows. The last row fills it.
-    let all = div_ceil(count, 8) * 8
+def ring_nums(number, valid_b, digits, all, one, zero, m_one, stride, base_w, cm1, ic, sh, slim, ls) {
+    f1 = load byte_1
+    f2 = load byte_2
+    f3 = load byte_3
+    buffer slot_vals fp32[all, 1]
+    buffer ps fp32[all, 1]
+    slot_vals[:] = teng.mul_add(digits[..all, 1..2], f1, digits[..all, ..1]) on teng[0]
+    slot_vals[:] = teng.mul_add(digits[..all, 2..3], f2, slot_vals) on teng[0]
+    slot_vals[:] = teng.mul_add(digits[..all, 3..4], f3, slot_vals) on teng[0]
+    ps[:] = teng.mul_add(digits[all.., 1..2], f1, digits[all.., ..1]) on teng[1]
+    ps[:] = teng.mul_add(digits[all.., 2..3], f2, ps) on teng[1]
+
+    valid_b[:] = teng.sub(slim, slot_vals) on teng[0]
+    valid_b[:] = teng.max(valid_b, zero) on teng[0]
+    valid_b[:] = teng.min(valid_b, one) on teng[0]
+    buffer safe_slot fp32[all, 1]
+    safe_slot[:] = teng.max(slot_vals, zero) on teng[0]
+    safe_slot[:] = teng.min(safe_slot, ls) on teng[0]
+
+    buffer q fp32[all, 1]
+    buffer rem fp32[all, 1]
+    buffer corr fp32[all, 1]
+    q[:] = teng.mul_sub(ps, ic, sh) on teng[1]
+    q[:] = teng.add(q, base_w) on teng[1]
+    q[:] = teng.sub(q, base_w) on teng[1]
+    rem[:] = teng.mul_sub(q, stride, ps) on teng[1]
+    rem[:] = teng.sub(zero, rem) on teng[1]
+    corr[:] = teng.max(rem, m_one) on teng[1]
+    corr[:] = teng.min(corr, zero) on teng[1]
+    q[:] = teng.add(q, corr) on teng[1]
+    rem[:] = teng.sub(rem, cm1) on teng[1]
+    corr[:] = teng.min(rem, one) on teng[1]
+    corr[:] = teng.max(corr, zero) on teng[1]
+    q[:] = teng.add(q, corr) on teng[1]
+    rem[:] = teng.mul_sub(q, stride, ps) on teng[1]
+    rem[:] = teng.sub(zero, rem) on teng[1]
+
+    number[:] = teng.mul_add(safe_slot, stride, rem) on teng[0]
+}
+
+def pair_bad(out_bad, start_row, n) {
+    let all_n = div_ceil(n, 8) * 8
+    buffer ids s32[4, all_n]
+    ids[0, ..n] = load slot[start_row..+n] on sdma[0]
+    ids[1, ..n] = load position[start_row..+n] on sdma[1]
+    ids[2, ..n] = load slot[start_row + 1..+n] on sdma[0]
+    ids[3, ..n] = load position[start_row + 1..+n] on sdma[1]
+    for i in n..all_n {
+        ids[0, i..+1] = load slot[start_row + n - 1..+1] on sdma[0]
+        ids[1, i..+1] = load position[start_row + n - 1..+1] on sdma[1]
+        ids[2, i..+1] = load slot[start_row + n..+1] on sdma[0]
+        ids[3, i..+1] = load position[start_row + n..+1] on sdma[1]
+    }
+    one = load unity32
+    zero = load zero32
+    stride = load slot_rows
+    buffer da fp32[all_n, 1]
+    buffer db fp32[all_n, 1]
+    buffer gt fp32[all_n, 1]
     if ring == 1 {
-        let ramp_n = div_ceil(all, 128) * 128
-        segment {
-            keep buffer list s32[all]
-            keep buffer valid_b fp32[all, 1]
-            keep buffer inv_v fp32[all, 1]
-            keep buffer is_last fp32[all, 1]
-            keep buffer any_v fp32[1, 1]
-            buffer slot_ids s32[all]
-            buffer pos_ids s32[all]
-            slot_ids[..count] = load slot[first..+count] on sdma[0]
-            pos_ids[..count] = load position[first..+count] on sdma[1]
-            for i in count..all {
-                slot_ids[i..+1] = load slot[first + count - 1..+1] on sdma[0]
-                pos_ids[i..+1] = load position[first + count - 1..+1] on sdma[1]
-            }
-            buffer slot_vals fp32[all, 1]
-            buffer ps fp32[all, 1]
-            to_values_u32(slot_vals, slot_ids, all)
-            to_values(ps, pos_ids, all)
-            one = load unity32
-            zero = load zero32
-            m_one = load minus_one
-            stride = load slot_rows
-            base = load whole
-            center = load middle
-            down = load down_16
-            up = load up_16
-            cm1 = load cap_m1
-            ic = load inv_cap
-            sh = load cap_shift
-            slim = load slots_lim
-            ls = load last_slot
-            c128 = load next_128
-            valid_b[:] = teng.sub(slim, slot_vals) on teng[0]
-            valid_b[:] = teng.max(valid_b, zero) on teng[0]
-            valid_b[:] = teng.min(valid_b, one) on teng[0]
-            if count < all {
-                valid_b[count..all, :] = teng.min(zero, zero) on teng[0]
-            }
-            inv_v[:] = teng.sub(one, valid_b) on teng[0]
-            buffer steps bf16[1, 128]
-            buffer ramp fp32[1, ramp_n]
-            count_steps(steps)
-            ramp[:, ..128] = teng.mul(steps, one) on teng[0]
-            for j in 1..ramp_n / 128 {
-                ramp[:, 128 * j..+128] = teng.add(ramp[:, 128 * j - 128..+128], c128) on teng[0]
-            }
-            buffer score fp32[all, 1]
-            score[:] = teng.mul(valid_b, fp32[all, 1] of ramp[0, ..all]) on teng[0]
-            buffer sc2 fp32[2, all]
-            sc2[0, :] = teng.mul(fp32[1, all] of score, one) on teng[0]
-            sc2[1, :] = teng.mul(fp32[1, all] of score, one) on teng[0]
-            buffer best2 fp32[2, 1]
-            best2[:] = teng.row_max(sc2) on teng[0]
-            any_v[:] = teng.mul(best2[..1, :], one) on teng[0]
-            buffer diff fp32[all, 1]
-            diff[:] = teng.sub(best2[..1, :], score) on teng[0]
-            diff[:] = teng.mul(diff, diff) on teng[0]
-            diff[:] = teng.sub(one, diff) on teng[0]
-            is_last[:] = teng.max(diff, zero) on teng[0]
-            buffer safe_slot fp32[all, 1]
-            safe_slot[:] = teng.max(slot_vals, zero) on teng[0]
-            safe_slot[:] = teng.min(safe_slot, ls) on teng[0]
-            buffer q fp32[all, 1]
-            buffer rem fp32[all, 1]
-            buffer corr fp32[all, 1]
-            q[:] = teng.mul_sub(ps, ic, sh) on teng[0]
-            q[:] = teng.add(q, base) on teng[0]
-            q[:] = teng.sub(q, base) on teng[0]
-            rem[:] = teng.mul_sub(q, stride, ps) on teng[0]
-            rem[:] = teng.sub(zero, rem) on teng[0]
-            corr[:] = teng.max(rem, m_one) on teng[0]
-            corr[:] = teng.min(corr, zero) on teng[0]
-            q[:] = teng.add(q, corr) on teng[0]
-            rem[:] = teng.sub(rem, cm1) on teng[0]
-            corr[:] = teng.min(rem, one) on teng[0]
-            corr[:] = teng.max(corr, zero) on teng[0]
-            q[:] = teng.add(q, corr) on teng[0]
-            rem[:] = teng.mul_sub(q, stride, ps) on teng[0]
-            rem[:] = teng.sub(zero, rem) on teng[0]
-            buffer number fp32[all, 1]
-            number[:] = teng.mul_add(safe_slot, stride, rem) on teng[0]
-            buffer picked_n fp32[all, 1]
-            picked_n[:] = teng.mul(number, is_last) on teng[0]
-            buffer nr2 fp32[2, all]
-            nr2[0, :] = teng.mul(fp32[1, all] of picked_n, one) on teng[0]
-            nr2[1, :] = teng.mul(fp32[1, all] of picked_n, one) on teng[0]
-            buffer ln2 fp32[2, 1]
-            ln2[:] = teng.sum(nr2) on teng[0]
-            number[:] = teng.mul(number, valid_b) on teng[0]
-            number[:] = teng.mul_add(ln2[..1, :], inv_v, number) on teng[0]
-            buffer high fp32[all, 1]
-            buffer low fp32[all, 1]
-            buffer parts fp32[all, 2]
-            high[:] = teng.add(number, center) on teng[0]
-            parts[:, 1..2] = teng.mul_add(high, down, base) on teng[0]
-            high[:] = teng.sub(parts[:, 1..2], base) on teng[0]
-            low[:] = teng.mul_add(high, up, number) on teng[0]
-            parts[:, ..1] = teng.add(low, base) on teng[0]
-            join(bf16[2 * all] of list, bf16[2 * all, 2] of parts)
-        }
-        when s32[1] of any_v {
+        m_one = load minus_one
+        base_w = load whole
+        cm1 = load cap_m1
+        ic = load inv_cap
+        sh = load cap_shift
+        slim = load slots_lim
+        ls = load last_slot
+        buffer digits bf16[4 * all_n, 4]
+        to_digits(digits, ids, 4 * all_n)
+        buffer va fp32[all_n, 1]
+        buffer vb fp32[all_n, 1]
+        ring_nums(da, va, digits[..2 * all_n, :], all_n, one, zero, m_one, stride, base_w, cm1, ic, sh, slim, ls)
+        ring_nums(db, vb, digits[2 * all_n.., :], all_n, one, zero, m_one, stride, base_w, cm1, ic, sh, slim, ls)
+        gt[:] = teng.sub(db, da) on teng[0]
+        gt[:] = teng.max(gt, zero) on teng[0]
+        gt[:] = teng.min(gt, one) on teng[0]
+        gt[:] = teng.mul(gt, va) on teng[0]
+        gt[:] = teng.mul(gt, vb) on teng[0]
+    } else {
+        buffer values fp32[4 * all_n, 1]
+        to_values(values, ids, 4 * all_n)
+        da[:] = teng.mul_add(values[..all_n, :], stride, values[all_n..2 * all_n, :]) on teng[0]
+        db[:] = teng.mul_add(values[2 * all_n..3 * all_n, :], stride, values[3 * all_n.., :]) on teng[1]
+        gt[:] = teng.sub(db, da) on teng[0]
+        gt[:] = teng.max(gt, zero) on teng[0]
+        gt[:] = teng.min(gt, one) on teng[0]
+    }
+    buffer bad_v fp32[all_n, 1]
+    bad_v[:] = teng.sub(one, gt) on teng[0]
+    buffer sc2 fp32[2, all_n]
+    sc2[0, :] = teng.mul(fp32[1, all_n] of bad_v, one) on teng[0]
+    sc2[1, :] = teng.mul(fp32[1, all_n] of bad_v, one) on teng[0]
+    buffer best2 fp32[2, 1]
+    best2[:] = teng.row_max(sc2) on teng[0]
+    out_bad[:] = teng.mul(best2[..1, :], one) on teng[0]
+}
+
+def write_range(r_start, r_len) {
+    for block in 0..div_ceil(r_len, rows) {
+        let first = r_start + block * rows
+        let count = min(rows, r_start + r_len - first)
+        # A list has a multiple of 8 rows. The last row fills it.
+        let all = div_ceil(count, 8) * 8
+        if ring == 1 {
             segment {
+                keep buffer list s32[all]
+                keep buffer valid_b fp32[all, 1]
+                keep buffer inv_v fp32[all, 1]
+                keep buffer last_src s32[8]
+                keep buffer any_v fp32[1, 1]
+                buffer ids s32[2, all]
+                ids[0, ..count] = load slot[first..+count] on sdma[0]
+                ids[1, ..count] = load position[first..+count] on sdma[1]
+                for i in count..all {
+                    ids[0, i..+1] = load slot[first + count - 1..+1] on sdma[0]
+                    ids[1, i..+1] = load position[first + count - 1..+1] on sdma[1]
+                }
+                buffer digits bf16[2 * all, 4]
+                to_digits(digits, ids, 2 * all)
                 one = load unity32
                 zero = load zero32
-                buffer last_d fp32[1, width]
-                last_d[:] = teng.min(zero, zero) on teng[0]
+                m_one = load minus_one
+                stride = load slot_rows
+                base = load whole
+                center = load middle
+                down = load down_16
+                up = load up_16
+                cm1 = load cap_m1
+                ic = load inv_cap
+                sh = load cap_shift
+                slim = load slots_lim
+                ls = load last_slot
+                buffer number fp32[all, 1]
+                ring_nums(number, valid_b, digits, all, one, zero, m_one, stride, base, cm1, ic, sh, slim, ls)
+                if count < all {
+                    valid_b[count..all, :] = teng.min(zero, zero) on teng[0]
+                }
+                inv_v[:] = teng.sub(one, valid_b) on teng[0]
+
+                if count == 1 {
+                    any_v[:] = teng.mul(valid_b[..1, :], one) on teng[0]
+                    to_s32_list(list, number, all, base, center, down, up)
+                } else {
+                    ri = load ramp_init
+                    s8 = load step_8
+                    buffer ramp fp32[1, all]
+                    ramp[:, ..8] = teng.mul(fp32[1, 8] of ri, one) on teng[0]
+                    for j in 1..all / 8 {
+                        ramp[:, 8 * j..+8] = teng.add(ramp[:, 8 * j - 8..+8], s8) on teng[0]
+                    }
+                    buffer score fp32[all, 1]
+                    score[:] = teng.mul(valid_b, fp32[all, 1] of ramp[0, ..all]) on teng[0]
+                    buffer sc2 fp32[2, all]
+                    sc2[0, :] = teng.mul(fp32[1, all] of score, one) on teng[0]
+                    sc2[1, :] = teng.mul(fp32[1, all] of score, one) on teng[0]
+                    buffer best2 fp32[2, 1]
+                    best2[:] = teng.row_max(sc2) on teng[0]
+                    any_v[:] = teng.mul(best2[..1, :], one) on teng[0]
+                    buffer diff fp32[all, 1]
+                    buffer is_last fp32[all, 1]
+                    diff[:] = teng.sub(best2[..1, :], score) on teng[0]
+                    diff[:] = teng.mul(diff, diff) on teng[0]
+                    diff[:] = teng.sub(one, diff) on teng[0]
+                    is_last[:] = teng.max(diff, zero) on teng[0]
+
+                    buffer picked_n fp32[all, 1]
+                    picked_n[:] = teng.mul(number, is_last) on teng[0]
+                    buffer nr2 fp32[2, all]
+                    nr2[0, :] = teng.mul(fp32[1, all] of picked_n, one) on teng[0]
+                    nr2[1, :] = teng.mul(fp32[1, all] of picked_n, one) on teng[0]
+                    buffer ln2 fp32[2, 1]
+                    ln2[:] = teng.sum(nr2) on teng[0]
+                    number[:] = teng.mul(number, valid_b) on teng[0]
+                    number[:] = teng.mul_add(ln2[..1, :], inv_v, number) on teng[0]
+                    to_s32_list(list, number, all, base, center, down, up)
+
+                    # Block-local row index of last valid row in x[first..+count]: max(best2 - 1, 0).
+                    buffer l1 fp32[1, 1]
+                    buffer lidx fp32[8, 1]
+                    l1[:] = teng.add(best2[..1, :], m_one) on teng[1]
+                    l1[:] = teng.max(l1, zero) on teng[1]
+                    lidx[:] = teng.mul(l1, one) on teng[1]
+                    to_s32_list(last_src, lidx, 8, base, center, down, up)
+                }
+            }
+            when s32[1] of any_v {
+                segment {
+                    one = load unity32
+                    if count == 1 {
+                        if fp32_rows == 1 {
+                            buffer data fp32[all, width]
+                            fill(data, first, 1, all)
+                            if fp32_kept == 1 {
+                                kept[list, :] = store data on sdma[1]
+                            } else {
+                                buffer other bf16[all, width]
+                                other[:] = teng.mul(data, one) on teng[1]
+                                kept[list, :] = store other on sdma[1]
+                            }
+                        } else {
+                            buffer data bf16[all, width]
+                            fill(data, first, 1, all)
+                            if fp32_kept == 0 {
+                                kept[list, :] = store data on sdma[1]
+                            } else {
+                                buffer other fp32[all, width]
+                                other[:] = teng.mul(data, one) on teng[1]
+                                kept[list, :] = store other on sdma[1]
+                            }
+                        }
+                    } else {
+                        let units = min(4, all / 8)
+                        let x_blk = x[first..+count, :]
+                        if fp32_rows == 1 {
+                            buffer data fp32[all, width]
+                            buffer last_d fp32[8, width]
+                            fill(data, first, count, all)
+                            last_d[:] = load x_blk[last_src, :] on sdma[1]
+                            for u in 0..units {
+                                let lo = u * all / units
+                                let hi = (u + 1) * all / units
+                                data[lo..hi, :] = teng.mul(data[lo..hi, :], valid_b[lo..hi, :]) on teng[u]
+                                data[lo..hi, :] = teng.mul_add(last_d[..1, :], inv_v[lo..hi, :], data[lo..hi, :]) on teng[u]
+                            }
+                            if fp32_kept == 1 {
+                                kept[list, :] = store data on sdma[1]
+                            } else {
+                                buffer other bf16[all, width]
+                                for u in 0..units {
+                                    let lo = u * all / units
+                                    let hi = (u + 1) * all / units
+                                    other[lo..hi, :] = teng.mul(data[lo..hi, :], one) on teng[u]
+                                }
+                                kept[list, :] = store other on sdma[1]
+                            }
+                        } else {
+                            buffer data bf16[all, width]
+                            buffer last_b bf16[8, width]
+                            fill(data, first, count, all)
+                            last_b[:] = load x_blk[last_src, :] on sdma[1]
+                            buffer last_d fp32[1, width]
+                            last_d[:] = teng.mul(last_b[..1, :], one) on teng[0]
+                            if fp32_kept == 0 {
+                                buffer other bf16[all, width]
+                                for u in 0..units {
+                                    let lo = u * all / units
+                                    let hi = (u + 1) * all / units
+                                    other[lo..hi, :] = teng.mul(data[lo..hi, :], valid_b[lo..hi, :]) on teng[u]
+                                    other[lo..hi, :] = teng.mul_add(last_d, inv_v[lo..hi, :], other[lo..hi, :]) on teng[u]
+                                }
+                                kept[list, :] = store other on sdma[1]
+                            } else {
+                                buffer other fp32[all, width]
+                                for u in 0..units {
+                                    let lo = u * all / units
+                                    let hi = (u + 1) * all / units
+                                    other[lo..hi, :] = teng.mul(data[lo..hi, :], valid_b[lo..hi, :]) on teng[u]
+                                    other[lo..hi, :] = teng.mul_add(last_d, inv_v[lo..hi, :], other[lo..hi, :]) on teng[u]
+                                }
+                                kept[list, :] = store other on sdma[1]
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            segment {
+                buffer ids s32[2, all]
+                ids[0, ..count] = load slot[first..+count] on sdma[0]
+                ids[1, ..count] = load position[first..+count] on sdma[1]
+                for i in count..all {
+                    ids[0, i..+1] = load slot[first + count - 1..+1] on sdma[0]
+                    ids[1, i..+1] = load position[first + count - 1..+1] on sdma[1]
+                }
+                buffer values fp32[2 * all, 1]
+                to_values(values, ids, 2 * all)
+                one = load unity32
+                stride = load slot_rows
+                base = load whole
+                center = load middle
+                down = load down_16
+                up = load up_16
+                buffer number fp32[all, 1]
+                number[:] = teng.mul_add(values[..all, :], stride, values[all.., :]) on teng[0]
+                buffer list s32[all]
+                to_s32_list(list, number, all, base, center, down, up)
                 if fp32_rows == 1 {
                     buffer data fp32[all, width]
                     fill(data, first, count, all)
-                    for r in 0..count {
-                        last_d[:] = teng.mul_add(data[r..+1, :], is_last[r..+1, :], last_d) on teng[0]
-                    }
-                    data[:] = teng.mul(data, valid_b) on teng[0]
-                    data[:] = teng.mul_add(last_d, inv_v, data) on teng[0]
                     if fp32_kept == 1 {
                         kept[list, :] = store data on sdma[1]
                     } else {
@@ -199,73 +374,75 @@ for block in 0..div_ceil(batch, rows) {
                 } else {
                     buffer data bf16[all, width]
                     fill(data, first, count, all)
-                    for r in 0..count {
-                        buffer tmp fp32[1, width]
-                        tmp[:] = teng.mul(data[r..+1, :], is_last[r..+1, :]) on teng[0]
-                        last_d[:] = teng.add(last_d, tmp) on teng[0]
-                    }
                     if fp32_kept == 0 {
-                        buffer other bf16[all, width]
-                        other[:] = teng.mul(data, valid_b) on teng[0]
-                        other[:] = teng.mul_add(last_d, inv_v, other) on teng[0]
-                        kept[list, :] = store other on sdma[1]
+                        kept[list, :] = store data on sdma[1]
                     } else {
                         buffer other fp32[all, width]
-                        other[:] = teng.mul(data, valid_b) on teng[0]
-                        other[:] = teng.mul_add(last_d, inv_v, other) on teng[0]
+                        other[:] = teng.mul(data, one) on teng[1]
                         kept[list, :] = store other on sdma[1]
                     }
                 }
             }
         }
-    } else {
+    }
+}
+
+# For ring wrap-around, process waves of at most `context` rows with core barriers between waves.
+let wave_n = batch * (ring == 0) + min(batch, context) * (ring == 1)
+let waves = div_ceil(batch, wave_n)
+
+for wave in 0..waves {
+    if ring == 1 && cores > 1 && wave > 0 {
         segment {
-            buffer ids s32[2, all]
-            ids[0, ..count] = load slot[first..+count] on sdma[0]
-            ids[1, ..count] = load position[first..+count] on sdma[1]
-            for i in count..all {
-                ids[0, i..+1] = load slot[first + count - 1..+1] on sdma[0]
-                ids[1, i..+1] = load position[first + count - 1..+1] on sdma[1]
+            exchange
+        }
+    }
+    let w_start = wave * wave_n
+    let w_len = min(wave_n, batch - w_start)
+    if cores == 1 {
+        write_range(w_start, w_len)
+    } else {
+        if w_len == 1 {
+            if core == 0 {
+                write_range(w_start, 1)
             }
-            buffer values fp32[2 * all, 1]
-            to_values(values, ids, 2 * all)
-            one = load unity32
-            stride = load slot_rows
-            base = load whole
-            center = load middle
-            down = load down_16
-            up = load up_16
-            buffer number fp32[all, 1]
-            buffer high fp32[all, 1]
-            buffer low fp32[all, 1]
-            buffer parts fp32[all, 2]
-            number[:] = teng.mul_add(values[..all, :], stride, values[all.., :]) on teng[0]
-            high[:] = teng.add(number, center) on teng[0]
-            parts[:, 1..2] = teng.mul_add(high, down, base) on teng[0]
-            high[:] = teng.sub(parts[:, 1..2], base) on teng[0]
-            low[:] = teng.mul_add(high, up, number) on teng[0]
-            parts[:, ..1] = teng.add(low, base) on teng[0]
-            buffer list s32[all]
-            join(bf16[2 * all] of list, bf16[2 * all, 2] of parts)
-            if fp32_rows == 1 {
-                buffer data fp32[all, width]
-                fill(data, first, count, all)
-                if fp32_kept == 1 {
-                    kept[list, :] = store data on sdma[1]
-                } else {
-                    buffer other bf16[all, width]
-                    other[:] = teng.mul(data, one) on teng[1]
-                    kept[list, :] = store other on sdma[1]
+        } else {
+            let pairs = w_len - 1
+            let chunks = div_ceil(pairs, check_rows)
+            let n0 = min(check_rows, pairs)
+            segment {
+                keep buffer is_bad fp32[1, 1]
+                keep buffer run_par fp32[1, 1]
+                keep buffer run_seq fp32[1, 1]
+                pair_bad(is_bad, w_start, n0)
+                if chunks == 1 {
+                    one = load unity32
+                    run_seq[:] = teng.mul(is_bad, one) on teng[0]
+                    run_par[:] = teng.sub(one, is_bad) on teng[0]
                 }
-            } else {
-                buffer data bf16[all, width]
-                fill(data, first, count, all)
-                if fp32_kept == 0 {
-                    kept[list, :] = store data on sdma[1]
-                } else {
-                    buffer other fp32[all, width]
-                    other[:] = teng.mul(data, one) on teng[1]
-                    kept[list, :] = store other on sdma[1]
+            }
+            for ck in 1..chunks {
+                let start_row = w_start + ck * check_rows
+                let n = min(check_rows, pairs - ck * check_rows)
+                segment {
+                    buffer c_bad fp32[1, 1]
+                    pair_bad(c_bad, start_row, n)
+                    is_bad[:] = teng.max(is_bad, c_bad) on teng[0]
+                    if ck == chunks - 1 {
+                        one = load unity32
+                        run_seq[:] = teng.mul(is_bad, one) on teng[0]
+                        run_par[:] = teng.sub(one, is_bad) on teng[0]
+                    }
+                }
+            }
+            let c_start = w_start + core * w_len / cores
+            let c_own = w_start + (core + 1) * w_len / cores - c_start
+            when s32[1] of run_par {
+                write_range(c_start, c_own)
+            }
+            if core == 0 {
+                when s32[1] of run_seq {
+                    write_range(w_start, w_len)
                 }
             }
         }

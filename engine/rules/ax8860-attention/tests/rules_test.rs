@@ -11,7 +11,9 @@ use tessera_trace::{EntryKind::*, Model, Norm, Role, Role::Logits, Weights};
 
 fn steps(mut p: Parity, first: Vec<[u32; 2]>, st: [u32; 3], at: [usize; 2], r: &[&str]) {
     let row = |i: usize| [i as u32 % 3, st[i % 3] + i as u32 / 3];
-    let tail = (st[0] < at[1] as u32).then(|| [0..9, 9..10].map(|rs| rs.map(row).collect()));
+    let dups = [0, 1, 2, 2, 3, 4, 4, 5, 6, 6, 7, 8];
+    let tail = (st[0] < at[1] as u32)
+        .then(|| [&dups[..], &[9]].map(|s| s.iter().map(|&i| row(i)).collect()));
     for ids in std::iter::once(first).chain(tail.into_iter().flatten()) {
         let sz = [(Rows, ids.len() as u64), (Context, at[1] as u64)];
         let (mut x, col) = (p.inputs(&sz), |i| u32t(ids.iter().map(|d| d[i]).collect()));
@@ -71,6 +73,7 @@ fn attends_kept_rows() {
         }
         let (mut p, mut c) = (Parity::new(&g, pins), device(Pins::default()));
         p.device.knobs.parse("ax8860_attention:products=1").unwrap();
+        p.device.knobs.parse("ax8860_append:check_rows=8").unwrap();
         let r = |i: usize| (0..starts[i]).map(move |at| [i as u32, at]);
         steps(p, (0..3).flat_map(r).collect(), starts, [4, ctx], &rules);
         c.kept = kept::named("paged").unwrap();

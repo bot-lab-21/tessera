@@ -1,7 +1,7 @@
 //! Writes rows into kept rows by slot and position.
 
 use crate::BEAT_BYTES;
-use tessera_ax8860_axk::{AxKernel, Axk, LACKS, fp32_flag};
+use tessera_ax8860_axk::{AxKernel, Axk, LACKS, fp32_flag, pick_cores};
 use tessera_graph::Op;
 use tessera_lower::{Draft, T, Term, Tree, plan_target};
 
@@ -14,6 +14,12 @@ tessera_lower::knob_table! {
     kernel "ax8860_append" as AppendTune;
     // Most rows of one segment.
     rows = u32::MAX as usize, knob 1..=u32::MAX as u64;
+    // Pairs per chunk for order check.
+    check_rows = 256, knob 8..=1024;
+    // Minimum rows to split across 4 cores.
+    core_rows = 8, knob 1..=u32::MAX as u64;
+    // Maximum cores for one launch.
+    max_cores = 4, knob 1..=4;
 }
 
 fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
@@ -48,7 +54,10 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     }
     let batch = len / width;
     let tune = AppendTune::at(&tree.knobs, plan_target(tree, batch));
+    let cores = pick_cores(batch, tune.core_rows(), tune.max_cores());
+    let wave = if ring { context.min(batch) } else { batch };
     let params = [
+        ("n_cores", cores),
         ("batch", batch),
         ("width", width),
         ("slots", node.shape[0]),
@@ -56,8 +65,10 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         ("ring", usize::from(ring)),
         ("fp32_rows", fp32_flag(x_form)?),
         ("fp32_kept", fp32_flag(form)?),
+        ("check_rows", tune.check_rows()),
     ];
-    let (text, _) = KERNEL.largest(tree, &params, "rows", batch.min(tune.rows()))?;
+    let max_rows = wave.div_ceil(cores).min(tune.rows()).max(1);
+    let (text, _) = KERNEL.largest(tree, &params, "rows", max_rows)?;
     let kernel = AxKernel {
         name: "ax8860_append",
         text,

@@ -19,6 +19,8 @@ const WIDTH_STEP: usize = 16;
 
 tessera_lower::knob_table! {
     kernel "ax8860_rope_adj" as RopeAdjTune;
+    // Most rows of one segment per core.
+    row_tile = u32::MAX as usize, knob 1..=u32::MAX as u64;
     core_rows = 4, knob 1..=1024;
     max_cores = 4, knob 1..=4;
 }
@@ -85,7 +87,8 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         ),
         ("swap_words", Const::Words(swap_words(width, width, false))),
     ];
-    let (text, _) = KERNEL.largest_with(tree, &params, &consts, "row_tile", 1)?;
+    let max_tile = batch.div_ceil(cores).min(tune.row_tile()).max(1);
+    let (text, _) = KERNEL.largest_with(tree, &params, &consts, "row_tile", max_tile)?;
     let kernel = AxKernel {
         name: "ax8860_rope_adj",
         text,
