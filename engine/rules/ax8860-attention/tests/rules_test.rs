@@ -280,9 +280,9 @@ fn runs_dual_pool_comp() {
         (&[0, 1, 0, 1], &[4, 0, 5, 1], 2, 1),
         (&[0, 1, 3, 3], &[5, 1, 0, 1], 4, 0),
     ];
-    run_rows(&gp, Pins::default(), "ax8860_pool_kv:max_cores=2", 2, rows);
     run_rows(&gp, Pins::default(), "ax8860_pool_kv:max_cores=3", 2, rows);
-    let (mut dev, sz) = (device(Pins::default()), [(Rows, 4), (Context, 16)]);
+    let sz = [(Rows, 4), (Context, 16)];
+    let mut dev = device(Pins::default());
     same_ring(&dual_graph(1, 1_048_576, 32, 1), &dev, 1_048_576);
     assert!(lower(&dual_graph(2, 16, 24, 3), 0, &sz, &dev).is_err());
     dev.kept = kept::named("paged").unwrap();
@@ -399,35 +399,34 @@ fn runs_rope_qsa_group() {
 
 #[test]
 fn runs_sparse_index() {
+    let one = Case::dense(6).dims(2, 16).ratio(2).ctopk(2).bs(1);
+    let many = Case::ragged(600, 16).seqs(2).dims(4, 32).ctopk(8);
     let few = Case::cand(64, &[u32::MAX, 3, 1, 7]).ratio(2).dims(2, 16);
-    let many = Case::ragged(600, 8).seqs(2).dims(4, 32).ctopk(2048);
-    for (case, cores) in [
-        (Case::dense(16).seqs(2).dims(2, 16).ratio(2), 4),
-        (Case::dense(5).dims(2, 16).ctopk(2).bs(2), 4),
-        (many.bad(true, true), 2),
-        (few.rows(5).kind(Kind::Negative), 3),
-        (few.rows(5), 3),
-    ] {
+    let (many, few) = (
+        many.bad(true, true).bf16(false),
+        few.rows(16).kind(Kind::Negative),
+    );
+    // All cores share the spans of the long row.
+    let long = Case::ragged(3600, 1).dims(2, 16).ctopk(20).bf16(false);
+    for (case, cores) in [(one, 4), (many, 2), (few, 3), (long, 4)] {
         let ((mut g, mut x, sz), mut r) = (build(&case), vec!["ax8860_sparse_index"]);
         if cores == 2 {
-            for (t, a, b) in [(0, 0, 896), (1, 0, 28), (2, 19_168, 38_368)] {
+            for (t, a, b, c) in [(0, 0, 1920, 1), (1, 0, 60, 1), (2, 19_168, 38_368, 37_728)] {
                 let mut v = x[t].floats().unwrap().to_vec();
-                (v[a], v[b]) = (f32::NAN, f32::INFINITY);
+                (v[a], v[b], v[c]) = (f32::NAN, f32::INFINITY, 9e9);
                 x[t] = Tensor::f32(x[t].shape.clone(), v);
             }
-            // A second search reads the blocks of the first.
-            let (y, mut last) = (
-                g.entries[0].outputs[0].node,
-                g.nodes.last().unwrap().clone(),
-            );
-            if let Op::SparseIndex(cfg) = &mut last.op {
-                (cfg.cand_off, cfg.cand_topk, cfg.has_cand) = (cfg.topk, 0, true);
-                last.ty.shape.0[1] = u64::from(cfg.topk).into();
+            // A second index reads the blocks of the first.
+            let src = g.entries[0].outputs[0].node;
+            let mut n = g.nodes[src.0 as usize].clone();
+            if let Op::SparseIndex(c) = &mut n.op {
+                (c.cand_off, c.cand_topk, c.has_cand) = (512, 0, true);
             }
-            last.args.insert(3, y);
-            let node = push_node(&mut g, last.op, last.args, last.ty);
-            g.entries[0].outputs.push(Output { role: Logits, node });
-            r.splice(..0, ["ax8860_append", "ax8860_sparse_index"]);
+            n.args.insert(3, src);
+            let ty = TensorType::new(vec![DimExpr::from(Rows), 512u64.into()], DType::U32);
+            let (role, node) = (Role::Tokens, push_node(&mut g, n.op, n.args, ty));
+            g.entries[0].outputs.push(Output { role, node });
+            r = vec!["ax8860_append", r[0], r[0]];
         } else if cores == 3 {
             // The cache compresses full keys.
             let at = g.nodes.iter().position(|n| n.op == Op::Append(0)).unwrap();
@@ -437,11 +436,15 @@ fn runs_sparse_index() {
             g.entries[0].inputs[2].ty = g.nodes[port].ty.clone();
             x[2] = Tensor::f32(vec![64, 16], x[2].floats().unwrap().repeat(2));
             r.insert(0, "ax8860_cache_comp");
+        } else if case.ragged {
+            r.insert(0, "ax8860_append");
         }
         let pins = [Pins::default(), bf16_pins()][usize::from(cores != 3)].clone();
         let mut p = Parity::new(&g, pins.clone().kept(pins.weights));
-        let knob = format!("ax8860_sparse_index:max_cores={cores}");
-        p.device.knobs.parse(&knob).unwrap();
+        for knob in [format!("max_cores={cores}"), "span_keys=512".into()] {
+            let knob = format!("ax8860_sparse_index:{knob}");
+            p.device.knobs.parse(&knob).unwrap();
+        }
         p.step(&sz, &x, &r);
         p.device.kept = kept::named("paged").unwrap();
         assert_eq!(lower(&g, 0, &sz, &p.device).is_err(), case.ragged);

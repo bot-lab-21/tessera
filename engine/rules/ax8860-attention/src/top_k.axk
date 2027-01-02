@@ -1,0 +1,513 @@
+# Exact top-k of rows. Equal scores keep column order.
+# `flat` has 3 sets of `units` tensors.
+# Each row group has a part of `tile` and `wide`.
+# The kernel sets the sizes and the knobs.
+const half32 = teng.fp32(0.5)
+const huge_val = teng.fp32(85070591730234615865843651857942052864.0)
+# Less than all scores.
+const neg_cap = teng.fp32(-1000000000000000000000000000000.0)
+# The smallest magnitude, 2^-92, that the search separates from zero.
+const least_mag = teng.fp32(1.0 / (4294967296.0 * 4294967296.0 * 268435456.0))
+const score_cap = teng.fp32(100000000000000000000000000000.0)
+const score_floor = teng.fp32(-100000000000000000000000000000.0)
+const unit_128 = conv.identity(128)
+
+# A sum has two rows or more.
+let count_rows = max(row_batch, 2)
+let power_tbl = fp32[8, 8] of power_words
+
+def clear_u(to, value, u) {
+    to[:] = teng.min(value, value) on teng[u]
+}
+
+# Clears the columns of a row from `used`.
+def clear_rest(to, value, used, all, u) {
+    if used < all {
+        clear_u(to[:, used..], value, u)
+    }
+}
+
+# to = 1 if high is above low, or 0.
+def above(to, high, low, zero, huge, one32, x) {
+    to[:] = teng.sub(high, low) on teng[x]
+    to[:] = teng.max(to, zero) on teng[x]
+    to[:] = teng.mul_min(to, huge, one32) on teng[x]
+}
+
+# to = high - low, limited to 0 and 1.
+def unit_step(to, high, low, zero, one32, x) {
+    to[:] = teng.sub(high, low) on teng[x]
+    to[:] = teng.max(to, zero) on teng[x]
+    to[:] = teng.min(to, one32) on teng[x]
+}
+
+# to = 1 for equal whole numbers, or 0.
+def equal(to, a, b, zero, one32, x) {
+    to[:] = teng.sub(a, b) on teng[x]
+    to[:] = teng.mul(to, to) on teng[x]
+    to[:] = teng.sub(one32, to) on teng[x]
+    to[:] = teng.max(to, zero) on teng[x]
+}
+
+# Counts the ones in `m` columns. The columns change.
+def count_ones(to, flat, pairs, some, all, m, u) {
+    let y = u * parts
+    let half = div_ceil(m, 64) * 32
+    if m > fold_least {
+        for x in y..y + parts {
+            let ones = bf16[row_batch, all] of flat[units + x][..row_batch * all]
+            ones[:, ..m - half] = teng.add(ones[:, ..m - half], ones[:, half..m]) on teng[x]
+        }
+        count_ones(to, flat, pairs, some, all, half, u)
+    } else {
+        # A sum has fp32 inputs.
+        for p in 0..parts {
+            let pair = pairs[y + p][:, ..half]
+            let ones = bf16[row_batch, all] of flat[units + y + p][..row_batch * all]
+            pair[:, ..m - half] = teng.add(ones[:, ..m - half], ones[:, half..m]) on teng[y + p]
+            if half * 2 > m {
+                pair[:, m - half..] = teng.min(ones[:, m - half..half], ones[:, m - half..half]) on teng[y + p]
+            }
+        }
+        if row_batch > 1 {
+            to[:] = teng.sum(pairs[u][:, ..half]) on teng[u]
+        } else {
+            # A sum needs two rows, so one is zero.
+            let each = 8 / parts
+            for p in 0..parts {
+                some[p * each..+each, :] = teng.sum(fp32[each, half / each] of pairs[y + p][:, ..half]) on teng[y + p]
+            }
+            to[:] = teng.sum(fp32[2, 8] of some) on teng[y]
+        }
+    }
+}
+
+# The score in position kf of each row.
+def find_threshold(thr, scores, flat, mags, pairs, some, m, n_all, kf) {
+    one32 = load unity32
+    zero = load zero32
+    half = load half32
+    huge = load huge_val
+    least = load least_mag
+    floor = load score_floor
+    buffer sign[teng_units] fp32[row_batch, 1]
+    buffer limit[teng_units] fp32[row_batch, 1]
+    buffer part[teng_units] fp32[row_batch, 1]
+    buffer mid[teng_units] fp32[row_batch, 1]
+    buffer cnt[teng_units] fp32[count_rows, 1]
+    buffer ge[teng_units] fp32[row_batch, 1]
+    buffer lt[teng_units] fp32[row_batch, 1]
+    buffer powers fp32[8, 8]
+    powers[:] = load power_tbl[:] on sdma[0]
+    for u in 0..teng_units {
+        # The threshold is positive if k scores are positive.
+        let y = u * parts
+        for x in y..y + parts {
+            let more = bf16[row_batch, m] of flat[units + x][..row_batch * m]
+            more[:] = teng.max(scores[u][:, (x - y) * m..+m], zero) on teng[x]
+            more[:] = teng.mul_min(more, huge, one32) on teng[x]
+        }
+        count_ones(cnt[u], flat, pairs, some[u], m, m, u)
+        unit_step(lt[u], kf, cnt[u][..row_batch, :], zero, one32, y)
+        ge[u][:] = teng.sub(one32, lt[u]) on teng[y]
+        sign[u][:] = teng.sub(ge[u], lt[u]) on teng[y]
+        # Columns below a trial value.
+        limit[u][:] = teng.sub(n_all, kf) on teng[y]
+        limit[u][:] = teng.add(limit[u], one32) on teng[y]
+        limit[u][:] = teng.mul(limit[u], ge[u]) on teng[y]
+        limit[u][:] = teng.mul_add(kf, lt[u], limit[u]) on teng[y]
+        clear_u(thr[u], least, y)
+        for x in y..y + parts {
+            let mag = fp32[row_batch, m] of mags[x][..row_batch * m]
+            mag[:] = teng.mul(scores[u][:, (x - y) * m..+m], sign[u]) on teng[x]
+        }
+    }
+    # Find the power of two, then the mantissa bits.
+    for step in 0..8 + bsearch_steps {
+        for u in 0..teng_units {
+            let y = u * parts
+            if step == 8 {
+                # No power fits a threshold of zero.
+                ge[u][:] = teng.sub(thr[u], least) on teng[y]
+                ge[u][:] = teng.mul_min(ge[u], huge, one32) on teng[y]
+                thr[u][:] = teng.mul(thr[u], ge[u]) on teng[y]
+                part[u][:] = teng.mul(thr[u], one32) on teng[y]
+            }
+            if step < 8 {
+                mid[u][:] = teng.mul(thr[u], powers[step..+1, ..1]) on teng[y]
+            } else {
+                part[u][:] = teng.mul(part[u], half) on teng[y]
+                mid[u][:] = teng.add(thr[u], part[u]) on teng[y]
+            }
+            for x in y..y + parts {
+                let mag = fp32[row_batch, m] of mags[x][..row_batch * m]
+                above(bf16[row_batch, m] of flat[units + x][..row_batch * m], mid[u], mag, zero, huge, one32, x)
+            }
+            count_ones(cnt[u], flat, pairs, some[u], m, m, u)
+            ge[u][:] = teng.sub(limit[u], cnt[u][..row_batch, :]) on teng[y]
+            ge[u][:] = teng.min(ge[u], one32) on teng[y]
+            thr[u][:] = teng.mul_max(mid[u], ge[u], thr[u]) on teng[y]
+        }
+    }
+    for u in 0..teng_units {
+        let y = u * parts
+        thr[u][:] = teng.mul(thr[u], sign[u]) on teng[y]
+        thr[u][:] = teng.max(thr[u], floor) on teng[y]
+    }
+}
+
+# Ones for the ties in the first columns.
+def first_columns(flat, mags, rem, m, n_cols) {
+    one = load one_scale
+    one32 = load unity32
+    zero = load zero32
+    sums = load running
+    let tiles = m / 128
+    let all_t = div_ceil(n_cols / 128, 128) * 128
+    buffer cn[teng_units] bf16[row_batch, all_t]
+    buffer before[teng_units] fp32[row_batch, all_t]
+    buffer room[teng_units] fp32[row_batch, 1]
+    for u in 0..teng_units {
+        clear_rest(cn[u], zero, n_cols / 128, all_t, u * parts)
+        room[u][:] = teng.add(rem[u][..row_batch, :], one32) on teng[u * parts]
+    }
+    for x in 0..units {
+        let u = x / parts
+        let ties = bf16[row_batch * tiles, 128] of flat[2 * units + x][..row_batch * m]
+        let pref = fp32[row_batch * tiles, 128] of mags[x][..row_batch * m]
+        for at in 0..div_ceil(row_batch * tiles, 1024) {
+            let some = at * 1024..min(at * 1024 + 1024, row_batch * tiles)
+            pref[some, :] = conv.bf16(ties[some, :], sums, one) on conv[x]
+        }
+        for b in 0..row_batch {
+            let to = bf16[tiles, 1] of cn[u][b..+1, x % parts * tiles..+tiles]
+            to[:] = teng.mul(pref[b * tiles..+tiles, 127..128], one32) on teng[x]
+        }
+    }
+    for u in 0..teng_units {
+        for c in 0..all_t / 128 {
+            let sl = c * 128..+128
+            before[u][:, sl] = conv.bf16(cn[u][:, sl], sums, one) on conv[u * parts]
+            if c > 0 {
+                before[u][:, sl] = teng.add(before[u][:, sl], before[u][:, c * 128 - 1..c * 128]) on teng[u * parts]
+            }
+        }
+        before[u][:] = teng.sub(before[u], cn[u]) on teng[u * parts]
+    }
+    for x in 0..units {
+        let u = x / parts
+        for b in 0..row_batch {
+            let here = fp32[tiles, 128] of mags[x][b * m..+m]
+            let to = bf16[tiles, 128] of flat[units + x][b * m..+m]
+            let first = fp32[tiles, 1] of before[u][b..+1, x % parts * tiles..+tiles]
+            here[:] = teng.add(here, first) on teng[x]
+            unit_step(to, room[u][b..+1, :], here, zero, one32, x)
+        }
+    }
+}
+
+# Marks the kf best columns in the first set.
+def select_best(scores, flat, mags, pairs, n_cols, n_all, kf) {
+    one32 = load unity32
+    zero = load zero32
+    huge = load huge_val
+    let m = n_cols / parts
+    let size = row_batch * m
+    buffer thr[teng_units] fp32[row_batch, 1]
+    buffer rem[teng_units] fp32[count_rows, 1]
+    buffer some[teng_units] fp32[16, 1]
+    for u in 0..teng_units {
+        clear_u(some[u], zero, u * parts)
+    }
+    find_threshold(thr, scores, flat, mags, pairs, some, m, n_all, kf)
+    for x in 0..units {
+        let u = x / parts
+        let score = scores[u][:, x % parts * m..+m]
+        let best = bf16[row_batch, m] of flat[x][..size]
+        let other = bf16[row_batch, m] of flat[units + x][..size]
+        let tie = bf16[row_batch, m] of flat[2 * units + x][..size]
+        above(best, score, thr[u], zero, huge, one32, x)
+        above(other, thr[u], score, zero, huge, one32, x)
+        tie[:] = teng.sub(one32, best) on teng[x]
+        tie[:] = teng.sub(tie, other) on teng[x]
+        other[:] = teng.mul(best, one32) on teng[x]
+    }
+    for u in 0..teng_units {
+        count_ones(rem[u], flat, pairs, some[u], m, m, u)
+        rem[u][:] = teng.sub(kf, rem[u]) on teng[u * parts]
+    }
+    first_columns(flat, mags, rem, m, n_cols)
+    for x in 0..units {
+        let best = flat[x][..size]
+        best[:] = teng.mul_add(flat[2 * units + x][..size], flat[units + x][..size], best) on teng[x]
+    }
+}
+
+# Exact bf16 pieces of the values, in columns.
+def turn_tables(tile, wide, first, pieces, rests, from, tiles, sets, u) {
+    one = load one_scale
+    one32 = load unity32
+    zero = load zero32
+    diagonal = load unit_128
+    let most = min(sets, parts)
+    for s in 0..sets {
+        let x = u * parts + s % parts
+        let used = min(tiles - s * 128, 128)
+        let values = fp32[used, 128] of from[:, s * 16384..+used * 128]
+        let rest = wide[rests + s % most]
+        for q in 0..3 {
+            let to = tile[pieces + 3 * (s % most) + q]
+            if used < 128 {
+                clear_u(to[used.., :], zero, x)
+            }
+            if q == 0 {
+                to[..used, :] = teng.mul(values, one32) on teng[x]
+                rest[..used, :] = teng.sub(values, to[..used, :]) on teng[x]
+            } else {
+                to[..used, :] = teng.mul(rest[..used, :], one32) on teng[x]
+                if q == 1 {
+                    rest[..used, :] = teng.sub(rest[..used, :], to[..used, :]) on teng[x]
+                }
+            }
+            tile[first + 3 * s + q][:] = conv.bf16(diagonal, to, one) on conv[x]
+        }
+    }
+}
+
+# to = the sum of `m` columns
+def join_columns(to, values, m, x) {
+    let half = m / 2
+    if half > 1 {
+        values[:, ..half] = teng.add(values[:, ..half], values[:, half..m]) on teng[x]
+        join_columns(to, values, half, x)
+    } else {
+        to[:] = teng.add(values[:, ..1], values[:, 1..2]) on teng[x]
+    }
+}
+
+# Adds the three pieces of the columns in `hot`.
+def add_pieces(to, piece, hot, w, tile, first, is_new, one, x) {
+    for q in 0..3 {
+        if is_new && q == 0 {
+            to[:] = conv.bf16(hot, tile[first][:, ..w], one) on conv[x]
+        } else {
+            piece[:] = conv.bf16(hot, tile[first + q][:, ..w], one) on conv[x]
+            to[:] = teng.add(to, piece) on teng[x]
+        }
+    }
+}
+
+# Stores the ids of the marked columns, in order.
+# The first `id_tiles` tiles have ids in `ids`.
+# `moved` adds `offset` to columns from `start`.
+# `scored` keeps scores and ids in `old`.
+def list_columns(to, old, ids, id_tiles, moved, start, offset, scores, scored, flat, tile, wide, u, m, n_cols, n_want, n_take, tri, ramp, none) {
+    one = load one_scale
+    one32 = load unity32
+    zero = load zero32
+    sums = load running
+    next = load next_128
+    let tiles = n_cols / 128
+    let each = m / 128
+    let sets = div_ceil(tiles, 128)
+    let id_sets = div_ceil(id_tiles, 128)
+    let with_ids = min(id_sets, 1)
+    let looks = with_ids + scored
+    let first = u * tiles_each
+    let counts = first + sets
+    let done = counts + sets
+    let seen = done + parts
+    let row = seen + parts
+    let pieces = row + parts
+    let id_tables = pieces + 3 * parts * min(looks, 1)
+    let score_tables = id_tables + 3 * id_sets
+    let more = score_tables + 3 * sets * scored
+    let piece = u * wides_each
+    let value = piece + parts
+    let value_s = value + with_ids * parts
+    let n = div_ceil(n_take, 128) * 128
+    buffer ones bf16[1, 128]
+    buffer in_tile[sets] bf16[2, 128]
+    buffer after[sets] fp32[1, 128]
+    buffer before[sets] fp32[1, 128]
+    buffer base[units] fp32[2, 128]
+    buffer base_s[units] fp32[2, 128]
+    buffer spot[units] fp32[1, 128]
+    buffer rank[units] fp32[128, 1]
+    buffer left[units] fp32[128, 1]
+    buffer place fp32[n, 1]
+    buffer valid fp32[n, 1]
+    buffer id fp32[n, 1]
+    buffer kept_score fp32[n, 1]
+    clear_u(ones, one32, u * parts)
+    for s in 0..sets {
+        let x = u * parts + s % parts
+        let used = min(tiles - s * 128, 128)
+        if used < 128 {
+            clear_u(tile[first + s][used.., :], zero, x)
+        }
+        clear_u(in_tile[s][1..2, :], one32, x)
+    }
+    for b in 0..row_batch {
+        if with_ids {
+            turn_tables(tile, wide, id_tables, pieces, piece, ids[u][b..+1, :], id_tiles, id_sets, u)
+        }
+        if scored {
+            turn_tables(tile, wide, score_tables, pieces, piece, scores[u][b..+1, :], tiles, sets, u)
+        }
+        for s in 0..sets {
+            let x = u * parts + s % parts
+            for p in 0..parts {
+                let low = max(p * each, s * 128)
+                let high = min(p * each + each, s * 128 + 128)
+                if low < high {
+                    let own = bf16[each, 128] of flat[u * parts + p][b * m..+m]
+                    tile[first + s][low - s * 128..high - s * 128, :] = teng.mul(own[low - p * each..high - p * each, :], one32) on teng[u * parts + p]
+                }
+            }
+            # counts[i, t] = ones in columns 0..=i of tile t
+            tile[counts + s][:] = conv.bf16(tri, tile[first + s], one) on conv[x]
+            in_tile[s][..1, :] = teng.mul(tile[counts + s][127..128, :], one32) on teng[x]
+            after[s][:] = conv.bf16(in_tile[s][..1, :], sums, one) on conv[x]
+            if s > 0 {
+                after[s][:] = teng.add(after[s], after[s - 1][:, 127..128]) on teng[x]
+            }
+            before[s][:] = teng.sub(after[s], in_tile[s][..1, :]) on teng[x]
+        }
+        for c in 0..n / 128 {
+            let x = u * parts + c % parts
+            let here = c * 128..+128
+            let in_row = tile[row + c % parts]
+            let number = fp32[128, 1] of ramp[..1, here]
+            rank[x][:] = teng.add(number, one32) on teng[x]
+            for s in 0..sets {
+                # The first tile with more ones after it
+                let w = min(div_ceil(tiles - s * 128, 16) * 16, 128)
+                let hot = tile[seen + c % parts][:, ..w]
+                let past = tile[done + c % parts][:, ..w]
+                unit_step(past, rank[x], after[s][:, ..w], zero, one32, x)
+                unit_step(hot, rank[x], before[s][:, ..w], zero, one32, x)
+                hot[:] = teng.sub(hot, past) on teng[x]
+                if s == 0 {
+                    base[x][:] = conv.bf16(in_tile[s][:, ..w], past, one) on conv[x]
+                    in_row[:] = conv.bf16(hot, tile[counts + s][:, ..w], one) on conv[x]
+                } else {
+                    base_s[x][:] = conv.bf16(in_tile[s][:, ..w], past, one) on conv[x]
+                    tile[more + c % parts][:] = conv.bf16(hot, tile[counts + s][:, ..w], one) on conv[x]
+                    base[x][:] = teng.add(base[x], base_s[x]) on teng[x]
+                    in_row[:] = teng.add(in_row, tile[more + c % parts]) on teng[x]
+                }
+                if s < id_sets {
+                    let w_id = min(div_ceil(id_tiles - s * 128, 16) * 16, 128)
+                    add_pieces(wide[value + c % parts], wide[piece + c % parts], hot[:, ..w_id], w_id, tile, id_tables + 3 * s, s == 0, one, x)
+                }
+                if scored {
+                    add_pieces(wide[value_s + c % parts], wide[piece + c % parts], hot, w, tile, score_tables + 3 * s, s == 0, one, x)
+                }
+            }
+            left[x][:] = teng.sub(rank[x], fp32[128, 1] of base[x][..1, :]) on teng[x]
+            unit_step(in_row, left[x], in_row, zero, one32, x)
+            spot[x][:] = conv.bf16(ones, in_row, one) on conv[x]
+            place[here, :] = teng.mul_add(fp32[128, 1] of base[x][1..2, :], next, fp32[128, 1] of spot[x]) on teng[x]
+            unit_step(valid[here, :], after[sets - 1][:, 127..128], number, zero, one32, x)
+            if looks > 0 {
+                # One in the column of each rank
+                equal(in_row, fp32[128, 1] of spot[x], ramp[..1, ..128], zero, one32, x)
+            }
+            if with_ids {
+                let of_ids = wide[value + c % parts]
+                of_ids[:] = teng.mul(of_ids, in_row) on teng[x]
+                join_columns(id[here, :], of_ids, 128, x)
+            }
+            if scored {
+                let score = wide[value_s + c % parts]
+                score[:] = teng.mul(score, in_row) on teng[x]
+                join_columns(kept_score[here, :], score, 128, x)
+            }
+            if moved && start == 0 {
+                id[here, :] = teng.add(place[here, :], offset) on teng[x]
+            }
+            if moved && start > 0 {
+                buffer after_start fp32[128, 1]
+                after_start[:] = teng.sub(place[here, :], ramp[..1, start - 1..start]) on teng[x]
+                after_start[:] = teng.max(after_start, zero) on teng[x]
+                after_start[:] = teng.min(after_start, one32) on teng[x]
+                if with_ids {
+                    buffer number_of fp32[128, 1]
+                    number_of[:] = teng.add(place[here, :], offset) on teng[x]
+                    id[here, :] = teng.mul_add(number_of, after_start, id[here, :]) on teng[x]
+                } else {
+                    id[here, :] = teng.mul_add(after_start, offset, place[here, :]) on teng[x]
+                }
+            }
+        }
+        if scored {
+            keep_best(old, id, kept_score, valid, n, u * parts)
+        }
+        if scored == 0 || ways == 1 {
+            if with_ids || moved {
+                store_valid(to[u * row_batch + b, :], id, valid, n, n_want, none, u * parts)
+            } else {
+                store_valid(to[u * row_batch + b, :], place, valid, n, n_want, none, u * parts)
+            }
+        }
+    }
+}
+
+# Keeps the scores and ids of a list.
+def keep_best(old, ids, scores, valid, n, x) {
+    one32 = load unity32
+    ncap = load neg_cap
+    buffer lost fp32[n, 1]
+    let scores_of = fp32[n, 1] of old[..1, ..n]
+    let ids_of = fp32[n, 1] of old[1..2, ..n]
+    lost[:] = teng.sub(one32, valid) on teng[x]
+    scores_of[:] = teng.mul_add(lost, ncap, scores) on teng[x]
+    ids_of[:] = teng.mul(ids, one32) on teng[x]
+}
+
+def store_ids(to, values, n_take, n_want, none) {
+    let here = min(n_take, n_want)
+    buffer list s32[n_take]
+    to_s32(list, values, n_take)
+    to[..here] = store list[..here]
+    for c in 0..div_ceil(n_want - here, 128) {
+        let first = here + c * 128
+        to[first..min(first + 128, n_want)] = store none[..min(128, n_want - first)]
+    }
+}
+
+# Stores valid ids, then the number for no id.
+def store_valid(to, ids, valid, n_take, n_want, none, x) {
+    one32 = load unity32
+    m_one = load minus_one
+    ids[:] = teng.add(ids, one32) on teng[x]
+    ids[:] = teng.mul_add(ids, valid, m_one) on teng[x]
+    store_ids(to, ids, n_take, n_want, none)
+}
+
+# Stores each i with i * step below the count.
+def store_first(to, count, step, n_want, n_take, ramp, none, x) {
+    one32 = load unity32
+    zero = load zero32
+    let n = div_ceil(n_take, 8) * 8
+    let number = fp32[n, 1] of ramp[..1, ..n]
+    buffer ids fp32[n, 1]
+    buffer valid fp32[n, 1]
+    ids[:] = teng.mul(number, step) on teng[x]
+    unit_step(valid, count, ids, zero, one32, x)
+    ids[:] = teng.mul(number, one32) on teng[x]
+    store_valid(to, ids, valid, n, n_want, none, x)
+}
+
+# Selects the best columns and stores their ids.
+def store_best(
+    to, scores, ids, id_tiles, moved, start, offset, old, scored, flat, mags, pairs, tile, wide, n_cols, n_all, kf, n_want, n_take, tri, ramp, none
+) {
+    select_best(scores, flat, mags, pairs, n_cols, n_all, kf)
+    for u in 0..teng_units {
+        list_columns(
+            to, old, ids, id_tiles, moved, start, offset, scores, scored, flat, tile, wide, u, n_cols / parts, n_cols, n_want, n_take, tri, ramp, none
+        )
+    }
+}
