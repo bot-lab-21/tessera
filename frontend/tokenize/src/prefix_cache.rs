@@ -112,6 +112,10 @@ impl PrefixCache {
         text: &str,
     ) -> Result<Vec<u32>, Error> {
         if text.len() < MIN_CACHE_BYTES {
+            if plan.has_fast_pre() {
+                let empty = HashMap::new();
+                return Ok(plan.encode(tokenizer, text, &empty, 0, 0)?.0);
+            }
             return Ok(tokenizer.encode(text, false)?.get_ids().to_vec());
         }
         if self.safe_barriers.is_empty() {

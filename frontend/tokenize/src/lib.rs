@@ -1,5 +1,9 @@
 //! Text to tokens: Hugging Face vocabularies and spaCy's rules.
 
+mod cuts;
+mod fast_pre;
+#[cfg(test)]
+mod fast_pre_test;
 pub mod hf;
 #[cfg(test)]
 mod hf_test;

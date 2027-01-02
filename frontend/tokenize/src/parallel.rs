@@ -1,16 +1,15 @@
 //! Bit-exact parallel chunked encoding for cold prompts.
 
 use super::Error;
+use super::cuts::{CutRule, cut_rule};
+use super::fast_pre::{ByteFilter, FastPre, Scratch, emit_pretoks};
 use aho_corasick::{AhoCorasick, AhoCorasickBuilder, MatchKind};
 use serde_json::Value;
 use std::collections::HashMap;
 use tokenizers::models::ModelWrapper;
 use tokenizers::normalizers::NormalizerWrapper;
-use tokenizers::pre_tokenizers::PreTokenizerWrapper;
-use tokenizers::pre_tokenizers::split::SplitPattern;
 use tokenizers::{
-    Encoding, Model, NormalizedString, Normalizer, OffsetReferential, OffsetType, PreTokenizer,
-    SplitDelimiterBehavior, Tokenizer,
+    Encoding, NormalizedString, Normalizer, OffsetReferential, OffsetType, PreTokenizer, Tokenizer,
 };
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -20,82 +19,16 @@ use rayon::prelude::*;
 const MIN_PARALLEL_BYTES: usize = 8192;
 const MIN_CHUNK_BYTES: usize = 2048;
 const TARGET_CHUNK_BYTES: usize = 12288;
-const LOCAL_CACHE_CAP: usize = 4096;
-const LOCAL_KEY_MAX: usize = 64;
 
 type ChunkOut = (Vec<u32>, Vec<(usize, usize)>);
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-struct CutRule {
-    space: bool,
-    newline: bool,
-    nl_no_slash: bool,
-}
-
-impl CutRule {
-    fn enabled(self) -> bool {
-        self.space || self.newline
-    }
-
-    fn matches(self, bytes: &[u8], p: usize) -> bool {
-        if p == 0 || p >= bytes.len() {
-            return false;
-        }
-        let (prev, cur) = (bytes[p - 1], bytes[p]);
-        (self.space
-            && p + 1 < bytes.len()
-            && prev.is_ascii_alphabetic()
-            && cur == b' '
-            && bytes[p + 1].is_ascii_alphabetic())
-            || (self.newline
-                && prev == b'\n'
-                && cur < 0x80
-                && !(cur as char).is_whitespace()
-                && (!self.nl_no_slash || cur != b'/'))
-    }
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-struct PreCheck {
-    keep_space: bool,
-    keep_nl: bool,
-    split_space: bool,
-    split_nl: bool,
-    nl_no_slash: bool,
-}
-
-impl PreCheck {
-    const PASS: Self = Self {
-        keep_space: true,
-        keep_nl: true,
-        split_space: false,
-        split_nl: false,
-        nl_no_slash: false,
-    };
-
-    fn combine(self, o: Self) -> Self {
-        Self {
-            keep_space: self.keep_space && o.keep_space,
-            keep_nl: self.keep_nl && o.keep_nl,
-            split_space: self.split_space || o.split_space,
-            split_nl: self.split_nl || o.split_nl,
-            nl_no_slash: self.nl_no_slash || o.nl_no_slash,
-        }
-    }
-
-    fn into_rule(self) -> CutRule {
-        CutRule {
-            space: self.keep_space && self.split_space,
-            newline: self.keep_nl && self.split_nl,
-            nl_no_slash: self.nl_no_slash,
-        }
-    }
-}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum NormKind {
     Identity,
-    LocalAscii { has_replace: bool },
+    LocalAscii {
+        has_replace: bool,
+        ascii_identity: bool,
+    },
     Unsupported,
 }
 
@@ -104,6 +37,7 @@ enum NormKind {
 pub(crate) struct Plan {
     cuts: CutRule,
     norm_local: bool,
+    norm_ascii_id: bool,
     raw_ac: Option<AhoCorasick>,
     raw_max: usize,
     norm_ac: Option<AhoCorasick>,
@@ -114,6 +48,9 @@ pub(crate) struct Plan {
     special_ok: bool,
     special_prefix: Vec<u32>,
     special_suffix: Vec<u32>,
+    fast_pre: Option<FastPre>,
+    added_filter: ByteFilter,
+    has_empty_added: bool,
 }
 
 impl Plan {
@@ -123,15 +60,18 @@ impl Plan {
             return disabled;
         }
         let norm = tok.get_normalizer().map_or(NormKind::Identity, norm_kind);
-        let (norm_local, has_replace) = match norm {
-            NormKind::Identity => (false, false),
-            NormKind::LocalAscii { has_replace } => (true, has_replace),
+        let (norm_local, has_replace, norm_ascii_id) = match norm {
+            NormKind::Identity => (false, false, true),
+            NormKind::LocalAscii {
+                has_replace,
+                ascii_identity,
+            } => (true, has_replace, ascii_identity),
             NormKind::Unsupported => return disabled,
         };
         let Some(pre) = tok.get_pre_tokenizer() else {
             return disabled;
         };
-        let cuts = pre_check(pre).into_rule();
+        let cuts = cut_rule(pre);
         if !cuts.enabled() {
             return disabled;
         }
@@ -141,8 +81,10 @@ impl Plan {
         let (mut raw_pats, mut norm_pats) = (Vec::new(), Vec::new());
         let (mut raw_max, mut norm_max) = (0usize, 0usize);
         let (mut any_lstrip, mut any_rstrip, mut clean_edges) = (false, false, true);
+        let mut has_empty_added = false;
         for t in tok.get_added_tokens_decoder().values() {
             if t.content.is_empty() {
+                has_empty_added = true;
                 continue;
             }
             any_lstrip |= t.lstrip;
@@ -174,9 +116,12 @@ impl Plan {
         {
             return disabled;
         }
+        let added_filter =
+            ByteFilter::from_patterns(raw_pats.iter().chain(norm_pats.iter()).map(String::as_str));
         Self {
             cuts,
             norm_local,
+            norm_ascii_id,
             raw_ac,
             raw_max,
             norm_ac,
@@ -187,7 +132,14 @@ impl Plan {
             special_ok,
             special_prefix,
             special_suffix,
+            fast_pre: FastPre::detect(pre),
+            added_filter,
+            has_empty_added,
         }
+    }
+
+    pub(crate) fn has_fast_pre(&self) -> bool {
+        self.fast_pre.is_some()
     }
 
     #[cfg(test)]
@@ -210,6 +162,28 @@ impl Plan {
         }
     }
 
+    fn encode_single(
+        &self,
+        tok: &Tokenizer,
+        text: &str,
+        safe_barriers: &HashMap<u32, usize>,
+        byte_base: usize,
+        tok_base: usize,
+    ) -> Result<ChunkOut, Error> {
+        if self.fast_pre.is_none() {
+            return encode_serial(tok, text, safe_barriers, byte_base, tok_base);
+        }
+        let mut scratch = Scratch::new();
+        let (ids, mut barriers) =
+            self.encode_chunk(tok, text, safe_barriers, byte_base, &mut scratch)?;
+        if tok_base > 0 {
+            for (_, idx) in &mut barriers {
+                *idx += tok_base;
+            }
+        }
+        Ok((ids, barriers))
+    }
+
     /// Encodes `text` without post-processor specials, returning ids and barriers.
     pub(crate) fn encode(
         &self,
@@ -220,18 +194,23 @@ impl Plan {
         tok_base: usize,
     ) -> Result<ChunkOut, Error> {
         if !self.should_parallel(text.len()) {
-            return encode_serial(tok, text, safe_barriers, byte_base, tok_base);
+            return self.encode_single(tok, text, safe_barriers, byte_base, tok_base);
         }
         self.encode_chunks(tok, text, safe_barriers, byte_base, tok_base, None)
     }
 
     /// Encodes `text` with the tokenizer's post-processor special tokens.
     pub(crate) fn encode_special(&self, tok: &Tokenizer, text: &str) -> Result<Vec<u32>, Error> {
-        if !self.special_ok || !self.should_parallel(text.len()) {
+        if !self.special_ok || (!self.should_parallel(text.len()) && self.fast_pre.is_none()) {
             return Ok(tok.encode(text, true)?.get_ids().to_vec());
         }
         let empty = HashMap::new();
-        let (mut ids, _) = self.encode_chunks(tok, text, &empty, 0, 0, None)?;
+        let (mut ids, _) = if self.should_parallel(text.len()) {
+            self.encode_chunks(tok, text, &empty, 0, 0, None)?
+        } else {
+            let mut scratch = Scratch::new();
+            self.encode_chunk(tok, text, &empty, 0, &mut scratch)?
+        };
         if self.special_prefix.is_empty() && self.special_suffix.is_empty() {
             return Ok(ids);
         }
@@ -254,26 +233,23 @@ impl Plan {
     ) -> Result<ChunkOut, Error> {
         let cuts = self.find_cuts(tok, text, want_chunks);
         if cuts.len() <= 2 {
-            return encode_serial(tok, text, safe_barriers, byte_base, tok_base);
+            return self.encode_single(tok, text, safe_barriers, byte_base, tok_base);
         }
         let ranges: Vec<(usize, usize)> = cuts.windows(2).map(|w| (w[0], w[1])).collect();
         #[cfg(not(target_arch = "wasm32"))]
         let parts: Vec<ChunkOut> = ranges
             .par_iter()
-            .map_init(
-                || HashMap::with_capacity(512),
-                |cache, &(a, b)| {
-                    self.encode_chunk(tok, &text[a..b], safe_barriers, byte_base + a, cache)
-                },
-            )
+            .map_init(Scratch::new, |scratch, &(a, b)| {
+                self.encode_chunk(tok, &text[a..b], safe_barriers, byte_base + a, scratch)
+            })
             .collect::<Result<Vec<_>, _>>()?;
         #[cfg(target_arch = "wasm32")]
         let parts: Vec<ChunkOut> = {
-            let mut cache = HashMap::with_capacity(512);
+            let mut scratch = Scratch::new();
             ranges
                 .iter()
                 .map(|&(a, b)| {
-                    self.encode_chunk(tok, &text[a..b], safe_barriers, byte_base + a, &mut cache)
+                    self.encode_chunk(tok, &text[a..b], safe_barriers, byte_base + a, &mut scratch)
                 })
                 .collect::<Result<Vec<_>, _>>()?
         };
@@ -292,14 +268,28 @@ impl Plan {
         Ok((ids, barriers))
     }
 
+    fn skip_added(&self, chunk: &str) -> bool {
+        if self.has_empty_added || (self.norm_local && !(self.norm_ascii_id && chunk.is_ascii())) {
+            return false;
+        }
+        if !self.added_filter.any_in(chunk.as_bytes()) {
+            return true;
+        }
+        !self.raw_ac.as_ref().is_some_and(|ac| ac.is_match(chunk))
+            && !self.norm_ac.as_ref().is_some_and(|ac| ac.is_match(chunk))
+    }
+
     fn encode_chunk(
         &self,
         tok: &Tokenizer,
         chunk: &str,
         safe_barriers: &HashMap<u32, usize>,
         chunk_base: usize,
-        cache: &mut HashMap<String, Vec<u32>>,
+        scratch: &mut Scratch,
     ) -> Result<ChunkOut, Error> {
+        if let Some(fast) = self.fast_pre {
+            return self.encode_fast(tok, fast, chunk, safe_barriers, chunk_base, scratch);
+        }
         let mut pts = tok
             .get_added_vocabulary()
             .extract_and_normalize(tok.get_normalizer(), chunk);
@@ -313,46 +303,99 @@ impl Plan {
         let mut barriers = Vec::new();
         for (piece, orig, toks) in splits {
             if let Some(ts) = toks {
-                for t in ts {
-                    if track && orig.1 > orig.0 && safe_barriers.contains_key(&t.id) {
-                        if !self.direct_barriers || ts.len() > 1 {
-                            return encode_serial(tok, chunk, safe_barriers, chunk_base, 0);
-                        }
-                        barriers.push((chunk_base + orig.0, ids.len()));
-                    }
-                    ids.push(t.id);
-                }
-                continue;
-            }
-            if let Some(hit) = cache.get(piece) {
-                if track && hit.iter().any(|id| safe_barriers.contains_key(id)) {
-                    if !self.direct_barriers || hit.len() > 1 {
-                        return encode_serial(tok, chunk, safe_barriers, chunk_base, 0);
-                    }
-                    if orig.1 > orig.0 {
-                        barriers.push((chunk_base + orig.0, ids.len()));
-                    }
-                }
-                ids.extend_from_slice(hit);
-                continue;
-            }
-            let ts = model.tokenize(piece)?;
-            if track && ts.iter().any(|t| safe_barriers.contains_key(&t.id)) {
-                if !self.direct_barriers || ts.len() > 1 {
+                if !emit_pretoks(
+                    ts,
+                    chunk_base + orig.0,
+                    orig.1 > orig.0,
+                    safe_barriers,
+                    track,
+                    self.direct_barriers,
+                    &mut ids,
+                    &mut barriers,
+                ) {
                     return encode_serial(tok, chunk, safe_barriers, chunk_base, 0);
                 }
-                if orig.1 > orig.0 {
-                    barriers.push((chunk_base + orig.0, ids.len()));
-                }
+                continue;
             }
-            if piece.len() <= LOCAL_KEY_MAX && cache.len() < LOCAL_CACHE_CAP {
-                let piece_ids: Vec<u32> = ts.iter().map(|t| t.id).collect();
-                ids.extend_from_slice(&piece_ids);
-                cache.insert(piece.to_owned(), piece_ids);
-            } else {
-                for t in ts {
-                    ids.push(t.id);
+            if !scratch.emit_piece(
+                model,
+                piece,
+                false,
+                chunk_base + orig.0,
+                orig.1 > orig.0,
+                safe_barriers,
+                track,
+                self.direct_barriers,
+                &mut ids,
+                &mut barriers,
+            )? {
+                return encode_serial(tok, chunk, safe_barriers, chunk_base, 0);
+            }
+        }
+        Ok((ids, barriers))
+    }
+
+    fn encode_fast(
+        &self,
+        tok: &Tokenizer,
+        fast: FastPre,
+        chunk: &str,
+        safe_barriers: &HashMap<u32, usize>,
+        chunk_base: usize,
+        scratch: &mut Scratch,
+    ) -> Result<ChunkOut, Error> {
+        let mut ids = Vec::with_capacity(chunk.len() / 4 + 16);
+        let mut barriers = Vec::new();
+        if self.skip_added(chunk) {
+            let ok = fast.encode_segment(
+                tok,
+                chunk,
+                chunk_base,
+                safe_barriers,
+                self.direct_barriers,
+                false,
+                &mut ids,
+                &mut barriers,
+                scratch,
+            )?;
+            if !ok {
+                return encode_serial(tok, chunk, safe_barriers, chunk_base, 0);
+            }
+            return Ok((ids, barriers));
+        }
+        let pts = tok
+            .get_added_vocabulary()
+            .extract_and_normalize(tok.get_normalizer(), chunk);
+        let track = !safe_barriers.is_empty();
+        for (seg, orig, toks) in pts.get_splits(OffsetReferential::Original, OffsetType::Byte) {
+            if let Some(ts) = toks {
+                if !emit_pretoks(
+                    ts,
+                    chunk_base + orig.0,
+                    orig.1 > orig.0,
+                    safe_barriers,
+                    track,
+                    self.direct_barriers,
+                    &mut ids,
+                    &mut barriers,
+                ) {
+                    return encode_serial(tok, chunk, safe_barriers, chunk_base, 0);
                 }
+                continue;
+            }
+            let ok = fast.encode_segment(
+                tok,
+                seg,
+                chunk_base + orig.0,
+                safe_barriers,
+                self.direct_barriers,
+                self.norm_local,
+                &mut ids,
+                &mut barriers,
+                scratch,
+            )?;
+            if !ok {
+                return encode_serial(tok, chunk, safe_barriers, chunk_base, 0);
             }
         }
         Ok((ids, barriers))
@@ -597,18 +640,26 @@ fn norm_kind(norm: &NormalizerWrapper) -> NormKind {
         NormalizerWrapper::Sequence(seq) => {
             let mut local = false;
             let mut has_replace = false;
+            let mut ascii_identity = true;
             for step in seq.as_ref() {
                 match norm_kind(step) {
                     NormKind::Identity => {}
-                    NormKind::LocalAscii { has_replace: r } => {
+                    NormKind::LocalAscii {
+                        has_replace: r,
+                        ascii_identity: a,
+                    } => {
                         local = true;
                         has_replace |= r;
+                        ascii_identity &= a;
                     }
                     NormKind::Unsupported => return NormKind::Unsupported,
                 }
             }
             if local {
-                NormKind::LocalAscii { has_replace }
+                NormKind::LocalAscii {
+                    has_replace,
+                    ascii_identity,
+                }
             } else {
                 NormKind::Identity
             }
@@ -616,8 +667,14 @@ fn norm_kind(norm: &NormalizerWrapper) -> NormKind {
         NormalizerWrapper::NFC(_)
         | NormalizerWrapper::NFD(_)
         | NormalizerWrapper::NFKC(_)
-        | NormalizerWrapper::NFKD(_)
-        | NormalizerWrapper::Lowercase(_) => NormKind::LocalAscii { has_replace: false },
+        | NormalizerWrapper::NFKD(_) => NormKind::LocalAscii {
+            has_replace: false,
+            ascii_identity: true,
+        },
+        NormalizerWrapper::Lowercase(_) => NormKind::LocalAscii {
+            has_replace: false,
+            ascii_identity: false,
+        },
         NormalizerWrapper::Replace(rep) => {
             let Ok(v) = serde_json::to_value(rep) else {
                 return NormKind::Unsupported;
@@ -632,17 +689,16 @@ fn norm_kind(norm: &NormalizerWrapper) -> NormKind {
                 && pat.bytes().all(|b| b >= 0x80)
                 && (content.is_empty() || content.bytes().all(|b| b >= 0x80));
             if safe {
-                NormKind::LocalAscii { has_replace: true }
+                NormKind::LocalAscii {
+                    has_replace: true,
+                    ascii_identity: true,
+                }
             } else {
                 NormKind::Unsupported
             }
         }
         _ => NormKind::Unsupported,
     }
-}
-
-fn safe_ascii_lit(b: u8) -> bool {
-    b < 0x80 && !b.is_ascii_alphanumeric() && !matches!(b, b' ' | b'\n' | b'\r')
 }
 
 fn post_bounds(tok: &Tokenizer) -> Option<(bool, Vec<u32>, Vec<u32>)> {
@@ -704,293 +760,4 @@ fn val_trims(v: &Value) -> bool {
         return arr.iter().any(val_trims);
     }
     false
-}
-
-fn remaps_bytes(pre: &PreTokenizerWrapper) -> bool {
-    match pre {
-        PreTokenizerWrapper::ByteLevel(_) | PreTokenizerWrapper::Metaspace(_) => true,
-        PreTokenizerWrapper::Sequence(seq) => seq.as_ref().iter().any(remaps_bytes),
-        _ => false,
-    }
-}
-
-fn pre_check(pre: &PreTokenizerWrapper) -> PreCheck {
-    let space_only = |split_space| PreCheck {
-        keep_space: true,
-        keep_nl: false,
-        split_space,
-        split_nl: false,
-        nl_no_slash: false,
-    };
-    match pre {
-        PreTokenizerWrapper::Sequence(seq) => {
-            let (mut acc, mut remapped) = (PreCheck::PASS, false);
-            for step in seq.as_ref() {
-                if remapped {
-                    return PreCheck::default();
-                }
-                acc = acc.combine(pre_check(step));
-                remapped = remaps_bytes(step);
-            }
-            acc
-        }
-        PreTokenizerWrapper::ByteLevel(bl) if bl.use_regex => space_only(true),
-        PreTokenizerWrapper::ByteLevel(bl) if bl.add_prefix_space => space_only(false),
-        PreTokenizerWrapper::ByteLevel(_) | PreTokenizerWrapper::Digits(_) => PreCheck::PASS,
-        PreTokenizerWrapper::Metaspace(ms) if ms.split && ms.get_replacement() != ' ' => {
-            space_only(true)
-        }
-        PreTokenizerWrapper::Whitespace(_) | PreTokenizerWrapper::WhitespaceSplit(_) => PreCheck {
-            keep_space: true,
-            keep_nl: true,
-            split_space: true,
-            split_nl: true,
-            nl_no_slash: false,
-        },
-        PreTokenizerWrapper::Split(sp) if !sp.invert => match (&sp.pattern, sp.behavior) {
-            (
-                SplitPattern::String(s),
-                SplitDelimiterBehavior::Removed | SplitDelimiterBehavior::Isolated,
-            ) if !s.is_empty()
-                && (s.bytes().all(|b| b >= 0x80)
-                    || (s.len() == 1 && safe_ascii_lit(s.as_bytes()[0]))) =>
-            {
-                PreCheck::PASS
-            }
-            (SplitPattern::Regex(pat), SplitDelimiterBehavior::Isolated) => regex_check(pat),
-            _ => PreCheck::default(),
-        },
-        _ => PreCheck::default(),
-    }
-}
-
-#[derive(Clone, Copy)]
-enum Branch {
-    Word,
-    Punct { slash: bool },
-    Newline,
-    Ws,
-    Other,
-}
-
-fn regex_check(pat: &str) -> PreCheck {
-    let norm = pat.replace('\r', r"\r").replace('\n', r"\n");
-    let Some(alts) = split_alts(&norm) else {
-        return PreCheck::default();
-    };
-    let (mut split_space, mut split_nl, mut keep_nl, mut seen_nl, mut nl_no_slash) =
-        (false, false, true, false, false);
-    for alt in alts {
-        match classify_alt(alt) {
-            Some(Branch::Word) => split_space = true,
-            Some(Branch::Punct { slash }) => nl_no_slash |= slash,
-            Some(Branch::Newline) => {
-                split_nl = true;
-                seen_nl = true;
-            }
-            Some(Branch::Ws) => {
-                split_space = true;
-                if !seen_nl {
-                    keep_nl = false;
-                }
-            }
-            Some(Branch::Other) => {}
-            None => return PreCheck::default(),
-        }
-    }
-    PreCheck {
-        keep_space: true,
-        keep_nl,
-        split_space,
-        split_nl,
-        nl_no_slash,
-    }
-}
-
-/// Splits top-level `|` branches outside brackets and groups.
-fn split_alts(pat: &str) -> Option<Vec<&str>> {
-    if pat.is_empty() {
-        return None;
-    }
-    let bytes = pat.as_bytes();
-    let mut out = Vec::new();
-    let mut start = 0usize;
-    let mut depth = 0usize;
-    let mut in_class = false;
-    let mut i = 0usize;
-    while i < bytes.len() {
-        match bytes[i] {
-            b'\\' => i += 2,
-            b'[' if !in_class => {
-                in_class = true;
-                i += 1;
-            }
-            b']' if in_class => {
-                in_class = false;
-                i += 1;
-            }
-            b'(' if !in_class => {
-                depth += 1;
-                i += 1;
-            }
-            b')' if !in_class => {
-                depth = depth.checked_sub(1)?;
-                i += 1;
-            }
-            b'|' if !in_class && depth == 0 => {
-                out.push(&pat[start..i]);
-                start = i + 1;
-                i += 1;
-            }
-            _ => i += 1,
-        }
-    }
-    if in_class || depth != 0 {
-        return None;
-    }
-    out.push(&pat[start..]);
-    Some(out)
-}
-
-fn classify_alt(alt: &str) -> Option<Branch> {
-    if matches!(alt, r"\s*[\r\n]+" | r"\s*[\r\n]") {
-        return Some(Branch::Newline);
-    }
-    if matches!(alt, r"\s+(?!\S)" | r"\s+") {
-        return Some(Branch::Ws);
-    }
-    if is_word_alt(alt) {
-        return Some(Branch::Word);
-    }
-    if let Some(slash) = punct_alt(alt) {
-        return Some(Branch::Punct { slash });
-    }
-    if is_digit_alt(alt) || is_contraction(alt) || is_punct_alpha(alt) || is_non_ascii(alt) {
-        return Some(Branch::Other);
-    }
-    None
-}
-
-fn is_word_alt(alt: &str) -> bool {
-    const PREFIXES: &[&str] = &[
-        " ?",
-        r"[^\r\n\p{L}\p{N}]?+",
-        r"[^\r\n\p{L}\p{N}]?",
-        r"[^\r\n\p{L}\p{P}\p{S}]?+",
-        r"[^\r\n\p{L}\p{P}\p{S}]?",
-    ];
-    const BODIES: &[&str] = &[
-        r"\p{L}+",
-        r"[\p{L}\p{M}]+",
-        r"[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+",
-        r"[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*",
-    ];
-    const SUFFIXES: &[&str] = &["", r"(?i:'s|'t|'re|'ve|'m|'ll|'d)?"];
-    for pre in PREFIXES {
-        let Some(rest) = alt.strip_prefix(pre) else {
-            continue;
-        };
-        for body in BODIES {
-            let Some(tail) = rest.strip_prefix(body) else {
-                continue;
-            };
-            if SUFFIXES.contains(&tail) {
-                return true;
-            }
-        }
-    }
-    false
-}
-
-fn punct_alt(alt: &str) -> Option<bool> {
-    let rest = alt.strip_prefix(" ?").unwrap_or(alt);
-    const CORES: &[&str] = &[
-        r"[\p{P}\p{S}]++",
-        r"[\p{P}\p{S}]+",
-        r"[^\s\p{L}\p{N}]++",
-        r"[^\s\p{L}\p{N}]+",
-        r"[^\s\p{L}\p{M}\p{N}]++",
-        r"[^\s\p{L}\p{M}\p{N}]+",
-    ];
-    for core in CORES {
-        let Some(tail) = rest.strip_prefix(core) else {
-            continue;
-        };
-        return match tail {
-            "" | r"[\r\n]*" => Some(false),
-            r"[\r\n/]*" => Some(true),
-            _ => None,
-        };
-    }
-    None
-}
-
-fn is_digit_alt(alt: &str) -> bool {
-    matches!(
-        alt,
-        r"\p{N}"
-            | r"\p{N}+"
-            | r"\p{N}{1,2}"
-            | r"\p{N}{1,3}"
-            | r" ?\p{N}+"
-            | r" ?\p{N}{1,3}"
-            | r"[0-9]+"
-            | r"[0-9]{1,3}"
-            | r"(?<=\p{N})\p{N}{3}"
-            | r"\p{N}{1,3}(?=(?>(?:\p{N}{3})*)(?!\p{N}))"
-            | r"\p{N}{1,3}(?=(?:\p{N}{3})*(?!\p{N}))"
-    )
-}
-
-fn is_contraction(alt: &str) -> bool {
-    matches!(
-        alt,
-        r"(?i:'s|'t|'re|'ve|'m|'ll|'d)"
-            | r"'(?i:[sdmt]|ll|ve|re)"
-            | "'s"
-            | "'t"
-            | "'re"
-            | "'ve"
-            | "'m"
-            | "'ll"
-            | "'d"
-    )
-}
-
-fn is_punct_alpha(alt: &str) -> bool {
-    let Some(class) = alt.strip_suffix("][A-Za-z]+") else {
-        return false;
-    };
-    let Some(body) = class.strip_prefix('[') else {
-        return false;
-    };
-    if body.is_empty() || body.starts_with('^') {
-        return false;
-    }
-    let mut chars = body.chars();
-    while let Some(c) = chars.next() {
-        let lit = if c == '\\' {
-            let Some(next) = chars.next() else {
-                return false;
-            };
-            next
-        } else {
-            c
-        };
-        if !lit.is_ascii_punctuation() {
-            return false;
-        }
-    }
-    true
-}
-
-fn is_non_ascii(alt: &str) -> bool {
-    let core = alt.strip_suffix('+').unwrap_or(alt);
-    let Some(inner) = core.strip_prefix('[').and_then(|s| s.strip_suffix(']')) else {
-        return false;
-    };
-    if inner.is_empty() || inner.starts_with(['^', '-']) || inner.ends_with('-') {
-        return false;
-    }
-    inner.chars().all(|c| !c.is_ascii() || c == '-')
 }

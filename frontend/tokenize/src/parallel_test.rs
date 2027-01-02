@@ -9,7 +9,7 @@ use tokenizers::pre_tokenizers::{
 };
 use tokenizers::{SplitDelimiterBehavior, Tokenizer};
 
-const DS41_RE: &str = concat!(
+pub(super) const DS41_RE: &str = concat!(
     r##"[!"#$%&'()*+,\-./:;<=>?@\[\\\]^_`{|}~][A-Za-z]+|[^"##,
     "\r\n",
     r"\p{L}\p{P}\p{S}]?[\p{L}\p{M}]+| ?[\p{P}\p{S}]+[",
@@ -63,7 +63,7 @@ fn byte_vocab() -> (Value, Value) {
     (Value::Object(vocab), Value::Array(merges))
 }
 
-fn build_doc(norm: Value, pre: Value, post: Value, added: Value) -> Vec<u8> {
+pub(super) fn build_doc(norm: Value, pre: Value, post: Value, added: Value) -> Vec<u8> {
     let (vocab, merges) = byte_vocab();
     json!({
         "version": "1.0", "added_tokens": added,
@@ -79,7 +79,7 @@ fn added_tok(id: u32, s: &str, l: bool, r: bool, sw: bool, norm: bool) -> Value 
         "lstrip": l, "rstrip": r, "single_word": sw, "normalized": norm})
 }
 
-fn make_twin(base: &Tokenizer) -> Tokenizer {
+pub(super) fn make_twin(base: &Tokenizer) -> Tokenizer {
     let mut twin = base.clone();
     let drop = NormalizerWrapper::from(Replace::new("\u{FDD0}", "").unwrap());
     let norm = match twin.get_normalizer() {
