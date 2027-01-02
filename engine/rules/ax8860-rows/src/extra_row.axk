@@ -21,7 +21,7 @@ cores n_cores
 let r_start = core * rows / cores
 let r_own = (core + 1) * rows / cores - r_start
 assert r_own > 0, "each core must own rows"
-assert row_tile == 1, "single-row tile"
+assert row_tile > 0, "row tile must be positive"
 
 if mode == 6 && sub_op == 0 {
     input x s32[rows, width]
@@ -141,6 +141,51 @@ def store_row_tile(src, r, off, len, pad, one32) {
     }
 }
 
+def load_rows_tile(dst, lo, r0, gn, off, len, one32, u) {
+    if fp32_x == 1 {
+        dst[..gn, ..len] = load x[r0..+gn, off..+len] on sdma[u % 2]
+    } else {
+        lo[..gn, ..len] = load x[r0..+gn, off..+len] on sdma[u % 2]
+        dst[..gn, ..len] = teng.mul(lo[..gn, ..len], one32) on teng[u]
+    }
+}
+
+# Loads rows. The columns after the row are 0.
+def load_rows_zero(dst, lo, r0, gn, len, pad, one32, z0, u) {
+    if len < pad {
+        dst[..gn, len..pad] = teng.min(z0, z0) on teng[u]
+    }
+    load_rows_tile(dst, lo, r0, gn, 0, len, one32, u)
+}
+
+# One group uses the second SDMA unit. More groups keep the unit of their load.
+def store_rows_tile(src, lo, r0, gn, off, len, one32, u, par) {
+    if fp32_out == 1 {
+        out[r0..+gn, off..+len] = store src[..gn, ..len] on sdma[(u + (par == 1)) % 2]
+    } else {
+        lo[..gn, :] = teng.mul(src[..gn, :], one32) on teng[u]
+        out[r0..+gn, off..+len] = store lo[..gn, ..len] on sdma[(u + (par == 1)) % 2]
+    }
+}
+
+def sum_rows(dst, src, parts, gn, pad, u) {
+    if gn > 1 {
+        dst[..gn, :] = teng.sum(src[..gn, :]) on teng[u]
+    } else {
+        parts[:] = teng.sum(fp32[2, pad / 2] of src[..1, :]) on teng[u]
+        dst[..1, :] = teng.add(parts[..1, :], parts[1.., :]) on teng[u]
+    }
+}
+
+def sum_sq_rows(dst, src, parts, gn, pad, u) {
+    if gn > 1 {
+        dst[..gn, :] = teng.sum_squares(src[..gn, :]) on teng[u]
+    } else {
+        parts[:] = teng.sum_squares(fp32[2, pad / 2] of src[..1, :]) on teng[u]
+        dst[..1, :] = teng.add(parts[..1, :], parts[1.., :]) on teng[u]
+    }
+}
+
 def sum_one_row(dst, src, pad) {
     buffer parts fp32[2, 1]
     parts[:] = teng.sum(fp32[2, pad / 2] of src) on teng[0]
@@ -153,40 +198,48 @@ def max_one_row(dst, src, pad) {
     dst[:] = teng.max(parts[..1, :], parts[1.., :]) on teng[0]
 }
 
-def sum_sq_one_row(dst, src, pad) {
-    buffer parts fp32[2, 1]
-    parts[:] = teng.sum_squares(fp32[2, pad / 2] of src) on teng[0]
-    dst[:] = teng.add(parts[..1, :], parts[1.., :]) on teng[0]
-}
-
 # UnitSum: x / sum(x), exact 0 when sum == 0.
 if mode == 0 {
     let w_pad = div_ceil(width, 16) * 16
-    for ri in 0..r_own {
-        let r = r_start + ri
+    for rb in 0..div_ceil(r_own, row_tile) {
+        let r_base = r_start + rb * row_tile
+        let rn = min(row_tile, r_start + r_own - r_base)
+        let groups = div_ceil(rn, 8)
+        let par = min(4, groups)
+        let max_g = min(8, rn)
+        let need_lo = fp32_x == 0 || fp32_out == 0
+        let lo_r = max_g * need_lo + (need_lo == 0)
+        let lo_c = w_pad * need_lo + 16 * (need_lo == 0)
         segment {
             one32 = load unity32
             z0 = load zero32
             neg1 = load neg_one32
             tiny_w = load tiny_word
             let tiny = fp32[1, 1] of tiny_w
-            buffer v fp32[1, w_pad]
-            buffer s fp32[1, 1]
-            buffer abs_s fp32[1, 1]
-            buffer flag fp32[1, 1]
-            buffer safe_s fp32[1, 1]
-            buffer inv fp32[1, 1]
-            load_row_tile(v, r, 0, width, w_pad, one32, z0)
-            sum_one_row(s, v, w_pad)
-            abs_s[:] = teng.mul(s, neg1) on teng[0]
-            abs_s[:] = teng.max(s, abs_s) on teng[0]
-            flag[:] = teng.max(abs_s, tiny) on teng[0]
-            flag[:] = teng.div(abs_s, flag) on teng[0]
-            safe_s[:] = teng.sub(one32, flag) on teng[0]
-            safe_s[:] = teng.add(s, safe_s) on teng[0]
-            inv[:] = teng.div(flag, safe_s) on teng[0]
-            v[:] = teng.mul(v, inv) on teng[0]
-            store_row_tile(v, r, 0, width, w_pad, one32)
+            buffer v[par] fp32[max_g, w_pad]
+            buffer lo[par] bf16[lo_r, lo_c]
+            buffer s[par] fp32[max_g, 1]
+            buffer abs_s[par] fp32[max_g, 1]
+            buffer flag[par] fp32[max_g, 1]
+            buffer safe_s[par] fp32[max_g, 1]
+            buffer inv[par] fp32[max_g, 1]
+            buffer parts[par] fp32[2, 1]
+            for g in 0..groups {
+                let u = g % par
+                let r0 = r_base + g * 8
+                let gn = min(8, rn - g * 8)
+                load_rows_zero(v[u], lo[u], r0, gn, width, w_pad, one32, z0, u)
+                sum_rows(s[u], v[u], parts[u], gn, w_pad, u)
+                abs_s[u][..gn, :] = teng.mul(s[u][..gn, :], neg1) on teng[u]
+                abs_s[u][..gn, :] = teng.max(s[u][..gn, :], abs_s[u][..gn, :]) on teng[u]
+                flag[u][..gn, :] = teng.max(abs_s[u][..gn, :], tiny) on teng[u]
+                flag[u][..gn, :] = teng.div(abs_s[u][..gn, :], flag[u][..gn, :]) on teng[u]
+                safe_s[u][..gn, :] = teng.sub(one32, flag[u][..gn, :]) on teng[u]
+                safe_s[u][..gn, :] = teng.add(s[u][..gn, :], safe_s[u][..gn, :]) on teng[u]
+                inv[u][..gn, :] = teng.div(flag[u][..gn, :], safe_s[u][..gn, :]) on teng[u]
+                v[u][..gn, :] = teng.mul(v[u][..gn, :], inv[u][..gn, :]) on teng[u]
+                store_rows_tile(v[u], lo[u], r0, gn, 0, width, one32, u, par)
+            }
         }
     }
 }
@@ -194,37 +247,52 @@ if mode == 0 {
 # Rms / RmsNorm for non-16-multiple widths.
 if mode == 1 {
     let w_pad = div_ceil(width, 16) * 16
-    for ri in 0..r_own {
-        let r = r_start + ri
+    for rb in 0..div_ceil(r_own, row_tile) {
+        let r_base = r_start + rb * row_tile
+        let rn = min(row_tile, r_start + r_own - r_base)
+        let groups = div_ceil(rn, 8)
+        let par = min(4, groups)
+        let max_g = min(8, rn)
+        let need_lo = fp32_x == 0 || fp32_out == 0
+        let lo_r = max_g * need_lo + (need_lo == 0)
+        let lo_c = w_pad * need_lo + 16 * (need_lo == 0)
+        let gv_c = w_pad * weighted + 16 * (weighted == 0)
+        let gl_c = w_pad * (weighted == 1 && fp32_w == 0) + 16 * (weighted == 0 || fp32_w == 1)
         segment {
             one32 = load unity32
             z0 = load zero32
             inv_w = load inv_width
             eps_w = load param_word
             let eps_v = fp32[1, 1] of eps_w
-            buffer v fp32[1, w_pad]
-            buffer ss fp32[1, 1]
-            load_row_tile(v, r, 0, width, w_pad, one32, z0)
-            sum_sq_one_row(ss, v, w_pad)
-            ss[:] = teng.mul_add(ss, inv_w, eps_v) on teng[0]
-            ss[:] = teng.sqrt(ss) on teng[0]
-            ss[:] = teng.reciprocal(ss) on teng[0]
-            v[:] = teng.mul(v, ss) on teng[0]
+            buffer v[par] fp32[max_g, w_pad]
+            buffer lo[par] bf16[lo_r, lo_c]
+            buffer ss[par] fp32[max_g, 1]
+            buffer parts[par] fp32[2, 1]
+            buffer gv fp32[1, gv_c]
+            buffer glo bf16[1, gl_c]
             if weighted == 1 {
-                buffer gv fp32[1, w_pad]
-                clear(gv, z0)
                 if fp32_w == 1 {
-                    buffer ghi fp32[1, w_pad]
-                    ghi[:, ..width] = load w[..width] on sdma[1]
-                    gv[:, ..width] = teng.mul(ghi[:, ..width], one32) on teng[0]
+                    gv[:, ..width] = load w[..width] on sdma[1]
                 } else {
-                    buffer glo bf16[1, w_pad]
                     glo[:, ..width] = load w[..width] on sdma[1]
-                    gv[:, ..width] = teng.mul(glo[:, ..width], one32) on teng[0]
+                    gv[:] = teng.mul(glo, one32) on teng[0]
                 }
-                v[:] = teng.mul(v, gv) on teng[0]
             }
-            store_row_tile(v, r, 0, width, w_pad, one32)
+            for g in 0..groups {
+                let u = g % par
+                let r0 = r_base + g * 8
+                let gn = min(8, rn - g * 8)
+                load_rows_zero(v[u], lo[u], r0, gn, width, w_pad, one32, z0, u)
+                sum_sq_rows(ss[u], v[u], parts[u], gn, w_pad, u)
+                ss[u][..gn, :] = teng.mul_add(ss[u][..gn, :], inv_w, eps_v) on teng[u]
+                ss[u][..gn, :] = teng.sqrt(ss[u][..gn, :]) on teng[u]
+                ss[u][..gn, :] = teng.reciprocal(ss[u][..gn, :]) on teng[u]
+                v[u][..gn, :] = teng.mul(v[u][..gn, :], ss[u][..gn, :]) on teng[u]
+                if weighted == 1 {
+                    v[u][..gn, :] = teng.mul(v[u][..gn, :], gv) on teng[u]
+                }
+                store_rows_tile(v[u], lo[u], r0, gn, 0, width, one32, u, par)
+            }
         }
     }
 }
@@ -232,19 +300,33 @@ if mode == 1 {
 # Center: x - mean(x).
 if mode == 2 {
     let w_pad = div_ceil(width, 16) * 16
-    for ri in 0..r_own {
-        let r = r_start + ri
+    for rb in 0..div_ceil(r_own, row_tile) {
+        let r_base = r_start + rb * row_tile
+        let rn = min(row_tile, r_start + r_own - r_base)
+        let groups = div_ceil(rn, 8)
+        let par = min(4, groups)
+        let max_g = min(8, rn)
+        let need_lo = fp32_x == 0 || fp32_out == 0
+        let lo_r = max_g * need_lo + (need_lo == 0)
+        let lo_c = w_pad * need_lo + 16 * (need_lo == 0)
         segment {
             one32 = load unity32
             z0 = load zero32
             inv_w = load inv_width
-            buffer v fp32[1, w_pad]
-            buffer s fp32[1, 1]
-            load_row_tile(v, r, 0, width, w_pad, one32, z0)
-            sum_one_row(s, v, w_pad)
-            s[:] = teng.mul(s, inv_w) on teng[0]
-            v[:] = teng.sub(v, s) on teng[0]
-            store_row_tile(v, r, 0, width, w_pad, one32)
+            buffer v[par] fp32[max_g, w_pad]
+            buffer lo[par] bf16[lo_r, lo_c]
+            buffer s[par] fp32[max_g, 1]
+            buffer parts[par] fp32[2, 1]
+            for g in 0..groups {
+                let u = g % par
+                let r0 = r_base + g * 8
+                let gn = min(8, rn - g * 8)
+                load_rows_zero(v[u], lo[u], r0, gn, width, w_pad, one32, z0, u)
+                sum_rows(s[u], v[u], parts[u], gn, w_pad, u)
+                s[u][..gn, :] = teng.mul(s[u][..gn, :], inv_w) on teng[u]
+                v[u][..gn, :] = teng.sub(v[u][..gn, :], s[u][..gn, :]) on teng[u]
+                store_rows_tile(v[u], lo[u], r0, gn, 0, width, one32, u, par)
+            }
         }
     }
 }
@@ -254,6 +336,10 @@ if mode == 3 {
     let tiles = div_ceil(width, tile_w)
     let per_id = rows / table_rows
     let id_pad = div_ceil(table_rows, 8) * 8
+    let grp_ok8 = per_id == 1 || (per_id % 8 == 0 && r_start % 8 == 0 && row_tile % 8 == 0)
+    let grp_ok4 = per_id % 4 == 0 && r_start % 4 == 0 && row_tile % 4 == 0
+    let grp_ok2 = per_id % 2 == 0 && r_start % 2 == 0 && row_tile % 2 == 0
+    let grp = 8 * grp_ok8 + (grp_ok8 == 0) * (4 * grp_ok4 + (grp_ok4 == 0) * (2 * grp_ok2 + (grp_ok2 == 0)))
     segment {
         keep buffer all_pos fp32[id_pad, 1]
         buffer raw s32[id_pad]
@@ -263,13 +349,19 @@ if mode == 3 {
         }
         to_values_u32(all_pos, raw, id_pad)
     }
-    for ri in 0..r_own {
-        let r = r_start + ri
-        let id_i = r / per_id
+    for rb in 0..div_ceil(r_own, row_tile) {
+        let r_base = r_start + rb * row_tile
+        let rn = min(row_tile, r_start + r_own - r_base)
+        let groups = div_ceil(rn, grp)
+        let par = min(4, groups)
+        let max_g = min(grp, rn)
+        let need_lo = fp32_x == 0 || fp32_out == 0
         for tb in 0..tiles {
             let off = tb * tile_w
             let len = min(tile_w, width - off)
             let pad = div_ceil(len, 16) * 16
+            let lo_r = max_g * need_lo + (need_lo == 0)
+            let lo_c = pad * need_lo + 16 * (need_lo == 0)
             segment {
                 one32 = load unity32
                 z0 = load zero32
@@ -279,23 +371,37 @@ if mode == 3 {
                 tstep = load tile_step
                 cidx = load col_idx
                 let base_c = fp32[1, tile_w] of cidx
-                buffer v fp32[1, pad]
                 buffer col fp32[1, pad]
-                buffer ok fp32[1, pad]
-                buffer lim fp32[1, pad]
-                buffer p1 fp32[1, 8]
-                load_row_tile(v, r, off, len, pad, one32, z0)
                 col[:] = teng.mul(base_c[:, ..pad], one32) on teng[0]
                 for ti in 0..tb {
                     col[:] = teng.add(col, tstep) on teng[0]
                 }
-                p1[:] = teng.add(all_pos[id_i..+1, :], one32) on teng[0]
-                ok[:] = teng.sub(p1[:, ..1], col) on teng[0]
-                ok[:] = teng.max(ok, z0) on teng[0]
-                ok[:] = teng.min(ok, one32) on teng[0]
-                inf_limit(lim, ok, one32, two, huge, four)
-                v[:] = teng.min(v, lim) on teng[0]
-                store_row_tile(v, r, off, len, pad, one32)
+                buffer v[par] fp32[max_g, pad]
+                buffer lo[par] bf16[lo_r, lo_c]
+                buffer ok[par] fp32[max_g, pad]
+                buffer lim[par] fp32[max_g, pad]
+                buffer p1[par] fp32[max_g, 1]
+                for g in 0..groups {
+                    let u = g % par
+                    let r0 = r_base + g * grp
+                    let gn = min(grp, rn - g * grp)
+                    load_rows_tile(v[u], lo[u], r0, gn, off, len, one32, u)
+                    if per_id == 1 {
+                        p1[u][..gn, :] = teng.add(all_pos[r0..+gn, :], one32) on teng[u]
+                        ok[u][..gn, :] = teng.sub(p1[u][..gn, :], col) on teng[u]
+                    } else {
+                        let id_i = r0 / per_id
+                        p1[u][..1, :] = teng.add(all_pos[id_i..+1, :], one32) on teng[u]
+                        ok[u][..gn, :] = teng.sub(p1[u][..1, :], col) on teng[u]
+                    }
+                    ok[u][..gn, :] = teng.max(ok[u][..gn, :], z0) on teng[u]
+                    ok[u][..gn, :] = teng.min(ok[u][..gn, :], one32) on teng[u]
+                    lim[u][..gn, :] = teng.mul_sub(ok[u][..gn, :], two, one32) on teng[u]
+                    lim[u][..gn, :] = teng.mul(lim[u][..gn, :], huge) on teng[u]
+                    lim[u][..gn, :] = teng.mul(lim[u][..gn, :], four) on teng[u]
+                    v[u][..gn, :] = teng.min(v[u][..gn, :], lim[u][..gn, :]) on teng[u]
+                    store_rows_tile(v[u], lo[u], r0, gn, off, len, one32, u, par)
+                }
             }
         }
     }
@@ -305,8 +411,9 @@ if mode == 3 {
 if mode == 4 {
     let p_pad = div_ceil(picks, 8) * 8
     let p_pad16 = div_ceil(picks, 16) * 16
-    for ri in 0..r_own {
-        let r = r_start + ri
+    for rb in 0..div_ceil(r_own, row_tile) {
+        let r_base = r_start + rb * row_tile
+        let rn = min(row_tile, r_start + r_own - r_base)
         segment {
             one32 = load unity32
             z0 = load zero32
@@ -325,57 +432,60 @@ if mode == 4 {
             buffer off_v fp32[1, 1]
             neg_inf[:] = teng.mul(neg1, huge) on teng[0]
             neg_inf[:] = teng.mul(neg_inf, four) on teng[0]
-            clear(res, neg_inf)
-            clear(hit_any, z0)
-            raw_ids[..picks] = load ids[r, ..picks] on sdma[0]
-            for i in picks..p_pad {
-                raw_ids[i..+1] = load ids[r, ..1] on sdma[0]
-            }
-            to_values_u32(id_f, raw_ids, p_pad)
-            for blk in 0..div_ceil(width, tile_w) {
-                let off = blk * tile_w
-                let len = min(tile_w, width - off)
-                let pad = div_ceil(len, 16) * 16
-                buffer xv fp32[1, pad]
-                buffer cols fp32[1, pad]
-                buffer mask fp32[1, pad]
-                buffer lim fp32[1, pad]
-                buffer cand fp32[1, pad]
-                buffer hit_t fp32[1, 1]
-                buffer picked fp32[1, 1]
-                load_row_tile(xv, r, off, len, pad, one32, z0)
-                ci = load col_idx
-                let base_c = fp32[1, tile_w] of ci
-                if blk == 0 {
-                    cols[:] = teng.mul(base_c[:, ..pad], one32) on teng[0]
-                    off_v[:] = teng.mul(z0, one32) on teng[0]
-                } else {
-                    off_v[:] = teng.add(off_v, step_f) on teng[0]
-                    cols[:] = teng.add(base_c[:, ..pad], off_v) on teng[0]
+            for ri in 0..rn {
+                let r = r_base + ri
+                clear(res, neg_inf)
+                clear(hit_any, z0)
+                raw_ids[..picks] = load ids[r, ..picks] on sdma[0]
+                for i in picks..p_pad {
+                    raw_ids[i..+1] = load ids[r, ..1] on sdma[0]
                 }
-                for p in 0..picks {
-                    mask[:] = teng.sub(cols, id_f[p..+1, :]) on teng[0]
-                    mask[:] = teng.mul(mask, mask) on teng[0]
-                    mask[:] = teng.sub(one32, mask) on teng[0]
-                    mask[:] = teng.max(mask, z0) on teng[0]
-                    if len < pad {
-                        clear(mask[:, len..pad], z0)
+                to_values_u32(id_f, raw_ids, p_pad)
+                for blk in 0..div_ceil(width, tile_w) {
+                    let off = blk * tile_w
+                    let len = min(tile_w, width - off)
+                    let pad = div_ceil(len, 16) * 16
+                    buffer xv fp32[1, pad]
+                    buffer cols fp32[1, pad]
+                    buffer mask fp32[1, pad]
+                    buffer lim fp32[1, pad]
+                    buffer cand fp32[1, pad]
+                    buffer hit_t fp32[1, 1]
+                    buffer picked fp32[1, 1]
+                    load_row_tile(xv, r, off, len, pad, one32, z0)
+                    ci = load col_idx
+                    let base_c = fp32[1, tile_w] of ci
+                    if blk == 0 {
+                        cols[:] = teng.mul(base_c[:, ..pad], one32) on teng[0]
+                        off_v[:] = teng.mul(z0, one32) on teng[0]
+                    } else {
+                        off_v[:] = teng.add(off_v, step_f) on teng[0]
+                        cols[:] = teng.add(base_c[:, ..pad], off_v) on teng[0]
                     }
-                    sum_one_row(hit_t, mask, pad)
-                    hit_any[:, p..+1] = teng.max(hit_any[:, p..+1], hit_t) on teng[0]
-                    inf_limit(lim, mask, one32, two, huge, four)
-                    cand[:] = teng.min(xv, lim) on teng[0]
-                    max_one_row(picked, cand, pad)
-                    res[:, p..+1] = teng.max(res[:, p..+1], picked) on teng[0]
+                    for p in 0..picks {
+                        mask[:] = teng.sub(cols, id_f[p..+1, :]) on teng[0]
+                        mask[:] = teng.mul(mask, mask) on teng[0]
+                        mask[:] = teng.sub(one32, mask) on teng[0]
+                        mask[:] = teng.max(mask, z0) on teng[0]
+                        if len < pad {
+                            clear(mask[:, len..pad], z0)
+                        }
+                        sum_one_row(hit_t, mask, pad)
+                        hit_any[:, p..+1] = teng.max(hit_any[:, p..+1], hit_t) on teng[0]
+                        inf_limit(lim, mask, one32, two, huge, four)
+                        cand[:] = teng.min(xv, lim) on teng[0]
+                        max_one_row(picked, cand, pad)
+                        res[:, p..+1] = teng.max(res[:, p..+1], picked) on teng[0]
+                    }
                 }
-            }
-            clamp_hit(res, hit_any, hi_lim, lo_lim, one32, z0, neg1, two, huge, four)
-            if fp32_out == 1 {
-                out[r..+1, ..picks] = store res[:, ..picks] on sdma[1]
-            } else {
-                buffer lo bf16[1, p_pad16]
-                lo[:] = teng.mul(res, one32) on teng[0]
-                out[r..+1, ..picks] = store lo[:, ..picks] on sdma[1]
+                clamp_hit(res, hit_any, hi_lim, lo_lim, one32, z0, neg1, two, huge, four)
+                if fp32_out == 1 {
+                    out[r..+1, ..picks] = store res[:, ..picks] on sdma[1]
+                } else {
+                    buffer lo bf16[1, p_pad16]
+                    lo[:] = teng.mul(res, one32) on teng[0]
+                    out[r..+1, ..picks] = store lo[:, ..picks] on sdma[1]
+                }
             }
         }
     }
@@ -384,8 +494,9 @@ if mode == 4 {
 # Select::Gather fallback for non-32B-aligned small widths.
 if mode == 5 {
     let w_pad = div_ceil(width, 16) * 16
-    for ri in 0..r_own {
-        let r = r_start + ri
+    for rb in 0..div_ceil(r_own, row_tile) {
+        let r_base = r_start + rb * row_tile
+        let rn = min(row_tile, r_start + r_own - r_base)
         segment {
             one32 = load unity32
             z0 = load zero32
@@ -406,45 +517,63 @@ if mode == 5 {
             buffer lo_lim fp32[1, 1]
             neg_inf[:] = teng.mul(neg1, huge) on teng[0]
             neg_inf[:] = teng.mul(neg_inf, four) on teng[0]
-            clear(acc, neg_inf)
-            clear(hit_any, z0)
-            for i in 0..8 {
-                raw_id[i..+1] = load ids[r..+1] on sdma[0]
-            }
-            to_values_u32(id_f, raw_id, 8)
-            for tr in 0..table_rows {
-                clear(cur, z0)
-                if fp32_x == 1 {
-                    buffer hi fp32[1, w_pad]
-                    hi[:, ..width] = load x[tr..+1, ..width] on sdma[0]
-                    cur[:, ..width] = teng.mul(hi[:, ..width], one32) on teng[0]
-                } else {
-                    buffer lo bf16[1, w_pad]
-                    lo[:, ..width] = load x[tr..+1, ..width] on sdma[0]
-                    cur[:, ..width] = teng.mul(lo[:, ..width], one32) on teng[0]
+            for ri in 0..rn {
+                let r = r_base + ri
+                clear(acc, neg_inf)
+                clear(hit_any, z0)
+                for i in 0..8 {
+                    raw_id[i..+1] = load ids[r..+1] on sdma[0]
                 }
-                tv = load tr_idx
-                let tv2 = fp32[table_rows, 1] of tv
-                tr_v[:] = teng.mul(tv2[tr..+1, :], one32) on teng[0]
-                m[:] = teng.sub(tr_v, id_f[..1, :]) on teng[0]
-                m[:] = teng.mul(m, m) on teng[0]
-                m[:] = teng.sub(one32, m) on teng[0]
-                m[:] = teng.max(m, z0) on teng[0]
-                hit_any[:] = teng.max(hit_any, m) on teng[0]
-                inf_limit(lim, m, one32, two, huge, four)
-                cur[:] = teng.min(cur, lim) on teng[0]
-                acc[:] = teng.max(acc, cur) on teng[0]
+                to_values_u32(id_f, raw_id, 8)
+                for tr in 0..table_rows {
+                    clear(cur, z0)
+                    if fp32_x == 1 {
+                        buffer hi fp32[1, w_pad]
+                        hi[:, ..width] = load x[tr..+1, ..width] on sdma[0]
+                        cur[:, ..width] = teng.mul(hi[:, ..width], one32) on teng[0]
+                    } else {
+                        buffer lo bf16[1, w_pad]
+                        lo[:, ..width] = load x[tr..+1, ..width] on sdma[0]
+                        cur[:, ..width] = teng.mul(lo[:, ..width], one32) on teng[0]
+                    }
+                    tv = load tr_idx
+                    let tv2 = fp32[table_rows, 1] of tv
+                    tr_v[:] = teng.mul(tv2[tr..+1, :], one32) on teng[0]
+                    m[:] = teng.sub(tr_v, id_f[..1, :]) on teng[0]
+                    m[:] = teng.mul(m, m) on teng[0]
+                    m[:] = teng.sub(one32, m) on teng[0]
+                    m[:] = teng.max(m, z0) on teng[0]
+                    hit_any[:] = teng.max(hit_any, m) on teng[0]
+                    inf_limit(lim, m, one32, two, huge, four)
+                    cur[:] = teng.min(cur, lim) on teng[0]
+                    acc[:] = teng.max(acc, cur) on teng[0]
+                }
+                clamp_hit(acc, hit_any, hi_lim, lo_lim, one32, z0, neg1, two, huge, four)
+                store_row_tile(acc, r, 0, width, w_pad, one32)
             }
-            clamp_hit(acc, hit_any, hi_lim, lo_lim, one32, z0, neg1, two, huge, four)
-            store_row_tile(acc, r, 0, width, w_pad, one32)
         }
     }
 }
 
+def trunc_f32(fv, cl, rv, ov, z0, one32, tbase, b3) {
+    fv[:] = teng.max(fv, z0) on teng[0]
+    cl[:] = teng.min(fv, tbase) on teng[0]
+    rv[:] = teng.add(cl, tbase) on teng[0]
+    rv[:] = teng.sub(rv, tbase) on teng[0]
+    ov[:] = teng.sub(rv, cl) on teng[0]
+    ov[:] = teng.max(ov, z0) on teng[0]
+    ov[:] = teng.mul(ov, b3) on teng[0]
+    ov[:] = teng.min(ov, one32) on teng[0]
+    rv[:] = teng.sub(rv, ov) on teng[0]
+    rv[:] = teng.sub(rv, cl) on teng[0]
+    fv[:] = teng.add(fv, rv) on teng[0]
+}
+
 # Op::Cast: 0 = u32->float, 1 = float->u32, 2 = float->float.
 if mode == 6 {
-    for ri in 0..r_own {
-        let r = r_start + ri
+    for rb in 0..div_ceil(r_own, row_tile) {
+        let r_base = r_start + rb * row_tile
+        let rn = min(row_tile, r_start + r_own - r_base)
         for blk in 0..div_ceil(width, tile_w) {
             let off = blk * tile_w
             let len = min(tile_w, width - off)
@@ -452,43 +581,57 @@ if mode == 6 {
             segment {
                 one32 = load unity32
                 z0 = load zero32
+                # The conversions also run on the columns after the row. No store uses them.
+                let cnt = rn * pad
                 if sub_op == 0 {
-                    buffer raw s32[pad]
-                    buffer fv fp32[pad, 1]
-                    raw[..len] = load x[r, off..+len] on sdma[0]
-                    for i in len..pad {
-                        raw[i..+1] = load x[r, off..+1] on sdma[0]
+                    buffer raw s32[rn, pad]
+                    buffer fv fp32[cnt, 1]
+                    raw[:, ..len] = load x[r_base..+rn, off..+len] on sdma[0]
+                    to_values_u32(fv, s32[cnt] of raw, cnt)
+                    let values = fp32[rn, pad] of fv
+                    if fp32_out == 1 {
+                        out[r_base..+rn, off..+len] = store values[:, ..len] on sdma[1]
+                    } else {
+                        buffer lo bf16[rn, pad]
+                        lo[:] = teng.mul(values, one32) on teng[0]
+                        out[r_base..+rn, off..+len] = store lo[:, ..len] on sdma[1]
                     }
-                    to_values_u32(fv, raw, pad)
-                    store_row_tile(fp32[1, pad] of fv, r, off, len, pad, one32)
                 }
                 if sub_op == 1 {
                     tbase = load trunc_base
                     b3 = load byte_3
-                    buffer fv fp32[1, pad]
-                    buffer cl fp32[1, pad]
-                    buffer rv fp32[1, pad]
-                    buffer ov fp32[1, pad]
-                    buffer iv s32[pad]
-                    load_row_tile(fv, r, off, len, pad, one32, z0)
-                    fv[:] = teng.max(fv, z0) on teng[0]
-                    cl[:] = teng.min(fv, tbase) on teng[0]
-                    rv[:] = teng.add(cl, tbase) on teng[0]
-                    rv[:] = teng.sub(rv, tbase) on teng[0]
-                    ov[:] = teng.sub(rv, cl) on teng[0]
-                    ov[:] = teng.max(ov, z0) on teng[0]
-                    ov[:] = teng.mul(ov, b3) on teng[0]
-                    ov[:] = teng.min(ov, one32) on teng[0]
-                    rv[:] = teng.sub(rv, ov) on teng[0]
-                    rv[:] = teng.sub(rv, cl) on teng[0]
-                    fv[:] = teng.add(fv, rv) on teng[0]
-                    to_s32(iv, fp32[pad, 1] of fv, pad)
-                    out[r, off..+len] = store iv[..len] on sdma[1]
+                    buffer fv fp32[rn, pad]
+                    buffer cl fp32[rn, pad]
+                    buffer rv fp32[rn, pad]
+                    buffer ov fp32[rn, pad]
+                    buffer iv s32[rn, pad]
+                    if fp32_x == 1 {
+                        fv[:, ..len] = load x[r_base..+rn, off..+len] on sdma[0]
+                    } else {
+                        buffer lo bf16[rn, pad]
+                        lo[:, ..len] = load x[r_base..+rn, off..+len] on sdma[0]
+                        fv[:] = teng.mul(lo, one32) on teng[0]
+                    }
+                    trunc_f32(fv, cl, rv, ov, z0, one32, tbase, b3)
+                    to_s32(s32[cnt] of iv, fp32[cnt, 1] of fv, cnt)
+                    out[r_base..+rn, off..+len] = store iv[:, ..len] on sdma[1]
                 }
                 if sub_op == 2 {
-                    buffer fv fp32[1, pad]
-                    load_row_tile(fv, r, off, len, pad, one32, z0)
-                    store_row_tile(fv, r, off, len, pad, one32)
+                    let groups = div_ceil(rn, 8)
+                    let par = min(4, groups)
+                    let max_g = min(8, rn)
+                    let need_lo = fp32_x == 0 || fp32_out == 0
+                    let lo_r = max_g * need_lo + (need_lo == 0)
+                    let lo_c = pad * need_lo + 16 * (need_lo == 0)
+                    buffer fv[par] fp32[max_g, pad]
+                    buffer lo[par] bf16[lo_r, lo_c]
+                    for g in 0..groups {
+                        let u = g % par
+                        let r0 = r_base + g * 8
+                        let gn = min(8, rn - g * 8)
+                        load_rows_tile(fv[u], lo[u], r0, gn, off, len, one32, u)
+                        store_rows_tile(fv[u], lo[u], r0, gn, off, len, one32, u, par)
+                    }
                 }
             }
         }

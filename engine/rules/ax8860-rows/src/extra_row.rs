@@ -15,8 +15,13 @@ const W_STEP: usize = 16;
 
 tessera_lower::knob_table! {
     kernel "ax8860_extra_row" as ExtraRowTune;
+    // Columns per segment when width tiles.
     tile_w = 512, knob 16..=4096;
+    // Rows batched per segment on one core.
+    row_tile = 256, knob 1..=1024;
+    // Rows needed to split across 4 cores.
     core_rows = 4, knob 1..=1024;
+    // Most cores for one launch.
     max_cores = 4, knob 1..=4;
 }
 
@@ -274,6 +279,7 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
             .min(sp.width.next_multiple_of(W_STEP))
             .next_multiple_of(W_STEP)
     };
+    let most_rows = tune.row_tile().min(sp.rows.div_ceil(cores));
     let text = loop {
         let params = [
             ("n_cores", cores),
@@ -305,7 +311,7 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
                 Const::Words(seq_words(if sp.mode == 5 { sp.table_rows } else { 1 }, 0)),
             ),
         ];
-        if let Some((t, _)) = KERNEL.largest_with(tree, &params, &consts, "row_tile", 1) {
+        if let Some((t, _)) = KERNEL.largest_with(tree, &params, &consts, "row_tile", most_rows) {
             break t;
         }
         if full_row || tile_w <= W_STEP {

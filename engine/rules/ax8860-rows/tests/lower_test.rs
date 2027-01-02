@@ -159,7 +159,7 @@ fn softmax_weighs_rows() {
 }
 
 fn model(dims: &[(DimName, u64)]) -> Model {
-    let mut v = vec![Dim::bounded(Rows, 8)];
+    let mut v = vec![Dim::bounded(Rows, 68)];
     v.extend(dims.iter().map(|&(d, n)| Dim::fixed(d, n)));
     Model::new(v)
 }
@@ -229,7 +229,8 @@ fn copies_views() {
             rv(m.finish([(role, &a.concat(&b))]), &v1);
             let bad = one(d3, a3, |x| x.permute(&[2, 1, 0]));
             assert!(lower(&bad, 0, &[(Rows, 2)], &device(Pins::default())).is_err());
-            rv(one(d3, a3, |x| x.slice(2, Rows, 2u64)), &v1);
+            let dr = &[(Heads, 3), (Hidden, 70)];
+            rv(one(dr, a3, |x| x.slice(2, Rows, 2u64)), &v1);
         }
         rv(one(de, a3, |x| x.expand(1, 3u64)), &v1);
         // Permute splits d1 below 4, outer at 4+.
@@ -240,6 +241,9 @@ fn copies_views() {
 type Mut = (Pins, u64, f64);
 fn check_mut(g: &Graph, (p, r, l): Mut, k: &[&str], f: impl FnOnce(&mut [f32], &mut [Values])) {
     let mut pa = Parity::new(g, p);
+    let kb = &mut pa.device.knobs;
+    kb.parse("ax8860_extra_row:tile_w=16").unwrap();
+    kb.parse("ax8860_extra_row:row_tile=16").unwrap();
     let mut xs = pa.inputs(&[(Rows, r)]);
     let (sh, mut v) = (xs[0].shape.clone(), xs[0].floats().unwrap().to_vec());
     f(&mut v, &mut xs);
@@ -256,44 +260,45 @@ fn runs_extra_rows() {
     let y = x.center().rms(1e-6).rms_norm(&norm, 1e-6);
     let g = m.finish([(Logits, &y.max(0.0).unit_sum())]);
     let r = [er, er, er, "ax8860_map", er];
-    check_mut(&g, (d.clone(), 4, 1e-4), &r, |v, _| v[..10].fill(0.0));
-    let mc = model(&[(Hidden, 12)]);
-    let [xc, pc] = mc.entry(EntryKind::Forward, [floats([Rows, Hidden]), ids([Rows])]);
-    let gc = mc.finish([(Logits, &xc.causal(&pc).softmax())]);
-    let rc = [er, "ax8860_softmax"];
-    check_mut(&gc, (bf16_pins(), 4, 6e-3), &rc, |v, xs| {
-        (0..4).for_each(|r| (v[r * 12 + 1], v[r * 12 + 5]) = (ni, ni));
-        xs[1] = Values::u32(vec![4], vec![0, 5, 11, 3]);
-    });
+    check_mut(&g, (d.clone(), 68, 1e-4), &r, |v, _| v[..10].fill(0.0));
+    for heads in [1, 4] {
+        let mc = model(&[(Heads, heads), (Hidden, 20)]);
+        let pc = [floats([Rows, Heads, Hidden]), ids([Rows])];
+        let [xc, pc] = mc.entry(EntryKind::Forward, pc);
+        let gc = mc.finish([(Logits, &xc.causal(&pc).softmax())]);
+        let rc = [er, "ax8860_softmax"];
+        check_mut(&gc, (bf16_pins(), 68, 6e-3), &rc, |v, xs| {
+            v.chunks_mut(20).for_each(|r| (r[1], r[5]) = (ni, ni));
+            xs[1] = Values::u32(vec![68], (0..68).map(|i| (i * 7) % 20).collect());
+        });
+    }
     let mt = model(&[(Hidden, 20), (DimName::Picks, 3)]);
     let pt = [floats([Rows, Hidden]), ids([Rows, DimName::Picks])];
     let [xt, it] = mt.entry(EntryKind::Forward, pt);
-    let gt = mt.finish([(Role::Logits, &xt.take(&it))]);
-    let tk = vec![0, 19, u32::MAX, 5, 2, 18, 1, 0, 10, 19, 15, 7];
-    check_mut(&gt, (d.clone(), 4, 1e-5), &[er], |v, xs| {
+    let gt = mt.finish([(Logits, &xt.take(&it))]);
+    check_mut(&gt, (d.clone(), 8, 1e-5), &[er], |v, xs| {
         (v[1], v[5], v[23]) = (ni, ni, ni);
-        xs[1] = Values::u32(vec![4, 3], tk);
+        xs[1] = Values::u32(vec![8, 3], (0..24).map(|i| i * 5 % 21).collect());
     });
     let mg = model(&[(Vocab, 6), (Hidden, 6)]);
     let [tbl, ig] = mg.entry(EntryKind::Forward, [floats([Vocab, Hidden]), ids([Rows])]);
-    let gg = mg.finish([(Role::Logits, &tbl.gather(&ig))]);
+    let gg = mg.finish([(Logits, &tbl.gather(&ig))]);
     for pins in [d.clone(), bf16_pins()] {
-        check_mut(&gg, (pins, 4, 6e-3), &[er], |v, xs| {
+        check_mut(&gg, (pins, 8, 6e-3), &[er], |v, xs| {
             v[6..12].fill(ni);
-            xs[1] = Values::u32(vec![4], vec![5, 0, 3, u32::MAX]);
+            xs[1] = Values::u32(vec![8], vec![5, 0, 3, u32::MAX, 2, 4, 1, 3]);
         });
     }
-    let (mcast, dt) = (model(&[(Hidden, 10)]), (DType::F32, DType::U32));
+    let mcast = model(&[(Hidden, 10)]);
     let ps = [ids([Rows, Hidden]), floats([Rows, Hidden])];
     let [iu, xf] = mcast.entry(EntryKind::Forward, ps);
-    let (c0, c1) = (iu.cast(dt.0).cast(dt.1), xf.cast(dt.1));
-    let gcast = mcast.finish([(Tokens, &c0), (Tokens, &c1)]);
-    let mut fv = [0.5, 0.7, 1.5, 1.7, 2.5, 2.99, 100.6, 0.0, 1.0, 12.7].repeat(2);
-    let u0 = Values::u32(vec![2, 10], (0..20).collect());
-    for (pins, big) in [(bf16_pins(), false), (d, true)] {
-        let _ = big.then(|| (fv[8], fv[9]) = (8_388_609.0, 16_777_216.0));
-        let xs = [u0.clone(), Values::f32(vec![2, 10], fv.clone())];
-        Parity::new(&gcast, pins).step(&[(Rows, 2)], &xs, &[er, er, er]);
+    let (c0, c1) = (iu.cast(DType::F32).cast(DType::U32), xf.cast(DType::U32));
+    let gcast = mcast.finish([(Tokens, &c0), (Tokens, &c1), (Logits, &xf.cast(DType::F32))]);
+    let u0 = Values::u32(vec![68, 10], (0..680).collect());
+    for (pins, big) in [(bf16_pins(), 0.0), (d, 16_777_216.0)] {
+        let fv = (0..680).map(|i| i as f32 * 0.25 + big).collect();
+        let xs = [u0.clone(), Values::f32(vec![68, 10], fv)];
+        assert!(Parity::new(&gcast, pins).step(&[(Rows, 68)], &xs, &[er; 4]) < 6e-3);
     }
     let p16 = Pins::all(named("f16").unwrap());
     assert!(lower(&g, 0, &[(Rows, 2)], &device(p16)).is_err());
