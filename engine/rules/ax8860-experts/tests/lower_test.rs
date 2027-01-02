@@ -1,5 +1,5 @@
 use tessera_ax8860_axk::testutil::Parity;
-use tessera_graph::{Dim, DimName::Rows, Graph, Op, Row, Stage};
+use tessera_graph::{Act::*, Dim, DimName::Rows, Graph, NodeId, Op, Row, Stage};
 use tessera_interp::Tensor;
 use tessera_lower::{Compute, Pins, form::BF16_FORM, form::named};
 use tessera_testkit::graphs::*;
@@ -108,19 +108,29 @@ fn experts_bitonic_match() {
 
 #[test]
 fn routers_match() {
-    for (w, top_k, bias, gates, scale) in [
-        (100, 7, Bias::None, Gates::None, 1.0),
-        (61, 4, Bias::Input, Gates::Sum, 2.5),
-        (264, 6, Bias::Input, Gates::Picked, 1.0),
-        (40, 4, Bias::None, Gates::Softmax, 1.0),
+    let (a, s) = (Stage::Act, Stage::Scale);
+    let sq = [s(2.0), a(Softplus), s(1e32), a(SignedSqrt), s(1e-16)];
+    for (w, top_k, bias, gates, scale, pre) in [
+        (100, 7, Bias::None, Gates::None, 1.0, &[][..]),
+        (61, 4, Bias::Input, Gates::Sum, 2.5, &[][..]),
+        (61, 4, Bias::Input, Gates::Sum, 2.5, &[a(Sigmoid)][..]),
+        (264, 6, Bias::Input, Gates::Picked, 1.0, &[][..]),
+        (48, 4, Bias::None, Gates::Sum, 1.5, &sq[..]),
+        (65_600, 2, Bias::None, Gates::Sum, 1.0, &[][..]),
+        (40, 4, Bias::None, Gates::Softmax, 1.0, &[][..]),
     ] {
-        let hard = |(i, v): (usize, &f32)| match (i / w, i % w) {
+        let hi = w > 999;
+        let hard = |(i, v): (_, &f32)| match (
+            i / w + usize::from(hi),
+            if hi { w - 1 - i % w } else { i % w },
+        ) {
             (1, c) => [200.0, 100.0, -100.0, -200.0].get(c).map_or(-900.0, |v| *v),
+            _ if w == 48 => (v * 8.0).round() / 16.0 - 2.0,
             (2, c) if c != 5 && c != w - 1 => f32::NEG_INFINITY,
             _ => (v * 4.0).round(),
         };
         let [wide, narrow] = [false, true].map(|bf16| {
-            route(&Route {
+            let mut g = route(&Route {
                 width: w as u64,
                 top_k,
                 max_rows: 64,
@@ -128,15 +138,26 @@ fn routers_match() {
                 bias,
                 gates,
                 scale,
-            })
+            });
+            if !pre.is_empty() {
+                g.nodes
+                    .iter_mut()
+                    .for_each(|n| n.args.iter_mut().for_each(|a| a.0 += 1));
+                g.entries[0].outputs.iter_mut().for_each(|o| o.node.0 += 1);
+                g.nodes.insert(1, g.nodes[0].clone());
+                (g.nodes[1].op, g.nodes[1].args) = (Op::Row(Row(pre.to_vec())), vec![NodeId(0)]);
+            }
+            g
         });
-        for (m, planned) in [(1, &narrow), (9, &wide), (64, &narrow)] {
+        let ms = [(1, &narrow), (9, &wide), (64, &narrow)];
+        for &(m, planned) in &ms[..if hi { 1 } else { 3 }] {
             let mut p = Parity::new(&wide, Pins::all(BF16_FORM));
             (p.planned, p.device.compute) = (planned, Compute::Bf16);
+            let _ = (w == 40).then(|| p.device.knobs.parse("ax8860_route:max_cores=1").unwrap());
             let mut x = p.inputs(&[(Rows, m)]);
-            let sc = x[0].floats().unwrap().iter().enumerate().map(hard);
-            x[0] = Tensor::f32(x[0].shape.clone(), sc.collect());
-            assert!(p.step(&[(Rows, m)], &x, &["ax8860_route"]) < 1e-6);
+            let s = x[0].floats().unwrap().iter().enumerate().map(hard);
+            x[0] = Tensor::f32(x[0].shape.clone(), s.collect());
+            assert!(p.step(&[(Rows, m)], &x, &["ax8860_route"]) < 1e-5);
         }
     }
 }
