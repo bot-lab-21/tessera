@@ -660,14 +660,22 @@ impl Driver {
     }
 
     pub fn load_axmodel(&self, bytes: &[u8]) -> Result<KernelHandle, String> {
+        self.load_axmodel_src(bytes, None)
+    }
+
+    pub(crate) fn load_axmodel_src(
+        &self,
+        bytes: &[u8],
+        source: Option<Source>,
+    ) -> Result<KernelHandle, String> {
         if let Some(a) = self.axcl() {
             return a
-                .load_axmodel(bytes, None, None)
+                .load_axmodel(bytes, None, source)
                 .map(|m| KernelHandle(KernelInner::Axcl(m)));
         }
         need(!bytes.is_empty(), "axmodel payload empty")?;
         let s = npu_tinyc::axmodel::find_dot_neu_span(bytes)?;
-        self.load_neu(&bytes[s.offset..s.offset + s.len])
+        self.load_neu_shaped(&bytes[s.offset..s.offset + s.len], None, source)
     }
 
     pub(crate) fn load_module(

@@ -1,4 +1,4 @@
-use crate::driver::{Driver, simulate};
+use crate::driver::{Driver, KernelHandle, simulate};
 use crate::line::Stops;
 use crate::program::{Shot, ShotModel, layout};
 use crate::session::Entry;
@@ -19,6 +19,20 @@ pub(crate) fn large(name: &str) -> String {
     with_itself("mul")
         .replace("kernel mul", &text)
         .replace("segment {", "segment {\nbuffer most u8[7000000]")
+}
+
+/// Verifies cache miss, hit, and corrupt-entry rebuild.
+pub(crate) fn compile_roundtrip(drv: &Driver, text: &str, tag: &str) -> KernelHandle {
+    let dir = tessera_testkit::Scratch::new(tag);
+    let at = dir.join("k.axmodel");
+    let save = |p: &std::path::Path, b: &[u8]| std::fs::write(p, b);
+    let miss = crate::compile_cached(drv, text, Some(&at), save).unwrap();
+    let hit = crate::compile_cached(drv, text, Some(&at), |_, _| panic!("hit")).unwrap();
+    std::fs::write(&at, b"bad").unwrap();
+    let fix = crate::compile_cached(drv, text, Some(&at), save).unwrap();
+    assert!(drv.kernel_source(&miss).is_some() && drv.kernel_source(&hit).is_some());
+    assert!(drv.kernel_source(&fix).is_some());
+    hit
 }
 
 #[test]

@@ -1,6 +1,6 @@
-use crate::driver::*;
-use crate::program_test::with_itself;
+use crate::program_test::{compile_roundtrip, with_itself};
 use crate::session::Stay;
+use crate::{COMPILER, driver::*};
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
@@ -49,9 +49,7 @@ fn concurrent_drain_waits() {
     let threads = [drain(), drain()];
     assert!(threads.iter().all(|t| !t.is_finished()));
     tok.complete(0);
-    for t in threads {
-        t.join().unwrap().unwrap();
-    }
+    let _ = threads.map(|t| t.join().unwrap().unwrap());
     let (bad, hit) = (Arc::new(CompletionToken::new()), AtomicBool::new(false));
     bad.complete(-5);
     q.push((), 7, bad);
@@ -66,10 +64,14 @@ fn plans_take_turns() {
     simulate();
     let driver = Driver::open(0).unwrap();
     let [a, b, c, d] = [(); 4].map(|()| driver.alloc_cmm(512, false).unwrap());
+    let pin = format!("open-npu-tinyc\", version = \"={}\"", &COMPILER[15..]);
+    assert!(COMPILER.starts_with("open-npu-tinyc-"));
+    assert!(include_str!("../Cargo.toml").contains(&pin));
+    let two =
+        |k: &KernelHandle, x, y| vec![(k.clone(), vec![x], vec![y]), (k.clone(), vec![y], vec![x])];
     let [(double, doubles), (_, squares)] = ["add", "mul"].map(|op| {
-        let kernel = driver.compile(&with_itself(op)).unwrap();
-        let steps = [(a, b), (b, a)].map(|(x, y)| (kernel.clone(), vec![x], vec![y]));
-        (kernel, driver.graph(steps.to_vec()).unwrap())
+        let kernel = compile_roundtrip(&driver, &with_itself(op), op);
+        (kernel.clone(), driver.graph(two(&kernel, a, b)).unwrap())
     });
     let set = |at, value: f32| driver.upload(at, &value.to_le_bytes()[2..].repeat(256));
     let is = |at, value: f32| {
@@ -77,15 +79,10 @@ fn plans_take_turns() {
         driver.download(at, &mut bytes)?;
         Ok::<_, String>(bytes[..] == value.to_le_bytes()[2..].repeat(256))
     };
-    let pair = |x, y| {
-        [(x, y), (y, x)]
-            .map(|(i, o)| (double.clone(), vec![i], vec![o]))
-            .to_vec()
-    };
     let s_dbl = doubles.program(0).unwrap().session().unwrap();
     let s_sq = squares.program(0).unwrap().session().unwrap();
     assert!(doubles.is_resident() && squares.is_resident() && !Arc::ptr_eq(s_dbl, s_sq));
-    assert!(driver.graph(pair(0, b)).is_err());
+    assert!(driver.graph(two(&double, 0, b)).is_err());
 
     let ms = Duration::from_millis;
     let mk_stay = |idle, run| Stay {
@@ -94,21 +91,18 @@ fn plans_take_turns() {
         ..Default::default()
     };
     let stay = mk_stay(80, 30_000);
-    assert!(
-        driver.set_stay(stay).is_ok()
-            && driver.stay() == stay
-            && driver.set_stay(mk_stay(0, 30_000)).is_err()
-    );
-    let g1 = driver.graph(pair(a, b)).unwrap();
+    assert!(driver.set_stay(stay).is_ok() && driver.stay() == stay);
+    assert!(driver.set_stay(mk_stay(0, 30_000)).is_err());
+    let g1 = driver.graph(two(&double, a, b)).unwrap();
     let s1 = Arc::clone(g1.program(0).unwrap().session().unwrap());
-    let g2 = driver.graph(pair(c, d)).unwrap();
+    let g2 = driver.graph(two(&double, c, d)).unwrap();
     let s2 = g2.program(0).unwrap().session().unwrap();
     assert!(Arc::ptr_eq(&s1, s2) && s2.stay() == stay && set(c, 1.5).is_ok());
     assert!(driver.replay(&g2).is_ok() && is(c, 6.0) == Ok(true));
     // Changing Stay invalidates old sessions, and dropping graphs frees cache.
     let stay2 = mk_stay(90, 30_000);
     driver.set_stay(stay2).unwrap();
-    let g3 = driver.graph(pair(a, b)).unwrap();
+    let g3 = driver.graph(two(&double, a, b)).unwrap();
     let s3 = g3.program(0).unwrap().session().unwrap();
     assert!(!Arc::ptr_eq(&s1, s3) && s3.stay() == stay2);
     let weak_s1 = Arc::downgrade(&s1);

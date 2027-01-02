@@ -1,5 +1,5 @@
 use crate::axcl::{AXCL_API, AxclApi, AxclDriver, AxclModel, CPtr, Fault, Ptr, lock};
-use crate::program_test::{large, with_itself};
+use crate::program_test::{compile_roundtrip, large, with_itself};
 use crate::session::mark;
 use std::ffi::{c_char, c_int};
 use std::sync::atomic::{AtomicI32, AtomicU64, AtomicUsize, Ordering};
@@ -150,7 +150,7 @@ fn other_card_and_shot() {
 
     let drv = crate::driver::Driver::open(0).unwrap();
     assert!(!drv.is_host_mapped() && drv.set_stay(crate::session::Stay::default()).is_err());
-    let k = drv.compile(&with_itself("add")).unwrap();
+    let k = compile_roundtrip(&drv, &with_itself("add"), "axcl-kc");
     let big = drv.compile(&large("big")).unwrap();
     let [a, b] = [512; 2].map(|n| drv.alloc_cmm(n, false).unwrap());
     NOUT.store(3, Ordering::Relaxed);

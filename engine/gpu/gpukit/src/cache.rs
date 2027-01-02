@@ -58,7 +58,7 @@ fn hash_part(state: u128, bytes: &[u8]) -> u128 {
     hash_bytes(hash_bytes(state, &len), bytes)
 }
 
-fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     write_atomic_with(path, |tmp| {
         OpenOptions::new()
             .write(true)
@@ -119,7 +119,7 @@ pub(crate) fn portable_key(backend: &str, arch: &str, base: &[&str], source: &st
     format!("{h:032x}")
 }
 
-fn non_empty(path: &Path) -> bool {
+pub(crate) fn non_empty(path: &Path) -> bool {
     std::fs::metadata(path).is_ok_and(|m| m.len() > 0)
 }
 
@@ -137,7 +137,7 @@ impl DiskCache {
         self
     }
 
-    #[cfg(feature = "intel")]
+    #[cfg(any(feature = "intel", feature = "ax8860"))]
     pub(crate) fn without_flags(mut self) -> Self {
         self.flags.clear();
         self

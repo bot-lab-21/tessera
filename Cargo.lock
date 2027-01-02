@@ -2725,6 +2725,7 @@ dependencies = [
  "open-npu-sim",
  "open-npu-tinyc",
  "tessera-dl",
+ "tessera-testkit",
 ]
 
 [[package]]

@@ -1,6 +1,7 @@
 //! AX8860P async NPU backend adapter over `tessera-ax8860-rt`.
 
 use crate::backend::Backend;
+use crate::cache::{self, CacheKey};
 use crate::device::{Caches, CaptureOpts, Device, Graphs, Launches};
 use crate::launch::{Bound, KernelArgs, Launch};
 use crate::{Error, Limits, Platform, platform::Asked};
@@ -10,6 +11,7 @@ use tessera_ax8860_rt::driver::Driver;
 pub use tessera_ax8860_rt::driver::{IoSpec, KernelHandle as Kernel};
 use tessera_ax8860_rt::graph::{Graph, Recording};
 use tessera_ax8860_rt::session::Stay;
+use tessera_ax8860_rt::{COMPILER, compile_cached};
 
 /// Hardware limits reported for one AX8860P Neutron v7 cluster.
 pub(super) const LIMITS: Limits = Limits {
@@ -52,9 +54,7 @@ impl Context {
         Ok(Self(Arc::new(State { drv, platform })))
     }
 
-    pub fn set_wait_tuning(&self, spin_us: u64, timeout_ms: u64) {
-        self.0.drv.set_wait_tuning(spin_us, timeout_ms);
-    }
+    /// Underlying runtime driver handle.
     pub fn driver(&self) -> &Driver {
         &self.0.drv
     }
@@ -67,17 +67,9 @@ impl Context {
     pub fn invalidate_cache(&self, vir: u64, size: usize) -> Result<(), Error> {
         self.0.drv.cache_op(vir, size, false, false).map_err(err)
     }
-    pub fn resolve_span(&self, vir: u64, size: usize) -> Result<(u64, usize), Error> {
-        self.0.drv.resolve_span(vir, size).map_err(err)
-    }
+    /// Physical address of a buffer from `Device::alloc`.
     pub fn phys_addr(&self, vir: u64) -> Result<u64, Error> {
         self.0.drv.phys_addr(vir).map_err(err)
-    }
-    pub fn load_neu(&self, neu: &[u8]) -> Result<Kernel, Error> {
-        self.0.drv.load_neu(neu).map_err(err)
-    }
-    pub fn load_axmodel(&self, bytes: &[u8]) -> Result<Kernel, Error> {
-        self.0.drv.load_axmodel(bytes).map_err(err)
     }
 
     /// Asynchronously enqueues `kernel` on the default stream.
@@ -95,6 +87,18 @@ impl Context {
             self.0.drv.drain(false).map_err(err)?;
         }
         Ok(())
+    }
+
+    fn cache_path(&self, source: &str) -> Option<std::path::PathBuf> {
+        let key = CacheKey {
+            backend: Backend::Ax8860.name(),
+            compiler: COMPILER,
+            arch: &self.0.platform.arch,
+            unit: "axk",
+            base: &[],
+            source,
+        };
+        cache::current().without_flags().path(key, "axmodel")
     }
 }
 
@@ -139,10 +143,8 @@ impl Device for Context {
         self.0.drv.free_cmm(ptr);
     }
     fn mapped(&self, ptr: u64, size: usize) -> Option<NonNull<u8>> {
-        if !self.0.drv.is_host_mapped() {
-            return None;
-        }
-        self.resolve_span(ptr, size).ok()?;
+        self.0.drv.is_host_mapped().then_some(())?;
+        self.0.drv.resolve_span(ptr, size).ok()?;
         NonNull::new(ptr as *mut u8)
     }
     fn upload(&self, ptr: u64, b: &[u8]) -> Result<(), Error> {
@@ -157,8 +159,13 @@ impl Device for Context {
     fn copy_d2d(&self, dst: u64, src: u64, n: usize) -> Result<(), Error> {
         self.0.drv.copy_d2d(dst, src, n).map_err(err)
     }
+    fn image_cached(&self, source: &str, _entry: &str) -> bool {
+        self.cache_path(source)
+            .is_some_and(|p| cache::non_empty(&p))
+    }
     fn compile(&self, source: &str, _entry: &str) -> Result<Self::Kernel, Error> {
-        self.0.drv.compile(source).map_err(err)
+        let at = self.cache_path(source);
+        compile_cached(&self.0.drv, source, at.as_deref(), cache::write_atomic).map_err(err)
     }
     fn finish(&self) -> Result<Option<f64>, Error> {
         self.0.drv.drain(false).map(|()| None).map_err(err)

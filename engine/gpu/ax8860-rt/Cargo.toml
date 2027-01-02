@@ -20,3 +20,4 @@ npu_sim = { package = "open-npu-sim", version = "=0.8.1", optional = true }
 [dev-dependencies]
 npu_client = { package = "open-npu-client", version = "=0.8.1" }
 npu_sim = { package = "open-npu-sim", version = "=0.8.1" }
+tessera-testkit = { workspace = true }
