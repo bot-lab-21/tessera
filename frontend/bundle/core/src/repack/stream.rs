@@ -132,3 +132,42 @@ impl Stream for RepackStream {
         self.inner.decoded_float()
     }
 }
+
+/// Filters `--weight-dtype` to planar forms needed on target.
+pub(super) fn planar_draft_spec(
+    graph: &Graph,
+    pins: &Pins,
+    weight: Option<&str>,
+    can_lower: &dyn Fn(&'static dyn tessera_engine::form::Load) -> bool,
+) -> Option<String> {
+    let matmuls = graph.matmul_weights();
+    let mut unsupported: Vec<&'static dyn tessera_engine::form::Load> = Vec::new();
+    for (idx, w) in graph.weights.iter().enumerate() {
+        if (!matmuls[idx] && w.ty.shape.0.len() != 3) || is_draft_head(&w.path) {
+            continue;
+        }
+        let form = pins.form(&w.path);
+        if unsupported.iter().all(|f| f.name() != form.name()) && !can_lower(form) {
+            unsupported.push(form);
+        }
+    }
+    let keep = |s: &str| {
+        s == "mxfp4p"
+            || (matches!(s, "nvfp4p" | "mxfp8p" | "w4a8p")
+                && unsupported
+                    .iter()
+                    .any(|f| super::is_repackable_into(f.name(), s)))
+    };
+    let parts: Vec<_> = weight?
+        .split(',')
+        .map(str::trim)
+        .filter(|s| keep(s))
+        .collect();
+    (!parts.is_empty()).then(|| parts.join(","))
+}
+
+/// Whether `path` is a drafter vocabulary head kept under `keep_head`.
+pub(super) fn is_draft_head(path: &[tessera_engine::PathSeg]) -> bool {
+    super::is_head(path)
+        || matches!(path.last(), Some(tessera_engine::PathSeg::Field(f)) if f == "markov_w2")
+}

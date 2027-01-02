@@ -626,8 +626,8 @@ pub(super) fn open_dflash(
             .map_err(|e| e.to_string())
         })?;
         let (mut bundle, target, spec_defaults) = DraftBundle::from_dflash(pair);
-        (bundle.weights, bundle.pins) =
-            super::repack_draft_mxfp4p(load, &bundle.graph, bundle.weights, bundle.pins)?;
+        let dp = (&bundle.graph, bundle.weights, bundle.pins);
+        (bundle.weights, bundle.pins) = super::repack_draft_weights(load, &settings, dp)?;
         let d_recipe = initial_draft_recipe(o, bundle.pins.clone());
         let d = open_drafter_at(o, draft_links, &bundle, &d_recipe, &settings)?;
         let chain = if d.has_cached() {

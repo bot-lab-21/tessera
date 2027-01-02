@@ -21,7 +21,7 @@ pub mod testing;
 
 pub use arch::architectures;
 pub use overlay::{apply_overlays, overlays_touch_embed};
-pub use repack::{prepare_bundle, repack_head, repack_hidden, repack_mxfp4p};
+pub use repack::{prepare_bundle, repack_draft, repack_head, repack_hidden};
 pub use stream::{Loaded, Pager, streamed};
 pub use tessera_overlay::{LoraSpec, OverlayConfig};
 

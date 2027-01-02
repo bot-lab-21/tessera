@@ -54,7 +54,7 @@ mod tree_test;
 pub use guide::{
     Allowed, Edit, FEW, Fault, Guide, Move, Penalties, Prefix, Program, Scoped, Stacked, Term,
 };
-pub use owned::parse_spec_defaults;
+pub use owned::{lowers_matmul_form, parse_spec_defaults};
 pub use ranks::ParkedProfile;
 pub use reserve::{DraftAllowance, check_draft_peak, open_target_with_reserve};
 pub use sample::Sampling;

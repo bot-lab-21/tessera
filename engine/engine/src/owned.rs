@@ -2,9 +2,56 @@
 
 use crate::{Engine, Error};
 use tessera_engine_hooks::rank_wire::{encode_owned_vote, exchange_or_abort, merge_owned_votes};
-use tessera_graph::DimName::{Context, Segments};
-use tessera_lower::{Knobs, Wants, WeightShare};
+use tessera_graph::DimName::{Context, Rows, Segments};
+use tessera_graph::{
+    DType, Dim, DimExpr, Entry, EntryKind, Graph, Node, NodeId, Op, Output, PathSeg, Port, Role,
+    TensorType, Weight,
+};
+use tessera_lower::form::{BF16_FORM, Load};
+use tessera_lower::{Device, Knobs, Pins, Settings, Wants, WeightShare, lower};
 use tessera_run::sizer;
+
+/// Whether `dev` lowers a dense matmul in `form` natively.
+pub(crate) fn lowers_matmul_form_on(dev: &Device, form: &'static dyn Load) -> bool {
+    let mut g = Graph::new(vec![Dim::bounded(Rows, 16)]);
+    let dim = DimExpr::from;
+    let xt = TensorType::new(vec![Rows.into(), dim(512)], DType::F32);
+    let wt = TensorType::new(vec![dim(512), dim(512)], DType::F32);
+    let yt = TensorType::new(vec![Rows.into(), dim(512)], DType::F32);
+    g.weights.push(Weight {
+        path: vec![PathSeg::Field("w".into())],
+        ty: wt.clone(),
+    });
+    let nd = |op, args, ty| Node {
+        op,
+        args,
+        ty,
+        numerics: None,
+    };
+    g.nodes.extend([
+        nd(Op::Input { entry: 0, port: 0 }, vec![], xt.clone()),
+        nd(Op::Weight(0), vec![], wt),
+        nd(Op::Matmul, vec![NodeId(0), NodeId(1)], yt),
+    ]);
+    g.entries.push(Entry {
+        kind: EntryKind::Forward,
+        inputs: vec![Port {
+            role: Role::Logits,
+            ty: xt,
+        }],
+        outputs: vec![Output {
+            role: Role::Logits,
+            node: NodeId(2),
+        }],
+    });
+    let probe = dev.clone().pinned(Pins::all(form).activations(BF16_FORM));
+    lower(&g, 0, &[(Rows, 1)], &probe).is_ok()
+}
+
+/// Whether the target lowers a dense matmul in `form`.
+pub fn lowers_matmul_form(settings: &Settings, form: &'static dyn Load) -> bool {
+    lowers_matmul_form_on(&Device::guess(settings), form)
+}
 
 /// Parses hardware-independent live `spec:*` defaults for a drafter bundle.
 pub fn parse_spec_defaults(raw: &[String]) -> Result<Knobs, String> {

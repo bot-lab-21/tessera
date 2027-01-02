@@ -56,3 +56,40 @@ fn tree_taps_cb() {
         }
     }
 }
+
+#[test]
+fn matmul_form_probe() {
+    use tessera_gpukit::platform::{Asked, Platform};
+    use tessera_lower::form::named;
+    use tessera_lower::{Device, Limits};
+    let cpu = Device::default();
+    let mut lim = Limits::assumed();
+    (lim.lanes, lim.group_threads) = (16, 1);
+    let npu = Device::default().on(Platform::new(Asked {
+        backend: "ax8860",
+        arch: "neutron-v7".into(),
+        name: "maix2027".into(),
+        driver: String::new(),
+        limits: lim,
+        units: 4,
+        bandwidth: 215e9,
+        integrated: true,
+        memory: 120 << 30,
+    }));
+    for f in ["bf16", "mxfp8", "nvfp4", "fp8_g128"] {
+        assert!(crate::owned::lowers_matmul_form_on(&cpu, named(f).unwrap()));
+    }
+    for (f, want) in [
+        ("bf16", true),
+        ("nvfp4p", true),
+        ("mxfp8p", true),
+        ("nvfp4", false),
+        ("mxfp8", false),
+        ("fp8_g128", false),
+    ] {
+        assert_eq!(
+            crate::owned::lowers_matmul_form_on(&npu, named(f).unwrap()),
+            want
+        );
+    }
+}

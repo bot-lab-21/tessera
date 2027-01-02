@@ -215,6 +215,12 @@ fn repacks_head_and_body() {
     let r3 = repack_weights(toy_sized(32, 1280, 10, 2560), Some("mxfp8p"), None, &p3, ep).unwrap();
     assert_eq!(forms(&r3, [&q, &dn]), ["mxfp8p", "mxfp8p"]);
     assert_sharded(&r3, &p3, ep, &[&dn]);
+    let (db, s) = (toy_sized(64, 256, 4, 256), Some("mxfp8p"));
+    let (g, p0) = (&db.graph, db.pins.unwrap_or_else(|| Pins::all(BF16_FORM)));
+    let (dw, d1) = repack::repack_draft(g, db.weights, p0, s, &|_| true, &p1, ep).unwrap();
+    let (_, d2) = repack::repack_draft(g, dw, d1.clone(), s, &|_| false, &p1, ep).unwrap();
+    assert_eq!([d1.form(&q).name(), d2.form(&q).name()], ["bf16", "mxfp8p"]);
+    assert_eq!(d2.form(&head).name(), "bf16");
     let o = [f("layers"), PathSeg::Index(0), f("o")];
     for (h, heads, ffn, r, wq, wo, wd) in [
         (320, 4, 640, 1, "mxfp8", "mxfp8", "mxfp8"),

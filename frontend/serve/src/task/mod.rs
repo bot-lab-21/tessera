@@ -748,26 +748,26 @@ pub(super) fn apply_draft_overrides(o: &Options, config: &mut tessera_bundle::Ov
     }
 }
 
-/// Repacks drafter 3D `mxfp4` weights to `mxfp4p` when requested.
-pub(super) fn repack_draft_mxfp4p(
+/// Repacks drafter weights to requested planar layouts.
+pub(super) fn repack_draft_weights(
     load: &Load,
-    graph: &tessera_engine::Graph,
-    weights: tessera_bundle::Weights,
-    pins: tessera_engine::Pins,
+    settings: &Settings,
+    (graph, weights, pins): (
+        &tessera_engine::Graph,
+        tessera_bundle::Weights,
+        tessera_engine::Pins,
+    ),
 ) -> Result<(tessera_bundle::Weights, tessera_engine::Pins), String> {
-    if !load
-        .given("--weight-dtype")
-        .is_some_and(|w| w.split(',').any(|p| p.trim() == "mxfp4p"))
-    {
-        return Ok((weights, pins));
-    }
     let r = &load.options.ranks;
     let parts = match (r.alone(), r.parts()) {
         (true, _) => tessera_engine::Parts::even(1),
         (false, []) => tessera_engine::Parts::even(r.count()),
         (false, p) => tessera_engine::Parts(p.to_vec()),
     };
-    tessera_bundle::repack_mxfp4p(graph, weights, pins, &parts, r.moe()).map_err(|e| e.to_string())
+    let w = load.given("--weight-dtype");
+    let ok = |f| tessera_engine::lowers_matmul_form(settings, f);
+    tessera_bundle::repack_draft(graph, weights, pins, w, &ok, &parts, r.moe())
+        .map_err(|e| e.to_string())
 }
 
 /// Applies overlays, then repacks target weights for dtype overrides.

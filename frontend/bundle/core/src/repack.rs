@@ -700,7 +700,7 @@ fn repack_graph(
         }
     };
     repack_matching(graph, weights, pins, parts, moe, |idx, path| {
-        if is_head(path) && keep_head {
+        if stream::is_draft_head(path) && keep_head {
             return [None, None];
         }
         if is_head(path) && head.is_some() {
@@ -959,22 +959,21 @@ fn repack_2d(
     Ok(out)
 }
 
-/// Repacks 3D `mxfp4` weights to planar `mxfp4p`.
-pub fn repack_mxfp4p(
+/// Repacks drafter graph weights for planar `--weight-dtype` forms.
+pub fn repack_draft(
     graph: &Graph,
     weights: crate::Weights,
     pins: Pins,
+    weight: Option<&str>,
+    can_lower: &dyn Fn(&'static dyn Load) -> bool,
     parts: &Parts,
     moe: MoeShard,
 ) -> Result<(crate::Weights, Pins), Failure> {
-    repack_graph(
-        graph,
-        weights,
-        Some(pins),
-        (Some("mxfp4p"), None, None),
-        parts,
-        moe,
-    )
+    let Some(spec) = stream::planar_draft_spec(graph, &pins, weight, can_lower) else {
+        return Ok((weights, pins));
+    };
+    let forms = (Some(spec.as_str()), Some("native"), None);
+    repack_graph(graph, weights, Some(pins), forms, parts, moe)
 }
 
 /// Applies overlays and optional weight dtype repacking.
