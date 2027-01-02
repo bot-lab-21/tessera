@@ -7,6 +7,7 @@ pub use depth::{
 use length::{ADAPTIVE, FIXED, LENGTHS, pow2_levels, row_bucket_levels};
 use serde::{Deserialize, Serialize};
 use tessera_engine_comm::{Reader, Writer};
+use tessera_engine_settings::spec_time::{DRAFT_SECONDS, VERIFY_SECONDS, add_ms};
 use timing::{VERIFY_SLOTS, verify_slot};
 
 mod batch;
@@ -77,12 +78,6 @@ tessera_engine_settings::declare_metric!(
     TREE_NODES in SPEC = Counter "tessera:spec_tree_nodes_total",
     "Speculative tree draft nodes verified by the target model."
 );
-
-fn add_ms(metric: &tessera_engine_settings::metrics::Metric, ms: f64) {
-    if ms.is_finite() && ms > 0.0 {
-        metric.add((ms * 1e3).round() as u64);
-    }
-}
 
 /// Speculative decoding telemetry for one generation call.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -156,12 +151,12 @@ impl SpecStats {
 
     /// Records drafter forward time (in milliseconds) in microsecond metrics.
     pub fn record_draft_ms(ms: f64) {
-        add_ms(&DRAFT_US, ms);
+        add_ms(&DRAFT_US, &DRAFT_SECONDS, ms);
     }
 
     /// Records target verify time (in milliseconds) in microsecond metrics.
     pub fn record_verify_ms(ms: f64) {
-        add_ms(&VERIFY_US, ms);
+        add_ms(&VERIFY_US, &VERIFY_SECONDS, ms);
     }
 
     /// Records verified speculative tree draft nodes in Prometheus metrics.
