@@ -159,7 +159,55 @@ pub(crate) fn warm_contexts(base_end: usize, max_ctx: usize, deep: bool) -> Vec<
     out
 }
 
+/// Tap row buckets up to `hi` in descending order.
+pub(crate) fn tap_buckets_desc(block: usize, hi: usize, max_rows: usize) -> Vec<usize> {
+    let cap = Drafter::tap_bucket(block, hi, max_rows);
+    let (mut rows, mut r) = (vec![block], block.saturating_add(1).next_power_of_two());
+    while r < cap {
+        rows.push(r);
+        if r >= tessera_lower::FAST_MAX_ROWS {
+            let mid = r.saturating_add(r >> 1);
+            if mid < cap {
+                rows.push(mid);
+            }
+        }
+        r = r.saturating_mul(2);
+    }
+    if rows.last() != Some(&cap) {
+        rows.push(cap);
+    }
+    rows.reverse();
+    rows
+}
+
 impl Drafter {
+    /// Max tap rows per launch for multi-slot batches.
+    pub(crate) fn batch_row_cap(&self, max_rows: usize) -> usize {
+        let per = self
+            .warm_per_slot(max_rows)
+            .max(self.max_block().saturating_add(1));
+        Self::tap_bucket(self.block, self.core.slots.saturating_mul(per), max_rows)
+    }
+
+    /// Sliding-window solo launch cap, or `None` for full-attention drafters.
+    pub(crate) fn sliding_solo_cap(&self, max_rows: usize) -> Option<usize> {
+        self.sliding_window().map(|w| {
+            w.max(self.warm_per_slot(max_rows))
+                .max(256)
+                .max(self.max_block())
+                .min(max_rows)
+        })
+    }
+
+    /// Solo prefill row cap, bounded by `sliding_window` when set.
+    pub(crate) fn solo_prefill_cap(&self, max_prefill: usize, max_rows: usize) -> usize {
+        let req = max_prefill.clamp(self.block, max_rows);
+        match self.sliding_solo_cap(max_rows) {
+            Some(cap) => req.min(cap),
+            None => req,
+        }
+    }
+
     /// Max tap rows per slot warmed for concurrent suffix-bypass flushes.
     pub(crate) fn warm_per_slot(&self, max_rows: usize) -> usize {
         let target = Target {
@@ -217,22 +265,9 @@ impl Drafter {
         let (block, slots, max_ctx) = (self.block, self.core.slots, self.core.context);
         let max_rows = max_ctx.max(slots * self.max_block());
         let per_slot = self.warm_per_slot(max_rows);
-        // Warm largest bucket first to allocate scratch once.
-        let buckets_desc = |hi: usize| -> Vec<usize> {
-            let cap = Self::tap_bucket(block, hi, max_rows);
-            let (mut rows, mut r) = (vec![block], block.saturating_add(1).next_power_of_two());
-            while r < cap {
-                rows.push(r);
-                r = r.saturating_mul(2);
-            }
-            if rows.last() != Some(&cap) {
-                rows.push(cap);
-            }
-            rows.reverse();
-            rows
-        };
-        let prefill_cap = max_prefill.clamp(block, max_rows);
-        let prefill_buckets = buckets_desc(prefill_cap);
+        let req_prefill = max_prefill.clamp(block, max_rows);
+        let prefill_cap = self.solo_prefill_cap(max_prefill, max_rows);
+        let prefill_buckets = tap_buckets_desc(block, prefill_cap, max_rows);
         let prefill_top = prefill_buckets.first().copied().unwrap_or(block);
         let solo_wants = self.warm_wants(false);
         let multi_wants = self.warm_wants(true);
@@ -241,12 +276,12 @@ impl Drafter {
         for &j in &slot_counts {
             let decode_hi = j
                 .saturating_mul(per_slot)
-                .min(prefill_cap.max(j.saturating_mul(block)));
+                .min(req_prefill.max(j.saturating_mul(block)));
             let decode_cap = Self::tap_bucket(block, decode_hi, max_rows);
             let rows = if j == 1 {
                 prefill_buckets.clone()
             } else {
-                buckets_desc(decode_hi)
+                tap_buckets_desc(block, decode_hi, max_rows)
             };
             let wants_list = if j == 1 { &solo_wants } else { &multi_wants };
             for f in rows {
@@ -271,23 +306,10 @@ impl Drafter {
         if let Some(wb) = self.wide_block {
             let w_solo = self.warm_wants_entry(3, false);
             let w_multi = self.warm_wants_entry(3, true);
-            let w_buckets = |hi: usize| -> Vec<usize> {
-                let cap = Self::tap_bucket(wb, hi, max_rows);
-                let (mut rows, mut r) = (vec![wb], wb.saturating_add(1).next_power_of_two());
-                while r < cap {
-                    rows.push(r);
-                    r = r.saturating_mul(2);
-                }
-                if rows.last() != Some(&cap) {
-                    rows.push(cap);
-                }
-                rows.reverse();
-                rows
-            };
             for &j in &slot_counts {
                 let decode_hi = j.saturating_mul(per_slot.max(wb + 1)).min(max_rows);
                 let wants_list = if j == 1 { &w_solo } else { &w_multi };
-                for f in w_buckets(decode_hi) {
+                for f in tap_buckets_desc(wb, decode_hi, max_rows) {
                     let end = [wb * 2, f.saturating_add(wb)][usize::from(j == 1)];
                     let contexts = warm_contexts(end, max_ctx, true);
                     let (s, f_u, j_u) = (slots as u64, f as u64, j as u64);

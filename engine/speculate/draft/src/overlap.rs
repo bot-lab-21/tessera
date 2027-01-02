@@ -1,6 +1,6 @@
 //! Side-stream context KV overlap for solo DFlash speculative decoding.
 
-use crate::launch::{PackedTap, agree_draft_prep, agree_runner_prep, pack_tap_jobs_at};
+use crate::launch::{PackedTap, agree_runner_prep, pack_tap_jobs_at, sync_prep_with};
 use crate::speculate::{D2dCopy, DraftCore, Drafter, TapJob, VARY};
 use tessera_engine_hooks::gumbel::GumbelKey;
 use tessera_engine_hooks::{Error, Hooks, TapsIn, context_bucket};
@@ -67,6 +67,18 @@ pub(crate) struct OverlapState {
     prep: Option<OverlapPrep>,
     launched: bool,
     pending_done: bool,
+}
+
+/// Owned inputs for one prefill tap ingestion step.
+pub(crate) enum PackedIngest {
+    Entry0(PackedTap),
+    CtxPre {
+        feeds: [Option<Tensor>; 3],
+        d2d: Vec<D2dCopy>,
+        sizes: Vec<(tessera_graph::DimName, u64)>,
+        n_new: usize,
+        start: usize,
+    },
 }
 
 impl Drafter {
@@ -196,6 +208,62 @@ impl Drafter {
         self.ingest_prefill_taps_with(Some(target), slot, anchor, start, ctx_pos, taps)
     }
 
+    /// Pre-ingests leading rows exceeding `sliding_solo_cap`.
+    pub(crate) fn pre_ingest_solo<'a, 'b>(
+        &mut self,
+        job: &TapJob<'a>,
+        blk: usize,
+        mut target: Option<&mut (dyn Hooks + 'b)>,
+    ) -> Result<Option<TapJob<'a>>, Error> {
+        let max_rows = self.core.context.max(self.core.slots * self.max_block());
+        let Some(cap) = self.sliding_solo_cap(max_rows) else {
+            return Ok(None);
+        };
+        let Some(n_new) = job.start.checked_sub(job.ctx_pos) else {
+            return Ok(None);
+        };
+        let width = self.tap_width();
+        let has_rows = match job.taps {
+            TapsIn::Host(h) => h.len() >= n_new.saturating_mul(width),
+            TapsIn::Device { rows, .. } => rows >= n_new,
+        };
+        if n_new <= cap
+            || !has_rows
+            || job.slot as usize >= self.core.slots
+            || job.start + blk > self.core.context
+        {
+            return Ok(None);
+        }
+        let mut pre_off = 0usize;
+        while n_new - pre_off > cap {
+            let sub = TapJob {
+                slot: job.slot,
+                anchor: job.anchor,
+                start: job.ctx_pos + pre_off + cap,
+                ctx_pos: job.ctx_pos + pre_off,
+                taps: crate::slice_taps_in(job.taps, pre_off, cap, width),
+                gumbel: None,
+            };
+            let packed = self.pack_ingest_taps(&sub);
+            if let Some(t) = target.as_deref_mut().filter(|t| t.rank().is_some()) {
+                let mut sync = |c| t.sync_min(c);
+                self.exec_ingest_taps(packed, Some(&mut sync))?;
+            } else {
+                self.exec_ingest_taps(packed, None)?;
+            }
+            pre_off += cap;
+        }
+        let rem = n_new - pre_off;
+        Ok(Some(TapJob {
+            slot: job.slot,
+            anchor: job.anchor,
+            start: job.start,
+            ctx_pos: job.ctx_pos + pre_off,
+            taps: crate::slice_taps_in(job.taps, pre_off, rem, width),
+            gumbel: job.gumbel,
+        }))
+    }
+
     fn ingest_prefill_taps_with(
         &mut self,
         mut target: Option<&mut dyn Hooks>,
@@ -205,81 +273,94 @@ impl Drafter {
         ctx_pos: usize,
         taps: TapsIn<'_>,
     ) -> Result<(), Error> {
-        if !self.has_ctx_pre() || self.ttt.active() {
-            let wants = self.draft_wants();
-            let job = TapJob {
-                slot,
-                anchor,
-                start,
-                ctx_pos,
-                taps,
-                gumbel: None,
-            };
-            let packed = self.pack_taps_batch(&[job], wants);
-            let packed = agree_draft_prep(&mut target, &mut *self.core.runner, packed)?;
-            if let Some(t) = target.filter(|t| t.rank().is_some()) {
-                let mut sync = |c| t.sync_min(c);
-                self.exec_taps_batch(packed, Some(&mut sync))?;
-            } else {
-                self.exec_taps_batch(packed, None)?;
-            }
-            return Ok(());
+        let mut job = TapJob {
+            slot,
+            anchor,
+            start,
+            ctx_pos,
+            taps,
+            gumbel: None,
+        };
+        if let Some(t) = self.pre_ingest_solo(&job, self.block, target.as_deref_mut())? {
+            job = t;
         }
-        let prep = (|| -> Result<_, Error> {
-            self.drain_overlap()?;
-            let n_new = start.checked_sub(ctx_pos).ok_or(Error::RowPlace)?;
-            if n_new == 0 {
-                return Err(Error::Rows);
-            }
-            if slot as usize >= self.core.slots || start + self.block > self.core.context {
-                return Err(Error::RowPlace);
-            }
-            let max_rows = self.core.context.max(self.core.slots * self.max_block());
-            if n_new > max_rows {
-                return Err(Error::RowPlace);
-            }
-            let filled = Self::tap_bucket(self.block, n_new, max_rows);
-            let job = TapJob {
-                slot,
-                anchor,
-                start,
-                ctx_pos,
-                taps,
-                gumbel: None,
-            };
-            let (tap_tensor, d2d) = pack_tap_jobs_at(&[job], filled, self.tap_width(), 0)?;
-            let mut kv_pos: Vec<u32> = (ctx_pos..start).map(|p| p as u32).collect();
-            kv_pos.resize(filled, (start - 1) as u32);
-            let kv_slots = vec![slot; filled];
-            let feeds = [
-                tap_tensor,
-                Some(Tensor::u32(vec![filled], kv_pos)),
-                Some(Tensor::u32(vec![filled], kv_slots)),
-            ];
-            let sizes = self.ctx_pre_sizes_rows(filled, start + self.block);
-            Ok((feeds, d2d, sizes, n_new))
-        })();
-        let (feeds, d2d, sizes, n_new) =
-            agree_draft_prep(&mut target, &mut *self.core.runner, prep)?;
+        let packed = self.pack_ingest_taps(&job);
         if let Some(t) = target.filter(|t| t.rank().is_some()) {
             let mut sync = |c| t.sync_min(c);
-            self.core.exec_entry_with(
-                Some(&mut sync),
-                2,
-                &feeds,
-                &d2d,
-                &sizes,
-                Wants::NONE,
-                true,
-            )?;
+            self.exec_ingest_taps(packed, Some(&mut sync))
         } else {
-            self.core
-                .exec_entry_with(None, 2, &feeds, &d2d, &sizes, Wants::NONE, true)?;
+            self.exec_ingest_taps(packed, None)
         }
-        self.last_entry = 2;
-        self.last_wants = Wants::NONE;
-        self.tap_rows += n_new as u64;
-        self.max_tap_end = self.max_tap_end.max(start);
+    }
+
+    pub(crate) fn pack_ingest_taps(&mut self, job: &TapJob<'_>) -> Result<PackedIngest, Error> {
+        if !self.has_ctx_pre() || self.ttt.active() {
+            let wants = self.draft_wants();
+            return self
+                .pack_taps_batch(std::slice::from_ref(job), wants)
+                .map(PackedIngest::Entry0);
+        }
+        self.drain_overlap()?;
+        let n_new = job.start.checked_sub(job.ctx_pos).ok_or(Error::RowPlace)?;
+        if n_new == 0 {
+            return Err(Error::Rows);
+        }
+        if job.slot as usize >= self.core.slots || job.start + self.block > self.core.context {
+            return Err(Error::RowPlace);
+        }
+        let max_rows = self.core.context.max(self.core.slots * self.max_block());
+        if n_new > max_rows {
+            return Err(Error::RowPlace);
+        }
+        let filled = Self::tap_bucket(self.block, n_new, max_rows);
+        let (tap_tensor, d2d) =
+            pack_tap_jobs_at(std::slice::from_ref(job), filled, self.tap_width(), 0)?;
+        let mut kv_pos: Vec<u32> = (job.ctx_pos..job.start).map(|p| p as u32).collect();
+        kv_pos.resize(filled, (job.start - 1) as u32);
+        let kv_slots = vec![job.slot; filled];
+        let feeds = [
+            tap_tensor,
+            Some(Tensor::u32(vec![filled], kv_pos)),
+            Some(Tensor::u32(vec![filled], kv_slots)),
+        ];
+        let sizes = self.ctx_pre_sizes_rows(filled, job.start + self.block);
+        Ok(PackedIngest::CtxPre {
+            feeds,
+            d2d,
+            sizes,
+            n_new,
+            start: job.start,
+        })
+    }
+
+    pub(crate) fn exec_ingest_taps(
+        &mut self,
+        packed: Result<PackedIngest, Error>,
+        mut sync: Option<&mut dyn FnMut(usize) -> Result<usize, Error>>,
+    ) -> Result<(), Error> {
+        let packed = match sync.as_deref_mut() {
+            Some(f) => sync_prep_with(packed, Some(f))?,
+            None => agree_runner_prep(&mut *self.core.runner, packed)?,
+        };
+        match packed {
+            PackedIngest::Entry0(p) => {
+                self.exec_taps_batch(p, sync)?;
+            }
+            PackedIngest::CtxPre {
+                feeds,
+                d2d,
+                sizes,
+                n_new,
+                start,
+            } => {
+                self.core
+                    .exec_entry_with(sync, 2, &feeds, &d2d, &sizes, Wants::NONE, true)?;
+                self.last_entry = 2;
+                self.last_wants = Wants::NONE;
+                self.tap_rows += n_new as u64;
+                self.max_tap_end = self.max_tap_end.max(start);
+            }
+        }
         Ok(())
     }
 
@@ -300,14 +381,10 @@ impl Drafter {
         let contexts = crate::warm::warm_contexts(end, self.core.context, true);
         let wide_wants = self.wide_cached.then(|| self.warm_wants_entry(4, false));
         let slot_counts = crate::warm::warm_slot_counts(slots);
+        let pre_rows = crate::warm::tap_buckets_desc(cap, pre_cap, max_rows);
         for &ctx in &contexts {
-            let mut r = cap;
-            loop {
+            for &r in pre_rows.iter().rev() {
                 items.push((2, Wants::NONE, self.ctx_pre_sizes_at(r, ctx)));
-                if r >= pre_cap {
-                    break;
-                }
-                r = (r * 2).min(pre_cap);
             }
             for &picks in &slot_counts {
                 for &wants in wants_list {
@@ -725,6 +802,18 @@ impl Drafter {
         wants: Wants,
         wide: bool,
     ) -> Result<Vec<Slot>, Error> {
+        let blk = match (wide, self.wide_block, self.wide_k) {
+            (true, Some(wb), Some(_)) => wb,
+            _ => self.block,
+        };
+        let tail = match jobs {
+            [job] => self.pre_ingest_solo(job, blk, None)?,
+            _ => None,
+        };
+        let jobs = match &tail {
+            Some(t) => std::slice::from_ref(t),
+            None => jobs,
+        };
         let packed = self.pack_taps_batch_wide(jobs, wants, wide);
         let packed = agree_runner_prep(&mut *self.core.runner, packed)?;
         self.exec_taps_batch(packed, None)

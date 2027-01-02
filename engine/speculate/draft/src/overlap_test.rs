@@ -20,6 +20,17 @@ fn open_graph(g: &tessera_graph::Graph, seed: u64, causal: bool) -> crate::Draft
     d
 }
 
+fn j(slot: u32, anchor: u32, start: usize, ctx_pos: usize, t: &[f32]) -> TapJob<'_> {
+    TapJob {
+        slot,
+        anchor,
+        start,
+        ctx_pos,
+        taps: TapsIn::Host(t),
+        gumbel: None,
+    }
+}
+
 fn batch_eq(r: &mut crate::Drafter, o: &mut crate::Drafter, jobs: &[TapJob<'_>], w: Wants) {
     let rs = r.run_taps_batch(jobs, w).unwrap();
     let os = o.run_taps_batch(jobs, w).unwrap();
@@ -175,14 +186,6 @@ fn ctx_pre_batch_parity() {
     let (mut r, mut o) = (open_graph(&g, 91, true), open_graph(&g, 91, true));
     let (tw, w) = (r.tap_width(), r.draft_wants());
     let (s0, s1) = (wave(4 * tw, 13, 6.0, 0.05), wave(4 * tw, 11, 5.0, 0.06));
-    let j = |slot, anchor, start, ctx_pos, t| TapJob {
-        slot,
-        anchor,
-        start,
-        ctx_pos,
-        taps: TapsIn::Host(t),
-        gumbel: None,
-    };
     batch_eq(&mut r, &mut o, &[j(0, 3, 4, 0, &s0), j(2, 5, 4, 0, &s1)], w);
     // Slot 0 accepts 2, slot 2 accepts 3.
     let (b0, b1) = (wave(4 * tw, 17, 8.0, 0.04), wave(4 * tw, 19, 9.0, 0.03));
@@ -216,4 +219,46 @@ fn ctx_pre_batch_parity() {
     }
     let fb = [j(0, 9, 8, 6, &s0[..2 * tw]), j(2, 12, 9, 7, &s1[..2 * tw])];
     batch_eq(&mut r, &mut o, &fb, w);
+}
+
+#[test]
+fn solo_cap_enforced() {
+    use crate::{ChunkTaps, run_dflash_chunks_wide, slice_taps_in};
+    use TapsIn::{Device as Dev, Host};
+    struct One<'a>(usize, &'a [f32]);
+    impl ChunkTaps<()> for One<'_> {
+        fn tap_job<'b>(&'b self, _: &()) -> TapJob<'b> {
+            j(0, 1, self.0, 0, self.1)
+        }
+    }
+    let host: Vec<f32> = (0..544 * 16).map(|i| i as f32).collect();
+    for (o, n) in [(0, 256), (256, 256), (512, 32)] {
+        let h = slice_taps_in(Host(&host), o, n, 16);
+        assert!(matches!(h, Host(x) if x.len() == n * 16 && x[0] == (o * 16) as f32));
+        for (a0, st, b) in [(4096u64, 0, 64), (8192, 24, 96)] {
+            let d = Dev {
+                addr: a0,
+                rows: 544,
+                stride: st,
+            };
+            let want = (a0 + (o * b) as u64, n, st);
+            let g = slice_taps_in(d, o, n, 16);
+            assert!(matches!(g, Dev { addr, rows, stride } if (addr, rows, stride) == want));
+        }
+    }
+    let mut c = dflash::Config::toy(&spec(16, 16, 2, true), 4, 0, 1, 1024);
+    c.sliding_window = Some(8);
+    let g = dflash::stepper::<()>(&c);
+    let mut dr = loaded(&g, 1024, 4, 29, &Settings::default());
+    let (pk, tw, w) = (dr.peak_bytes(Some(1024)), dr.tap_width(), dr.draft_wants());
+    let (h5, h2) = (vec![0.25f32; 544 * tw], vec![0.5f32; 288 * tw]);
+    dr.run_taps_batch_wide(&[j(0, 1, 544, 0, &h5)], w, false)
+        .unwrap();
+    dr.ingest_prefill_taps(0, 1, 288, 0, Host(&h2)).unwrap();
+    let out = run_dflash_chunks_wide(&mut dr, (1024, 4), &[()], &mut One(544, &h5), false);
+    let r = &dr.core.runner;
+    let seen = r.base().planned().max(r.held().total());
+    assert!(out.unwrap().len() == 1 && dr.tap_stats() == (1376, 544) && pk >= seen);
+    let bad = dr.run_taps_batch_wide(&[j(0, 1, 300, 0, &h2[..10 * tw])], w, false);
+    assert!(bad.is_err());
 }

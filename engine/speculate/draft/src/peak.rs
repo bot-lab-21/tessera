@@ -1,7 +1,40 @@
 //! Peak bytes a drafter needs, probed over row buckets.
 
+use tessera_engine_hooks::row_bucket;
 use tessera_run::Run;
 use tessera_run::sizer::{kept_grow_overlap, plan_parts};
+
+/// Runtime bucket and concurrency contract for peak probing.
+#[derive(Clone, Copy)]
+pub(crate) struct PeakSpec {
+    pub(crate) slots: usize,
+    pub(crate) context: usize,
+    pub(crate) block: usize,
+    pub(crate) max_prefill: Option<usize>,
+    pub(crate) batch_per: usize,
+    pub(crate) solo_cap: Option<usize>,
+    pub(crate) multi_above_batch: bool,
+    pub(crate) pow2_above_fast: bool,
+}
+
+pub(crate) fn probe_row_grid(combined: usize, row_cap: usize, pow2_above_fast: bool) -> Vec<usize> {
+    let mut rows_list = Vec::new();
+    let mut r = 1usize;
+    while r <= combined {
+        let step = if pow2_above_fast && r > tessera_lower::FAST_MAX_ROWS {
+            r.next_power_of_two()
+        } else {
+            row_bucket(r)
+        }
+        .min(row_cap);
+        rows_list.push(step);
+        if step == row_cap {
+            break;
+        }
+        r = step.saturating_add(1);
+    }
+    rows_list
+}
 
 /// Peak bytes a drafter needs across solo and batched launches.
 pub(crate) fn probe_draft_peak(
@@ -9,9 +42,10 @@ pub(crate) fn probe_draft_peak(
     graph: &tessera_graph::Graph,
     wants: tessera_lower::Wants,
     device: &tessera_lower::Device,
-    (slots, context, block, max_prefill): (usize, usize, usize, Option<usize>),
+    spec: PeakSpec,
 ) -> u64 {
     use tessera_graph::DimName::{Context, Picks, Rows, Segments, Seqs};
+    let (slots, context, block) = (spec.slots, spec.context, spec.block);
     let pending = runner.held().pending_var_bytes();
     let beside = runner.base().beside + runner.base().stage + runner.base().host_pool;
     let peak = runner.base().planned().saturating_add(pending).max(
@@ -39,11 +73,14 @@ pub(crate) fn probe_draft_peak(
         })
         .max()
         .unwrap_or(tessera_lower::FAST_MAX_ROWS);
-    let prefill = max_prefill
+    let raw_pre = spec
+        .max_prefill
         .map_or(knob_rows, |floor| floor.max(knob_rows))
         .min(context)
         .max(1);
-    let max_rows = context.max(slots.saturating_mul(block.saturating_add(1)));
+    let prefill = spec.solo_cap.map_or(raw_pre, |c| raw_pre.min(c.max(1)));
+    let per = spec.batch_per.max(block.saturating_add(1));
+    let max_rows = context.max(slots.saturating_mul(per));
     let dim_cap = |name, fallback: usize| {
         graph
             .dims
@@ -60,49 +97,34 @@ pub(crate) fn probe_draft_peak(
     let bucket = |n: usize| {
         if n <= block {
             block
+        } else if spec.pow2_above_fast {
+            n.next_power_of_two()
+        } else if spec.multi_above_batch {
+            row_bucket(n)
         } else {
-            n.next_power_of_two().min(row_cap)
+            crate::speculate::tap_row_bucket(n)
         }
         .min(row_cap)
         .max(1)
     };
     let solo = bucket(prefill.clamp(block.min(row_cap), row_cap));
-    let batch = bucket(slots.saturating_mul(block.saturating_add(1)).min(row_cap));
+    let batch = bucket(slots.saturating_mul(per).min(row_cap));
     let full_alloc = device.kept_alloc_rows.map(|_| usize::MAX / 2);
     let dev = device.clone().with_kept_alloc(full_alloc);
     let combined = solo.max(batch);
     let jobs = slots.max(1);
     let mut rows_list = vec![block.min(row_cap).max(1), solo, batch, combined];
-    let mut r = 1usize;
-    while r <= combined {
-        let b = if r <= 9 {
-            r
-        } else if r <= 16 {
-            r.div_ceil(4) * 4
-        } else if r <= 64 {
-            r.div_ceil(8) * 8
-        } else if r <= 256 {
-            r.div_ceil(32) * 32
-        } else if r <= 2048 {
-            r.div_ceil(256) * 256
-        } else {
-            r.next_power_of_two()
-        }
-        .min(row_cap);
-        rows_list.push(b);
-        if b == row_cap {
-            break;
-        }
-        r = b.saturating_add(1);
-    }
+    rows_list.extend(probe_row_grid(combined, row_cap, spec.pow2_above_fast));
     rows_list.sort_unstable();
     rows_list.dedup();
+    let has_ctx_pre = graph.entries.len() >= 3;
     let has_wide = graph.entries.len() >= 4
         && graph.entries[3]
             .inputs
             .iter()
             .any(|p| p.role == tessera_graph::Role::Taps);
-    let mut probe = |entry: usize, rows: usize, j: usize| {
+    let mut cache = tessera_lower::Cache::default();
+    let mut probe = |entry: usize, rows: usize, j: usize, w: tessera_lower::Wants| {
         let picks = j.next_power_of_two().min(rows).min(pick_cap).max(1);
         let segs = j.min(rows).min(seg_cap).max(1);
         let mut sizes = vec![
@@ -114,24 +136,28 @@ pub(crate) fn probe_draft_peak(
         if has_dim(Picks) {
             sizes.push((Picks, picks as u64));
         }
-        let mut cache = tessera_lower::Cache::default();
-        if let Ok((plan, _)) =
-            cache.wanting(graph, entry, wants, &sizes, &[Context, Segments], &dev)
-        {
+        if let Ok((plan, _)) = cache.wanting(graph, entry, w, &sizes, &[Context, Segments], &dev) {
             let p = plan_parts(plan);
             max = std::array::from_fn(|i| max[i].max(p[i]));
             kept_ov = kept_ov.max(kept_grow_overlap(runner.plan(), plan));
         }
     };
     for rows in rows_list {
-        probe(0, rows, jobs);
-        if has_wide {
-            probe(3, rows, jobs);
-        }
-        if jobs > 1 && rows == solo {
-            probe(0, rows, 1);
+        if spec.multi_above_batch || rows <= batch {
+            probe(0, rows, jobs, wants);
             if has_wide {
-                probe(3, rows, 1);
+                probe(3, rows, jobs, wants);
+            }
+        }
+        if !spec.multi_above_batch {
+            if rows <= solo {
+                probe(0, rows, 1, wants);
+                if has_wide {
+                    probe(3, rows, 1, wants);
+                }
+            }
+            if has_ctx_pre {
+                probe(2, rows, 1, tessera_lower::Wants::NONE);
             }
         }
     }

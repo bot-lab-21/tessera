@@ -306,9 +306,11 @@ impl MtpDrafter {
 
     /// Peak bytes this MTP drafter needs across launches.
     pub fn peak_bytes(&self, depth: usize, pre: Option<usize>) -> u64 {
-        let p = self.core.peak_bytes(self.wants(), depth + 1, pre);
-        self.wants_conf()
-            .map_or(p, |(w, _)| p.max(self.core.peak_bytes(w, depth + 1, pre)))
+        let opts = (depth.saturating_add(2), None, (true, true));
+        let p = self.core.peak_bytes(self.wants(), depth + 1, pre, opts);
+        self.wants_conf().map_or(p, |(w, _)| {
+            p.max(self.core.peak_bytes(w, depth + 1, pre, opts))
+        })
     }
 
     /// Graph, wants, dimensions and device for offline lowering probes.

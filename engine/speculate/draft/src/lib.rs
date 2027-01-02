@@ -17,6 +17,8 @@ mod overlap;
 #[cfg(test)]
 mod overlap_test;
 mod peak;
+#[cfg(test)]
+mod peak_test;
 pub mod solo;
 mod solo_pool;
 #[cfg(test)]
@@ -100,6 +102,27 @@ pub fn run_dflash_chunks<T>(
     run_dflash_chunks_wide(drafter, (draft_ctx, block), jobs, taps, false)
 }
 
+pub(crate) fn slice_taps_in<'a>(
+    taps: tessera_engine_hooks::TapsIn<'a>,
+    off: usize,
+    take: usize,
+    width: usize,
+) -> tessera_engine_hooks::TapsIn<'a> {
+    match taps {
+        tessera_engine_hooks::TapsIn::Host(h) => {
+            tessera_engine_hooks::TapsIn::Host(&h[off * width..(off + take) * width])
+        }
+        tessera_engine_hooks::TapsIn::Device { addr, stride, .. } => {
+            let row_stride = stride.max(width);
+            tessera_engine_hooks::TapsIn::Device {
+                addr: addr + (off * row_stride * 4) as u64,
+                rows: take,
+                stride,
+            }
+        }
+    }
+}
+
 /// Runs `jobs` in chunks on narrow or wide entry.
 pub fn run_dflash_chunks_wide<T>(
     drafter: &mut Drafter,
@@ -114,6 +137,8 @@ pub fn run_dflash_chunks_wide<T>(
         0
     };
     let max_rows = draft_ctx.max(drafter.slots() * block.max(drafter.max_block()));
+    let batch_cap = drafter.batch_row_cap(max_rows);
+    let sw_cap = drafter.sliding_solo_cap(max_rows);
     let mut raw = Vec::with_capacity(jobs.len());
     let mut i = 0;
     while i < jobs.len() {
@@ -122,16 +147,72 @@ pub fn run_dflash_chunks_wide<T>(
         while end < jobs.len() {
             let j = taps.tap_job(&jobs[end]);
             let n = j.start - j.ctx_pos;
-            if end > i && rows + n > max_rows {
+            if end > i && rows + n > batch_cap {
                 break;
             }
             rows += n;
             end += 1;
+            if rows > batch_cap {
+                break;
+            }
+        }
+        let mut pre_off = 0usize;
+        if let Some(cap) = sw_cap
+            && end == i + 1
+            && rows > cap
+        {
+            let width = drafter.tap_width();
+            while rows - pre_off > cap {
+                let take = cap;
+                let packed = {
+                    let j = taps.tap_job(&jobs[i]);
+                    let sub = TapJob {
+                        slot: j.slot,
+                        anchor: j.anchor,
+                        start: j.ctx_pos + pre_off + take,
+                        ctx_pos: j.ctx_pos + pre_off,
+                        taps: slice_taps_in(j.taps, pre_off, take, width),
+                        gumbel: None,
+                    };
+                    drafter.pack_ingest_taps(&sub)
+                };
+                let res = {
+                    let mut sync = |code| taps.sync_min(code);
+                    drafter.exec_ingest_taps(packed, Some(&mut sync))
+                };
+                let code = match &res {
+                    Ok(()) => 2usize,
+                    Err(tessera_engine_hooks::Error::Run(r)) if r.is_oom() => 1,
+                    Err(_) => 0,
+                };
+                match taps.sync_min(code)? {
+                    2 => pre_off += take,
+                    1 => {
+                        let sp = taps.retry(drafter, &jobs[i..]);
+                        let ok = taps.sync(sp)?;
+                        if taps.sync_min(usize::from(!ok))? != 0 {
+                            return Err(res.err().unwrap_or(tessera_engine_hooks::Error::RowPlace));
+                        }
+                    }
+                    _ => return Err(res.err().unwrap_or(tessera_engine_hooks::Error::RowPlace)),
+                }
+            }
         }
         let (outs, keys) = loop {
             let (packed, keys) = {
-                let tap_jobs: Vec<TapJob<'_>> =
-                    jobs[i..end].iter().map(|j| taps.tap_job(j)).collect();
+                let width = drafter.tap_width();
+                let tap_jobs: Vec<TapJob<'_>> = jobs[i..end]
+                    .iter()
+                    .map(|j| {
+                        let mut tj = taps.tap_job(j);
+                        if pre_off > 0 {
+                            let rem = tj.start - tj.ctx_pos - pre_off;
+                            tj.taps = slice_taps_in(tj.taps, pre_off, rem, width);
+                            tj.ctx_pos += pre_off;
+                        }
+                        tj
+                    })
+                    .collect();
                 let keys: Vec<_> = tap_jobs.iter().map(|j| j.gumbel).collect();
                 let wants = drafter.draft_wants_keys_at(entry, &keys);
                 (

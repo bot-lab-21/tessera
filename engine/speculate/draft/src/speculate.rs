@@ -55,6 +55,18 @@ pub struct DraftCore {
 
 pub(crate) const VARY: [tessera_graph::DimName; 2] = [Context, Segments];
 
+/// Rounds tap rows with midpoint steps above 2048.
+pub(crate) fn tap_row_bucket(n: usize) -> usize {
+    let n = n.max(1);
+    if n <= tessera_lower::FAST_MAX_ROWS {
+        n.next_power_of_two()
+    } else {
+        let p = n.next_power_of_two();
+        let mid = p - (p >> 2);
+        if n <= mid { mid } else { p }
+    }
+}
+
 impl DraftCore {
     pub(crate) fn init_sizes(
         graph: &Graph,
@@ -170,9 +182,29 @@ impl DraftCore {
         self.exec_entry_with(None, entry, feeds, d2d, sizes, wants, wait)
     }
 
-    pub(crate) fn peak_bytes(&self, wants: Wants, block: usize, pre: Option<usize>) -> u64 {
+    pub(crate) fn peak_bytes(
+        &self,
+        wants: Wants,
+        block: usize,
+        pre: Option<usize>,
+        (batch_per, solo_cap, (multi_above_batch, pow2_above_fast)): (
+            usize,
+            Option<usize>,
+            (bool, bool),
+        ),
+    ) -> u64 {
         let (r, g, d) = (self.runner.as_ref(), &self.graph, &self.device);
-        crate::peak::probe_draft_peak(r, g, wants, d, (self.slots, self.context, block, pre))
+        let spec = crate::peak::PeakSpec {
+            slots: self.slots,
+            context: self.context,
+            block,
+            max_prefill: pre,
+            batch_per,
+            solo_cap,
+            multi_above_batch,
+            pow2_above_fast,
+        };
+        crate::peak::probe_draft_peak(r, g, wants, d, spec)
     }
 }
 
@@ -726,13 +758,17 @@ impl Drafter {
     }
 
     pub(crate) fn tap_bucket(block: usize, n: usize, max_rows: usize) -> usize {
-        [n.next_power_of_two().min(max_rows), block][usize::from(n <= block)]
+        [tap_row_bucket(n).min(max_rows), block][usize::from(n <= block)]
     }
 
     /// Peak bytes this drafter needs across solo and batched launches.
     pub fn peak_bytes(&self, max_prefill: Option<usize>) -> u64 {
         let (w, b) = (self.draft_wants(), self.max_block());
-        self.core.peak_bytes(w, b, max_prefill)
+        let max_rows = self.core.context.max(self.core.slots * b);
+        let batch_per = self.warm_per_slot(max_rows).max(b.saturating_add(1));
+        let solo_cap = self.sliding_solo_cap(max_rows);
+        self.core
+            .peak_bytes(w, b, max_prefill, (batch_per, solo_cap, (false, false)))
     }
 
     /// Total compiled drafter plans cached so far.
@@ -892,7 +928,7 @@ impl Drafter {
         taps: TapsIn<'_>,
         wants: Wants,
     ) -> Result<Vec<Slot>, Error> {
-        let job = TapJob {
+        let mut job = TapJob {
             slot,
             anchor,
             start,
@@ -900,8 +936,11 @@ impl Drafter {
             taps,
             gumbel: None,
         };
-        let packed = self.pack_taps_batch(&[job], wants);
         let mut target = Some(target);
+        if let Some(t) = self.pre_ingest_solo(&job, self.block, target.as_deref_mut())? {
+            job = t;
+        }
+        let packed = self.pack_taps_batch(&[job], wants);
         let packed = crate::launch::sync_prep(&mut target, packed)?;
         if let Some(t) = target.filter(|t| t.rank().is_some()) {
             let mut sync = |c| t.sync_min(c);

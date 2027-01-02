@@ -216,8 +216,13 @@ impl DflyDrafter {
 
     /// Peak bytes this DFly drafter needs across launches.
     pub fn peak_bytes(&self, max_prefill: Option<usize>) -> u64 {
-        self.core
-            .peak_bytes(self.draft_wants(), self.block, max_prefill)
+        let batch_per = self.block.saturating_add(1);
+        self.core.peak_bytes(
+            self.draft_wants(),
+            self.block,
+            max_prefill,
+            (batch_per, None, (true, false)),
+        )
     }
 
     /// Monotonic count of cold plan, compile, alloc, and capture events.
