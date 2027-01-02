@@ -1,8 +1,8 @@
 //! Extra NPU row, select, and cast lowering rules.
 
 use tessera_ax8860_axk::{
-    AxKernel, Axk, Const, IDS_AXK, INT_MATH_AXK, KeptKernel, KeptOut, LACKS, fp32_flag, is_bf16,
-    pick_cores,
+    AxKernel, Axk, Const, IDS_AXK, INT_MATH_AXK, KeptKernel, KeptOut, LACKS, core_part, fp32_flag,
+    is_bf16, pick_cores,
 };
 use tessera_graph::{Op, Select, Stage};
 use tessera_lower::{Draft, T, Term, Tree, plan_target, sites};
@@ -24,6 +24,12 @@ tessera_lower::knob_table! {
     row_tile = 256, knob 1..=1024;
     // Rows per core above which take loops.
     take_loop_rows = 16, knob 1..=1024;
+    // Rows per core above which gather loops.
+    gather_loop_rows = 16, knob 1..=1024;
+    // Lines batched per cast segment.
+    cast_max_lines = 256, knob 1..=1024;
+    // Minimum looped tile for causal mask.
+    causal_min_tile = 128, knob 1..=1024;
     // Rows needed to split across 4 cores.
     core_rows = 4, knob 1..=1024;
     // Most cores for one launch.
@@ -36,6 +42,54 @@ fn bits(v: f32) -> i32 {
 
 fn seq_words(n: usize, start: usize) -> Vec<i32> {
     (0..n).map(|i| bits((start + i) as f32)).collect()
+}
+
+const GATHER_GROUP: usize = 8;
+
+/// Builds a shared `row_steps` table for `segment until pass[4 + core]`.
+fn row_step_words(
+    own_passes: &[usize],
+    strides: [usize; 3],
+    id_div: usize,
+) -> Option<(Vec<i32>, usize)> {
+    let max_passes = own_passes.iter().copied().max().unwrap_or(0);
+    if max_passes <= 2 {
+        return None;
+    }
+    let mut words = Vec::with_capacity((max_passes + 1) * 8);
+    for pass in 0..=max_passes {
+        let mut line = [0i32; 8];
+        line[0] = i32::try_from(pass.checked_mul(strides[0])?).ok()?;
+        line[1] = i32::try_from(pass.checked_mul(strides[1])?).ok()?;
+        let id_off = if id_div > 1 {
+            (pass.checked_mul(strides[2])? / id_div).checked_mul(4)?
+        } else {
+            pass.checked_mul(strides[2])?
+        };
+        line[2] = i32::try_from(id_off).ok()?;
+        line[3] = i32::try_from((pass + 1).checked_mul(32)?).ok()?;
+        for c in 0..4 {
+            let own = own_passes.get(c).copied().unwrap_or(0);
+            line[4 + c] = i32::from(pass >= own);
+        }
+        words.extend_from_slice(&line);
+    }
+    Some((words, max_passes))
+}
+
+fn cast_core_owns(total: usize, cores: usize) -> Vec<usize> {
+    let units = total / W_STEP;
+    (0..cores)
+        .map(|c| {
+            let s = (c * units / cores) * W_STEP;
+            let e = if c + 1 == cores {
+                total
+            } else {
+                ((c + 1) * units / cores) * W_STEP
+            };
+            e - s
+        })
+        .collect()
 }
 
 fn take_step_words(
@@ -333,9 +387,39 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         return None;
     }
     let tune = ExtraRowTune::at(&tree.knobs, plan_target(tree, sp.rows));
-    let cores = pick_cores(sp.rows, tune.core_rows(), tune.max_cores());
-    let elem_bytes = if sp.sub_op == 1 || sp.fx == 1 { 4 } else { 2 };
-    let out_bytes = if sp.sub_op == 1 || sp.fo == 1 { 4 } else { 2 };
+    let total = sp.rows.checked_mul(sp.width)?;
+    let elem_bytes = if (sp.mode == 5 && sp.sub_op == 1) || sp.fx == 1 {
+        4
+    } else {
+        2
+    };
+    let out_bytes = if (matches!(sp.mode, 5 | 6) && sp.sub_op == 1) || sp.fo == 1 {
+        4
+    } else {
+        2
+    };
+    let full_row = matches!(sp.mode, 0..=2);
+    let mut tile_w = if sp.mode == 4 {
+        W_STEP
+    } else if full_row {
+        sp.width.next_multiple_of(W_STEP)
+    } else if sp.mode == 6 {
+        tune.tile_w()
+            .min(total.next_multiple_of(W_STEP))
+            .next_multiple_of(W_STEP)
+    } else {
+        tune.tile_w()
+            .min(sp.width.next_multiple_of(W_STEP))
+            .next_multiple_of(W_STEP)
+    };
+    let cores = if sp.mode == 6 {
+        let units = total / W_STEP;
+        let work_units = sp.rows.max(total.div_ceil(tile_w));
+        let want = pick_cores(work_units, tune.core_rows(), tune.max_cores());
+        if units >= want { want } else { 1 }
+    } else {
+        pick_cores(sp.rows, tune.core_rows(), tune.max_cores())
+    };
     let r_own = sp.rows.div_ceil(cores);
     let take_chunk = if sp.mode == 4 {
         (EXACT_F32 / sp.width).max(1)
@@ -353,38 +437,30 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     } else {
         vec![0; 8]
     };
-    let full_row = matches!(sp.mode, 0..=2);
-    let mut tile_w = if sp.mode == 4 {
-        W_STEP
-    } else if full_row {
-        sp.width.next_multiple_of(W_STEP)
+    let gather_loop = sp.mode == 5 && r_own > tune.gather_loop_rows() && r_own / GATHER_GROUP > 2;
+    let per_id = if sp.mode == 3 {
+        sp.rows / sp.table_rows
     } else {
-        tune.tile_w()
-            .min(sp.width.next_multiple_of(W_STEP))
-            .next_multiple_of(W_STEP)
-    };
-    let most_rows = if take_loop {
         1
+    };
+    let causal_cores_aligned =
+        sp.mode == 3 && (0..cores).all(|c| (c * sp.rows / cores).is_multiple_of(per_id));
+    let most_rows = if take_loop || gather_loop {
+        1
+    } else if sp.mode == 6 {
+        let max_own = cast_core_owns(total, cores).into_iter().max().unwrap_or(1);
+        tune.row_tile()
+            .min(tune.cast_max_lines())
+            .min(max_own.div_ceil(tile_w))
+            .max(1)
+    } else if sp.mode == 3 && causal_cores_aligned && r_own > 2 * tune.row_tile() {
+        tune.row_tile()
+            .min(r_own)
+            .min(tune.causal_min_tile().max(per_id))
     } else {
         tune.row_tile().min(r_own)
     };
-    let text = loop {
-        let params = [
-            ("n_cores", cores),
-            ("mode", sp.mode),
-            ("rows", sp.rows),
-            ("width", sp.width),
-            ("picks", sp.picks),
-            ("table_rows", sp.table_rows),
-            ("weighted", sp.weighted),
-            ("fp32_x", sp.fx),
-            ("fp32_w", sp.fw),
-            ("fp32_out", sp.fo),
-            ("sub_op", sp.sub_op),
-            ("tile_w", tile_w),
-            ("take_loop", usize::from(take_loop)),
-            ("take_chunk", take_chunk),
-        ];
+    let (text, loop_passes) = loop {
         let col_len = if sp.mode == 3 { tile_w } else { W_STEP };
         let tr_idx = vec![
             bits(sp.table_rows as f32),
@@ -396,18 +472,115 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
             0,
             0,
         ];
-        let consts = [
-            ("inv_width", Const::Value(1.0 / sp.width as f32)),
-            ("param_word", Const::Words(vec![bits(sp.param)])),
-            ("tiny_word", Const::Words(vec![bits(f32::MIN_POSITIVE)])),
-            ("tile_step", Const::Value(tile_w as f32)),
-            ("col_idx", Const::Words(seq_words(col_len, sp.first))),
-            ("tr_idx", Const::Words(tr_idx)),
-            ("take_info", Const::Words(take_info.clone())),
-            ("take_steps", Const::Words(take_steps.clone())),
-        ];
-        if let Some((t, _)) = KERNEL.largest_with(tree, &params, &consts, "row_tile", most_rows) {
-            break t;
+        let mut rt = most_rows;
+        let found = loop {
+            let cast_chunk = if sp.mode == 6 { rt * tile_w } else { 1 };
+            let (row_loop, row_steps, passes) = if matches!(sp.mode, 0..=2) {
+                let owns: Vec<_> = (0..cores)
+                    .map(|c| core_part(sp.rows, cores, c) / rt)
+                    .collect();
+                match row_step_words(
+                    &owns,
+                    [rt * sp.width * elem_bytes, rt * sp.width * out_bytes, 0],
+                    1,
+                ) {
+                    Some((w, p)) => (true, w, p),
+                    None => (false, vec![0; 8], 1),
+                }
+            } else if sp.mode == 3
+                && causal_cores_aligned
+                && (per_id == 1 || rt.is_multiple_of(per_id) || per_id.is_multiple_of(rt))
+            {
+                let owns: Vec<_> = (0..cores)
+                    .map(|c| core_part(sp.rows, cores, c) / rt)
+                    .collect();
+                let (id_stride, id_div) = if per_id == 1 {
+                    (rt * 4, 1)
+                } else if rt.is_multiple_of(per_id) {
+                    ((rt / per_id) * 4, 1)
+                } else {
+                    (rt, per_id)
+                };
+                match row_step_words(
+                    &owns,
+                    [
+                        rt * sp.width * elem_bytes,
+                        rt * sp.width * out_bytes,
+                        id_stride,
+                    ],
+                    id_div,
+                ) {
+                    Some((w, p)) => (true, w, p),
+                    None => (false, vec![0; 8], 1),
+                }
+            } else if gather_loop {
+                let owns: Vec<_> = (0..cores)
+                    .map(|c| core_part(sp.rows, cores, c) / GATHER_GROUP)
+                    .collect();
+                match row_step_words(
+                    &owns,
+                    [GATHER_GROUP * 4, GATHER_GROUP * sp.width * out_bytes, 0],
+                    1,
+                ) {
+                    Some((w, p)) => (true, w, p),
+                    None => (false, vec![0; 8], 1),
+                }
+            } else if sp.mode == 6 {
+                let owns: Vec<_> = cast_core_owns(total, cores)
+                    .into_iter()
+                    .map(|n| n / cast_chunk)
+                    .collect();
+                match row_step_words(
+                    &owns,
+                    [cast_chunk * elem_bytes, cast_chunk * out_bytes, 0],
+                    1,
+                ) {
+                    Some((w, p)) => (true, w, p),
+                    None => (false, vec![0; 8], 1),
+                }
+            } else {
+                (false, vec![0; 8], 1)
+            };
+            let params = [
+                ("n_cores", cores),
+                ("mode", sp.mode),
+                ("rows", sp.rows),
+                ("width", sp.width),
+                ("picks", sp.picks),
+                ("table_rows", sp.table_rows),
+                ("weighted", sp.weighted),
+                ("fp32_x", sp.fx),
+                ("fp32_w", sp.fw),
+                ("fp32_out", sp.fo),
+                ("sub_op", sp.sub_op),
+                ("tile_w", tile_w),
+                ("row_tile", rt),
+                ("take_loop", usize::from(take_loop)),
+                ("take_chunk", take_chunk),
+                ("row_loop", usize::from(row_loop)),
+                ("cast_chunk", cast_chunk),
+            ];
+            let consts = [
+                ("inv_width", Const::Value(1.0 / sp.width as f32)),
+                ("param_word", Const::Words(vec![bits(sp.param)])),
+                ("tiny_word", Const::Words(vec![bits(f32::MIN_POSITIVE)])),
+                ("tile_step", Const::Value(tile_w as f32)),
+                ("col_idx", Const::Words(seq_words(col_len, sp.first))),
+                ("tr_idx", Const::Words(tr_idx.clone())),
+                ("take_info", Const::Words(take_info.clone())),
+                ("take_steps", Const::Words(take_steps.clone())),
+                ("row_steps", Const::Words(row_steps)),
+            ];
+            if let Some(t) = KERNEL.exact_with(tree, &params, &consts) {
+                break Some((t, passes));
+            }
+            if rt <= 1 {
+                break None;
+            }
+            rt /= 2;
+        };
+        if let Some(hit) = found {
+            break hit;
         }
         if sp.mode == 4 || full_row || tile_w <= W_STEP {
             return None;
@@ -439,6 +612,8 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
             commit_text: None,
         };
         Draft::new(looped, sp.reads, sp.out_len)
+    } else if loop_passes > 1 {
+        Draft::new(kernel.repeats(loop_passes), sp.reads, sp.out_len)
     } else {
         Draft::new(kernel, sp.reads, sp.out_len)
     };

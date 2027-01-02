@@ -420,16 +420,16 @@ fn runs_extra_rows() {
     let y = x.center().rms(1e-6).rms_norm(&norm, 1e-6);
     let g = m.finish([(Logits, &y.max(0.0).unit_sum())]);
     let r = [er, er, er, "ax8860_map", er];
-    check_mut(&g, (d.clone(), 68, 1e-4), &r, |v, _| v[..10].fill(0.0));
+    check_mut(&g, (d.clone(), 205, 1e-4), &r, |v, _| v[..10].fill(0.0));
     for heads in [1, 4] {
         let mc = model(&[(Heads, heads), (Hidden, 20)]);
         let pc = [floats([Rows, Heads, Hidden]), ids([Rows])];
         let [xc, pc] = mc.entry(EntryKind::Forward, pc);
         let gc = mc.finish([(Logits, &xc.causal(&pc).softmax())]);
         let rc = [er, "ax8860_softmax"];
-        check_mut(&gc, (bf16_pins(), 68, 6e-3), &rc, |v, xs| {
+        check_mut(&gc, (bf16_pins(), 205, 6e-3), &rc, |v, xs| {
             v.chunks_mut(20).for_each(|r| (r[1], r[5]) = (ni, ni));
-            xs[1] = Values::u32(vec![68], (0..68).map(|i| (i * 7) % 20).collect());
+            xs[1] = Values::u32(vec![205], (0..205).map(|i| (i * 7) % 20).collect());
         });
     }
     let p_t = [floats([Rows, Hidden]), ids([Rows, DimName::Picks])];
@@ -464,7 +464,15 @@ fn runs_extra_rows() {
         .collect();
     assert!(ps.steps[0].rule == er && p2k.steps[0].rule == er && o[0] == w);
     let p8 = &[15u32, 16, 5, 0, u32::MAX, 2, 4, 1][..];
-    for (tr, w, pk) in [(768, 1, &[513][..]), (768, 3, &p8[..5]), (16, 516, p8)] {
+    let p101: Vec<u32> = (0..101u32)
+        .map(|i| if i % 13 == 0 { u32::MAX } else { (i * 7) % 18 })
+        .collect();
+    for (tr, w, pk) in [
+        (768, 1, &[513][..]),
+        (768, 3, &p8[..5]),
+        (16, 516, p8),
+        (16, 3, &p101[..]),
+    ] {
         let m = model(&[(Vocab, tr), (Hidden, w)]);
         let pt = [floats([Vocab, Hidden]), ids([Vocab, Hidden]), ids([Rows])];
         let [tf, tu, ig] = m.entry(EntryKind::Forward, pt);
@@ -483,11 +491,25 @@ fn runs_extra_rows() {
     let (c0, c1) = (iu.cast(DType::F32).cast(DType::U32), xf.cast(DType::U32));
     let gcast = mcast.finish([(Tokens, &c0), (Tokens, &c1), (Logits, &xf.cast(DType::F32))]);
     let u0 = Values::u32(vec![68, 10], (0..680).collect());
-    for (pins, big) in [(bf16_pins(), 0.0), (d, 16_777_216.0)] {
+    for (pins, big) in [(bf16_pins(), 0.0), (d.clone(), 16_777_216.0)] {
         let fv = (0..680).map(|i| i as f32 * 0.25 + big).collect();
         let xs = [u0.clone(), Values::f32(vec![68, 10], fv)];
-        assert!(Parity::new(&gcast, pins).step(&[(Rows, 68)], &xs, &[er; 4]) < 6e-3);
+        let mut pa = Parity::new(&gcast, pins);
+        pa.device.knobs.parse("ax8860_extra_row:tile_w=16").unwrap();
+        pa.device
+            .knobs
+            .parse("ax8860_extra_row:row_tile=2")
+            .unwrap();
+        assert!(pa.step(&[(Rows, 68)], &xs, &[er; 4]) < 6e-3);
     }
+    let mw = model(&[(Hidden, 2060)]);
+    let [xw] = mw.entry(EntryKind::Forward, [floats([Rows, Hidden])]);
+    let gw = mw.finish([(Logits, &xw.cast(DType::F32))]);
+    let xwv = [Values::f32(
+        vec![1, 2060],
+        (0..2060).map(|i| i as f32 * 0.1).collect(),
+    )];
+    assert!(Parity::new(&gw, bf16_pins()).step(&[(Rows, 1)], &xwv, &[er]) < 6e-3);
     let p16 = Pins::all(named("f16").unwrap());
     assert!(lower(&g, 0, &[(Rows, 2)], &device(p16)).is_err());
 }
