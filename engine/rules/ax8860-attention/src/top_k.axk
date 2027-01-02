@@ -55,7 +55,9 @@ def equal(to, a, b, zero, one32, x) {
 # Counts the ones in `m` columns. The columns change.
 def count_ones(to, flat, pairs, some, all, m, u) {
     let y = u * parts
-    let half = div_ceil(m, 64) * 32
+    # A fold keeps full tiles, so the last sum has full beats.
+    let step = 32 + (m > fold_least) * 96
+    let half = div_ceil(m, 2 * step) * step
     let size = row_batch * all
     if m > fold_least {
         for x in y..y + parts {

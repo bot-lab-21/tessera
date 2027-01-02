@@ -594,19 +594,25 @@ fn runs_sparse_index() {
     }
     let (g, _) = graph(&Case::dense(16).dims(2, 24));
     assert!(lower(&g, 0, &[], &device(Pins::default())).is_err());
-    // Cooperative 4-core single-span path with scaled w absorbed.
-    let coop = Case::ragged(2048, 1).seqs(2).dims(4, 16).ctopk(16);
-    let (mut gc, xc, szc) = build(&coop.kind(Kind::Negative).bf16(true));
-    let si = gc.nodes.len() - 1;
-    let w_in = gc.nodes[si].args[1];
-    gc.nodes[w_in.0 as usize].op = Op::Row(Row(vec![Stage::Scale(0.3)]));
-    let bfo = bf16_pins().outputs(bf16_pins().weights);
-    let mut pc = Parity::new(&gc, bfo.clone().kept(bfo.weights));
-    pc.step(
-        &szc,
-        &xc,
-        &["ax8860_append", "ax8860_map", "ax8860_sparse_index"],
-    );
+    // The 4-core path, and a fold of odd tiles.
+    for (ctx, rows, kind, by) in [(2048, 1, Kind::Negative, 0.3), (4224, 3, Kind::Random, 0.5)] {
+        let coop = Case::ragged(ctx, rows).seqs(2).dims(4, 16).ctopk(16);
+        let (mut gc, mut xc, szc) = build(&coop.kind(kind).bf16(true));
+        for x in &mut xc[..3] {
+            let whole = x.floats().unwrap().iter().map(|v| (v * 4.0).round());
+            *x = Tensor::f32(x.shape.clone(), whole.collect());
+        }
+        let si = gc.nodes.len() - 1;
+        let w_in = gc.nodes[si].args[1];
+        gc.nodes[w_in.0 as usize].op = Op::Row(Row(vec![Stage::Scale(by)]));
+        let bfo = bf16_pins().outputs(bf16_pins().weights);
+        let mut pc = Parity::new(&gc, bfo.clone().kept(bfo.weights));
+        pc.step(
+            &szc,
+            &xc,
+            &["ax8860_append", "ax8860_map", "ax8860_sparse_index"],
+        );
+    }
 }
 
 #[test]
