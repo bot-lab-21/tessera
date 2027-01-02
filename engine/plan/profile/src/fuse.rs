@@ -1,5 +1,9 @@
 //! Plan checks that fold an all-reduce into its next step.
 
+pub use crate::fuse_mhc::{
+    MHC_OP_ONE, MHC_OP_RS, MhcKind, MhcSum, check_mhc, direct_launches_ok, direct_pair_ok, mhc_bit,
+    mhc_l0_ok, prep_cross_need, rs_gather_ok,
+};
 use std::ops::Range;
 use tessera_lower::kernels::{GatherRows, Map, MapStage, ReduceScatter};
 use tessera_lower::{Arg, DType, Kernel, Plan, Slot, Step};
@@ -92,7 +96,7 @@ fn rs_src_safe(step: &Step, out: Option<Slot>, save: Option<Slot>) -> bool {
 }
 
 /// Scratch bytes needed to redirect aliased `ReduceScatter` norm outputs.
-pub fn rs_scratch_bytes(
+pub(crate) fn rs_scratch_bytes(
     plan: &Plan,
     steps: Range<usize>,
     supports: impl Fn(usize, usize, DType) -> bool,
@@ -178,7 +182,7 @@ fn subtract_slot(live: &mut Vec<(usize, usize)>, slot: Slot, buf: u32) {
     *live = next;
 }
 
-pub fn slot_dead_after(plan: &Plan, after: usize, target: Slot) -> bool {
+pub(crate) fn slot_dead_after(plan: &Plan, after: usize, target: Slot) -> bool {
     let buf = target.buffer;
     let mut live = vec![(target.start(), target.start() + target.bytes())];
     let cur = &plan.steps[after];

@@ -11,6 +11,9 @@ mod wide_residual;
 
 tessera_lower::kernel_header!("cuda-mhc", "mhc_common.cuh");
 
+/// Shared 4-stream mHC CUDA device helpers header.
+pub const MHC_COMMON: &str = include_str!("mhc_common.cuh");
+
 pub(crate) use tessera_device::{
     bf16_mask, flag_bf16, flag_bytes, form_bf16, kernel_file, module_text as kernel_text,
     with_cuda_define,

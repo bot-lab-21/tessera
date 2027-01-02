@@ -5,6 +5,9 @@ pub mod cache;
 mod cache_test;
 pub mod check;
 pub mod fuse;
+mod fuse_mhc;
+#[cfg(test)]
+mod fuse_mhc_test;
 #[cfg(test)]
 mod fuse_test;
 pub mod kernels;

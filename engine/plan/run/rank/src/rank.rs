@@ -8,7 +8,7 @@ use tessera_engine_comm::{Transport, gathered, gathered_rows, summed, summed_sli
 use tessera_engine_settings::Settings;
 use tessera_lower::{Launching, Plan, Step};
 use tessera_mem::DType;
-use tessera_run::rank::{AddNorm, GatherOp, RankRun, SliceOp, Sum, grid_cross, wire};
+use tessera_run::rank::{AddNorm, GatherOp, MhcSum, RankRun, SliceOp, Sum, grid_cross, wire};
 use tessera_run::{DirectStage, Error, Run, SplitSum};
 /// Fails if `grid` cannot carry a wire of `plan`.
 fn carried(plan: &Plan, grid: Option<&dyn Sum>) -> Result<(), Error> {
@@ -545,6 +545,10 @@ impl Sum for SharedSum {
     fwd_sum!(inner; pdl reduce_scatter_add_norm(args: AddNorm) -> Result<bool, Error>);
     fwd_sum!(inner; ref supports_rs_add_norm(rows: usize, width: usize, wire: DType) -> bool);
     fwd_sum!(inner; mut prep_rs_scratch(bytes: usize) -> Result<(), Error>);
+    fwd_sum!(inner; pdl sum_mhc(args: MhcSum) -> Result<bool, Error>);
+    fwd_sum!(inner; pdl reduce_scatter_mhc(args: MhcSum) -> Result<bool, Error>);
+    fwd_sum!(inner; ref supports_rs_mhc(rows: usize, dim: usize, wire: DType) -> bool);
+    fwd_sum!(inner; mut prep_mhc(mask: u64) -> Result<(), Error>);
     fwd_sum!(inner; ref supports_split_sum(len: usize, wire: DType, bf16: bool) -> bool);
     fwd_sum!(inner; pdl sum_send(op: SplitSum) -> Result<bool, Error>);
     fwd_sum!(inner; pdl sum_wait(op: SplitSum) -> Result<bool, Error>);

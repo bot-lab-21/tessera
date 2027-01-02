@@ -2,7 +2,7 @@
 
 use crate::{Error, SplitSum};
 use tessera_mem::DType;
-use tessera_profile::fuse::{AddNorm, HcPostSum};
+use tessera_profile::fuse::{AddNorm, HcPostSum, MhcSum};
 
 /// Parameters for a reduce-scatter or contiguous row gather.
 #[derive(Clone, Copy, Debug)]
@@ -64,6 +64,22 @@ pub trait Sum {
     /// Queues a fused all-reduce and hyper-connection post-mix.
     fn sum_hc_post(&mut self, _args: HcPostSum) -> Result<bool, Error> {
         Ok(false)
+    }
+    /// Queues a fused all-reduce and 4-stream mHC epilogue.
+    fn sum_mhc(&mut self, _args: MhcSum) -> Result<bool, Error> {
+        Ok(false)
+    }
+    /// Queues a fused reduce-scatter and 4-stream mHC epilogue.
+    fn reduce_scatter_mhc(&mut self, _args: MhcSum) -> Result<bool, Error> {
+        Ok(false)
+    }
+    /// Whether fused reduce-scatter mHC handles `(rows, dim, wire)`.
+    fn supports_rs_mhc(&self, _rows: usize, _dim: usize, _wire: DType) -> bool {
+        false
+    }
+    /// Compiles and prepares lazy mHC kernels for `mask`.
+    fn prep_mhc(&mut self, _mask: u64) -> Result<(), Error> {
+        Ok(())
     }
     /// Whether split-phase send and wait handles this sum.
     fn supports_split_sum(&self, _len: usize, _wire: DType, _bf16: bool) -> bool {

@@ -7,7 +7,7 @@ pub use sum::{GatherOp, SliceOp, Sum};
 use tessera_lower::kernels::{AllGather, AllReduce, GatherRows, ReduceScatter};
 use tessera_lower::{Plan, Step};
 use tessera_mem::DType;
-pub use tessera_profile::fuse::{AddNorm, HcPostSum, wire};
+pub use tessera_profile::fuse::{AddNorm, HcPostSum, MhcSum, wire};
 /// Aborts a capture cleanly on error or host-fallback gather.
 pub enum Capture {
     Err(Error),

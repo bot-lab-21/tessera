@@ -210,8 +210,13 @@ TESSERA_FN void gr_send_cached(u64 rem, u64 self_slot, u64 src, u32 n, u32 lo4, 
     if (prim::leader_block()) {
         u32 base = tail_base<W>(n);
         if (threadIdx.x < n - base) {
-            tail_floats<W>(rem, base)[threadIdx.x] =
-                tail_floats<W>(self_slot, base)[threadIdx.x];
+            if constexpr (W == WIRE_F32) {
+                tail_floats<W>(rem, base)[threadIdx.x] =
+                    load_io1(src, base + threadIdx.x, io_bf16);
+            } else {
+                tail_floats<W>(rem, base)[threadIdx.x] =
+                    tail_floats<W>(self_slot, base)[threadIdx.x];
+            }
         }
     }
 }
@@ -268,7 +273,12 @@ P2P_FN void sum_body(
     bool butterfly = ((sched == 2u || sched == 3u) && pow2 && nr >= 4u);
     uint blocks = group_blocks();
     uint chunk = P2P_CHUNK_OF(P2P_W_VAL);
-    uint min_scatter = (nr == 4u)
+    bool use_rs4 = (nr == 4u)
+#ifdef P2P_CPP
+        && (blocks <= 16u)
+#endif
+        ;
+    uint min_scatter = use_rs4
         ? (P2P_W_VAL == WIRE_FP8 ? 16u : 8u)
         : (nr * (P2P_W_VAL == WIRE_FP8 ? 8u : 2u));
 
@@ -285,7 +295,7 @@ P2P_FN void sum_body(
         P2P_GLOBAL uint* ci = counters + (uint)(seq & (RING - 1u)) * CNT_STRIDE;
 
         if (scatter && (n & (P2P_W_VAL == WIRE_FP8 ? 15u : 3u)) == 0u && vec4s >= min_scatter) {
-            if (nr == 4u) {
+            if (use_rs4) {
                 if (!P2P_W_CALL(rs_ag_4)(areas, ci, mine, seq, me, nr, src, dst_buf, n, vec4s,
                                          blocks, al_src, al_dst, io_bf16 P2P_SYNC_ARGS
                                          P2P_TIMING_ARG P2P_W_ARG)) return;

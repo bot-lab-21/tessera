@@ -3,30 +3,14 @@
 use super::fused::{
     FUSED_ADD_NORM, FUSED_HC_POST, HC_POST_BF16_ENTRY, HC_POST_ENTRY, ONE_SHOT_MAX, SCHED_FAST_OS,
     SCHED_FAST_SYNC, SCHED_LEAN_SUM, SUM_NORM_BF16_ENTRY, SUM_NORM_ENTRY, VERIFY_ONE_SHOT_MAX,
-    ack_offset, area_bytes, fast_sched, fast_sync_sched, fused_by_wire, hc_post_fusable,
-    intel_sched, intel_source, lean_sched, norm_flags, report_path, resident_payload,
-    resident_ranges, sched_kind, source, sum_plan, touched_ranges,
+    ack_offset, area_bytes, fast_sched, fast_sync_sched, fused_by_wire, intel_sched, intel_source,
+    lean_sched, norm_flags, report_path, resident_payload, resident_ranges, sched_kind, source,
+    sum_plan, touched_ranges,
 };
 use super::{LARGE_GRID, MAX_BYTES, Schedule, pick, resolve_knobs, resolved_grids};
 use tessera_gpukit::backend::Backend as Gpu;
 use tessera_lower::Knobs;
 use tessera_mem::DType;
-use tessera_run::HcPostSum;
-
-fn args(hidden: usize) -> HcPostSum {
-    HcPostSum {
-        from: 1,
-        hyper: 2,
-        inj: 3,
-        out: 4,
-        rows: 2,
-        hc: 4,
-        hidden,
-        flags: 0,
-        wire: DType::F32,
-        io_bf16: false,
-    }
-}
 
 #[test]
 fn intel_only_entries() {
@@ -59,23 +43,6 @@ fn wire_picks_the_kernel() {
     assert_eq!(fused_by_wire(&m, &h, DType::F32), None);
     assert_eq!(fused_by_wire(&m, &h, DType::Bf16), Some(&"hc_post_bf16"));
     (0..4u32).for_each(|b| assert_eq!(norm_flags(b & 1 != 0, b & 2 != 0), b));
-}
-
-#[test]
-fn hc_post_vec4_gate() {
-    assert!(hc_post_fusable(&args(6144)) && hc_post_fusable(&args(4)));
-    for w in [6143, 1, 0, usize::MAX] {
-        assert!(!hc_post_fusable(&args(w)));
-    }
-    let bad = |f: fn(&mut HcPostSum)| {
-        let mut a = args(6144);
-        f(&mut a);
-        assert!(!hc_post_fusable(&a));
-    };
-    bad(|a| a.rows = 0);
-    bad(|a| a.hc = 0);
-    bad(|a| a.wire = DType::F16);
-    bad(|a| (a.rows, a.hidden) = (1 << 21, 4096));
 }
 
 #[test]
@@ -213,4 +180,15 @@ fn ce_drains_every_hit() {
         assert_eq!(result.unwrap(), hit);
         assert_eq!(drains, expected);
     }
+    let mut g = Knobs::default();
+    g.parse("p2p_sum:grid=2").unwrap();
+    g.parse("p2p_sum:collect_grid=4").unwrap();
+    assert_eq!(
+        sum_plan(&g, "sm_120", Gpu::Cuda, 4, 1 << 20, DType::Bf16, true),
+        (3, 4)
+    );
+    assert_eq!(
+        sum_plan(&g, "0xe223", Gpu::Intel, 4, 1 << 20, DType::Bf16, true),
+        (3, 2)
+    );
 }

@@ -33,7 +33,7 @@ pub use batch::{PlanSpec, wanting_batch};
 pub use grid::{FormMeta, Grid, Item, ItemKind, KeptDesc, Layout};
 pub use held::Held;
 pub use overrides::{set_flattener, text as kernel_text};
-pub use rank::{AddNorm, GatherOp, HcPostSum, RankRun, SliceOp, Sum, sum_wire};
+pub use rank::{AddNorm, GatherOp, HcPostSum, MhcSum, RankRun, SliceOp, Sum, sum_wire};
 pub use tessera_jit::ops::{dot_f32, mix_f32};
 pub use tessera_profile::{cache, fuse, kernels, marks, overrides};
 
@@ -58,6 +58,60 @@ pub struct SplitSum {
 /// Hot working-set caps retained under moderate pressure.
 pub const PRESSURE_KEEP_PLANS: usize = 96;
 pub const PRESSURE_KEEP_GRAPHS: usize = 128;
+
+/// Assigns a collision-free 3-slot direct schedule for `count >= 2` sites.
+pub fn direct_slot(idx: usize, count: usize) -> usize {
+    if idx + 1 == count { 2 } else { idx % 2 }
+}
+
+/// Binds launch arguments with optional direct-stage output substitution.
+pub fn bind_args(
+    args: &[tessera_lower::Arg],
+    subst: Option<(tessera_lower::Slot, u64)>,
+    dev_ptr: impl Fn(tessera_lower::Slot) -> u64,
+    host_ptr: impl Fn(tessera_lower::Slot) -> u64,
+    mx4_ptr: impl Fn(tessera_steps::mx4_kn::Mx4Kind, tessera_lower::Slot) -> u64,
+    shadow_ptr: impl Fn(&tessera_lower::Fp4ShadowArg) -> u64,
+) -> Result<tessera_gpukit::launch::KernelArgs, Error> {
+    use tessera_lower::{Arg, Extent};
+    let mut bound = tessera_gpukit::launch::KernelArgs::new();
+    for arg in args {
+        match arg {
+            Arg::Buffer(slot, Extent::Fixed(skip)) => {
+                let ptr = match subst {
+                    Some((t, base)) if fuse::slot_same(*slot, t) => {
+                        base + (slot.at(*skip) - slot.at(0)) as u64
+                    }
+                    _ => dev_ptr(*slot) + slot.at(*skip) as u64,
+                };
+                bound.device_ptr(ptr)
+            }
+            Arg::KeptHost(slot) => bound.device_ptr(host_ptr(*slot)),
+            Arg::Mx4Kn(slot) => {
+                let ptr = mx4_ptr(tessera_steps::mx4_kn::Mx4Kind::Kn, *slot);
+                if ptr == 0 {
+                    return Err(tessera_gpukit::Error::Gpu("missing mxfp4_kn weight buffer").into());
+                }
+                bound.device_ptr(ptr)
+            }
+            Arg::Mx4Cs(slot) => {
+                bound.device_ptr(mx4_ptr(tessera_steps::mx4_kn::Mx4Kind::Cs, *slot))
+            }
+            Arg::Fp4Shadow(spec) => {
+                let ptr = shadow_ptr(spec);
+                if ptr == 0 {
+                    return Err(
+                        tessera_gpukit::Error::Gpu("missing fp4 shadow weight buffer").into(),
+                    );
+                }
+                bound.device_ptr(ptr)
+            }
+            Arg::Value(bytes) => bound.bytes(bytes),
+            Arg::Size(_) | Arg::Buffer(..) => return Err(tessera_lower::Error::Unbound.into()),
+        };
+    }
+    Ok(bound)
+}
 pub const PRESSURE_KEEP_STEPS: usize = 131_072;
 /// Lowered IR caps on >= 64 GiB unified hosts under pressure.
 pub const PRESSURE_KEEP_LOWERED_PLANS: usize = 384;

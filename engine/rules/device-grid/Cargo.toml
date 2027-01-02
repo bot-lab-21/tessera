@@ -15,6 +15,7 @@ ax8860 = ["tessera-gpukit/ax8860", "dep:tessera-ax8860-rt", "tessera-ax8860-rt/a
 
 [dependencies]
 tessera-ax8860-rt = { workspace = true, optional = true }
+tessera-cuda-mhc = { workspace = true }
 tessera-device = { workspace = true }
 tessera-engine-comm = { workspace = true }
 tessera-gpukit = { workspace = true }

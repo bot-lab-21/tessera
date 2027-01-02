@@ -3659,6 +3659,7 @@ name = "tessera-device-grid"
 version = "0.1.0"
 dependencies = [
  "tessera-ax8860-rt",
+ "tessera-cuda-mhc",
  "tessera-device",
  "tessera-engine-comm",
  "tessera-gpukit",

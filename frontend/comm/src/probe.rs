@@ -79,10 +79,12 @@ pub struct PeerCap {
     pub fabric: bool,
     /// Sysfs aggregate RDMA rate in bytes/s, or 0 if unknown.
     pub rdma_rate: f64,
+    /// Sysfs unidirectional PCIe P2P bytes/s, or 0 if unknown.
+    pub p2p_rate: f64,
 }
 
 impl PeerCap {
-    const BYTES: usize = 22;
+    const BYTES: usize = 30;
 
     /// Gathers this rank's local hardware facts.
     pub fn local(rank: u32, settings: &Settings, fabric: Option<&Fabric>, loopback: bool) -> Self {
@@ -90,16 +92,18 @@ impl PeerCap {
         let backend = encode_backend(settings.gpu());
         let device = settings.device.unwrap_or(rank as usize) as u32;
         let rdma_rate = fabric.and_then(fabric_rate).unwrap_or(0.0);
+        let p2p_rate = pcie_p2p_rate(backend, device).unwrap_or(0.0);
         Self {
             host,
             backend,
             device,
             fabric: fabric.is_some(),
             rdma_rate,
+            p2p_rate,
         }
     }
 
-    /// Encodes this record into 22 little-endian bytes.
+    /// Encodes this record into 30 little-endian bytes.
     pub(crate) fn to_bytes(self) -> [u8; Self::BYTES] {
         let mut out = [0u8; Self::BYTES];
         out[0..8].copy_from_slice(&self.host.to_le_bytes());
@@ -107,10 +111,11 @@ impl PeerCap {
         out[9] = u8::from(self.fabric);
         out[10..14].copy_from_slice(&self.device.to_le_bytes());
         out[14..22].copy_from_slice(&self.rdma_rate.to_bits().to_le_bytes());
+        out[22..30].copy_from_slice(&self.p2p_rate.to_bits().to_le_bytes());
         out
     }
 
-    /// Decodes a 22-byte capability record.
+    /// Decodes a 30-byte capability record.
     pub(crate) fn from_bytes(raw: &[u8]) -> Option<Self> {
         if raw.len() != Self::BYTES {
             return None;
@@ -120,12 +125,14 @@ impl PeerCap {
         let fabric = raw[9] != 0;
         let device = u32::from_le_bytes(raw[10..14].try_into().ok()?);
         let rdma_rate = f64::from_bits(u64::from_le_bytes(raw[14..22].try_into().ok()?));
+        let p2p_rate = f64::from_bits(u64::from_le_bytes(raw[22..30].try_into().ok()?));
         Some(Self {
             host,
             backend,
             device,
             fabric,
             rdma_rate,
+            p2p_rate,
         })
     }
 }
@@ -198,12 +205,15 @@ pub(crate) fn static_link(
     fabric: Option<&Fabric>,
 ) -> Option<LinkInfo> {
     match sums {
-        Sums::P2p => Some(LinkInfo {
-            sums,
-            latency: P2P_LATENCY,
-            rate: P2P_RATE,
-            tag: Tag::Assumed,
-        }),
+        Sums::P2p => {
+            let (rate, tag) = p2p_speed(caps);
+            Some(LinkInfo {
+                sums,
+                latency: P2P_LATENCY,
+                rate,
+                tag,
+            })
+        }
         Sums::Arx | Sums::Grid => {
             let (rate, tag) = rdma_speed(caps, fabric);
             Some(LinkInfo {
@@ -290,6 +300,207 @@ fn rdma_speed(caps: &[PeerCap], fabric: Option<&Fabric>) -> (f64, Tag) {
     }
     let lanes = fabric.map_or(1, Fabric::lanes).max(1) as f64;
     (lanes * DEFAULT_RDMA_RATE, Tag::Assumed)
+}
+
+fn p2p_speed(caps: &[PeerCap]) -> (f64, Tag) {
+    if !caps.is_empty()
+        && caps
+            .iter()
+            .all(|c| c.p2p_rate.is_finite() && c.p2p_rate > 0.0)
+    {
+        let min_rate = caps
+            .iter()
+            .map(|c| c.p2p_rate)
+            .fold(f64::INFINITY, f64::min);
+        return (min_rate, Tag::Inferred);
+    }
+    (P2P_RATE, Tag::Assumed)
+}
+
+enum Visible {
+    Ordinal(usize),
+    Bdf(String),
+    Any,
+    None,
+}
+
+fn resolve_visible(device: u32, visible: Option<&str>) -> Visible {
+    let Some(raw) = visible else {
+        return Visible::Ordinal(device as usize);
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Visible::None;
+    }
+    let Some(entry) = trimmed.split(',').map(str::trim).nth(device as usize) else {
+        return Visible::None;
+    };
+    if let Ok(phys) = entry.parse::<usize>() {
+        return Visible::Ordinal(phys);
+    }
+    if entry.contains(':') {
+        return Visible::Bdf(entry.to_ascii_lowercase());
+    }
+    Visible::Any
+}
+
+/// Parses a PCIe sysfs speed string into GT/s.
+pub(crate) fn parse_pcie_gt(text: &str) -> Option<f64> {
+    let mut words = text.split_whitespace();
+    let val: f64 = words.next()?.parse().ok()?;
+    let unit = words.next()?;
+    if !val.is_finite() || val <= 0.0 || !unit.starts_with("GT/s") {
+        return None;
+    }
+    Some(val)
+}
+
+/// Converts PCIe `(gt_per_s, lanes)` into unidirectional P2P bytes/s.
+pub(crate) fn pcie_effective_rate(gt: f64, width: u32) -> Option<f64> {
+    if !gt.is_finite() || gt <= 0.0 || width == 0 {
+        return None;
+    }
+    let eff = if gt <= 5.5 {
+        0.80 * 0.85
+    } else if gt <= 40.0 {
+        (128.0 / 130.0) * 0.84
+    } else {
+        (242.0 / 256.0) * 0.88
+    };
+    Some((gt * 1e9 * f64::from(width) / 8.0) * eff)
+}
+
+fn read_pcie_link(dir: &std::path::Path) -> Option<(f64, u32)> {
+    let speed = fs::read_to_string(dir.join("max_link_speed"))
+        .or_else(|_| fs::read_to_string(dir.join("current_link_speed")))
+        .ok()
+        .and_then(|s| parse_pcie_gt(&s))?;
+    let parse_w = |s: String| s.trim().parse::<u32>().ok().filter(|&w| w > 0);
+    let max_w = fs::read_to_string(dir.join("max_link_width"))
+        .ok()
+        .and_then(parse_w);
+    let cur_w = fs::read_to_string(dir.join("current_link_width"))
+        .ok()
+        .and_then(parse_w);
+    let width = match (max_w, cur_w) {
+        (Some(m), Some(c)) => m.min(c),
+        (Some(m), None) => m,
+        (None, Some(c)) => c,
+        (None, None) => return None,
+    };
+    Some((speed, width))
+}
+
+/// Effective unidirectional PCIe P2P bytes/s for one sysfs device path.
+pub(crate) fn pcie_dir_rate(dev_dir: &std::path::Path) -> Option<f64> {
+    let (mut gt, mut width) = read_pcie_link(dev_dir)?;
+    let canon = fs::canonicalize(dev_dir).unwrap_or_else(|_| dev_dir.to_path_buf());
+    if let Some(parent) = canon.parent()
+        && let Some((pgt, pw)) = read_pcie_link(parent)
+    {
+        gt = gt.min(pgt);
+        width = width.min(pw);
+    }
+    pcie_effective_rate(gt, width)
+}
+
+fn nvidia_minor_bdf(proc_nv: &std::path::Path, minor: usize) -> Option<String> {
+    let mut dirs: Vec<_> = fs::read_dir(proc_nv).ok()?.flatten().collect();
+    dirs.sort_by_key(|e| e.file_name());
+    for entry in dirs {
+        let info = fs::read_to_string(entry.path().join("information")).ok()?;
+        let found = info.lines().find_map(|l| {
+            let (k, v) = l.split_once(':')?;
+            (k.trim() == "Device Minor").then(|| v.trim().parse::<usize>().ok())?
+        });
+        if found == Some(minor) {
+            let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+            return Some(
+                name.strip_prefix("0000")
+                    .filter(|r| r.len() >= 12 && r.starts_with("0000:"))
+                    .unwrap_or(&name)
+                    .to_string(),
+            );
+        }
+    }
+    None
+}
+
+/// Infers unidirectional PCIe P2P bytes/s from sysfs and procfs roots.
+pub(crate) fn pcie_p2p_rate_in(
+    sysfs: &std::path::Path,
+    proc_nv: &std::path::Path,
+    backend: u8,
+    device: u32,
+    visible: Option<&str>,
+) -> Option<f64> {
+    let vendor = match backend {
+        BACKEND_CUDA => "0x10de",
+        BACKEND_ROCM => "0x1002",
+        BACKEND_INTEL => "0x8086",
+        _ => return None,
+    };
+    let vis = resolve_visible(device, visible);
+    if let (BACKEND_CUDA, Visible::Ordinal(phys)) = (backend, &vis)
+        && let Some(bdf) = nvidia_minor_bdf(proc_nv, *phys)
+    {
+        let p = sysfs.join(&bdf);
+        if let Some(rate) = pcie_dir_rate(&p) {
+            return Some(rate);
+        }
+    }
+    let mut gpus: Vec<(String, std::path::PathBuf)> = fs::read_dir(sysfs)
+        .ok()?
+        .flatten()
+        .filter_map(|e| {
+            let p = e.path();
+            let v = fs::read_to_string(p.join("vendor")).ok()?;
+            let c = fs::read_to_string(p.join("class")).ok()?;
+            let ok = v.trim().eq_ignore_ascii_case(vendor) && c.trim().starts_with("0x03");
+            ok.then(|| (e.file_name().to_string_lossy().to_ascii_lowercase(), p))
+        })
+        .collect();
+    gpus.sort_by(|a, b| a.0.cmp(&b.0));
+    match vis {
+        Visible::Ordinal(phys) => pcie_dir_rate(&gpus.get(phys)?.1),
+        Visible::Bdf(want) => {
+            let suff = format!(":{want}");
+            let (_, p) = gpus
+                .iter()
+                .find(|(b, _)| *b == want || b.ends_with(&suff))?;
+            pcie_dir_rate(p)
+        }
+        Visible::Any => gpus
+            .iter()
+            .filter_map(|(_, p)| pcie_dir_rate(p))
+            .reduce(f64::min),
+        Visible::None => None,
+    }
+}
+
+#[allow(
+    clippy::disallowed_methods,
+    reason = "CUDA/ROCm visible-device env for PCIe sysfs lookup"
+)]
+fn pcie_p2p_rate(backend: u8, device: u32) -> Option<f64> {
+    let env_name = match backend {
+        BACKEND_CUDA => "CUDA_VISIBLE_DEVICES",
+        BACKEND_ROCM => "ROCR_VISIBLE_DEVICES",
+        BACKEND_INTEL => "ZE_AFFINITY_MASK",
+        _ => return None,
+    };
+    let visible = std::env::var(env_name).ok().or_else(|| {
+        (backend == BACKEND_ROCM)
+            .then(|| std::env::var("HIP_VISIBLE_DEVICES").ok())
+            .flatten()
+    });
+    pcie_p2p_rate_in(
+        std::path::Path::new("/sys/bus/pci/devices"),
+        std::path::Path::new("/proc/driver/nvidia/gpus"),
+        backend,
+        device,
+        visible.as_deref(),
+    )
 }
 
 fn encode_backend(gpu: Option<Backend>) -> u8 {

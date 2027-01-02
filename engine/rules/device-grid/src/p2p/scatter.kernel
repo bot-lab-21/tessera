@@ -279,6 +279,11 @@ P2P_NOINLINE bool rs_ag_n(
     ulong self_slot = mine + slot_off(seq, me, nr);
     P2P_W_CALL(rs_reduce_own)(self_slot, mine, seq, me, nr, src, dst_buf, my_c_lo, my_c_hi,
                               aligned_src, aligned_dst, io_bf16 P2P_W_ARG);
+#ifdef P2P_CPP
+    prim::block_sync();
+#else
+    barrier(CLK_GLOBAL_MEM_FENCE);
+#endif
 
     for (uint k = nr - 1u; k >= 1u; k--) {
         uint dst_r = peer_of(me, k, nr, pow2);

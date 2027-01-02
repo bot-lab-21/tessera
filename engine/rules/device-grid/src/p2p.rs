@@ -8,9 +8,11 @@ use tessera_gpukit::device::{Device, DeviceBuffer, cached_context, overlap};
 use tessera_gpukit::launch::{KernelArgs, Launch};
 use tessera_lower::Knobs;
 use tessera_mem::DType;
-use tessera_p2p_ce::{DEFAULT_MIN_BYTES as CE_MIN_BYTES, P2pCe, P2pSmI8};
+use tessera_p2p_ce::{
+    DEFAULT_MHC_ONE_MAX, DEFAULT_MIN_BYTES as CE_MIN_BYTES, P2pCe, P2pDev, P2pMhc, P2pSmI8,
+};
 use tessera_resident::{Error, Status, backend};
-use tessera_run::{AddNorm, HcPostSum, Sum};
+use tessera_run::{AddNorm, HcPostSum, MhcSum, Sum};
 
 mod area;
 #[cfg(all(test, target_os = "linux"))]
@@ -114,6 +116,8 @@ tessera_lower::knob_table! {
     gather_wire = 2, knob 0..=2;
     wire_fp4 = 0, knob ["off", "e2m1", "rfp4", "lm4", "lm6"];
     wire_i8 = 0, knob 0..=1;
+    fuse_mhc = 1, knob 0..=1;
+    mhc_one_max_bytes = DEFAULT_MHC_ONE_MAX, knob 0..=MAX_BYTES as u64;
 }
 pub(crate) fn resolved_grids(resolved: &P2pKnobs, units: u32) -> (u32, u32) {
     let units = units.max(1);
@@ -193,6 +197,7 @@ pub struct P2p<D: Device> {
     p2p_fast_sync: bool,
     p2p_ce: Option<P2pCe<D>>,
     sm_i8: Option<P2pSmI8<D>>,
+    mhc: P2pMhc<D>,
     gather_wire: u8,
 }
 
@@ -379,6 +384,14 @@ where
             shm,
         )?;
         let sm_i8 = fused::open_sm_i8(ctx, &resolved, rank, ranks, threads, collect_grid)?;
+        let mhc = fused::open_mhc(
+            ctx,
+            &resolved,
+            (rank, ranks),
+            (large_grid, collect_grid),
+            MAX_BYTES,
+            (shm, p2p_ce.is_some()),
+        );
 
         Ok(P2p {
             ctx: ctx.clone(),
@@ -422,6 +435,7 @@ where
             p2p_fast_sync: !shm && resolved.p2p_fast_sync,
             p2p_ce,
             sm_i8,
+            mhc,
             gather_wire: resolved.gather_wire,
         })
     }
@@ -482,7 +496,13 @@ where
         if grid > 1 {
             grid = large_grid.unwrap_or(grid);
             if self.ctx.active_lane() != 0 {
-                let cap = (self.ctx.platform().units as u32 / 6).clamp(4, 16);
+                let cap = if bytes <= (1 << 20) {
+                    4
+                } else if bytes <= (2 << 20) {
+                    8
+                } else {
+                    (self.ctx.platform().units as u32 / 6).clamp(4, 16)
+                };
                 grid = grid.min(cap);
             }
         }
@@ -524,7 +544,9 @@ where
         let elem_bytes = if bf16 { 2 } else { 4 };
         let wbytes = wire_bytes(elems, wire);
         let total_bytes = u64::from(n) * elem_bytes as u64;
-        let collect = self.ranks >= 3 && self.ranks != 4 && wbytes >= COLLECT_GRID_BYTES;
+        let collect = self.ranks >= 3
+            && (self.ranks != 4 || D::BACKEND != Gpu::Intel)
+            && wbytes >= COLLECT_GRID_BYTES;
         let src = crate::stage_forward_overlap(
             &self.ctx,
             &self.move_fwd,
@@ -668,6 +690,29 @@ where
             .map_err(|e| tessera_run::Error::Sums(Box::new(e)))
     }
 
+    fn run_mhc(&mut self, args: MhcSum, rs: bool) -> Result<bool, tessera_run::Error> {
+        if !self.carries(args.wire) {
+            return Err(tessera_run::Error::Wire(args.wire));
+        }
+        if self.schedule != Schedule::Auto {
+            return Ok(false);
+        }
+        let dev = P2pDev {
+            areas: self.areas.device_ptr(),
+            counters: self.counters.device_ptr(),
+            fault: self.fault.device_ptr(),
+            seq: self.seq.device_ptr(),
+            timeout_ticks: self.timeout_ticks,
+            active_lane: self.ctx.active_lane(),
+        };
+        let out = if rs {
+            self.mhc.launch_rs(&self.ctx, dev, args, self.pdl)
+        } else {
+            self.mhc.launch_one(&self.ctx, dev, args, self.pdl)
+        };
+        out.map_err(|e| tessera_run::Error::Sums(Box::new(e)))
+    }
+
     fn status(&mut self) -> Result<(), Error> {
         self.ctx.finish()?;
         let mut raw = [0u8; 4];
@@ -735,6 +780,34 @@ where
             return Err(tessera_run::Error::Wire(args.wire));
         }
         fused::launch_hc_post(self, args).map_err(|e| tessera_run::Error::Sums(Box::new(e)))
+    }
+
+    fn sum_mhc(&mut self, args: MhcSum) -> Result<bool, tessera_run::Error> {
+        self.run_mhc(args, false)
+    }
+    fn reduce_scatter_mhc(&mut self, args: MhcSum) -> Result<bool, tessera_run::Error> {
+        self.run_mhc(args, true)
+    }
+    fn supports_rs_mhc(&self, rows: usize, dim: usize, wire: DType) -> bool {
+        self.schedule == Schedule::Auto && self.mhc.supports_rs(rows, dim, wire, self.broken)
+    }
+    fn prep_mhc(&mut self, mask: u64) -> Result<(), tessera_run::Error> {
+        self.mhc
+            .prep(&self.ctx, mask, tessera_cuda_mhc::MHC_COMMON, self.broken)
+            .map_err(|e| tessera_run::Error::Sums(Box::new(e)))
+    }
+    fn prep_rs_scratch(&mut self, bytes: usize) -> Result<(), tessera_run::Error> {
+        self.mhc
+            .prep_rs_scratch(&self.ctx, bytes, self.broken)
+            .map_err(|e| tessera_run::Error::Sums(Box::new(e)))
+    }
+    fn rs_scratch(&self, bytes: usize) -> Option<u64> {
+        self.mhc.rs_scratch(bytes, self.broken)
+    }
+    fn reclaim_scratch(&mut self) -> Result<(), tessera_run::Error> {
+        self.mhc
+            .reclaim_scratch(&self.ctx)
+            .map_err(|e| tessera_run::Error::Sums(Box::new(e)))
     }
 
     fn gather(

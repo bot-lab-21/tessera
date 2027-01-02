@@ -11,7 +11,6 @@ use tessera_gpukit::device::{CaptureOpts, Device, OVERLAP_LANE, capture, overlap
 use tessera_gpukit::launch::Launch;
 use tessera_lower::{Dialect, Step};
 use tessera_run::cache::{self, Lru};
-use tessera_run::fuse::rs_scratch_bytes;
 use tessera_run::kernels;
 use tessera_run::marks;
 use tessera_run::overrides::{self, Pending, Ready};
@@ -755,11 +754,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
         mut sums: Option<&mut (dyn Sum + 'static)>,
     ) -> Result<(Option<f64>, Option<usize>), Error> {
         if let Some(grid) = sums.as_deref_mut() {
-            let supports = |r, w, d| grid.supports_rs_add_norm(r, w, d);
-            let need = rs_scratch_bytes(&self.base.plan, steps.clone(), supports);
-            if need > 0 {
-                grid.prep_rs_scratch(need)?;
-            }
+            super::fuse_ar::prep_cross(self, steps.clone(), grid)?;
             grid.sum(0, 0, 0, tessera_mem::DType::F32)?;
         }
         let eager = |r: &Self| {
@@ -786,11 +781,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
         profiled: bool,
     ) -> Result<D::Graph, Capture> {
         if cross && let Some(grid) = sums.as_deref_mut() {
-            let supports = |r, w, d| grid.supports_rs_add_norm(r, w, d);
-            let need = rs_scratch_bytes(&self.base.plan, steps.clone(), supports);
-            if need > 0 {
-                grid.prep_rs_scratch(need).map_err(Capture::Err)?;
-            }
+            super::fuse_ar::prep_cross(self, steps.clone(), grid).map_err(Capture::Err)?;
         }
         if let (Some(p), Some(g)) = (self.knobs.npu_stay(&self.chip), self.ctx.graphs()) {
             g.set_stay(p).map_err(|e| Capture::Err(e.into()))?;

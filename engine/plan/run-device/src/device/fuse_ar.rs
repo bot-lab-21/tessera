@@ -4,16 +4,19 @@ use super::Runner;
 use super::split_ar::{SplitPlan, match_cross_add};
 use crate::lanes::LaneSync;
 use std::collections::HashMap;
+use std::ops::Range;
 use tessera_gpukit::device::Device;
 use tessera_gpukit::launch::{KernelArgs, Launch};
-use tessera_lower::kernels::{AllReduce, GatherRows};
-use tessera_lower::{Arg, Extent, Slot, Step};
+use tessera_lower::kernels::{AllReduce, ReduceScatter};
+use tessera_lower::{Arg, Slot, Step};
 use tessera_run::fuse::{
-    HC_POST, check_add_norm, check_hc_post, check_map_norm_with, check_narrow_add_norm,
-    check_narrow_step, io_bf16, rs_aligned, slot_dead_after, slot_overlaps, slot_same, wire,
+    HC_POST, check_add_norm, check_hc_post, check_map_norm_with, check_mhc, check_narrow_add_norm,
+    check_narrow_step, direct_launches_ok, direct_pair_ok, io_bf16, mhc_l0_ok, prep_cross_need,
+    rs_aligned, rs_gather_ok, wire,
 };
-use tessera_run::rank::Sum;
+use tessera_run::rank::{Capture, Sum};
 use tessera_run::{AddNorm, Error, HcPostSum};
+pub(super) use tessera_run::{bind_args, direct_slot};
 
 fn all_reduce_at<'a>(order: &[(usize, Option<usize>, &'a Step)], at: usize) -> Option<&'a Step> {
     let (_, Some(_), step) = order[at] else {
@@ -42,13 +45,24 @@ impl DirectPlan {
     pub(super) fn write_subst(&self, at: usize) -> Option<(Slot, u64)> {
         self.writes.get(&at).copied()
     }
-
     pub(super) fn ar_from(&self, at: usize) -> Option<u64> {
         self.ar_from.get(&at).copied()
     }
-
     pub(super) fn set_ar_from(&mut self, at: usize, ptr: u64) {
         self.ar_from.insert(at, ptr);
+    }
+    pub(super) fn from_sites(sites: Vec<(usize, usize, Slot, u64, u64)>) -> Self {
+        let count = sites.len();
+        let mut out = Self {
+            writes: HashMap::with_capacity(count),
+            ar_from: HashMap::with_capacity(count),
+        };
+        for (idx, (prev_at, ar_at, slot, base, stride)) in sites.into_iter().enumerate() {
+            let ptr = base + direct_slot(idx, count) as u64 * stride;
+            out.writes.insert(prev_at, (slot, ptr));
+            out.ar_from.insert(ar_at, ptr);
+        }
+        out
     }
 }
 
@@ -100,6 +114,9 @@ pub(super) fn run_cross<D: Device + Launch<Kernel = <D as Device>::Kernel>>(
             return Ok(Some((1, next_rel)));
         }
     }
+    if let Some(hit) = try_cross_mhc(runner, order, sync, direct, at, grid)? {
+        return Ok(Some(hit));
+    }
     if let Some((skip, next_rel, args, redirect)) =
         match_rs_add_norm(runner, order, sync, split, direct, at, grid)?
         && grid.reduce_scatter_add_norm(args)?
@@ -132,11 +149,6 @@ pub(super) fn run_cross<D: Device + Launch<Kernel = <D as Device>::Kernel>>(
     Ok(None)
 }
 
-/// Assigns a collision-free 3-slot direct schedule for `count >= 2` sites.
-pub(super) fn direct_slot(idx: usize, count: usize) -> usize {
-    if idx + 1 == count { 2 } else { idx % 2 }
-}
-
 impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
     /// Each argument by position, in the device's form.
     pub(super) fn bound(
@@ -153,55 +165,6 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
             |spec| self.shadow_ptr(spec),
         )
     }
-}
-
-/// Binds launch arguments with optional direct-stage output substitution.
-pub(super) fn bind_args(
-    args: &[Arg],
-    subst: Option<(Slot, u64)>,
-    dev_ptr: impl Fn(Slot) -> u64,
-    host_ptr: impl Fn(Slot) -> u64,
-    mx4_ptr: impl Fn(tessera_steps::mx4_kn::Mx4Kind, Slot) -> u64,
-    shadow_ptr: impl Fn(&tessera_lower::Fp4ShadowArg) -> u64,
-) -> Result<KernelArgs, Error> {
-    let mut bound = KernelArgs::new();
-    for arg in args {
-        match arg {
-            Arg::Buffer(slot, Extent::Fixed(skip)) => {
-                let ptr = match subst {
-                    Some((t, base)) if slot_same(*slot, t) => {
-                        base + (slot.at(*skip) - slot.at(0)) as u64
-                    }
-                    _ => dev_ptr(*slot) + slot.at(*skip) as u64,
-                };
-                bound.device_ptr(ptr)
-            }
-            Arg::KeptHost(slot) => bound.device_ptr(host_ptr(*slot)),
-            Arg::Mx4Kn(slot) => {
-                let ptr = mx4_ptr(tessera_steps::mx4_kn::Mx4Kind::Kn, *slot);
-                if ptr == 0 {
-                    return Err(tessera_gpukit::Error::Gpu("missing mxfp4_kn weight buffer").into());
-                }
-                bound.device_ptr(ptr)
-            }
-            Arg::Mx4Cs(slot) => {
-                let ptr = mx4_ptr(tessera_steps::mx4_kn::Mx4Kind::Cs, *slot);
-                bound.device_ptr(ptr)
-            }
-            Arg::Fp4Shadow(spec) => {
-                let ptr = shadow_ptr(spec);
-                if ptr == 0 {
-                    return Err(
-                        tessera_gpukit::Error::Gpu("missing fp4 shadow weight buffer").into(),
-                    );
-                }
-                bound.device_ptr(ptr)
-            }
-            Arg::Value(bytes) => bound.bytes(bytes),
-            Arg::Size(_) | Arg::Buffer(..) => return Err(tessera_lower::Error::Unbound.into()),
-        };
-    }
-    Ok(bound)
 }
 
 /// Plans epilogue-direct ARX staging across `order` on lane 0.
@@ -227,9 +190,7 @@ pub(super) fn plan_direct<D: Device + Launch<Kernel = <D as Device>::Kernel>>(
             at += 1;
             continue;
         };
-        if ar.kernel.name() != AllReduce::NAME
-            || ar.reads.len() != 1
-            || prev.lane != 0
+        if !direct_pair_ok(plan, prev, ar, ar_i)
             || split.lane_of(at + 1, ar) != 0
             || split.wait_for(at + 1).is_some()
             || split.after_wait_for(at).is_some()
@@ -237,12 +198,6 @@ pub(super) fn plan_direct<D: Device + Launch<Kernel = <D as Device>::Kernel>>(
             || runner.resident[prev_i]
             || runner.step_marked[prev_i]
             || runner.step_marked[ar_i]
-            || prev.kernel.crosses()
-            || prev.kernel.staged().is_some()
-            || !prev.also.is_empty()
-            || !slot_same(prev.write, ar.reads[0])
-            || prev.reads.iter().any(|&r| slot_overlaps(r, prev.write))
-            || !slot_dead_after(plan, ar_i, prev.write)
             || runner
                 .override_launch(prev_i)
                 .is_some_and(|o| !o.is_empty())
@@ -258,30 +213,7 @@ pub(super) fn plan_direct<D: Device + Launch<Kernel = <D as Device>::Kernel>>(
             at += 1;
             continue;
         };
-        if ds.slots < 3 {
-            at += 1;
-            continue;
-        }
-        let launches = runner.base.launches(prev_i)?;
-        let (mut saw, mut ok) = (false, !launches.is_empty());
-        for call in &launches {
-            for arg in &call.args {
-                if let Arg::Buffer(s, ext) = arg
-                    && slot_overlaps(*s, prev.write)
-                {
-                    if slot_same(*s, prev.write) && matches!(ext, Extent::Fixed(_)) {
-                        saw = true;
-                    } else {
-                        ok = false;
-                        break;
-                    }
-                }
-            }
-            if !ok {
-                break;
-            }
-        }
-        if ok && saw {
+        if ds.slots >= 3 && direct_launches_ok(&runner.base.launches(prev_i)?, prev.write) {
             sites.push((at, at + 1, prev.write, ds.base, ds.stride));
             at += 2;
         } else {
@@ -291,17 +223,7 @@ pub(super) fn plan_direct<D: Device + Launch<Kernel = <D as Device>::Kernel>>(
     if sites.len() < 2 {
         return Ok(DirectPlan::default());
     }
-    let count = sites.len();
-    let mut out = DirectPlan {
-        writes: HashMap::with_capacity(count),
-        ar_from: HashMap::with_capacity(count),
-    };
-    for (idx, (prev_at, ar_at, slot, base, stride)) in sites.into_iter().enumerate() {
-        let ptr = base + direct_slot(idx, count) as u64 * stride;
-        out.writes.insert(prev_at, (slot, ptr));
-        out.ar_from.insert(ar_at, ptr);
-    }
-    Ok(out)
+    Ok(DirectPlan::from_sites(sites))
 }
 
 /// Matches an `AllReduce` at `ar_at` with an add-RMS-norm at `norm_at`.
@@ -423,14 +345,11 @@ fn match_rs_add_norm<D: Device + Launch<Kernel = <D as Device>::Kernel>>(
         let &(_, Some(gr_i), gr) = order.get(gr_at)? else {
             return None;
         };
-        if gr.kernel.name() != GatherRows::NAME
+        if !rs_gather_ok(plan, gr, gr_i, out_slot)
             || (gr.lane != step.lane && split.lane_of(gr_at, gr) != step.lane)
-            || gr.reads.len() != 1
-            || !slot_same(gr.reads[0], out_slot)
             || runner.resident[gr_i]
             || runner.step_marked[gr_i]
             || runner.has_override(gr_i)
-            || !slot_dead_after(plan, gr_i, out_slot)
         {
             return None;
         }
@@ -496,4 +415,99 @@ pub(super) fn match_hc_post<D: Device + Launch<Kernel = <D as Device>::Kernel>>(
     };
     let ptr = |s: Slot| runner.slot_ptr(s);
     Ok(check_hc_post(&runner.base.plan, step, next_i, next, &vals, ptr).map(|a| (next_rel, a)))
+}
+
+/// Reserves scratch and lazy-compiles mHC epilogues before capture.
+pub(super) fn prep_cross<D: Device>(
+    runner: &Runner<D>,
+    steps: Range<usize>,
+    grid: &mut dyn Sum,
+) -> Result<(), Error> {
+    let (need, mask) = prep_cross_need(
+        &runner.base.plan,
+        steps,
+        |r, w, d| grid.supports_rs_add_norm(r, w, d),
+        |r, d, w| grid.supports_rs_mhc(r, d, w),
+    );
+    if need > 0 {
+        grid.prep_rs_scratch(need)?;
+    }
+    if mask != 0 {
+        grid.prep_mhc(mask)?;
+    }
+    Ok(())
+}
+
+/// Fuses an adjacent `AllReduce` or `ReduceScatter` with an mHC step.
+fn try_cross_mhc<D: Device + Launch<Kernel = <D as Device>::Kernel>>(
+    runner: &Runner<D>,
+    order: &[(usize, Option<usize>, &Step)],
+    sync: &LaneSync,
+    direct: &mut DirectPlan,
+    at: usize,
+    grid: &mut dyn Sum,
+) -> Result<Option<(usize, usize)>, Capture> {
+    if sync.has_wait(at + 1) || direct.write_subst(at + 1).is_some() {
+        return Ok(None);
+    }
+    let (_, Some(_), step) = order[at] else {
+        return Ok(None);
+    };
+    let Some(&(next_rel, Some(next_i), next)) = order.get(at + 1) else {
+        return Ok(None);
+    };
+    if !fusable_next(runner, step, next, next_i, false) {
+        return Ok(None);
+    }
+    let ls = runner.base.launches(next_i)?;
+    if !mhc_l0_ok(next.kernel.name(), ls.len()) {
+        return Ok(None);
+    }
+    let plan = &runner.base.plan;
+    let p = |s: Slot, sk| runner.buffer(s).device_ptr() + s.at(sk) as u64;
+    if step.kernel.name() == AllReduce::NAME && step.reads.len() == 1 {
+        let Some(mut args) = check_mhc(plan, step, next_i, &ls[0].args, None, p) else {
+            return Ok(None);
+        };
+        if let Some(d) = direct.ar_from(at) {
+            args.from = d;
+        }
+        return Ok(grid.sum_mhc(args)?.then_some((1, next_rel)));
+    }
+    if step.kernel.name() != ReduceScatter::NAME || !rs_aligned(plan, step) {
+        return Ok(None);
+    }
+    if let Some(args) = check_mhc(plan, step, next_i, &ls[0].args, None, p)
+        && grid.reduce_scatter_mhc(args)?
+    {
+        return Ok(Some((1, next_rel)));
+    }
+    if next.kernel.name() != "cuda_mhc_post_rms_pre" {
+        return Ok(None);
+    }
+    let gr_at = at + 2;
+    let Some(&(_, Some(gr_i), gr)) = order.get(gr_at) else {
+        return Ok(None);
+    };
+    if sync.has_wait(gr_at)
+        || direct.ar_from(gr_at).is_some()
+        || !rs_gather_ok(plan, gr, gr_i, next.write)
+        || gr.lane != step.lane
+        || runner.resident[gr_i]
+        || runner.step_marked[gr_i]
+        || runner.has_override(gr_i)
+    {
+        return Ok(None);
+    }
+    let Some(tmp) = grid.rs_scratch(next.write.bytes()) else {
+        return Ok(None);
+    };
+    let Some(args) = check_mhc(plan, step, next_i, &ls[0].args, Some(tmp), p) else {
+        return Ok(None);
+    };
+    if grid.reduce_scatter_mhc(args)? {
+        direct.set_ar_from(gr_at, tmp);
+        return Ok(Some((1, next_rel)));
+    }
+    Ok(None)
 }

@@ -157,6 +157,31 @@ fn assign_with(
     if let Some(ph) = crate::phase::phases(s, heavy) {
         ph.place(s, order, lane, &mut lanes, &mut last, &mut extended);
     }
+    // Keep reduce_scatter source live through adjacent mHC epilogue fusion.
+    for at in 0..order.len().saturating_sub(1) {
+        let (op, next) = (&s.ops[order[at]], &s.ops[order[at + 1]]);
+        let mhc = matches!(
+            next.kernel.name(),
+            "cuda_mhc_post_mix" | "cuda_mhc_post_rms" | "cuda_mhc_post_rms_pre"
+        );
+        if op.kernel.name() == "reduce_scatter"
+            && op.reads.len() == 1
+            && lanes[at] == 0
+            && lanes[at + 1] == 0
+            && mhc
+            && last[s.base_val(op.write).0 as usize] == at + 1
+            && next
+                .reads
+                .iter()
+                .any(|r| s.base_val(*r) == s.base_val(op.write))
+        {
+            let bv = s.base_val(op.reads[0]).0 as usize;
+            if at + 1 > last[bv] {
+                last[bv] = at + 1;
+                extended[bv] = true;
+            }
+        }
+    }
     for (v, value) in s.values.iter().enumerate() {
         if value.home != Home::Temp {
             last[v] = FOREVER;
