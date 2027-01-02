@@ -7,7 +7,7 @@ use tessera_kv::file_at::{RangeCache, advise_random};
 pub use tessera_kv::ple_io::PleShard;
 pub(super) use tessera_kv::ple_io::pad_tail;
 use tessera_mem::fitq;
-use tessera_mem::ple::{PleRowFormat, decode_fp4_e8m0, decode_fp8_e8m0};
+use tessera_mem::ple::{PleRowFormat, decode_fp4_e8m0, decode_fp8_e8m0, decode_fp8_e8m0_bf16};
 
 /// Maximum launch rows eligible for decode head-sharding.
 pub const HEAD_SHARD_MAX_ROWS: usize = 256;
@@ -80,6 +80,86 @@ pub(super) fn direct_for_page(table_bytes: u64, mem_avail: Option<u64>, page_byt
         && (page_bytes > super::COALESCE_BYTES as usize || use_direct_io(table_bytes, mem_avail))
 }
 
+/// Minimum buffer byte size worth retaining across launches (64 KiB).
+pub(super) const RECYCLE_MIN_BYTES: usize = 64 * 1024;
+/// Maximum retained buffers per element type (supports double-buffered prefetch).
+const RECYCLE_SLOTS: usize = 2;
+
+/// Bounded reusable output buffer pool avoiding per-launch `mmap`/`munmap`.
+#[derive(Default)]
+pub(super) struct RecyclePool {
+    packed: Vec<Vec<u8>>,
+    f32s: Vec<Vec<f32>>,
+}
+
+impl RecyclePool {
+    pub(super) fn take_packed(&mut self, len: usize, need_zero: bool) -> Vec<u8> {
+        if len >= RECYCLE_MIN_BYTES
+            && let Some(pos) = best_recycle_slot(&self.packed, len)
+        {
+            let mut buf = self.packed.swap_remove(pos);
+            prep_reused(&mut buf, len, 0u8, need_zero);
+            return buf;
+        }
+        vec![0u8; len]
+    }
+
+    pub(super) fn put_packed(&mut self, buf: Vec<u8>) {
+        if buf.capacity() >= RECYCLE_MIN_BYTES {
+            store_recycle_slot(&mut self.packed, buf);
+        }
+    }
+
+    pub(super) fn take_f32(&mut self, len: usize, need_zero: bool) -> Vec<f32> {
+        if len.saturating_mul(4) >= RECYCLE_MIN_BYTES
+            && let Some(pos) = best_recycle_slot(&self.f32s, len)
+        {
+            let mut buf = self.f32s.swap_remove(pos);
+            prep_reused(&mut buf, len, 0.0f32, need_zero);
+            return buf;
+        }
+        vec![0.0f32; len]
+    }
+
+    pub(super) fn put_f32(&mut self, buf: Vec<f32>) {
+        if buf.capacity().saturating_mul(4) >= RECYCLE_MIN_BYTES {
+            store_recycle_slot(&mut self.f32s, buf);
+        }
+    }
+}
+
+fn best_recycle_slot<T>(pool: &[Vec<T>], len: usize) -> Option<usize> {
+    let max_cap = len.saturating_mul(4);
+    pool.iter()
+        .enumerate()
+        .filter(|(_, b)| b.capacity() >= len && b.capacity() <= max_cap)
+        .min_by_key(|(_, b)| b.capacity())
+        .map(|(i, _)| i)
+}
+
+fn store_recycle_slot<T>(pool: &mut Vec<Vec<T>>, buf: Vec<T>) {
+    if pool.len() < RECYCLE_SLOTS {
+        pool.push(buf);
+    } else if let Some((idx, smallest)) = pool.iter().enumerate().min_by_key(|(_, b)| b.capacity())
+        && buf.capacity() >= smallest.capacity()
+    {
+        pool[idx] = buf;
+    }
+}
+
+fn prep_reused<T: Copy>(buf: &mut Vec<T>, len: usize, zero: T, need_zero: bool) {
+    if need_zero {
+        let keep = buf.len().min(len);
+        buf.truncate(keep);
+        buf[..keep].fill(zero);
+        buf.resize(len, zero);
+    } else if buf.len() >= len {
+        buf.truncate(len);
+    } else {
+        buf.resize(len, zero);
+    }
+}
+
 /// Minimum decoded floats before fanning out across worker threads.
 pub(super) const PAR_DECODE_ELEMS: usize = 524_288;
 
@@ -89,6 +169,101 @@ struct OutPtr(*mut f32);
 unsafe impl Send for OutPtr {}
 // SAFETY: Each item writes its own disjoint output slice.
 unsafe impl Sync for OutPtr {}
+
+#[derive(Clone, Copy)]
+struct BytePtr(*mut u8);
+// SAFETY: Callers guarantee disjoint `[dst_off..dst_off + packed_bytes]` slices.
+unsafe impl Send for BytePtr {}
+// SAFETY: Each item writes its own disjoint output slice.
+unsafe impl Sync for BytePtr {}
+
+fn par_slice<T: Sync>(items: &[T], nt: usize, run: impl Fn(&[T]) + Sync) {
+    if nt <= 1 {
+        return run(items);
+    }
+    let chunk = items.len().div_ceil(nt);
+    std::thread::scope(|s| {
+        for part in items.chunks(chunk) {
+            s.spawn(|| run(part));
+        }
+    });
+}
+
+fn par_spans(
+    spans: &[super::ShardSpan],
+    total: usize,
+    nt: usize,
+    run: impl Fn(&[super::ShardSpan]) + Sync,
+) {
+    if nt <= 1 {
+        return run(spans);
+    }
+    let (per, mut cur, mut acc) = (total.div_ceil(nt), 0, 0);
+    let mut ranges = Vec::with_capacity(nt);
+    for (si, s) in spans.iter().enumerate() {
+        acc += s.end - s.start;
+        if acc >= per || si + 1 == spans.len() {
+            ranges.push(cur..si + 1);
+            (cur, acc) = (si + 1, 0);
+        }
+    }
+    std::thread::scope(|s| {
+        for range in ranges {
+            s.spawn(|| run(&spans[range]));
+        }
+    });
+}
+
+pub(super) fn pack_hits_par(t: &super::TableReader, hits: &[(u64, usize, usize)], out: &mut [u8]) {
+    let (pb, nt) = (t.packed_bytes, decode_threads(hits.len(), t.row_dim));
+    for &(_, _, d) in hits {
+        assert!(d + pb <= out.len(), "PLE packed hit output out of bounds");
+    }
+    let ptr = BytePtr(out.as_mut_ptr());
+    par_slice(hits, nt, |part| {
+        let p = ptr;
+        for &(_, off, d) in part {
+            // SAFETY: Disjoint `d..d + pb` bounds-checked above.
+            let dst = unsafe { std::slice::from_raw_parts_mut(p.0.add(d), pb) };
+            t.pack_cached(off, dst);
+        }
+    });
+}
+
+pub(super) fn pack_misses_par(t: &super::TableReader, out: &mut [u8]) {
+    let (pb, rb, sb) = (t.packed_bytes, t.disk_bytes as u64, t.scale_bytes as u64);
+    let nt = decode_threads(t.misses.len(), t.row_dim);
+    let is_e8m0 = matches!(t.cfg.format, PleRowFormat::Fp8E8m0Group32);
+    for &(_, d) in &t.misses {
+        assert!(d + pb <= out.len(), "PLE packed miss output out of bounds");
+    }
+    let ptr = BytePtr(out.as_mut_ptr());
+    par_spans(&t.spans, t.misses.len(), nt, |spans| {
+        let p = ptr;
+        for s in spans {
+            let r0 = t.misses[s.start].0;
+            for &(id, d) in &t.misses[s.start..s.end] {
+                // SAFETY: Disjoint `d..d + pb` bounds-checked above.
+                let dst = unsafe { std::slice::from_raw_parts_mut(p.0.add(d), pb) };
+                let rel = s.buf_off + ((id - r0) * rb) as usize;
+                if is_e8m0 {
+                    let sp = if s.scale_bytes > 0 {
+                        let o = s.scale_buf_off + ((id - r0) * sb) as usize;
+                        &t.scale_buf[o..o + t.scale_bytes]
+                    } else {
+                        t.scale_cache
+                            .as_ref()
+                            .and_then(|c| c.get(id, t.scale_bytes))
+                            .expect("PLE scale")
+                    };
+                    decode_fp8_e8m0_bf16(&t.read_buf[rel..rel + t.disk_bytes], sp, dst);
+                } else {
+                    dst.copy_from_slice(&t.read_buf[rel..rel + pb]);
+                }
+            }
+        }
+    });
+}
 
 fn decode_threads(items: usize, dim: usize) -> usize {
     if items.saturating_mul(dim) < PAR_DECODE_ELEMS {
@@ -112,20 +287,12 @@ pub(super) fn decode_hits_par(
         assert!(d + dim <= out.len(), "PLE hit output out of bounds");
     }
     let ptr = OutPtr(out.as_mut_ptr());
-    let run = move |part: &[(u64, usize, usize)]| {
+    par_slice(hits, nt, |part| {
         let p = ptr;
         for &(id, off, d) in part {
             // SAFETY: Disjoint `d..d + dim` bounds-checked above.
             let dst = unsafe { std::slice::from_raw_parts_mut(p.0.add(d), dim) };
             t.decode(id, &t.data[off..off + cb], t.row_scale(id), dst);
-        }
-    };
-    if nt <= 1 {
-        return run(hits);
-    }
-    std::thread::scope(|s| {
-        for part in hits.chunks(hits.len().div_ceil(nt)) {
-            s.spawn(move || run(part));
         }
     });
 }
@@ -167,7 +334,7 @@ pub(super) fn decode_misses_par(t: &super::TableReader, out: &mut [f32]) {
         assert!(d + dim <= out.len(), "PLE miss output out of bounds");
     }
     let ptr = OutPtr(out.as_mut_ptr());
-    let run = move |spans: &[super::ShardSpan]| {
+    par_spans(&t.spans, t.misses.len(), nt, |spans| {
         let p = ptr;
         for s in spans {
             let (r0, sc) = (t.misses[s.start].0, t.shards[s.shard_idx].fp8_scale);
@@ -177,23 +344,6 @@ pub(super) fn decode_misses_par(t: &super::TableReader, out: &mut [f32]) {
                 let rel = s.buf_off + ((id - r0) * rb) as usize;
                 one(s, id, rel, id - r0, sc, dst);
             }
-        }
-    };
-    if nt <= 1 {
-        return run(&t.spans);
-    }
-    let (per, mut cur, mut acc) = (t.misses.len().div_ceil(nt), 0, 0);
-    let mut ranges = Vec::with_capacity(nt);
-    for (si, s) in t.spans.iter().enumerate() {
-        acc += s.end - s.start;
-        if acc >= per || si + 1 == t.spans.len() {
-            ranges.push(cur..si + 1);
-            (cur, acc) = (si + 1, 0);
-        }
-    }
-    std::thread::scope(|sc_t| {
-        for range in ranges {
-            sc_t.spawn(move || run(&t.spans[range]));
         }
     });
 }
@@ -285,6 +435,70 @@ pub fn engram_tables(dir: &std::path::Path, n_tables: usize) -> super::PleConfig
 }
 
 impl super::TableReader {
+    #[inline(always)]
+    pub(super) fn pack_cached(&self, off: usize, dst: &mut [u8]) {
+        if matches!(self.cfg.format, PleRowFormat::Fp8E8m0Group32) {
+            let (codes, scales) = self.data[off..off + self.cache_bytes].split_at(self.row_dim);
+            decode_fp8_e8m0_bf16(codes, scales, dst);
+        } else {
+            dst.copy_from_slice(&self.data[off..off + self.packed_bytes]);
+        }
+    }
+
+    #[inline(always)]
+    pub(super) fn prepare_packed(&mut self, jobs: &[(u64, usize)], out: &mut [u8]) {
+        let (cb, pb) = (self.cache_bytes, self.packed_bytes);
+        let par_hits = jobs.len().saturating_mul(self.row_dim) >= PAR_DECODE_ELEMS;
+        self.hits.clear();
+        self.misses.clear();
+        self.spans.clear();
+        for &(row_id, dst_off) in jobs {
+            if let Some(idx) = self.lookup(row_id, true) {
+                if par_hits {
+                    self.hits.push((row_id, idx * cb, dst_off));
+                } else {
+                    self.pack_cached(idx * cb, &mut out[dst_off..dst_off + pb]);
+                }
+            } else {
+                self.misses.push((row_id, dst_off));
+            }
+        }
+        if par_hits && !self.hits.is_empty() {
+            pack_hits_par(self, &self.hits, out);
+        }
+        self.build_spans();
+    }
+
+    #[inline(always)]
+    pub(super) fn finish_packed(&mut self, out: &mut [u8]) {
+        if self.spans.is_empty() {
+            return;
+        }
+        let pb = self.packed_bytes;
+        let par_misses = self.misses.len().saturating_mul(self.row_dim) >= PAR_DECODE_ELEMS;
+        for si in 0..self.spans.len() {
+            let s = &self.spans[si];
+            let (start, end, bufs) = (s.start, s.end, s.bufs());
+            let (r0, mut prev_cached, mut prev_at) = (self.misses[start].0, u64::MAX, 0usize);
+            for k in start..end {
+                let (row_id, dst_off) = self.misses[k];
+                let need_cache = row_id != prev_cached;
+                if par_misses && !need_cache {
+                    continue;
+                }
+                if need_cache {
+                    (prev_cached, prev_at) = (row_id, self.cache_miss(row_id, r0, bufs, false));
+                }
+                if !par_misses {
+                    self.pack_cached(prev_at, &mut out[dst_off..dst_off + pb]);
+                }
+            }
+        }
+        if par_misses {
+            pack_misses_par(self, out);
+        }
+    }
+
     pub(super) fn prewarm_direct(&mut self) -> std::io::Result<()> {
         use tessera_kv::file_at::FileExt;
         if !self.cfg.multipliers.is_empty() || self.cfg.heads() != 1 || self.scale_bytes > 0 {

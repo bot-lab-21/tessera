@@ -161,4 +161,45 @@ fn packed_ple_parity() {
         let ple_widen = count(&|s| s.rule == "widen" && s.reads.contains(&ple_slot));
         assert_eq!((rms, ple_widen), (4, 0));
     }
+    // DS4.1 Fp8E8m0Group32 BF16 packed PLE parity and sm_121 lowering.
+    use tessera_engine::{PleRowFormat::Fp8E8m0Group32 as E8, PleShard, Recipe};
+    use tessera_graph::Role;
+    use tessera_models::ds41::{Config as DsCfg, Moe, program as dp, stepper as ds};
+    let (p, dl) = (dir.join("ds41_e8.bin"), 28 * 32);
+    let mut raw: Vec<u8> = (0..dl).map(|i| ((i * 23 + 5) % 120) as u8).collect();
+    raw.resize(28 * 33, 123);
+    std::fs::write(&p, &raw).unwrap();
+    let mut pcfg = PleConfig::direct(p.clone(), 0, E8, 28, 32, 16);
+    let t = &mut pcfg.tables[0];
+    t.shards = vec![PleShard::new(p, 0, 28).with_scale_offset(dl as u64)];
+    (t.multipliers, t.offsets, t.vocab_sizes) =
+        (vec![101, 211, 307], vec![0, 7, 14, 21], vec![7; 4]);
+    let (mut fl, mut dsc) = (DsCfg::ds41_flash(1, 4096), DsCfg::ds41_small());
+    let mut ec = fl.engram.clone().unwrap();
+    (ec.layers, ec.num_embeddings, ec.max_ngram) = (vec![1], vec![28], 3);
+    (ec.vocab_size, ec.heads, ec.head_dim) = (28, 2, 32);
+    dsc.engram = Some(ec);
+    let (dw, dstep) = (weights(&dp::<Moe>(&dsc), &mut Noise(19)), ds::<Moe>(&dsc));
+    let r_e = |r: &Recipe| {
+        let mut e = tessera_engine::testing::open_engine(&dstep, &dw, 16, r, &host_settings());
+        e.set_ple(PleStore::open(pcfg.clone()).unwrap());
+        [&all_rows[..4], &all_rows[4..5]]
+            .map(|s| e.step(s).unwrap())
+            .concat()
+    };
+    assert!(pcfg.packed_form() == Some("bf16") && r_e(&Recipe::default()) == r_e(&rec));
+    let dv_bf = dv.pinned(Pins::all(bf).activations(bf).outputs(bf).ple(bf));
+    for i in 0..8usize {
+        (fl.multimodal, d[0].1) = (i >= 4, [1, 4, 64, 4096][i % 4]);
+        let g = ds::<Moe>(&fl);
+        let ins = &g.entries[0].inputs;
+        let pl = lower(&g, 0, &d, &dv_bf).unwrap();
+        let ps = pl.inputs[ins.iter().position(|x| x.role == Role::Ple).unwrap()];
+        assert!(ps.form.name() == "bf16" && ps.bytes() == d[0].1 as usize * 24_576);
+        assert!(
+            !pl.steps
+                .iter()
+                .any(|s| s.rule == "widen" && s.reads.contains(&ps))
+        );
+    }
 }

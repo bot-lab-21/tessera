@@ -168,6 +168,15 @@ impl PleRowFormat {
     }
 }
 
+#[inline(always)]
+fn e8m0_scale(sb: u8) -> f32 {
+    match sb {
+        255 => f32::NAN,
+        0 => f32::from_bits(0x0040_0000),
+        b => f32::from_bits((b as u32) << 23),
+    }
+}
+
 /// Decodes FP4 E2M1 nibble pairs with per-32 E8M0 scales.
 pub fn decode_fp4_e8m0(codes: &[u8], scales: &[u8], dst: &mut [f32]) {
     const E2M1: [f32; 16] = [
@@ -175,11 +184,7 @@ pub fn decode_fp4_e8m0(codes: &[u8], scales: &[u8], dst: &mut [f32]) {
     ];
     let ((out_blks, _), (code_blks, _)) = (dst.as_chunks_mut::<32>(), codes.as_chunks::<16>());
     for ((ob, cb), &sb) in out_blks.iter_mut().zip(code_blks).zip(scales) {
-        let scale = match sb {
-            255 => f32::NAN,
-            0 => f32::from_bits(0x0040_0000),
-            b => f32::from_bits((b as u32) << 23),
-        };
+        let scale = e8m0_scale(sb);
         let (pairs, _) = ob.as_chunks_mut::<2>();
         for (pair, &b) in pairs.iter_mut().zip(cb) {
             pair[0] = E2M1[(b & 0x0f) as usize] * scale;
@@ -192,15 +197,30 @@ pub fn decode_fp4_e8m0(codes: &[u8], scales: &[u8], dst: &mut [f32]) {
 pub fn decode_fp8_e8m0(codes: &[u8], scales: &[u8], dst: &mut [f32]) {
     let ((out_blks, _), (code_blks, _)) = (dst.as_chunks_mut::<32>(), codes.as_chunks::<32>());
     for ((ob, cb), &sb) in out_blks.iter_mut().zip(code_blks).zip(scales) {
-        let scale = match sb {
-            255 => f32::NAN,
-            0 => f32::from_bits(0x0040_0000),
-            b => f32::from_bits((b as u32) << 23),
-        };
+        let scale = e8m0_scale(sb);
         let norm = (10..255).contains(&sb);
         for (o, &c) in ob.iter_mut().zip(cb) {
             let v = f32::from(E4M3(c)) * scale;
             *o = if norm { v } else { f32::from(Bf16::from(v)) };
+        }
+    }
+}
+
+/// Decodes FP8 E4M3 codes with E8M0 scales to BF16 bytes.
+pub fn decode_fp8_e8m0_bf16(codes: &[u8], scales: &[u8], dst: &mut [u8]) {
+    let ((out_blks, _), (code_blks, _)) = (dst.as_chunks_mut::<64>(), codes.as_chunks::<32>());
+    for ((ob, cb), &sb) in out_blks.iter_mut().zip(code_blks).zip(scales) {
+        let scale = e8m0_scale(sb);
+        let norm = (10..255).contains(&sb);
+        let (pairs, _) = ob.as_chunks_mut::<2>();
+        for (o, &c) in pairs.iter_mut().zip(cb) {
+            let v = f32::from(E4M3(c)) * scale;
+            let bits = if norm {
+                (v.to_bits() >> 16) as u16
+            } else {
+                Bf16::from(v).0
+            };
+            *o = bits.to_le_bytes();
         }
     }
 }

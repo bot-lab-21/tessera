@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::fs::File;
 use std::io;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use tessera_mem::Tensor;
 
 mod format;
@@ -21,8 +21,8 @@ mod shard;
 mod shard_test;
 pub use format::{HEAD_SHARD_MAX_ROWS, PleShard, engram_tables, ple_table_in};
 use format::{
-    check_shards, direct_for_page, hash_all_tables, open_shard_files, os_page_size, ple_disk_bytes,
-    table_cache_bytes,
+    RecyclePool, check_shards, direct_for_page, hash_all_tables, open_shard_files, os_page_size,
+    ple_disk_bytes, table_cache_bytes,
 };
 use pool::{BgWorker, HintMode, MultiSpan, ReadPool, StoreState, read_multi};
 pub use shard::{f32_ne_bytes, scatter_head_shards, scatter_packed_shards};
@@ -289,6 +289,7 @@ struct TableReader {
     disk_bytes: usize,
     scale_bytes: usize,
     cache_bytes: usize,
+    packed_bytes: usize,
     scale_cache: Option<RangeCache>,
     tags: Vec<u64>,
     data: Vec<u8>,
@@ -358,6 +359,10 @@ impl TableReader {
             cfg.format.scale_bytes(row_dim),
             cfg.format.cache_bytes(row_dim),
         );
+        let packed_bytes = match cfg.format {
+            PleRowFormat::Fp8E8m0Group32 => row_dim * 2,
+            _ => cache_bytes,
+        };
         let (ways, sets) = (cap.min(4), cap / cap.min(4));
         let read_buf = vec![0u8; COALESCE_BYTES.max(disk_bytes as u64) as usize];
         Ok(Self {
@@ -370,6 +375,7 @@ impl TableReader {
             disk_bytes,
             scale_bytes,
             cache_bytes,
+            packed_bytes,
             scale_cache: None,
             tags: vec![u64::MAX; cap],
             data: vec![0u8; cap * cache_bytes],
@@ -649,6 +655,7 @@ struct PleInner {
     warm_hist: Vec<i32>,
     repeat_buf: Vec<(usize, usize)>,
     slot_last: Vec<Option<(u32, usize)>>,
+    recycle: Arc<Mutex<RecyclePool>>,
 }
 
 impl PleInner {
@@ -715,6 +722,7 @@ pub struct PleStore {
     head_meta: Vec<(usize, usize)>,
     packed_meta: Vec<(usize, usize)>,
     state: StoreState,
+    recycle: Arc<Mutex<RecyclePool>>,
     bg: Option<BgWorker>,
     hint: Option<(Vec<Row>, HintMode)>,
     last_warm: Vec<Row>,
@@ -751,12 +759,17 @@ impl PleInner {
         self.tables.iter().map(|t| t.cfg.heads()).sum()
     }
 
-    fn queue_ids(&mut self, row_base: Option<usize>, shard: Option<(usize, usize)>, packed: bool) {
-        let (mut h_off, mut col_off) = (0, 0);
+    fn queue_ids(
+        &mut self,
+        row_base: Option<usize>,
+        shard: Option<(usize, usize)>,
+        packed: bool,
+    ) -> bool {
+        let (mut h_off, mut col_off, mut skipped) = (0, 0, false);
         for (ti, table) in self.tables.iter().enumerate() {
             let (heads, (start, step)) = (table.cfg.heads(), shard.unwrap_or((0, 1)));
             let unit = if packed {
-                table.cache_bytes
+                table.packed_bytes
             } else {
                 table.row_dim
             };
@@ -764,10 +777,33 @@ impl PleInner {
                 let id = self.ids_buf[h_off + h];
                 if id != u64::MAX {
                     self.jobs[ti].push((id, row_base.map_or(0, |b| b + col_off + lh * unit)));
+                } else {
+                    skipped = true;
                 }
             }
             (h_off, col_off) = (h_off + heads, col_off + (heads / step) * unit);
         }
+        skipped
+    }
+
+    fn take_packed(&self, len: usize, need_zero: bool) -> Vec<u8> {
+        if len < format::RECYCLE_MIN_BYTES {
+            return vec![0u8; len];
+        }
+        self.recycle
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take_packed(len, need_zero)
+    }
+
+    fn take_f32(&self, len: usize, need_zero: bool) -> Vec<f32> {
+        if len.saturating_mul(4) < format::RECYCLE_MIN_BYTES {
+            return vec![0.0f32; len];
+        }
+        self.recycle
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take_f32(len, need_zero)
     }
 
     fn prep_jobs(&mut self) {
@@ -836,10 +872,11 @@ impl PleStore {
         let has_scales = tables.iter().any(|t| t.scale_bytes > 0);
         let packed_meta: Vec<_> = tables
             .iter()
-            .map(|t| (t.cfg.heads(), t.cache_bytes))
+            .map(|t| (t.cfg.heads(), t.packed_bytes))
             .collect();
-        let packed_row_bytes = packed_meta.iter().map(|&(h, cb)| h * cb).sum();
+        let packed_row_bytes = packed_meta.iter().map(|&(h, pb)| h * pb).sum();
         let cache_len = cfg.cache_rows.max(1).next_power_of_two();
+        let recycle = Arc::new(Mutex::new(RecyclePool::default()));
         Ok(Self {
             stateful,
             direct,
@@ -858,8 +895,10 @@ impl PleStore {
                 stop_at_eos: cfg.stop_at_eos,
                 embed_dim,
                 jobs: vec![Vec::new(); n_tables],
+                recycle: Arc::clone(&recycle),
                 ..PleInner::default()
             }),
+            recycle,
             bg: None,
             hint: None,
             last_warm: Vec::new(),

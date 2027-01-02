@@ -11,58 +11,67 @@ use tessera_run::held::{Held, is_var_weight};
 
 /// Minimum transfer size (64 KiB) staged through pinned memory.
 pub(crate) const MIN_STAGE_BYTES: usize = 64 * 1024;
-/// Maximum pinned host staging buffer size per runner (32 MiB).
-const MAX_STAGE_BYTES: usize = 32 * 1024 * 1024;
+/// Maximum pinned host staging buffer size (128 MiB).
+pub(crate) const MAX_STAGE_BYTES: usize = 128 * 1024 * 1024;
+/// Parallel host staging copy threshold (4 MiB).
+pub(crate) const PAR_COPY_BYTES: usize = 4 * 1024 * 1024;
 /// Alignment between queued slices in the staging buffer.
 const ALIGN: usize = 256;
 
+/// Copies `src` into `dst`, parallelizing large transfers.
+fn copy_staged(dst: &mut [u8], src: &[u8]) {
+    if src.len() < PAR_COPY_BYTES {
+        return dst.copy_from_slice(src);
+    }
+    let avail = std::thread::available_parallelism().map_or(1, usize::from);
+    let nt = avail.min(8).min(src.len() / (PAR_COPY_BYTES / 2));
+    if nt <= 1 {
+        return dst.copy_from_slice(src);
+    }
+    let ch = src.len().div_ceil(nt).next_multiple_of(ALIGN);
+    std::thread::scope(|s| {
+        for (d, c) in dst.chunks_mut(ch).zip(src.chunks(ch)) {
+            s.spawn(move || d.copy_from_slice(c));
+        }
+    });
+}
 /// Reusable pinned host staging buffer for discrete GPU async DMA.
 pub(crate) struct IoStage<D: Device> {
     ctx: &'static D,
     pin: Option<DeviceBuffer<D>>,
     used: usize,
+    max_cap: usize,
     used_overlap: bool,
     failed: bool,
 }
-
 impl<D: Device> IoStage<D> {
     pub(crate) fn new(ctx: &'static D) -> Self {
         Self {
             ctx,
             pin: None,
             used: 0,
+            max_cap: MAX_STAGE_BYTES,
             used_overlap: false,
             failed: false,
         }
     }
-
-    fn cap(&self) -> usize {
+    pub(crate) fn cap(&self) -> usize {
         self.pin.as_ref().map_or(0, |p| p.size())
     }
-
     pub(crate) fn has_pending(&self) -> bool {
         self.used > 0
     }
-
-    /// Whether the staging buffer holds a pinned allocation.
     pub(crate) fn has_pin(&self) -> bool {
         self.pin.is_some()
     }
-
-    /// Marks queued async transfers complete after full sync.
     pub(crate) fn note_synced(&mut self) {
-        self.used = 0;
-        self.used_overlap = false;
+        (self.used, self.used_overlap) = (0, false);
     }
-
-    /// Marks non-overlap transfers complete after work-lane sync.
     pub(crate) fn note_work_synced(&mut self) {
         if !self.used_overlap {
             self.used = 0;
         }
     }
-
-    /// Marks transfers complete for the active lane's sync scope.
     pub(crate) fn note_active_synced(&mut self) {
         if self.ctx.active_lane() < OVERLAP_LANE {
             self.note_work_synced();
@@ -70,7 +79,6 @@ impl<D: Device> IoStage<D> {
             self.note_synced();
         }
     }
-
     /// Waits for any queued transfers using the staging buffer.
     pub(crate) fn drain(&mut self) -> Result<(), Error> {
         if self.used > 0 {
@@ -79,51 +87,58 @@ impl<D: Device> IoStage<D> {
             } else {
                 self.ctx.finish_work()?;
             }
-            self.used = 0;
-            self.used_overlap = false;
+            (self.used, self.used_overlap) = (0, false);
         }
         Ok(())
     }
-
     pub(crate) fn ensure(&mut self, want: usize, mut sum: Grid<'_>) -> Result<bool, Error> {
-        if self.ctx.unified() || self.failed {
+        if self.ctx.unified() || self.ctx.capturing() || self.failed {
             return Ok(false);
         }
-        let need = want
-            .clamp(MIN_STAGE_BYTES, MAX_STAGE_BYTES)
-            .next_power_of_two()
-            .min(MAX_STAGE_BYTES);
+        let m = self.max_cap;
+        let need = want.clamp(MIN_STAGE_BYTES, m).next_power_of_two().min(m);
         if self.cap() >= need {
             return Ok(true);
         }
         pause_grid(&mut sum)?;
         self.drain()?;
         self.pin = None;
-        self.pin = DeviceBuffer::pinned(self.ctx, need).ok();
-        self.failed = self.pin.is_none();
-        Ok(!self.failed)
+        let mut try_cap = need;
+        while try_cap >= MIN_STAGE_BYTES {
+            if let Ok(pin) = DeviceBuffer::pinned(self.ctx, try_cap) {
+                self.max_cap = if try_cap < need { try_cap } else { m };
+                self.pin = Some(pin);
+                return Ok(true);
+            }
+            try_cap /= 2;
+        }
+        self.failed = true;
+        Ok(false)
     }
-
     fn slice(&self, off: usize, len: usize) -> &[u8] {
-        let pin = self.pin.as_ref().and_then(|p| p.mapped());
-        &pin.expect("pinned stage")[off..off + len]
+        &self
+            .pin
+            .as_ref()
+            .and_then(|p| p.mapped())
+            .expect("pinned stage")[off..off + len]
     }
-
     fn slice_mut(&mut self, off: usize, len: usize) -> &mut [u8] {
-        let pin = self.pin.as_mut().and_then(|p| p.mapped_mut());
-        &mut pin.expect("pinned stage")[off..off + len]
+        &mut self
+            .pin
+            .as_mut()
+            .and_then(|p| p.mapped_mut())
+            .expect("pinned stage")[off..off + len]
     }
-
     fn queue_bytes(&mut self, dev_ptr: u64, src: &[u8]) -> Result<(), Error> {
         let mut off = 0usize;
         while off < src.len() {
-            let len = (src.len() - off).min(self.cap());
-            if self.used + len > self.cap() {
+            let (rem, cap) = (src.len() - off, self.cap());
+            let avail = cap.saturating_sub(self.used);
+            if rem > avail && (rem <= cap || avail < MIN_STAGE_BYTES) {
                 self.drain()?;
             }
-            let at = self.used;
-            self.slice_mut(at, len)
-                .copy_from_slice(&src[off..off + len]);
+            let (at, len) = (self.used, rem.min(cap - self.used));
+            copy_staged(self.slice_mut(at, len), &src[off..off + len]);
             self.used = (at + len).next_multiple_of(ALIGN);
             self.used_overlap |= self.ctx.active_lane() >= OVERLAP_LANE;
             self.ctx
@@ -132,17 +147,13 @@ impl<D: Device> IoStage<D> {
         }
         Ok(())
     }
-
     /// Queues a download and marks its stage range.
     fn queue_download(&mut self, dev_ptr: u64, off: usize, len: usize) -> Result<(), Error> {
-        // Callers bound `off + len` by stage capacity.
-        let end = off + len;
-        self.used = self.used.max(end.next_multiple_of(ALIGN));
+        self.used = self.used.max((off + len).next_multiple_of(ALIGN));
         self.used_overlap |= self.ctx.active_lane() >= OVERLAP_LANE;
         self.ctx.queue_download(dev_ptr, self.slice_mut(off, len))?;
         Ok(())
     }
-
     /// Downloads plain `slots` via pinned async DMA with one sync.
     pub(crate) fn download_many(
         &mut self,
@@ -155,10 +166,11 @@ impl<D: Device> IoStage<D> {
         }
         let mut total = 0usize;
         for &s in slots {
-            if s.form.narrow() || s.form.block() != 1 || s.form.bytes(1) != s.form.dtype().bytes() {
+            let f = s.form;
+            if f.narrow() || f.block() != 1 || f.bytes(1) != f.dtype().bytes() {
                 return Ok(None);
             }
-            total += s.len * s.form.dtype().bytes();
+            total += s.len * f.dtype().bytes();
         }
         if total < MIN_STAGE_BYTES {
             return Ok(None);
@@ -167,14 +179,13 @@ impl<D: Device> IoStage<D> {
             .iter()
             .map(|&s| Tensor::zeros(vec![s.len], s.form.dtype()))
             .collect();
-        let mut spans: Vec<_> = slots
+        let mut sp: Vec<_> = slots
             .iter()
             .zip(&mut out)
             .map(|(&s, t)| (s, 0, t.bytes_mut()))
             .collect();
-        Ok(self.download_spans(held, &mut spans, sum)?.then_some(out))
+        Ok(self.download_spans(held, &mut sp, sum)?.then_some(out))
     }
-
     fn span_ptrs(
         &self,
         held: &Held,
@@ -197,7 +208,6 @@ impl<D: Device> IoStage<D> {
         }
         (!ptrs.is_empty()).then_some((ptrs, aligned))
     }
-
     /// Downloads arbitrary `(slot, byte_off, dst)` spans with batched pinned DMA.
     pub(crate) fn download_spans(
         &mut self,
@@ -205,9 +215,8 @@ impl<D: Device> IoStage<D> {
         spans: &mut [(Slot, usize, &mut [u8])],
         sum: Grid<'_>,
     ) -> Result<bool, Error> {
-        let Some((ptrs, aligned)) =
-            self.span_ptrs(held, spans.iter().map(|&(s, o, ref d)| (s, o, d.len())))
-        else {
+        let it = spans.iter().map(|&(s, o, ref d)| (s, o, d.len()));
+        let Some((ptrs, aligned)) = self.span_ptrs(held, it) else {
             return Ok(false);
         };
         if !self.ensure(aligned.max(MIN_STAGE_BYTES), sum)? {
@@ -223,7 +232,7 @@ impl<D: Device> IoStage<D> {
                     let len = (dst.len() - off).min(self.cap());
                     self.queue_download(ptr + off as u64, 0, len)?;
                     self.drain()?;
-                    dst[off..off + len].copy_from_slice(self.slice(0, len));
+                    copy_staged(&mut dst[off..off + len], self.slice(0, len));
                     off += len;
                 }
                 i += 1;
@@ -244,13 +253,12 @@ impl<D: Device> IoStage<D> {
             self.drain()?;
             for (k, (at, len)) in batch.into_iter().enumerate() {
                 if len > 0 {
-                    spans[start + k].2.copy_from_slice(self.slice(at, len));
+                    copy_staged(spans[start + k].2, self.slice(at, len));
                 }
             }
         }
         Ok(true)
     }
-
     /// Uploads arbitrary `(slot, byte_off, src)` spans with batched pinned DMA.
     pub(crate) fn upload_spans(
         &mut self,
@@ -258,9 +266,8 @@ impl<D: Device> IoStage<D> {
         spans: &[(Slot, usize, &[u8])],
         sum: Grid<'_>,
     ) -> Result<bool, Error> {
-        let Some((ptrs, aligned)) =
-            self.span_ptrs(held, spans.iter().map(|&(s, o, d)| (s, o, d.len())))
-        else {
+        let it = spans.iter().map(|&(s, o, d)| (s, o, d.len()));
+        let Some((ptrs, aligned)) = self.span_ptrs(held, it) else {
             return Ok(false);
         };
         if !self.ensure(aligned.max(MIN_STAGE_BYTES), sum)? {
@@ -272,16 +279,13 @@ impl<D: Device> IoStage<D> {
         Ok(true)
     }
 }
-
 impl<D: Device> Drop for IoStage<D> {
     fn drop(&mut self) {
-        // Queued copies read the pinned stage until they finish.
         if self.pin.is_some()
             && self.used > 0
             && self.drain().is_err()
             && let Some(pin) = self.pin.take()
         {
-            // Keep memory pinned if sync fails.
             std::mem::forget(pin);
         }
     }
@@ -297,6 +301,21 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
         }
     }
 
+    fn stage_upload(
+        &mut self,
+        slot: Slot,
+        off: usize,
+        raw: &[u8],
+        sum: Grid<'_>,
+    ) -> Result<bool, Error> {
+        let mut io = self.io_stage.borrow_mut();
+        if !io.upload_spans(&self.base.held, &[(slot, off, raw)], sum)? {
+            return Ok(false);
+        }
+        self.base.held.mark_slot_written(slot);
+        self.fence.mark(self.ctx, self.ctx.note_queued());
+        Ok(true)
+    }
     pub(crate) fn write_staged(
         &mut self,
         slot: Slot,
@@ -304,81 +323,55 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
         mut sum: Grid<'_>,
     ) -> Result<(), Error> {
         self.check_ready()?;
-        let span = self.base.held.span(slot);
-        self.invalidate_slot(slot, 0, span, &mut sum)?;
-        let plain = slot.form.block() == 1
-            && src.dtype() == slot.form.dtype()
-            && slot.form.bytes(1) == src.dtype().bytes();
-        if plain {
-            let bytes = src.len() * src.dtype().bytes();
-            // Length mismatch falls through to copy() which reports the error.
-            if src.len() == slot.len
-                && !self.ctx.unified()
-                && !self.ctx.capturing()
-                && (bytes >= MIN_STAGE_BYTES || (bytes > 0 && self.io_stage.borrow().has_pin()))
-            {
+        self.invalidate_slot(slot, 0, self.base.held.span(slot), &mut sum)?;
+        let f = slot.form;
+        if f.block() == 1 && src.dtype() == f.dtype() && f.bytes(1) == src.dtype().bytes() {
+            let b = src.len() * src.dtype().bytes();
+            let can = src.len() == slot.len && !self.ctx.unified() && !self.ctx.capturing();
+            if can && (b >= MIN_STAGE_BYTES || (b > 0 && self.io_stage.borrow().has_pin())) {
                 let raw = src.packed()?;
-                if self.io_stage.borrow_mut().upload_spans(
-                    &self.base.held,
-                    &[(slot, 0, &raw)],
-                    sum.as_deref_mut(),
-                )? {
-                    self.base.held.mark_slot_written(slot);
-                    self.fence.mark(self.ctx, self.ctx.note_queued());
+                if self.stage_upload(slot, 0, &raw, sum.as_deref_mut())? {
                     return Ok(());
                 }
             }
             return Ok(copy(src, &mut self.base.held.view_mut(slot))?);
         }
         let (axes, dims) = slot.axes();
-        let packed = slot.form.pack_shape(&axes[..dims], &src.to_f32()?);
-        if is_var_weight(slot.form.name())
+        let packed = f.pack_shape(&axes[..dims], &src.to_f32()?);
+        if is_var_weight(f.name())
             && let Some(l) = self.base.plan.weights.iter().find(|l| l.slot == slot)
         {
-            // Thread the grid so var-weight upload can pause before invalidation.
             return self.upload_weight_impl(l.weight, slot, &packed, sum);
         }
         self.base.held.upload(slot, &packed)
     }
-
     /// Uploads raw bytes into `slot`, stream-ordered on discrete GPUs.
     pub(crate) fn write_at_staged(
         &mut self,
         slot: Slot,
-        offset: usize,
+        off: usize,
         bytes: &[u8],
         mut sum: Grid<'_>,
     ) -> Result<(), Error> {
         self.check_ready()?;
-        let span = self.base.held.span(slot);
-        assert!(
-            offset.checked_add(bytes.len()).is_some_and(|e| e <= span),
-            "write_at past slot"
-        );
+        let ok = off
+            .checked_add(bytes.len())
+            .is_some_and(|e| e <= self.base.held.span(slot));
+        assert!(ok, "write_at past slot");
         if bytes.is_empty() {
             return Ok(());
         }
-        self.invalidate_slot(slot, offset, bytes.len(), &mut sum)?;
-        if !self.ctx.unified()
-            && !self.ctx.capturing()
-            && self.io_stage.borrow_mut().upload_spans(
-                &self.base.held,
-                &[(slot, offset, bytes)],
-                sum.as_deref_mut(),
-            )?
-        {
-            self.base.held.mark_slot_written(slot);
-            self.fence.mark(self.ctx, self.ctx.note_queued());
-            return Ok(());
-        }
+        self.invalidate_slot(slot, off, bytes.len(), &mut sum)?;
         if !self.ctx.unified() && !self.ctx.capturing() {
+            if self.stage_upload(slot, off, bytes, sum.as_deref_mut())? {
+                return Ok(());
+            }
             pause_grid(&mut sum)?;
             self.io_stage.borrow_mut().drain()?;
             self.fence.sync(self.ctx)?;
         }
-        self.base.held.upload_at(slot, offset, bytes)
+        self.base.held.upload_at(slot, off, bytes)
     }
-
     /// Zeroes a plain slot directly on device, stream-ordered when async.
     pub(crate) fn zero_slot_staged(
         &mut self,
@@ -386,30 +379,30 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
         mut sum: Grid<'_>,
     ) -> Result<bool, Error> {
         self.check_ready()?;
-        if self.ctx.capturing()
-            || slot.form.block() != 1
-            || slot.form.bytes(1) != slot.form.dtype().bytes()
-        {
+        let f = slot.form;
+        if self.ctx.capturing() || f.block() != 1 || f.bytes(1) != f.dtype().bytes() {
             return Ok(false);
         }
-        let bytes = slot.len * slot.form.dtype().bytes();
+        let bytes = slot.len * f.dtype().bytes();
         if bytes == 0 {
             return Ok(true);
         }
         let buf = device_buf::<D>(self.base.held.get(slot));
-        let end = slot.start().checked_add(bytes);
-        if end.is_none_or(|e| e > buf.size()) || bytes > self.base.held.span(slot) {
+        let span = self.base.held.span(slot);
+        let fit = slot
+            .start()
+            .checked_add(bytes)
+            .is_some_and(|e| e <= buf.size());
+        if !fit || bytes > span {
             return Ok(false);
         }
         let ptr = buf.device_ptr() + slot.start() as u64;
-        let span = self.base.held.span(slot);
         self.invalidate_slot(slot, 0, span, &mut sum)?;
         self.ctx.queue_zero(ptr, bytes)?;
         self.base.held.mark_slot_written(slot);
         self.fence.mark(self.ctx, self.ctx.note_queued());
         Ok(true)
     }
-
     /// Reads a slot, draining staging on a cache miss.
     pub(crate) fn read_staged(&self, slot: Slot, sum: Grid<'_>) -> Result<Tensor, Error> {
         self.check_ready()?;
@@ -421,50 +414,46 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
         if !slot.form.narrow() {
             return Ok(self.base.held.view(slot).to_tensor()?);
         }
-        let bytes = self.base.held.bytes(slot)?;
-        Ok(Tensor::f32(vec![slot.len], slot.form.unpack_all(&bytes)))
+        let b = self.base.held.bytes(slot)?;
+        Ok(Tensor::f32(vec![slot.len], slot.form.unpack_all(&b)))
     }
-
     pub(crate) fn read_many_staged(
         &self,
         slots: &[Slot],
         mut sum: Grid<'_>,
     ) -> Result<Vec<Tensor>, Error> {
         self.check_ready()?;
-        if let Some(v) =
+        let d =
             self.io_stage
                 .borrow_mut()
-                .download_many(&self.base.held, slots, sum.as_deref_mut())?
-        {
+                .download_many(&self.base.held, slots, sum.as_deref_mut())?;
+        if let Some(v) = d {
             return Ok(v);
         }
-        let mut out = Vec::with_capacity(slots.len());
-        for &slot in slots {
-            out.push(self.read_staged(slot, sum.as_deref_mut())?);
-        }
-        Ok(out)
+        slots
+            .iter()
+            .map(|&s| self.read_staged(s, sum.as_deref_mut()))
+            .collect()
     }
-
     /// Device-to-device copy with MX4 invalidation and optional grid pause.
     pub(crate) fn copy_from_impl(
         &mut self,
         dst: Slot,
-        dst_byte_off: usize,
-        src_addr: u64,
+        off: usize,
+        src: u64,
         bytes: usize,
         mut sum: Grid<'_>,
     ) -> Result<(), Error> {
         self.check_ready()?;
-        let span = self.base.held.span(dst);
-        assert!(
-            dst_byte_off.checked_add(bytes).is_some_and(|e| e <= span),
-            "copy_from past slot"
-        );
-        let at = self.buffer(dst).device_ptr() + (dst.at(0) + dst_byte_off) as u64;
-        self.invalidate_slot(dst, dst_byte_off, bytes, &mut sum)?;
+        let ok = off
+            .checked_add(bytes)
+            .is_some_and(|e| e <= self.base.held.span(dst));
+        assert!(ok, "copy_from past slot");
+        let at = self.buffer(dst).device_ptr() + (dst.at(0) + off) as u64;
+        self.invalidate_slot(dst, off, bytes, &mut sum)?;
         self.base.held.mark_slot_written(dst);
-        self.ctx.copy_d2d(at, src_addr, bytes)?;
-        if bytes > 0 && at != src_addr {
+        self.ctx.copy_d2d(at, src, bytes)?;
+        if bytes > 0 && at != src {
             self.fence.mark(self.ctx, self.ctx.note_queued());
         }
         Ok(())

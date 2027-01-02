@@ -95,19 +95,17 @@ fn fill_owned_matches_full() {
         .map(|_| crate::PleStore::open(cfg.clone()).unwrap())
         .collect();
     // Covers full, straddling, pure-tail, and repeat rows.
+    let l0 = [
+        (0, 1, 0),
+        (0, 2, 1),
+        (0, 3, 2),
+        (0, 3, 2),
+        (0, 4, 3),
+        (1, 5, 0),
+        (1, 6, 1),
+    ];
     let launches = [
-        (
-            vec![
-                r(0, 1, 0),
-                r(0, 2, 1),
-                r(0, 3, 2),
-                r(0, 3, 2),
-                r(0, 4, 3),
-                r(1, 5, 0),
-                r(1, 6, 1),
-            ],
-            12,
-        ),
+        (l0.into_iter().map(|(s, t, p)| r(s, t, p)).collect(), 12),
         (vec![r(0, 7, 4), r(0, 8, 5), r(1, 9, 2)], 16),
         (
             (0..8u32).map(|i| r(0, (i * 3 + 1) % 15, 6 + i)).collect(),
@@ -183,33 +181,38 @@ fn shard_prefetch_and_pad() {
 #[test]
 fn synced_owned_peer_scales() {
     use std::sync::{Arc, Barrier, Mutex};
-    let dir = Scratch::new("ple-peer-scales");
-    let (dim, heads, per_h) = (64usize, 8usize, 11usize);
-    let total_rows = heads * per_h;
-    let (data_len, scale_len) = (total_rows * dim, total_rows * (dim / 32));
-    let mut raw = vec![0u8; data_len + scale_len];
-    for (i, b) in raw[..data_len].iter_mut().enumerate() {
-        *b = ((i * 37 + 13) % 120) as u8;
-    }
-    for (i, b) in raw[data_len..].iter_mut().enumerate() {
-        *b = 120 + (i % 15) as u8;
-    }
+    let (dir, dim, heads, per_h) = (Scratch::new("ple-peer-scales"), 64usize, 8usize, 11usize);
+    let (tot, dl, sl) = (
+        heads * per_h,
+        heads * per_h * dim,
+        heads * per_h * (dim / 32),
+    );
+    let mut raw: Vec<u8> = (0..dl).map(|i| ((i * 37 + 13) % 120) as u8).collect();
+    raw.extend((0..sl).map(|i| 120 + (i % 15) as u8));
     let path = dir.join("e8m0.bin");
     std::fs::write(&path, &raw).unwrap();
-    let offsets = (0..heads as i64).map(|h| h * per_h as i64).collect();
-    let hash = [vec![101, 211, 307], offsets, vec![per_h as i64; heads]];
-    let shard = PleShard::new(path, 0, total_rows as u64).with_scale_offset(data_len as u64);
-    let tbl = ngram_tbl(vec![shard], PleRowFormat::Fp8E8m0Group32, hash);
-    let cfg = crate::PleConfig::single(tbl, 0, dim, 8);
+    let offs = (0..heads as i64).map(|h| h * per_h as i64).collect();
+    let hash = [vec![101, 211, 307], offs, vec![per_h as i64; heads]];
+    let shard = PleShard::new(path, 0, tot as u64).with_scale_offset(dl as u64);
+    let cfg = crate::PleConfig::single(
+        ngram_tbl(vec![shard], PleRowFormat::Fp8E8m0Group32, hash),
+        0,
+        dim,
+        8,
+    );
     let rows: Vec<_> = (0..16u32).map(|p| r(0, (p * 5 + 3) % 31, p)).collect();
     let rows2: Vec<_> = (16..28u32).map(|p| r(0, (p * 7 + 1) % 31, p)).collect();
     let mut ref_store = crate::PleStore::open(cfg.clone()).unwrap();
-    let want1 = ref_store.fill(&rows, 16).unwrap();
-    let (w, w1) = (want1.shape[1], want1.floats().unwrap());
-    let want2 = ref_store.fill(&rows2, 16).unwrap();
-    let w2 = want2.floats().unwrap();
-    let b1 = Arc::new(Barrier::new(4));
-    let b2 = Arc::new(Barrier::new(4));
+    let (want1, want2) = (
+        ref_store.fill(&rows, 16).unwrap(),
+        ref_store.fill(&rows2, 16).unwrap(),
+    );
+    let (w, w1, w2) = (
+        want1.shape[1],
+        want1.floats().unwrap(),
+        want2.floats().unwrap(),
+    );
+    let (b1, b2) = (Arc::new(Barrier::new(4)), Arc::new(Barrier::new(4)));
     let slots = Arc::new(Mutex::new(vec![Vec::<u8>::new(); 4]));
     let xchg = |rk: usize, b1: &Barrier, b2: &Barrier, slots: &Mutex<Vec<Vec<u8>>>, m: &[u8]| {
         slots.lock().unwrap()[rk] = m.to_vec();
@@ -223,31 +226,34 @@ fn synced_owned_peer_scales() {
             let (cfg, rows, rows2) = (cfg.clone(), &rows, &rows2);
             let (b1, b2, slots) = (Arc::clone(&b1), Arc::clone(&b2), Arc::clone(&slots));
             sc.spawn(move || {
-                let mut st = crate::PleStore::open(cfg).unwrap();
+                let mut st = crate::PleStore::open(cfg.clone()).unwrap();
                 st.set_rank_shard(rk, 4);
                 let own = (rk * 4, (rk + 1) * 4);
+                let ex = |m: &[u8]| xchg(rk, &b1, &b2, &slots, m);
                 let got1 = st
-                    .fill_owned_synced(rows, 16, Some(own), None, (rk, 4), |m| {
-                        xchg(rk, &b1, &b2, &slots, m)
-                    })
+                    .fill_owned_synced(rows, 16, Some(own), None, (rk, 4), ex)
                     .unwrap();
                 assert_eq!(got1.floats().unwrap(), &w1[own.0 * w..own.1 * w]);
-                let (rem, disk) = st.remote_scale_counts();
-                assert!(rem > 0 && disk == 0, "rk={rk} rem={rem} disk={disk}");
-                // Rank 0 prefetches rows2 while rank 3 drops scales.
+                assert!(st.remote_scale_counts().0 > 0 && st.remote_scale_counts().1 == 0);
                 if rk == 0 {
                     st.set_hint(rows2.clone());
                     st.start_hint_owned(|_| 16, |_| Some(own));
                 }
-                if rk == 3 {
-                    st.drop_scale_caches();
-                }
+                let _ = (rk == 3).then(|| st.drop_scale_caches());
                 let got2 = st
-                    .fill_owned_synced(rows2, 16, Some(own), None, (rk, 4), |m| {
-                        xchg(rk, &b1, &b2, &slots, m)
-                    })
+                    .fill_owned_synced(rows2, 16, Some(own), None, (rk, 4), ex)
                     .unwrap();
                 assert_eq!(got2.floats().unwrap(), &w2[own.0 * w..own.1 * w]);
+                // Packed BF16 synced path shares peer scales cleanly.
+                let mut pst = crate::PleStore::open(cfg).unwrap();
+                pst.set_rank_shard(rk, 4);
+                pst.set_packed_prefetch(true);
+                let pk = pst
+                    .fill_packed_synced(rows, 16, Some(own), None, (rk, 4), ex)
+                    .unwrap();
+                let bf = tessera_mem::form::named("bf16").unwrap();
+                let (rem, disk) = pst.remote_scale_counts();
+                assert!(bf.unpack_all(&pk) == w1[own.0 * w..own.1 * w] && rem > 0 && disk == 0);
             });
         }
     });
@@ -260,9 +266,7 @@ fn direct_keepalive_touch_lifecycle() {
     let cfg = crate::PleConfig::direct(p, 0, crate::PleRowFormat::F32, 16, 4, 64);
     let mut s = crate::PleStore::open(cfg).unwrap();
     let a = fill_r(&mut s, &hot, 2);
-    for _ in 0..2 {
-        s.warm_rows(&hot);
-    }
-    assert!(!s.is_busy() && s.table_stats(0).1 == 0);
-    assert_eq!(a, fill_r(&mut s, &hot, 2));
+    s.warm_rows(&hot);
+    s.warm_rows(&hot);
+    assert!(!s.is_busy() && s.table_stats(0).1 == 0 && a == fill_r(&mut s, &hot, 2));
 }

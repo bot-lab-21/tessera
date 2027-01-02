@@ -42,6 +42,7 @@ pub struct MockState {
     pub last_chunks: Option<(usize, usize)>,
     pub mem: HashMap<u64, Vec<u8>>,
     pub pinned: HashSet<u64>,
+    pub max_pin: usize,
     pub globals: HashMap<u64, u64>,
     pub next_ptr: u64,
     pub modules: HashSet<u64>,
@@ -498,7 +499,7 @@ impl Device for TinyDevice {
             zero(ptr: u64, len: usize) -> Result<(), GpuError> { assert!(!s.gated, "zero while gated"); assert!(!s.grid_running, "zero while grid ran"); if s.use_stamps { s.clock_us += 2.0; } span_mut(&mut s.mem, ptr, len).fill(0); Ok(()) };
             download(ptr: u64, bytes: &mut [u8]) -> Result<(), GpuError> { assert!(!s.gated, "download while gated"); s.downloads += 1; if s.use_stamps { s.clock_us += 50.0; } bytes.copy_from_slice(span_ref(&s.mem, ptr, bytes.len())); Ok(()) };
             copy_d2d(dst: u64, src: u64, size: usize) -> Result<(), GpuError> { if size == 0 || dst == src { return Ok(()); } s.d2d_copies += 1; s.track(dst, size); let data = span_ref(&s.mem, src, size).to_vec(); span_mut(&mut s.mem, dst, size).copy_from_slice(&data); Ok(()) };
-            pin(size: usize) -> Result<(u64, u64), GpuError> { assert!(!s.grid_running, "pin while grid ran"); let mut buf = vec![0u8; size.max(1)]; let ptr = buf.as_mut_ptr() as u64; s.mem.insert(ptr, buf); s.pinned.insert(ptr); s.pins += 1; s.peak_pins = s.peak_pins.max(s.pinned.len()); Ok((ptr, ptr)) };
+            pin(size: usize) -> Result<(u64, u64), GpuError> { assert!(!s.grid_running, "pin while grid ran"); if s.max_pin > 0 && size > s.max_pin { return Err(GpuError::Cuda("pinned limit".into())); } let mut buf = vec![0u8; size.max(1)]; let ptr = buf.as_mut_ptr() as u64; s.mem.insert(ptr, buf); s.pinned.insert(ptr); s.pins += 1; s.peak_pins = s.peak_pins.max(s.pinned.len()); Ok((ptr, ptr)) };
             alloc(size: usize) -> Result<u64, GpuError> { assert!(!s.grid_running, "alloc while grid ran"); if std::mem::take(&mut s.fail_alloc) { return Err(GpuError::Cuda("out of memory".into())); } let ptr = s.next_ptr; s.next_ptr += (size.max(4096) as u64).next_multiple_of(4096) + 4096; s.mem.insert(ptr, vec![0u8; size.max(1)]); s.allocs += 1; s.events.push(format!("alloc:{ptr:#x}")); Ok(ptr) };
             stamp() -> Result<bool, GpuError> { if s.use_stamps { let t = s.clock_us * 1e-6; s.stamps.push(t); } Ok(s.use_stamps) };
             stamps() -> Result<Vec<f64>, GpuError> { assert!(!s.gated, "stamps while gated"); Ok(std::mem::take(&mut s.stamps).windows(2).map(|w| w[1] - w[0]).collect()) };

@@ -91,9 +91,16 @@ fn table_rows_cap(t: &super::PleTable) -> (u64, usize) {
 }
 
 impl super::PleConfig {
-    /// Registered packed form when every table uses uniform `Fp8RowScale`.
+    /// Registered packed form when every table supports uniform packed transfer.
     pub fn packed_form(&self) -> Option<&'static str> {
         let first = self.tables.first()?;
+        if self
+            .tables
+            .iter()
+            .all(|t| matches!(t.format, PleRowFormat::Fp8E8m0Group32))
+        {
+            return Some("bf16");
+        }
         let dim = first.row_dim.unwrap_or(self.row_dim);
         let ok = self.tables.iter().all(|t| {
             matches!(t.format, PleRowFormat::Fp8RowScale { .. })
@@ -478,7 +485,7 @@ impl super::PleInner {
         inv: Option<&[u32]>,
         shard: Option<(usize, usize)>,
         (width, packed): (usize, bool),
-    ) -> io::Result<usize> {
+    ) -> io::Result<(usize, bool)> {
         if !super::valid_inv(rows.len(), Some(filled), inv) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -493,6 +500,7 @@ impl super::PleInner {
         let last_r = rows.len().saturating_sub(1);
         let need_last =
             inv.is_none() && own.is_some_and(|(_, hi)| hi > rows.len()) && !rows.is_empty();
+        let mut skipped = false;
         for (r, row) in rows.iter().enumerate() {
             let (s, pos, tok) = (row.slot as usize, row.position as usize, row.token as i32);
             self.ensure_slot(s);
@@ -522,11 +530,15 @@ impl super::PleInner {
             if mine {
                 let hist = &self.tokens[s][..=pos];
                 super::hash_rows(&self.tables, hist, self.eos(), &mut self.ids_buf);
-                self.queue_ids(Some(dst_r * width), shard, packed);
+                skipped |= self.queue_ids(Some(dst_r * width), shard, packed);
             }
             self.slot_last[s] = mine.then_some((row.position, dst_r));
         }
-        Ok(out_rows)
+        let need_zero = rows.is_empty()
+            || skipped
+            || own.is_some_and(|(_, hi)| hi > filled)
+            || (inv.is_some() && rows.len() < filled);
+        Ok((out_rows, need_zero))
     }
 
     fn apply_repeats<T: Copy>(&self, out: &mut [T], width: usize) {
@@ -535,17 +547,55 @@ impl super::PleInner {
         }
     }
 
+    fn packed_row_bytes(&self, shard: Option<(usize, usize)>) -> usize {
+        let step = shard.map_or(1, |(_, w)| w);
+        self.tables
+            .iter()
+            .map(|t| (t.cfg.heads() / step) * t.packed_bytes)
+            .sum()
+    }
+
     /// Fills `rows` as packed bytes or decoded `f32` values.
     pub(super) fn fill_spec(&mut self, q: &super::pool::FetchQuery<'_>) -> io::Result<PrefetchOut> {
         let &super::pool::FetchQuery(rows, filled, own, inv, shard, packed) = q;
+        let out = self.begin_fill_out(rows, filled, own, inv, shard, packed)?;
+        self.finish_fill_out(out, (rows.len(), filled), own, inv, shard)
+    }
+
+    pub(super) fn begin_fill_out(
+        &mut self,
+        rows: &[crate::Row],
+        filled: usize,
+        own: Option<(usize, usize)>,
+        inv: Option<&[u32]>,
+        shard: Option<(usize, usize)>,
+        packed: bool,
+    ) -> io::Result<PrefetchOut> {
         if packed {
-            return Ok(PrefetchOut::Packed(
-                self.fill_packed_vec(rows, filled, own, inv, shard)?,
-            ));
+            return self
+                .begin_fill_packed(rows, filled, own, inv, shard)
+                .map(PrefetchOut::Packed);
         }
-        let out = self.begin_fill_vec(rows, filled, own, inv, shard)?;
-        let out = self.finish_fill_vec(out, (rows.len(), filled), own, inv, shard)?;
-        Ok(PrefetchOut::F32(out))
+        self.begin_fill_vec(rows, filled, own, inv, shard)
+            .map(PrefetchOut::F32)
+    }
+
+    pub(super) fn finish_fill_out(
+        &mut self,
+        out: PrefetchOut,
+        counts: (usize, usize),
+        own: Option<(usize, usize)>,
+        inv: Option<&[u32]>,
+        shard: Option<(usize, usize)>,
+    ) -> io::Result<PrefetchOut> {
+        match out {
+            PrefetchOut::Packed(v) => self
+                .finish_fill_packed(v, counts, own, inv, shard)
+                .map(PrefetchOut::Packed),
+            PrefetchOut::F32(v) => self
+                .finish_fill_vec(v, counts, own, inv, shard)
+                .map(PrefetchOut::F32),
+        }
     }
 
     pub(super) fn begin_fill_vec(
@@ -557,8 +607,9 @@ impl super::PleInner {
         shard: Option<(usize, usize)>,
     ) -> io::Result<Vec<f32>> {
         let width = shard.map_or(self.embed_dim, |(_, w)| self.embed_dim / w);
-        let out_rows = self.queue_rows(rows, filled, own, inv, shard, (width, false))?;
-        let mut out = vec![0.0f32; out_rows * width];
+        let (out_rows, need_zero) =
+            self.queue_rows(rows, filled, own, inv, shard, (width, false))?;
+        let mut out = self.take_f32(out_rows * width, need_zero);
         for (table, jobs) in self.tables.iter_mut().zip(&self.jobs) {
             table.prepare(jobs, Some(&mut out));
         }
@@ -582,7 +633,7 @@ impl super::PleInner {
         Ok(out)
     }
 
-    pub(super) fn fill_packed_vec(
+    pub(super) fn begin_fill_packed(
         &mut self,
         rows: &[crate::Row],
         filled: usize,
@@ -590,54 +641,35 @@ impl super::PleInner {
         inv: Option<&[u32]>,
         shard: Option<(usize, usize)>,
     ) -> io::Result<Vec<u8>> {
-        let step = shard.map_or(1, |(_, w)| w);
-        let row_bytes: usize = self
-            .tables
-            .iter()
-            .map(|t| (t.cfg.heads() / step) * t.cache_bytes)
-            .sum();
-        let out_rows = self.queue_rows(rows, filled, own, inv, shard, (row_bytes, true))?;
-        let mut out = vec![0u8; out_rows * row_bytes];
+        let row_bytes = self.packed_row_bytes(shard);
+        let (out_rows, need_zero) =
+            self.queue_rows(rows, filled, own, inv, shard, (row_bytes, true))?;
+        let mut out = self.take_packed(out_rows * row_bytes, need_zero);
         for (table, jobs) in self.tables.iter_mut().zip(&self.jobs) {
-            let cb = table.cache_bytes;
-            table.hits.clear();
-            table.misses.clear();
-            table.spans.clear();
-            for &(id, dst_off) in jobs {
-                if let Some(idx) = table.lookup(id, true) {
-                    let off = idx * cb;
-                    out[dst_off..dst_off + cb].copy_from_slice(&table.data[off..off + cb]);
-                } else {
-                    table.misses.push((id, dst_off));
-                }
-            }
-            table.build_spans();
+            table.prepare_packed(jobs, &mut out);
         }
+        Ok(out)
+    }
+
+    pub(super) fn finish_fill_packed(
+        &mut self,
+        mut out: Vec<u8>,
+        (used, filled): (usize, usize),
+        own: Option<(usize, usize)>,
+        inv: Option<&[u32]>,
+        shard: Option<(usize, usize)>,
+    ) -> io::Result<Vec<u8>> {
+        let row_bytes = self.packed_row_bytes(shard);
         self.collect_spans();
         if !self.multi.is_empty() {
             read_multi(&mut self.pool, &self.multi, &mut self.cold)?;
             for table in &mut self.tables {
-                let cb = table.cache_bytes;
-                for si in 0..table.spans.len() {
-                    let s = &table.spans[si];
-                    let (start, end, bufs) = (s.start, s.end, s.bufs());
-                    let (r0, mut prev_cached, mut prev_at) =
-                        (table.misses[start].0, u64::MAX, 0usize);
-                    for k in start..end {
-                        let (row_id, dst_off) = table.misses[k];
-                        if row_id != prev_cached {
-                            (prev_cached, prev_at) =
-                                (row_id, table.cache_miss(row_id, r0, bufs, false));
-                        }
-                        out[dst_off..dst_off + cb]
-                            .copy_from_slice(&table.data[prev_at..prev_at + cb]);
-                    }
-                }
+                table.finish_packed(&mut out);
             }
         }
         self.apply_repeats(&mut out, row_bytes);
         if inv.is_none() {
-            pad_tail(&mut out, rows.len(), filled, row_bytes, own);
+            pad_tail(&mut out, used, filled, row_bytes, own);
         }
         Ok(out)
     }
@@ -649,21 +681,39 @@ impl super::PleStore {
         self.has_scales && self.can_head_shard(world)
     }
 
-    /// Fills owned rows, sharing non-local scales from peer RAM.
-    pub fn fill_owned_synced<E: From<io::Error>>(
+    /// Returns a completed packed buffer to the store's reuse pool.
+    pub fn recycle_packed(&self, buf: Vec<u8>) {
+        if buf.capacity() < super::format::RECYCLE_MIN_BYTES {
+            return;
+        }
+        self.recycle
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .put_packed(buf);
+    }
+
+    /// Returns a completed `f32` buffer to the reuse pool.
+    pub fn recycle_f32(&self, buf: Vec<f32>) {
+        if buf.capacity().saturating_mul(4) < super::format::RECYCLE_MIN_BYTES {
+            return;
+        }
+        self.recycle
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .put_f32(buf);
+    }
+
+    fn fill_synced_out<E: From<io::Error>>(
         &mut self,
-        rows: &[crate::Row],
-        filled: usize,
-        own: Option<(usize, usize)>,
-        inv: Option<&[u32]>,
+        q: super::pool::FetchQuery<'_>,
         (rank, world): (usize, usize),
         mut exchange: impl FnMut(&[u8]) -> Result<Vec<Vec<u8>>, E>,
-    ) -> Result<Tensor, E> {
+    ) -> Result<PrefetchOut, E> {
+        let super::pool::FetchQuery(rows, filled, own, inv, _, packed) = q;
         if !self.has_sharded_scales(world) {
-            return Ok(self.fill_owned_inv(rows, filled, own, inv)?);
+            return Ok(self.fill_out(rows, filled, own, inv, None, packed)?);
         }
         self.last_warm.clear();
-        let q = super::pool::FetchQuery(rows, filled, own, inv, None, false);
         let prefetched = self.state.take_prefetch_out(self.bg.as_ref(), &q);
         if prefetched.is_none() {
             self.state.drop_overlap(rows);
@@ -675,7 +725,7 @@ impl super::PleStore {
             .all(|t| t.scale_bytes == 0 || t.scale_cache.is_some());
         let (mut prep_out, mut prep_err, mut plan) = (None, None, RemoteScalePlan::empty(world));
         if prefetched.is_none() {
-            match inner.begin_fill_vec(rows, filled, own, inv, None) {
+            match inner.begin_fill_out(rows, filled, own, inv, None, packed) {
                 Ok(out) => {
                     plan = collect_remote_scales(inner, rank, world);
                     prep_out = Some(out);
@@ -703,13 +753,46 @@ impl super::PleStore {
             return Err(e.into());
         }
         let out = match (prefetched, prep_out) {
-            (Some(res), _) => res?.into_f32(),
+            (Some(res), _) => res?,
             (None, Some(prep)) => {
-                inner.finish_fill_vec(prep, (rows.len(), filled), own, inv, None)?
+                inner.finish_fill_out(prep, (rows.len(), filled), own, inv, None)?
             }
-            (None, None) => return Err(io::Error::other("missing prepared PLE output").into()),
+            (None, None) => {
+                return Err(io::Error::other("missing prepared packed PLE output").into());
+            }
         };
-        Ok(super::owned_tensor(out, filled, own, inner.embed_dim))
+        self.touch_direct_keepalive();
+        Ok(out)
+    }
+
+    /// Fills owned rows, sharing non-local scales from peer RAM.
+    pub fn fill_owned_synced<E: From<io::Error>>(
+        &mut self,
+        rows: &[crate::Row],
+        filled: usize,
+        own: Option<(usize, usize)>,
+        inv: Option<&[u32]>,
+        (rank, world): (usize, usize),
+        exchange: impl FnMut(&[u8]) -> Result<Vec<Vec<u8>>, E>,
+    ) -> Result<Tensor, E> {
+        let q = super::pool::FetchQuery(rows, filled, own, inv, None, false);
+        let out = self.fill_synced_out(q, (rank, world), exchange)?.into_f32();
+        Ok(super::owned_tensor(out, filled, own, self.embed_dim))
+    }
+
+    /// Fills owned packed rows, sharing non-local scales from peer RAM.
+    pub fn fill_packed_synced<E: From<io::Error>>(
+        &mut self,
+        rows: &[crate::Row],
+        filled: usize,
+        own: Option<(usize, usize)>,
+        inv: Option<&[u32]>,
+        (rank, world): (usize, usize),
+        exchange: impl FnMut(&[u8]) -> Result<Vec<Vec<u8>>, E>,
+    ) -> Result<Vec<u8>, E> {
+        let q = super::pool::FetchQuery(rows, filled, own, inv, None, true);
+        self.fill_synced_out(q, (rank, world), exchange)
+            .map(PrefetchOut::into_packed)
     }
 
     /// Registered packed form name if tables support packed transfer.

@@ -442,7 +442,13 @@ impl crate::Engine {
                 .expect("ple")
                 .fill_packed_shard(rows, used, rank, world);
             let parts = match mine {
-                Ok(m) => self.exchange(&m)?,
+                Ok(m) => {
+                    let ex = self.exchange(&m);
+                    if let Some(ple) = &self.ple {
+                        ple.recycle_packed(m);
+                    }
+                    ex?
+                }
                 Err(e) => {
                     let _ = self.exchange(&[]);
                     return Err(e.into());
@@ -450,6 +456,19 @@ impl crate::Engine {
             };
             let (meta, rb) = self.ple.as_ref().expect("ple").packed_layout();
             scatter_packed_shards(meta, &parts, (used, filled), rb, world)?
+        } else if slice_own.is_some()
+            && self.control.is_some()
+            && self
+                .ple
+                .as_ref()
+                .is_some_and(|p| p.has_sharded_scales(world))
+            && let Some(mut ple) = self.ple.take()
+        {
+            let res = ple.fill_packed_synced(rows, filled, slice_own, inv, (rank, world), |b| {
+                self.exchange(b)
+            });
+            self.ple = Some(ple);
+            res?
         } else {
             self.ple
                 .as_mut()
@@ -458,9 +477,15 @@ impl crate::Engine {
         };
         let dt = t0.elapsed();
         self.runner.note("engine: ple", dt.as_secs_f64());
-        self.feed_inputs(feeds, (ple_feeds, bias_feeds, vis_zero), prev_plan_id)?;
-        let span = slice_own.map_or((0, filled), |(lo, hi)| (lo, hi - lo));
-        self.upload_ple_slots(ple_feeds, filled, span, &raw)?;
+        let res = (|| -> Result<(), crate::Error> {
+            self.feed_inputs(feeds, (ple_feeds, bias_feeds, vis_zero), prev_plan_id)?;
+            let span = slice_own.map_or((0, filled), |(lo, hi)| (lo, hi - lo));
+            self.upload_ple_slots(ple_feeds, filled, span, &raw)
+        })();
+        if let Some(ple) = &self.ple {
+            ple.recycle_packed(raw);
+        }
+        res?;
         Ok(dt)
     }
 
@@ -512,7 +537,11 @@ impl crate::Engine {
             let ple = self.ple.as_mut().expect("ple store checked");
             match ple.fill_head_shard(rows, used, rank, world) {
                 Ok(mine) => {
-                    let parts = self.exchange(f32_ne_bytes(&mine))?;
+                    let ex = self.exchange(f32_ne_bytes(&mine));
+                    if let Some(ple) = &self.ple {
+                        ple.recycle_f32(mine);
+                    }
+                    let parts = ex?;
                     let (meta, embed_dim) =
                         self.ple.as_ref().expect("ple store checked").shard_layout();
                     scatter_head_shards(meta, &parts, (used, filled), embed_dim, world)?
@@ -542,9 +571,17 @@ impl crate::Engine {
         let dt = t0.elapsed();
         self.runner.note("engine: ple", dt.as_secs_f64());
         if let Some((lo, hi)) = slice_own {
-            self.feed_inputs(feeds, (pf, bf, vz), prev)?;
-            let raw = out.view().packed().map_err(tessera_run::Error::from)?;
-            self.upload_ple_slots(pf, filled, (lo, hi - lo), &raw)?;
+            let res = (|| -> Result<(), crate::Error> {
+                self.feed_inputs(feeds, (pf, bf, vz), prev)?;
+                let raw = out.view().packed().map_err(tessera_run::Error::from)?;
+                self.upload_ple_slots(pf, filled, (lo, hi - lo), &raw)
+            })();
+            if let Some(ple) = &self.ple
+                && let Ok(vals) = out.into_f32()
+            {
+                ple.recycle_f32(vals);
+            }
+            res?;
             return Ok(dt);
         }
         for &idx in &pf[1..] {
