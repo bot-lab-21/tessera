@@ -14,6 +14,7 @@ tessera-lower = { workspace = true }
 
 [dev-dependencies]
 tessera-ax8860-axk = { workspace = true, features = ["testutil"] }
+tessera-ax8860-rows = { workspace = true }
 tessera-interp = { workspace = true }
 tessera-testkit = { workspace = true }
 tessera-trace = { workspace = true }

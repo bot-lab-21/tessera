@@ -1,0 +1,1529 @@
+# Fused 4-core hyper-connection update, projection, Sinkhorn and stream mix.
+kernel hyper_pre
+
+# 1: k-split teng projection (M=1 BF16, all F32). 2: d-split conv.bf16 (M>=2 BF16, emit_proj=0).
+param ex_split = 1 in [1, 2]
+param rows = 1
+param c = 4
+param d = 64
+param k = 24
+param comb_off = 8
+param steps = 7
+param padded = 1 in [0, 1]
+param rms = 0 in [0, 1]
+param span = 4
+param scales = 0
+param has_mix = 0 in [0, 1]
+param shifted = 0 in [0, 1]
+param primary_mix = 0 in [0, 1]
+param mix_stride = 4
+param mix_start = 0
+param mix_sig = 0 in [0, 1]
+param norm = 0 in [0, 1]
+param emit_proj = 1 in [0, 1]
+param n_extra = 0 in 0..=2
+param g0_start = 0
+param g0_len = 4
+param g0_sig = 0 in [0, 1]
+param g1_start = 0
+param g1_len = 4
+param g1_sig = 0 in [0, 1]
+param has_update = 0 in [0, 1]
+param upd_mixed = 0 in [0, 1]
+param u_stride = 4
+param u_start = 0
+param u_sig = 0 in [0, 1]
+param emit_h = 0 in [0, 1]
+param pass_in = 320 in 16..=384 step 16
+param joined = 4 in 1..=16
+param tile_n = 4096 in 16..=65536 step 16
+param acc_n = 1024 in 16..=65536 step 16
+param tile_m = 8 in 1..=1024
+param ahead = 2 in 1..=16
+param sum_n = 128 in 16..=65536
+param parts = 4 in 1..=4
+param fp32_h = 1 in [0, 1]
+param fp32_h_in = 1 in [0, 1]
+param fp32_w = 1 in [0, 1]
+param fp32_s = 1 in [0, 1]
+param fp32_b = 1 in [0, 1]
+param fp32_mg = 1 in [0, 1]
+param fp32_k = 1 in [0, 1]
+param fp32_uy = 1 in [0, 1]
+param fp32_ug = 1 in [0, 1]
+param fp32_uc = 1 in [0, 1]
+param fp32_comb = 1 in [0, 1]
+param fp32_mix = 1 in [0, 1]
+param fp32_proj = 1 in [0, 1]
+param fp32_g0 = 1 in [0, 1]
+param fp32_g1 = 1 in [0, 1]
+
+cores 4
+let n = c * d
+let cc = c * c
+let mix_in_seg1 = (has_update == 1 && has_mix == 1 && shifted == 1 && ex_split == 2 && (norm == 0 || tile_m >= rows))
+let need_mix_sq = (mix_in_seg1 == 1 && norm == 1)
+let seg2_mix = (has_mix == 1 && mix_in_seg1 == 0)
+let sc_w = div_ceil(k + rms + need_mix_sq, 16) * 16
+assert c >= 2 && comb_off + cc <= k, "comb must fit in projection"
+assert ex_split != 1 || (emit_proj == 1 && k >= 4), "ex_split=1 needs out_proj and k >= 4"
+assert has_update == 1 || ex_split != 2 || (fp32_h == 0 && fp32_w == 0 && n >= 64 && n % 16 == 0 && k <= 128), "ex_split=2 needs bf16 conv"
+assert has_update == 0 || ex_split != 2 || (d >= 64 && d % 16 == 0 && fp32_h == 0 && fp32_w == 0 && k <= 128), "update ex_split=2 needs bf16 conv and aligned d"
+assert has_update == 0 || ex_split != 1 || (d >= 64 && d % 16 == 0 && (has_mix == 0 || emit_h == 1)), "update ex_split=1 needs aligned d"
+assert has_update == 0 || has_mix == 0 || emit_h == 1 || mix_in_seg1 == 1, "mix without emit_h must run in seg1"
+
+if fp32_h_in == 1 {
+    input hyper fp32[rows, n]
+} else {
+    input hyper bf16[rows, n]
+}
+if fp32_w == 1 {
+    input w fp32[k, n]
+} else {
+    input w bf16[k, n]
+}
+if scales > 0 {
+    if fp32_s == 1 {
+        input scale fp32[scales]
+    } else {
+        input scale bf16[scales]
+    }
+    if fp32_b == 1 {
+        input bias fp32[1, k]
+    } else {
+        input bias bf16[1, k]
+    }
+}
+if has_mix == 1 && shifted == 1 {
+    if fp32_mg == 1 {
+        input prev_gates fp32[rows, mix_stride]
+    } else {
+        input prev_gates bf16[rows, mix_stride]
+    }
+}
+if has_mix == 1 && norm == 1 {
+    if fp32_k == 1 {
+        input gain fp32[d]
+    } else {
+        input gain bf16[d]
+    }
+}
+if has_update == 1 {
+    if fp32_uy == 1 {
+        input y_prev fp32[rows, d]
+    } else {
+        input y_prev bf16[rows, d]
+    }
+    if fp32_ug == 1 {
+        input u_gates fp32[rows, u_stride]
+    } else {
+        input u_gates bf16[rows, u_stride]
+    }
+    if upd_mixed == 1 {
+        if fp32_uc == 1 {
+            input u_comb fp32[rows, cc]
+        } else {
+            input u_comb bf16[rows, cc]
+        }
+    }
+}
+
+if primary_mix == 0 {
+    if fp32_comb == 1 {
+        output out_comb fp32[rows, c, c]
+    } else {
+        output out_comb bf16[rows, c, c]
+    }
+    if has_mix == 1 {
+        if fp32_mix == 1 {
+            output out_mix fp32[rows, d]
+        } else {
+            output out_mix bf16[rows, d]
+        }
+    }
+} else {
+    if fp32_mix == 1 {
+        output out_mix fp32[rows, d]
+    } else {
+        output out_mix bf16[rows, d]
+    }
+    if fp32_comb == 1 {
+        output out_comb fp32[rows, c, c]
+    } else {
+        output out_comb bf16[rows, c, c]
+    }
+}
+if emit_proj == 1 {
+    if fp32_proj == 1 {
+        output out_proj fp32[rows, k]
+    } else {
+        output out_proj bf16[rows, k]
+    }
+}
+if n_extra >= 1 {
+    if fp32_g0 == 1 {
+        output out_g0 fp32[rows, g0_len]
+    } else {
+        output out_g0 bf16[rows, g0_len]
+    }
+}
+if n_extra >= 2 {
+    if fp32_g1 == 1 {
+        output out_g1 fp32[rows, g1_len]
+    } else {
+        output out_g1 bf16[rows, g1_len]
+    }
+}
+if has_update == 1 && emit_h == 1 {
+    if fp32_h == 1 {
+        output out_h fp32[rows, n]
+    } else {
+        output out_h bf16[rows, n]
+    }
+}
+if ex_split == 2 {
+    output scratch fp32[4, rows, sc_w]
+}
+
+const unity32 = teng.fp32(1.0)
+const zero32 = teng.fp32(0.0)
+const log2e = teng.fp32(1.4426950408889634)
+const exp2_table = teng.exp2_table()
+const least = teng.fp32(-85070591730234615865843651857942052864.0)
+if ex_split == 2 {
+    const one_scale = conv.scale(1.0)
+}
+include "constants"
+include "common.axk"
+
+let c_rows = c + (c % 8 == 1)
+let c_pad = div_ceil(c + padded, 8) * 8
+let d_pad = div_ceil(d, 16) * 16
+let k_pad = div_ceil(k, 16) * 16
+let u_units = min(4, c)
+
+def mul_add_cols(to, a, b, len, unit) {
+    let full = len / 8 * 8
+    if full > 0 {
+        to[:, ..full] = teng.mul_add(a[:, ..full], b[:, ..full], to[:, ..full]) on teng[unit]
+    }
+    if len > full {
+        to[:, full..len] = teng.mul_add(a[:, full..len], b[:, full..len], to[:, full..len]) on teng[unit]
+    }
+}
+
+def accum_sub(to, a, b, idx, units, len, zero) {
+    let u = idx % units
+    if idx < units && len == acc_n {
+        to[:] = teng.mul(a, b) on teng[u]
+    } else {
+        if idx < units {
+            to[:] = teng.min(zero, zero) on teng[u]
+        }
+        mul_add_cols(to, a, b, len, u)
+    }
+}
+
+def apply_rms_u(row, sum, m, inv_v, eps_v, u) {
+    sum[:] = teng.mul_add(sum, inv_v, eps_v) on teng[u]
+    sum[:] = teng.sqrt(sum) on teng[u]
+    sum[:] = teng.reciprocal(sum) on teng[u]
+    row[:] = teng.mul(row, (fp32[div_ceil(m, 16) * 16, 1] of sum)[..m, :]) on teng[u]
+}
+
+def apply_squash_u(gate, rate, top, add, exp2, one32, u) {
+    gate[:] = teng.exp2(exp2, gate, rate) on teng[u]
+    gate[:] = teng.add(gate, one32) on teng[u]
+    gate[:] = teng.div(top, gate) on teng[u]
+    gate[:] = teng.add(gate, add) on teng[u]
+}
+
+def expand_scales(factors, sv, k0, own, one32) {
+    for s in 0..scales {
+        let lo = max(k0, s * span)
+        let hi = min(k0 + own, (s + 1) * span * (s + 1 < scales) + (k0 + own) * (s + 1 == scales))
+        if hi > lo {
+            factors[:, lo - k0..hi - k0] = teng.mul(sv[:, s..+1], one32) on teng[s % 4]
+        }
+    }
+}
+
+def load_sb(factors, offsets, k0, own, own_pad, one32) {
+    let s_pad = div_ceil(scales, 16) * 16
+    if fp32_s == 1 {
+        buffer sv fp32[1, s_pad]
+        sv[0, ..scales] = load scale[..scales] on sdma[0]
+        expand_scales(factors, sv, k0, own, one32)
+    } else {
+        buffer sv bf16[1, s_pad]
+        sv[0, ..scales] = load scale[..scales] on sdma[0]
+        expand_scales(factors, sv, k0, own, one32)
+    }
+    if fp32_b == 1 {
+        offsets[:, ..own] = load bias[0..1, k0..+own] on sdma[1]
+    } else {
+        buffer bh bf16[1, own_pad]
+        bh[:, ..own] = load bias[0..1, k0..+own] on sdma[1]
+        offsets[:] = teng.mul(bh, one32) on teng[0]
+    }
+}
+
+def reduce_c4(buf, cnt) {
+    if cnt == 4 {
+        buf[0][:] = teng.add(buf[0], buf[1]) on teng[0]
+        buf[2][:] = teng.add(buf[2], buf[3]) on teng[1]
+        buf[0][:] = teng.add(buf[0], buf[2]) on teng[0]
+    } else {
+        join_parts(buf, cnt)
+    }
+}
+
+def load_ps_sum(ps, r0, m) {
+    for p in 0..4 {
+        ps[p][:] = load scratch[p, r0..+m, :] on sdma[p % 2]
+    }
+    reduce_c4(ps, 4)
+}
+
+def pack_conv_sc(sc_buf, acc, sq, m, c_units, one32) {
+    reduce_c4(acc, c_units)
+    sc_buf[:, ..k] = teng.mul(acc[0][:, ..k], one32) on teng[0]
+    if rms == 1 {
+        buffer totals[c_units] fp32[1, div_ceil(m, 16) * 16]
+        for u in 0..c_units {
+            sum_rows(totals[u], sq[u], 1, m, pass_in, sum_n, u)
+        }
+        join_parts(totals, c_units)
+        let t_col = (fp32[div_ceil(m, 16) * 16, 1] of totals[0])[..m, :]
+        sc_buf[:, k..k + 1] = teng.mul(t_col, one32) on teng[0]
+    }
+}
+
+def load_u_inputs(u_gate, u_c, r0, m, one32, exp2, u_c_sdma, u_c_teng) {
+    let g_pad = div_ceil(c, 16) * 16
+    let cc_pad = div_ceil(cc, 16) * 16
+    if fp32_ug == 1 {
+        u_gate[:, ..c] = load u_gates[r0..+m, u_start..+c] on sdma[0]
+    } else {
+        buffer ugb bf16[m, g_pad]
+        ugb[:, ..c] = load u_gates[r0..+m, u_start..+c] on sdma[0]
+        u_gate[:] = teng.mul(ugb, one32) on teng[0]
+    }
+    if u_sig == 1 {
+        ur_v = load u_log_rate
+        um_v = load u_mag
+        us_v = load u_shift
+        apply_squash_u(u_gate, ur_v, um_v, us_v, exp2, one32, 0)
+    }
+    if upd_mixed == 1 {
+        if fp32_uc == 1 {
+            u_c[:, ..cc] = load u_comb[r0..+m, ..cc] on sdma[u_c_sdma]
+        } else {
+            buffer ucb bf16[m, cc_pad]
+            ucb[:, ..cc] = load u_comb[r0..+m, ..cc] on sdma[u_c_sdma]
+            u_c[:] = teng.mul(ucb, one32) on teng[u_c_teng]
+        }
+    }
+}
+
+def finalize_ksplit_proj(proj, acc, squares, factors, offsets, m, own, own_pad, units, one32) {
+    buffer sums[units] fp32[m, own_pad]
+    for u in 0..units {
+        sum_rows(sums[u], acc[u], m, own, acc_n, sum_n, u)
+    }
+    join_parts(sums, units)
+    if rms == 1 {
+        buffer totals[units] fp32[1, div_ceil(m, 16) * 16]
+        for u in 0..units {
+            sum_rows(totals[u], squares[u], 1, m, acc_n, sum_n, u)
+        }
+        join_parts(totals, units)
+        inv_v = load proj_inv_n
+        eps_v = load proj_eps
+        apply_rms_u(sums[0], totals[0], m, inv_v, eps_v, 0)
+    }
+    if scales > 0 {
+        proj[:] = teng.mul_add(sums[0], factors, offsets) on teng[0]
+    } else {
+        proj[:] = teng.mul(sums[0], one32) on teng[0]
+    }
+}
+
+def conv_pass_step(acc, part, sq, xs, ws, idx, sz, one_s, zero) {
+    let u = idx % 4
+    if idx < 4 {
+        acc[u][:] = conv.bf16(xs, ws, one_s) on conv[u]
+    } else {
+        part[u][:] = conv.bf16(xs, ws, one_s) on conv[u]
+        acc[u][:] = teng.add(acc[u], part[u]) on teng[u]
+    }
+    if rms == 1 {
+        if idx < 4 {
+            if sz == pass_in {
+                sq[u][:] = teng.mul(xs, xs) on teng[u]
+            } else {
+                sq[u][:] = teng.min(zero, zero) on teng[u]
+                sq[u][:, ..sz] = teng.mul(xs, xs) on teng[u]
+            }
+        } else {
+            sq[u][:, ..sz] = teng.mul_add(xs, xs, sq[u][:, ..sz]) on teng[u]
+        }
+    }
+}
+
+def accum_tile_subs(acc, squares, w_slot, x_slice, len, idx_base, units, m, own, zero) {
+    let subs = div_ceil(len, acc_n)
+    for sub in 0..subs {
+        let s0 = sub * acc_n
+        let slen = min(acc_n, len - s0)
+        let idx = idx_base + sub
+        let u = idx % units
+        for r in 0..m {
+            accum_sub(
+                acc[u][r * own..+own, :],
+                w_slot[:, s0..+slen],
+                x_slice[r..+1, s0..+slen],
+                idx,
+                units,
+                slen,
+                zero
+            )
+        }
+        if rms == 1 {
+            accum_sub(
+                squares[u],
+                x_slice[:, s0..+slen],
+                x_slice[:, s0..+slen],
+                idx,
+                units,
+                slen,
+                zero
+            )
+        }
+    }
+}
+
+def proj_conv_part(r0, m, n0, n_own) {
+    one32 = load unity32
+    zero = load zero32
+    one_s = load one_scale
+    let p_cnt = div_ceil(n_own, pass_in)
+    let chunk = min(pass_in * joined, n_own)
+    let loads = div_ceil(p_cnt, joined)
+    let w_slots = min(loads, 2)
+    let c_units = min(4, p_cnt)
+    buffer x_buf bf16[m, n_own]
+    if m >= 2 {
+        let half = m / 2
+        x_buf[..half, :] = load hyper[r0..+half, n0..+n_own] on sdma[0]
+        x_buf[half.., :] = load hyper[r0 + half..+m - half, n0..+n_own] on sdma[1]
+    } else {
+        let half_n = n_own / 32 * 16
+        x_buf[:, ..half_n] = load hyper[r0..+1, n0..+half_n] on sdma[0]
+        x_buf[:, half_n..] = load hyper[r0..+1, n0 + half_n..+n_own - half_n] on sdma[1]
+    }
+    buffer weights[w_slots] bf16[128, chunk]
+    buffer acc[c_units] fp32[m, 128]
+    buffer part[c_units] fp32[m * (p_cnt > 4) + (p_cnt <= 4), 128]
+    buffer sq[c_units] fp32[m * rms + (rms == 0), pass_in * rms + 16 * (rms == 0)]
+    let lead = min(1, loads)
+    for step in 0..loads + lead {
+        if step < loads {
+            let of = chunk * step
+            let line = min(chunk, n_own - of)
+            weights[step % w_slots][..k, ..line] = load w[0..k, n0 + of..+line] on sdma[step % 2]
+        }
+        if step >= lead {
+            let now = step - lead
+            let p0 = now * joined
+            for j in p0..min(p_cnt, p0 + joined) {
+                let of = pass_in * j
+                let sz = min(pass_in, n_own - of)
+                conv_pass_step(
+                    acc,
+                    part,
+                    sq,
+                    x_buf[:, of..+sz],
+                    weights[now % w_slots][:, pass_in * (j - p0)..+sz],
+                    j,
+                    sz,
+                    one_s,
+                    zero
+                )
+            }
+        }
+    }
+    buffer sc_buf fp32[m, sc_w]
+    pack_conv_sc(sc_buf, acc, sq, m, c_units, one32)
+    scratch[core, r0..+m, :] = store sc_buf on sdma[0]
+}
+
+def upd_load_m_gate(gate, r0, m, one32, exp2) {
+    if fp32_mg == 1 {
+        gate[:, ..c] = load prev_gates[r0..+m, mix_start..+c] on sdma[0]
+    } else {
+        buffer gs bf16[m, div_ceil(c, 16) * 16]
+        gs[:, ..c] = load prev_gates[r0..+m, mix_start..+c] on sdma[0]
+        gate[:] = teng.mul(gs, one32) on teng[1]
+    }
+    if mix_sig == 1 {
+        mr_v = load m_log_rate
+        mm_v = load m_mag
+        ms_v = load m_shift
+        apply_squash_u(gate, mr_v, mm_v, ms_v, exp2, one32, 1)
+    }
+}
+
+def upd_mix_finish_sq(mix_keep, sc_buf, m, d_own, one32) {
+    let u_cnt = min(parts, d_own / 16)
+    let sq_w = div_ceil(d_own / 16, u_cnt) * 16
+    buffer totals[u_cnt] fp32[1, div_ceil(m, 16) * 16]
+    buffer squares[u_cnt] fp32[m, sq_w]
+    for p in 0..u_cnt {
+        let from = d_own / 16 * p / u_cnt * 16
+        let end = d_own / 16 * (p + 1) / u_cnt * 16
+        let here = squares[p][:, ..end - from]
+        here[:] = teng.mul(mix_keep[:, from..end], mix_keep[:, from..end]) on teng[p]
+        sum_rows(totals[p], here, 1, m, end - from, sum_n, p)
+    }
+    for p in 1..u_cnt {
+        totals[0][:] = teng.add(totals[0], totals[p]) on teng[0]
+    }
+    let m_col = (fp32[div_ceil(m, 16) * 16, 1] of totals[0])[..m, :]
+    sc_buf[:, k + rms..k + rms + 1] = teng.mul(m_col, one32) on teng[0]
+}
+
+def upd_mix_store_acc(acc, r0, m, d0, d_own, one32) {
+    let u_cnt = min(parts, d_own / 16)
+    if fp32_mix == 1 {
+        out_mix[r0..+m, d0..+d_own] = store acc on sdma[1]
+    } else {
+        buffer to bf16[m, d_own]
+        for p in 0..u_cnt {
+            let from = d_own / 16 * p / u_cnt * 16
+            let end = d_own / 16 * (p + 1) / u_cnt * 16
+            if end > from {
+                to[:, from..end] = teng.mul(acc[:, from..end], one32) on teng[p]
+            }
+        }
+        out_mix[r0..+m, d0..+d_own] = store to on sdma[1]
+    }
+}
+
+def mix_h_curr_cols(dst, h_curr, m_gate, d_own, u_cnt) {
+    for p in 0..u_cnt {
+        let from = d_own / 16 * p / u_cnt * 16
+        let end = d_own / 16 * (p + 1) / u_cnt * 16
+        if end > from {
+            dst[:, from..end] = teng.mul(h_curr[0][:, from..end], m_gate[:, ..1]) on teng[p]
+            for st in 1..c {
+                dst[:, from..end] = teng.mul_add(h_curr[st][:, from..end], m_gate[:, st..+1], dst[:, from..end]) on teng[p]
+            }
+        }
+    }
+}
+
+def upd_conv_fused_inner(mix_keep, sc_buf, h_prev, y_buf, u_gate, u_c, m_gate, r0, m, d0, d_own, do_keep, one32, zero) {
+    one_s = load one_scale
+    let p_per = div_ceil(d_own, pass_in)
+    let p_tot = c * p_per
+    let chunk = min(pass_in * joined, d_own)
+    let l_per = div_ceil(p_per, joined)
+    let total_l = c * l_per
+    let w_slots = min(total_l, 2)
+    let c_units = min(4, p_tot)
+    let u_cnt = min(parts, d_own / 16)
+    buffer weights[w_slots] bf16[128, chunk]
+    buffer acc[c_units] fp32[m, 128]
+    buffer part[c_units] fp32[m * (p_tot > 4) + (p_tot <= 4), 128]
+    buffer sq[c_units] fp32[m * rms + (rms == 0), pass_in * rms + 16 * (rms == 0)]
+    buffer mix_tmp fp32[m * (mix_in_seg1 == 1 && do_keep == 0) + (mix_in_seg1 == 0 || do_keep == 1), d_own * (mix_in_seg1 == 1 && do_keep == 0) + 16 * (mix_in_seg1 == 0 || do_keep == 1)]
+    buffer h_curr[c] bf16[m, d_own]
+    weights[0][..k, ..min(chunk, d_own)] = load w[0..k, d0..+min(chunk, d_own)] on sdma[0]
+    if upd_mixed == 1 {
+        buffer base[c] fp32[m, d_own]
+        for st in 0..c {
+            let hu = st % u_units
+            base[st][:] = teng.mul(h_prev[0], u_c[:, st * c..+1]) on teng[hu]
+            for t in 1..c {
+                base[st][:] = teng.mul_add(h_prev[t], u_c[:, st * c + t..+1], base[st]) on teng[hu]
+            }
+            h_curr[st][:] = teng.mul_add(y_buf, u_gate[:, st..+1], base[st]) on teng[hu]
+            if emit_h == 1 {
+                out_h[r0..+m, st * d + d0..+d_own] = store h_curr[st] on sdma[st % 2]
+            }
+        }
+    } else {
+        for st in 0..c {
+            let hu = st % u_units
+            h_curr[st][:] = teng.mul_add(y_buf, u_gate[:, st..+1], h_prev[st]) on teng[hu]
+            if emit_h == 1 {
+                out_h[r0..+m, st * d + d0..+d_own] = store h_curr[st] on sdma[st % 2]
+            }
+        }
+    }
+    for st in 0..c {
+        for lp in 0..l_per {
+            let cur_l = st * l_per + lp
+            let nxt_l = cur_l + 1
+            if nxt_l < total_l {
+                let nst = nxt_l / l_per
+                let nlp = nxt_l % l_per
+                let nof = chunk * nlp
+                let nline = min(chunk, d_own - nof)
+                weights[nxt_l % w_slots][..k, ..nline] = load w[0..k, nst * d + d0 + nof..+nline] on sdma[nxt_l % 2]
+            }
+            let p0 = lp * joined
+            for j in p0..min(p_per, p0 + joined) {
+                let of = pass_in * j
+                let sz = min(pass_in, d_own - of)
+                conv_pass_step(
+                    acc,
+                    part,
+                    sq,
+                    h_curr[st][:, of..+sz],
+                    weights[cur_l % w_slots][:, pass_in * (j - p0)..+sz],
+                    st * p_per + j,
+                    sz,
+                    one_s,
+                    zero
+                )
+            }
+        }
+    }
+    if do_keep == 1 {
+        mix_h_curr_cols(mix_keep, h_curr, m_gate, d_own, u_cnt)
+        upd_mix_finish_sq(mix_keep, sc_buf, m, d_own, one32)
+    } else {
+        if mix_in_seg1 == 1 {
+            mix_h_curr_cols(mix_tmp, h_curr, m_gate, d_own, u_cnt)
+            upd_mix_store_acc(mix_tmp, r0, m, d0, d_own, one32)
+        }
+    }
+    pack_conv_sc(sc_buf, acc, sq, m, c_units, one32)
+}
+
+def upd_conv_fused_y(mix_keep, sc_buf, y_buf, u_gate, u_c, m_gate, r0, m, d0, d_own, do_keep, one32, zero) {
+    if fp32_h_in == 1 {
+        buffer h_prev[c] fp32[m, d_own]
+        for t in 0..c {
+            h_prev[t][:] = load hyper[r0..+m, t * d + d0..+d_own] on sdma[t % 2]
+        }
+        upd_conv_fused_inner(mix_keep, sc_buf, h_prev, y_buf, u_gate, u_c, m_gate, r0, m, d0, d_own, do_keep, one32, zero)
+    } else {
+        buffer h_prev[c] bf16[m, d_own]
+        for t in 0..c {
+            h_prev[t][:] = load hyper[r0..+m, t * d + d0..+d_own] on sdma[t % 2]
+        }
+        upd_conv_fused_inner(mix_keep, sc_buf, h_prev, y_buf, u_gate, u_c, m_gate, r0, m, d0, d_own, do_keep, one32, zero)
+    }
+}
+
+def upd_seg1_run(mix_keep, r0, m, d0, d_own, do_keep) {
+    one32 = load unity32
+    zero = load zero32
+    exp2 = load exp2_table
+    buffer sc_buf fp32[m, sc_w]
+    let g_pad = div_ceil(c, 16) * 16
+    let cc_pad = div_ceil(cc, 16) * 16
+    buffer u_gate fp32[m, g_pad]
+    buffer u_c fp32[m * upd_mixed + (upd_mixed == 0), cc_pad]
+    buffer m_gate fp32[m * mix_in_seg1 + (mix_in_seg1 == 0), g_pad]
+    load_u_inputs(u_gate, u_c, r0, m, one32, exp2, 0, 2)
+    if mix_in_seg1 == 1 {
+        upd_load_m_gate(m_gate, r0, m, one32, exp2)
+    }
+    if fp32_uy == 1 {
+        buffer y_buf fp32[m, d_own]
+        y_buf[:] = load y_prev[r0..+m, d0..+d_own] on sdma[1]
+        upd_conv_fused_y(mix_keep, sc_buf, y_buf, u_gate, u_c, m_gate, r0, m, d0, d_own, do_keep, one32, zero)
+    } else {
+        buffer y_buf bf16[m, d_own]
+        y_buf[:] = load y_prev[r0..+m, d0..+d_own] on sdma[1]
+        upd_conv_fused_y(mix_keep, sc_buf, y_buf, u_gate, u_c, m_gate, r0, m, d0, d_own, do_keep, one32, zero)
+    }
+    scratch[core, r0..+m, :] = store sc_buf on sdma[0]
+}
+
+def upd_ksplit_run(proj, h_curr, h_prev, y_buf, u_gate, u_c, ws, r0, m, d0, d_own, k0, own, own_pad, one32, zero) {
+    let dt_n = min(tile_n, d)
+    let tiles = div_ceil(d, dt_n)
+    let total_w = c * tiles
+    let subs_max = div_ceil(dt_n, acc_n)
+    let s_per = (tiles - 1) * subs_max + div_ceil(d - (tiles - 1) * dt_n, acc_n)
+    let total_subs = c * s_per
+    let units = min(4, total_subs)
+    let lead = (ahead >= 2 && total_w > 1)
+    ws[0][:, ..min(dt_n, d)] = load w[k0..+own, ..min(dt_n, d)] on sdma[0]
+    if upd_mixed == 1 {
+        buffer base[c] fp32[m, d_pad]
+        for i in 0..c {
+            let u = i % u_units
+            base[i][:] = teng.mul(h_prev[0], u_c[:, i * c..+1]) on teng[u]
+            for t in 1..c {
+                base[i][:] = teng.mul_add(h_prev[t], u_c[:, i * c + t..+1], base[i]) on teng[u]
+            }
+            h_curr[i][:] = teng.mul_add(y_buf, u_gate[:, i..+1], base[i]) on teng[u]
+        }
+    } else {
+        for i in 0..c {
+            let u = i % u_units
+            h_curr[i][:] = teng.mul_add(y_buf, u_gate[:, i..+1], h_prev[i]) on teng[u]
+        }
+    }
+    buffer acc[units] fp32[m * own, acc_n]
+    buffer squares[units] fp32[m * rms + (rms == 0), acc_n * rms + 16 * (rms == 0)]
+    for step in 0..total_w {
+        let cur_st = step / tiles
+        let cur_t = step % tiles
+        let c0 = cur_t * dt_n
+        let len = min(dt_n, d - c0)
+        let slot = step % ahead
+        if lead == 1 {
+            let nxt = step + 1
+            if nxt < total_w {
+                let nst = nxt / tiles
+                let nt = nxt % tiles
+                let nc0 = nt * dt_n
+                let nlen = min(dt_n, d - nc0)
+                ws[nxt % ahead][:, ..nlen] = load w[k0..+own, nst * d + nc0..+nlen] on sdma[nxt % 2]
+            }
+        } else {
+            if step > 0 {
+                ws[slot][:, ..len] = load w[k0..+own, cur_st * d + c0..+len] on sdma[step % 2]
+            }
+        }
+        accum_tile_subs(
+            acc,
+            squares,
+            ws[slot],
+            h_curr[cur_st][:, c0..+len],
+            len,
+            cur_st * s_per + cur_t * subs_max,
+            units,
+            m,
+            own,
+            zero
+        )
+    }
+    buffer factors fp32[1, own_pad]
+    buffer offsets fp32[1, own_pad]
+    if scales > 0 {
+        load_sb(factors, offsets, k0, own, own_pad, one32)
+    }
+    if emit_h == 1 {
+        for i in 0..c {
+            out_h[r0..+m, i * d + d0..+d_own] = store h_curr[i][:, d0..+d_own] on sdma[i % 2]
+        }
+    }
+    finalize_ksplit_proj(proj, acc, squares, factors, offsets, m, own, own_pad, units, one32)
+}
+
+def upd_ksplit_w(proj, h_curr, h_prev, y_buf, u_gate, u_c, r0, m, d0, d_own, k0, own, own_pad, one32, zero) {
+    let dt_n = min(tile_n, d)
+    let dt_pad = div_ceil(dt_n, 16) * 16
+    if fp32_w == 1 {
+        buffer ws[ahead] fp32[own, dt_pad]
+        upd_ksplit_run(proj, h_curr, h_prev, y_buf, u_gate, u_c, ws, r0, m, d0, d_own, k0, own, own_pad, one32, zero)
+    } else {
+        buffer ws[ahead] bf16[own, dt_pad]
+        upd_ksplit_run(proj, h_curr, h_prev, y_buf, u_gate, u_c, ws, r0, m, d0, d_own, k0, own, own_pad, one32, zero)
+    }
+}
+
+def upd_ksplit_y(proj, h_curr, h_prev, u_gate, u_c, r0, m, d0, d_own, k0, own, own_pad, one32, zero) {
+    if fp32_uy == 1 {
+        buffer y_buf fp32[m, d_pad]
+        y_buf[:, ..d] = load y_prev[r0..+m, ..d] on sdma[1]
+        upd_ksplit_w(proj, h_curr, h_prev, y_buf, u_gate, u_c, r0, m, d0, d_own, k0, own, own_pad, one32, zero)
+    } else {
+        buffer y_buf bf16[m, d_pad]
+        y_buf[:, ..d] = load y_prev[r0..+m, ..d] on sdma[1]
+        upd_ksplit_w(proj, h_curr, h_prev, y_buf, u_gate, u_c, r0, m, d0, d_own, k0, own, own_pad, one32, zero)
+    }
+}
+
+def upd_ksplit_seg1(proj, h_curr, r0, m, d0, d_own, k0, own, own_pad, one32, zero, exp2) {
+    let g_pad = div_ceil(c, 16) * 16
+    let cc_pad = div_ceil(cc, 16) * 16
+    buffer u_gate fp32[m, g_pad]
+    buffer u_c fp32[m * upd_mixed + (upd_mixed == 0), cc_pad]
+    load_u_inputs(u_gate, u_c, r0, m, one32, exp2, 1, 1)
+    if fp32_h_in == 1 {
+        buffer h_prev[c] fp32[m, d_pad]
+        for t in 0..c {
+            h_prev[t][:, ..d] = load hyper[r0..+m, t * d..+d] on sdma[t % 2]
+        }
+        upd_ksplit_y(proj, h_curr, h_prev, u_gate, u_c, r0, m, d0, d_own, k0, own, own_pad, one32, zero)
+    } else {
+        buffer h_prev[c] bf16[m, d_pad]
+        for t in 0..c {
+            h_prev[t][:, ..d] = load hyper[r0..+m, t * d..+d] on sdma[t % 2]
+        }
+        upd_ksplit_y(proj, h_curr, h_prev, u_gate, u_c, r0, m, d0, d_own, k0, own, own_pad, one32, zero)
+    }
+}
+
+def mul_gain_cols(to, mix_keep, gv, d_own, u_base, u_cnt) {
+    for p in 0..u_cnt {
+        let from = d_own / 16 * p / u_cnt * 16
+        let end = d_own / 16 * (p + 1) / u_cnt * 16
+        if end > from {
+            to[:, from..end] = teng.mul(mix_keep[:, from..end], gv[:, from..end]) on teng[u_base + p]
+        }
+    }
+}
+
+def finish_mix_keep_gv(mix_keep, gv, d0, d_own, u_base, u_cnt) {
+    if fp32_mix == 1 {
+        buffer to fp32[rows, d_own]
+        mul_gain_cols(to, mix_keep, gv, d_own, u_base, u_cnt)
+        out_mix[..rows, d0..+d_own] = store to on sdma[1]
+    } else {
+        buffer to bf16[rows, d_own]
+        mul_gain_cols(to, mix_keep, gv, d_own, u_base, u_cnt)
+        out_mix[..rows, d0..+d_own] = store to on sdma[1]
+    }
+}
+
+def finish_mix_keep_col(mix_keep, msq_col, d0, d_own, u_base, u_cnt) {
+    inv_d = load mix_inv_d
+    eps_d = load mix_eps
+    buffer s_row fp32[1, div_ceil(rows, 16) * 16]
+    let s_col = (fp32[div_ceil(rows, 16) * 16, 1] of s_row)[..rows, :]
+    s_col[:] = teng.mul_add(msq_col, inv_d, eps_d) on teng[u_base]
+    s_col[:] = teng.sqrt(s_col) on teng[u_base]
+    s_col[:] = teng.reciprocal(s_col) on teng[u_base]
+    for p in 0..u_cnt {
+        let from = d_own / 16 * p / u_cnt * 16
+        let end = d_own / 16 * (p + 1) / u_cnt * 16
+        if end > from {
+            mix_keep[:, from..end] = teng.mul(mix_keep[:, from..end], s_col) on teng[u_base + p]
+        }
+    }
+    if fp32_k == 1 {
+        buffer gv fp32[1, d_own]
+        gv[0, :] = load gain[d0..+d_own] on sdma[1]
+        finish_mix_keep_gv(mix_keep, gv, d0, d_own, u_base, u_cnt)
+    } else {
+        buffer gv bf16[1, d_own]
+        gv[0, :] = load gain[d0..+d_own] on sdma[1]
+        finish_mix_keep_gv(mix_keep, gv, d0, d_own, u_base, u_cnt)
+    }
+}
+
+def reduce_ps_proj(proj, ps0, r0, m, one32) {
+    if rms == 1 {
+        inv_v = load proj_inv_n
+        eps_v = load proj_eps
+        buffer s_row fp32[1, div_ceil(m, 16) * 16]
+        let s_col = (fp32[div_ceil(m, 16) * 16, 1] of s_row)[..m, :]
+        s_col[:] = teng.mul_add(ps0[r0..+m, k..k + 1], inv_v, eps_v) on teng[0]
+        s_col[:] = teng.sqrt(s_col) on teng[0]
+        s_col[:] = teng.reciprocal(s_col) on teng[0]
+        ps0[r0..+m, ..k] = teng.mul(ps0[r0..+m, ..k], s_col) on teng[0]
+    }
+    if scales > 0 {
+        buffer factors fp32[1, k_pad]
+        buffer offsets fp32[1, k_pad]
+        load_sb(factors, offsets, 0, k, k_pad, one32)
+        proj[:, ..k] = teng.mul_add(ps0[r0..+m, ..k], factors[:, ..k], offsets[:, ..k]) on teng[0]
+    } else {
+        proj[:, ..k] = teng.mul(ps0[r0..+m, ..k], one32) on teng[0]
+    }
+}
+
+def reduce_scratch_proj(proj, r0, m, one32) {
+    buffer ps[4] fp32[m, sc_w]
+    load_ps_sum(ps, r0, m)
+    reduce_ps_proj(proj, ps[0], 0, m, one32)
+}
+
+def proj_tiled_run(proj, xs, ws, r0, m, k0, own, own_pad, one32, zero) {
+    let tiles = div_ceil(n, tile_n)
+    let subs_max = div_ceil(tile_n, acc_n)
+    let total_subs = (tiles - 1) * subs_max + div_ceil(n - (tiles - 1) * tile_n, acc_n)
+    let units = min(4, total_subs)
+    buffer acc[units] fp32[m * own, acc_n]
+    buffer squares[units] fp32[m * rms + (rms == 0), acc_n * rms + 16 * (rms == 0)]
+    buffer factors fp32[1, own_pad]
+    buffer offsets fp32[1, own_pad]
+    if scales > 0 {
+        load_sb(factors, offsets, k0, own, own_pad, one32)
+    }
+    for tile in 0..tiles {
+        let c0 = tile * tile_n
+        let len = min(tile_n, n - c0)
+        let slot = tile % ahead
+        xs[slot][:, ..len] = load hyper[r0..+m, c0..+len] on sdma[tile % 2]
+        ws[slot][:, ..len] = load w[k0..+own, c0..+len] on sdma[(tile + 1) % 2]
+        accum_tile_subs(
+            acc,
+            squares,
+            ws[slot],
+            xs[slot][:, ..len],
+            len,
+            tile * subs_max,
+            units,
+            m,
+            own,
+            zero
+        )
+    }
+    finalize_ksplit_proj(proj, acc, squares, factors, offsets, m, own, own_pad, units, one32)
+}
+
+def proj_tiled(proj, r0, m, k0, own, own_pad, one32, zero) {
+    if fp32_h_in == 1 {
+        buffer xs[ahead] fp32[m, tile_n]
+        if fp32_w == 1 {
+            buffer ws[ahead] fp32[own, tile_n]
+            proj_tiled_run(proj, xs, ws, r0, m, k0, own, own_pad, one32, zero)
+        } else {
+            buffer ws[ahead] bf16[own, tile_n]
+            proj_tiled_run(proj, xs, ws, r0, m, k0, own, own_pad, one32, zero)
+        }
+    } else {
+        buffer xs[ahead] bf16[m, tile_n]
+        if fp32_w == 1 {
+            buffer ws[ahead] fp32[own, tile_n]
+            proj_tiled_run(proj, xs, ws, r0, m, k0, own, own_pad, one32, zero)
+        } else {
+            buffer ws[ahead] bf16[own, tile_n]
+            proj_tiled_run(proj, xs, ws, r0, m, k0, own, own_pad, one32, zero)
+        }
+    }
+}
+
+def store_proj_slice(proj, r0, m, k0, own, own_pad, one32) {
+    if emit_proj == 1 {
+        if fp32_proj == 1 {
+            out_proj[r0..+m, k0..+own] = store proj[:, ..own] on sdma[0]
+        } else {
+            buffer sh bf16[m, own_pad]
+            sh[:] = teng.mul(proj, one32) on teng[0]
+            out_proj[r0..+m, k0..+own] = store sh[:, ..own] on sdma[0]
+        }
+    }
+}
+
+def load_proj_full(proj, r0, m, one32) {
+    if fp32_proj == 1 {
+        proj[:, ..k] = load out_proj[r0..+m, ..k] on sdma[0]
+    } else {
+        buffer bp bf16[m, k_pad]
+        bp[:, ..k] = load out_proj[r0..+m, ..k] on sdma[0]
+        proj[:] = teng.mul(bp, one32) on teng[0]
+    }
+}
+
+def emit_extras(proj, r0, m, exp2, one32) {
+    if n_extra >= 1 {
+        let pad0 = div_ceil(g0_len, 16) * 16
+        buffer gt0 fp32[m, pad0]
+        gt0[:, ..g0_len] = teng.mul(proj[:, g0_start..+g0_len], one32) on teng[0]
+        if g0_sig == 1 {
+            r0_v = load g0_log_rate
+            m0_v = load g0_mag
+            s0_v = load g0_shift
+            apply_squash_u(gt0, r0_v, m0_v, s0_v, exp2, one32, 0)
+        }
+        if fp32_g0 == 1 {
+            out_g0[r0..+m, ..g0_len] = store gt0[:, ..g0_len] on sdma[0]
+        } else {
+            buffer b0 bf16[m, pad0]
+            b0[:] = teng.mul(gt0, one32) on teng[0]
+            out_g0[r0..+m, ..g0_len] = store b0[:, ..g0_len] on sdma[0]
+        }
+    }
+    if n_extra >= 2 {
+        let pad1 = div_ceil(g1_len, 16) * 16
+        buffer gt1 fp32[m, pad1]
+        gt1[:, ..g1_len] = teng.mul(proj[:, g1_start..+g1_len], one32) on teng[1]
+        if g1_sig == 1 {
+            r1_v = load g1_log_rate
+            m1_v = load g1_mag
+            s1_v = load g1_shift
+            apply_squash_u(gt1, r1_v, m1_v, s1_v, exp2, one32, 1)
+        }
+        if fp32_g1 == 1 {
+            out_g1[r0..+m, ..g1_len] = store gt1[:, ..g1_len] on sdma[1]
+        } else {
+            buffer b1 bf16[m, pad1]
+            b1[:] = teng.mul(gt1, one32) on teng[1]
+            out_g1[r0..+m, ..g1_len] = store b1[:, ..g1_len] on sdma[1]
+        }
+    }
+}
+
+def reduce_sum(s_buf, mat, u) {
+    let col = fp32[c_rows, 1] of s_buf
+    for g in 0..div_ceil(c_rows, 8) {
+        let h = min(8, c_rows - g * 8)
+        col[g * 8..+h, :] = teng.sum(mat[g * 8..+h, :]) on teng[u]
+    }
+}
+
+def reduce_max(s_buf, mat, u) {
+    let col = fp32[c_rows, 1] of s_buf
+    for g in 0..div_ceil(c_rows, 8) {
+        let h = min(8, c_rows - g * 8)
+        col[g * 8..+h, :] = teng.row_max(mat[g * 8..+h, :]) on teng[u]
+    }
+}
+
+def sink_norm(here, other, s, m) {
+    let step_u = 2 - (m > 2)
+    for r in 0..m {
+        let u0 = (r * step_u) % 4
+        let u1 = (u0 + 1) % 4
+        reduce_sum(s[r], here[r], u0)
+        let col = fp32[c_rows, 1] of s[r]
+        here[r][..c, ..c] = teng.div(here[r][..c, ..c], col[..c, :]) on teng[u0]
+        other[r][..c, ..c] = teng.div(other[r][..c, ..c], fp32[1, c] of s[r][..c]) on teng[u1]
+    }
+}
+
+def sink_init(a, b, s, proj, m, low, zero, eps_w, exp2, to_exp2) {
+    for r in 0..m {
+        let flat = fp32[k_pad, 1] of proj[r..+1, :]
+        for i in 0..c {
+            let dst = fp32[c, 1] of a[r][i, ..c]
+            dst[:] = dau.pack(flat[comb_off + i * c..+c, :]) on dau[i % 4]
+        }
+        for j in 0..c {
+            let dst = fp32[c, 1] of b[r][j, ..c]
+            dst[:] = dau.pack(a[r][..c, j..+1]) on dau[j % 4]
+        }
+    }
+    let step_u = 2 - (m > 2)
+    for r in 0..m {
+        let u0 = (r * step_u) % 4
+        let u1 = (u0 + 1) % 4
+        if c_pad > c {
+            a[r][:, c..c_pad] = teng.min(low, low) on teng[u0]
+        }
+        if c_rows > c {
+            a[r][c..c_rows, :] = teng.min(low, low) on teng[u0]
+        }
+        reduce_max(s[r], a[r], u0)
+        let col = fp32[c_rows, 1] of s[r]
+        a[r][:] = teng.sub(a[r], col) on teng[u0]
+        a[r][:] = teng.exp2(exp2, a[r], to_exp2) on teng[u0]
+        if c_pad > c {
+            a[r][:, c..c_pad] = teng.min(zero, zero) on teng[u0]
+        }
+        b[r][..c, ..c] = teng.sub(b[r][..c, ..c], fp32[1, c] of s[r][..c]) on teng[u1]
+        b[r][..c, ..c] = teng.exp2(exp2, b[r][..c, ..c], to_exp2) on teng[u1]
+    }
+    sink_norm(a, b, s, m)
+    for r in 0..m {
+        let u0 = (r * step_u) % 4
+        let u1 = (u0 + 1) % 4
+        a[r][..c, ..c] = teng.add(a[r][..c, ..c], eps_w) on teng[u0]
+        b[r][..c, ..c] = teng.add(b[r][..c, ..c], eps_w) on teng[u1]
+        if padded == 1 {
+            a[r][:, c..c + 1] = teng.min(eps_w, eps_w) on teng[u0]
+            b[r][:, c..c + 1] = teng.min(eps_w, eps_w) on teng[u1]
+        }
+        if c + padded < c_pad {
+            a[r][:, c + padded..c_pad] = teng.min(zero, zero) on teng[u0]
+            b[r][:, c + padded..c_pad] = teng.min(zero, zero) on teng[u1]
+        }
+        if c_rows > c {
+            a[r][c..c_rows, :] = teng.min(zero, zero) on teng[u0]
+            b[r][c..c_rows, :] = teng.min(zero, zero) on teng[u1]
+        }
+    }
+}
+
+def sink_norm_p2(here, other, sp) {
+    let col = fp32[2 * c, 1] of sp
+    col[:] = teng.sum(here) on teng[0]
+    here[:, ..c] = teng.div(here[:, ..c], col) on teng[0]
+    other[..c, ..c] = teng.div(other[..c, ..c], fp32[1, c] of sp[..c]) on teng[1]
+    other[c..2 * c, ..c] = teng.div(other[c..2 * c, ..c], fp32[1, c] of sp[c..2 * c]) on teng[1]
+}
+
+def sink_init_p2(ap, bp, sp, proj, low, zero, eps_w, exp2, to_exp2) {
+    for r in 0..2 {
+        let flat = fp32[k_pad, 1] of proj[r..+1, :]
+        for i in 0..c {
+            let dst = fp32[c, 1] of ap[r * c + i, ..c]
+            dst[:] = dau.pack(flat[comb_off + i * c..+c, :]) on dau[i % 4]
+        }
+        for j in 0..c {
+            let dst = fp32[c, 1] of bp[r * c + j, ..c]
+            dst[:] = dau.pack(ap[r * c..+c, j..+1]) on dau[j % 4]
+        }
+    }
+    if c_pad > c {
+        ap[:, c..c_pad] = teng.min(low, low) on teng[0]
+    }
+    let col = fp32[2 * c, 1] of sp
+    col[:] = teng.row_max(ap) on teng[0]
+    ap[:] = teng.sub(ap, col) on teng[0]
+    ap[:] = teng.exp2(exp2, ap, to_exp2) on teng[0]
+    if c_pad > c {
+        ap[:, c..c_pad] = teng.min(zero, zero) on teng[0]
+    }
+    bp[..c, ..c] = teng.sub(bp[..c, ..c], fp32[1, c] of sp[..c]) on teng[1]
+    bp[c..2 * c, ..c] = teng.sub(bp[c..2 * c, ..c], fp32[1, c] of sp[c..2 * c]) on teng[1]
+    bp[:, ..c] = teng.exp2(exp2, bp[:, ..c], to_exp2) on teng[1]
+    sink_norm_p2(ap, bp, sp)
+    ap[:, ..c] = teng.add(ap[:, ..c], eps_w) on teng[0]
+    bp[:, ..c] = teng.add(bp[:, ..c], eps_w) on teng[1]
+    if padded == 1 {
+        ap[:, c..c + 1] = teng.min(eps_w, eps_w) on teng[0]
+        bp[:, c..c + 1] = teng.min(eps_w, eps_w) on teng[1]
+    }
+    if c + padded < c_pad {
+        ap[:, c + padded..c_pad] = teng.min(zero, zero) on teng[0]
+        bp[:, c + padded..c_pad] = teng.min(zero, zero) on teng[1]
+    }
+}
+
+def sink_store_p2(bp, r0, one32) {
+    if fp32_comb == 1 {
+        for r in 0..2 {
+            out_comb[r0 + r, :, :] = store bp[r * c..+c, ..c] on sdma[r]
+        }
+    } else {
+        buffer sh bf16[2 * c, div_ceil(c, 16) * 16]
+        sh[:, ..c] = teng.mul(bp[:, ..c], one32) on teng[0]
+        for r in 0..2 {
+            out_comb[r0 + r, :, :] = store sh[r * c..+c, ..c] on sdma[r]
+        }
+    }
+}
+
+def sink_store(b, r0, m, one32) {
+    if fp32_comb == 1 {
+        for r in 0..m {
+            out_comb[r0 + r, :, :] = store b[r][..c, ..c] on sdma[r % 2]
+        }
+    } else {
+        buffer sh[m] bf16[c, div_ceil(c, 16) * 16]
+        for r in 0..m {
+            sh[r][:, ..c] = teng.mul(b[r][..c, ..c], one32) on teng[r % 4]
+            out_comb[r0 + r, :, :] = store sh[r][:, ..c] on sdma[r % 2]
+        }
+    }
+}
+
+def store_gain_mix_u(acc, gv, r0, m, u_base, u_cnt) {
+    if fp32_mix == 1 {
+        buffer to fp32[m, d]
+        for r in 0..m {
+            to[r..+1, :] = teng.mul(acc[r..+1, :], gv) on teng[u_base + r % u_cnt]
+        }
+        out_mix[r0..+m, :] = store to[:, ..d] on sdma[0]
+    } else {
+        buffer to bf16[m, d]
+        for r in 0..m {
+            to[r..+1, :] = teng.mul(acc[r..+1, :], gv) on teng[u_base + r % u_cnt]
+        }
+        out_mix[r0..+m, :] = store to[:, ..d] on sdma[0]
+    }
+}
+
+def mix_compute_u(h, gate, r0, m, one32, u_base, u_cnt) {
+    buffer acc fp32[m, d_pad]
+    for p in 0..u_cnt {
+        let from = d_pad / 16 * p / u_cnt * 16
+        let end = d_pad / 16 * (p + 1) / u_cnt * 16
+        if end > from {
+            acc[:, from..end] = teng.mul(h[0][:, from..end], gate[:, ..1]) on teng[u_base + p]
+            for t in 1..c {
+                acc[:, from..end] = teng.mul_add(h[t][:, from..end], gate[:, t..+1], acc[:, from..end]) on teng[u_base + p]
+            }
+        }
+    }
+    if norm == 1 {
+        buffer totals[u_cnt] fp32[1, div_ceil(m, 16) * 16]
+        buffer squares[u_cnt] fp32[m, d]
+        for p in 0..u_cnt {
+            let from = d / 16 * p / u_cnt * 16
+            let end = d / 16 * (p + 1) / u_cnt * 16
+            let here = squares[p][:, ..end - from]
+            here[:] = teng.mul(acc[:, from..end], acc[:, from..end]) on teng[u_base + p]
+            sum_rows(totals[p], here, 1, m, end - from, sum_n, u_base + p)
+        }
+        for p in 1..u_cnt {
+            totals[0][:] = teng.add(totals[0], totals[p]) on teng[u_base]
+        }
+        inv_d = load mix_inv_d
+        eps_d = load mix_eps
+        apply_rms_u(acc, totals[0], m, inv_d, eps_d, u_base)
+        if fp32_k == 1 {
+            buffer gv fp32[1, d]
+            gv[0, :] = load gain[:] on sdma[1]
+            store_gain_mix_u(acc, gv, r0, m, u_base, u_cnt)
+        } else {
+            buffer gv bf16[1, d]
+            gv[0, :] = load gain[:] on sdma[1]
+            store_gain_mix_u(acc, gv, r0, m, u_base, u_cnt)
+        }
+    } else {
+        if fp32_mix == 1 {
+            out_mix[r0..+m, ..d] = store acc[:, ..d] on sdma[0]
+        } else {
+            buffer to bf16[m, d_pad]
+            for p in 0..u_cnt {
+                let from = d_pad / 16 * p / u_cnt * 16
+                let end = d_pad / 16 * (p + 1) / u_cnt * 16
+                if end > from {
+                    to[:, from..end] = teng.mul(acc[:, from..end], one32) on teng[u_base + p]
+                }
+            }
+            out_mix[r0..+m, ..d] = store to[:, ..d] on sdma[0]
+        }
+    }
+}
+
+def load_mix_gate_u(gate, proj, r0, m, exp2, one32, u) {
+    let g_pad = div_ceil(c, 16) * 16
+    if shifted == 1 {
+        if fp32_mg == 1 {
+            gate[:, ..c] = load prev_gates[r0..+m, mix_start..+c] on sdma[0]
+        } else {
+            buffer gs bf16[m, g_pad]
+            gs[:, ..c] = load prev_gates[r0..+m, mix_start..+c] on sdma[0]
+            gate[:] = teng.mul(gs, one32) on teng[u]
+        }
+    } else {
+        gate[:, ..c] = teng.mul(proj[:, mix_start..+c], one32) on teng[u]
+    }
+    if mix_sig == 1 {
+        mr_v = load m_log_rate
+        mm_v = load m_mag
+        ms_v = load m_shift
+        apply_squash_u(gate, mr_v, mm_v, ms_v, exp2, one32, u)
+    }
+}
+
+def load_h_mix(h, r0, m) {
+    for t in 0..c {
+        if has_update == 1 && emit_h == 1 {
+            h[t][:, ..d] = load out_h[r0..+m, t * d..+d] on sdma[t % 2]
+        } else {
+            h[t][:, ..d] = load hyper[r0..+m, t * d..+d] on sdma[t % 2]
+        }
+    }
+}
+
+def run_mix(proj, r0, m, exp2, one32) {
+    let g_pad = div_ceil(c, 16) * 16
+    buffer gate fp32[m, g_pad]
+    load_mix_gate_u(gate, proj, r0, m, exp2, one32, 0)
+    if fp32_h == 1 {
+        buffer h[c] fp32[m, d_pad]
+        load_h_mix(h, r0, m)
+        mix_compute_u(h, gate, r0, m, one32, 0, parts)
+    } else {
+        buffer h[c] bf16[m, d_pad]
+        load_h_mix(h, r0, m)
+        mix_compute_u(h, gate, r0, m, one32, 0, parts)
+    }
+}
+
+def get_seg2_proj(proj, r0, m, src_mode, one32) {
+    if src_mode == 1 {
+        load_proj_full(proj, r0, m, one32)
+    } else {
+        reduce_scratch_proj(proj, r0, m, one32)
+        store_proj_slice(proj, r0, m, 0, k, k_pad, one32)
+    }
+}
+
+def sink_body(proj, r0, m, low, zero, eps_w, exp2, to_exp2, one32, pack2) {
+    if pack2 == 1 {
+        buffer ap fp32[2 * c, c_pad]
+        buffer bp fp32[2 * c, c_pad]
+        buffer sp fp32[2 * c]
+        sink_init_p2(ap, bp, sp, proj, low, zero, eps_w, exp2, to_exp2)
+        for step in 0..steps {
+            if step % 2 == 0 {
+                sink_norm_p2(bp, ap, sp)
+            } else {
+                sink_norm_p2(ap, bp, sp)
+            }
+        }
+        sink_store_p2(bp, r0, one32)
+    } else {
+        buffer a[m] fp32[c_rows, c_pad]
+        buffer b[m] fp32[c_rows, c_pad]
+        buffer s[m] fp32[c_rows]
+        sink_init(a, b, s, proj, m, low, zero, eps_w, exp2, to_exp2)
+        for step in 0..steps {
+            if step % 2 == 0 {
+                sink_norm(b, a, s, m)
+            } else {
+                sink_norm(a, b, s, m)
+            }
+        }
+        sink_store(b, r0, m, one32)
+    }
+}
+
+def run_seg2_mix_h(h, gate, proj, r0, m, do_extra, pack2, u_base, u_cnt, low, zero, eps_w, exp2, to_exp2, one32) {
+    load_h_mix(h, r0, m)
+    if do_extra == 1 {
+        emit_extras(proj, r0, m, exp2, one32)
+    }
+    sink_body(proj, r0, m, low, zero, eps_w, exp2, to_exp2, one32, pack2)
+    mix_compute_u(h, gate, r0, m, one32, u_base, u_cnt)
+}
+
+def run_seg2_sink(r0, m, do_ex, src_mode, do_extra, do_mix) {
+    segment {
+        if do_ex == 1 {
+            exchange
+        }
+        one32 = load unity32
+        zero = load zero32
+        low = load least
+        eps_w = load sink_eps
+        exp2 = load exp2_table
+        to_exp2 = load log2e
+        buffer proj fp32[m, k_pad]
+        get_seg2_proj(proj, r0, m, src_mode, one32)
+        let pack2 = (m == 2 && 2 * c <= 8 && do_mix == 1 && parts >= 2)
+        if do_mix == 1 {
+            let overlap = ((m == 1 || pack2 == 1) && parts >= 2)
+            let u_base = 2 * overlap
+            let u_cnt = 2 * overlap + parts * (overlap == 0)
+            let g_pad = div_ceil(c, 16) * 16
+            buffer gate fp32[m, g_pad]
+            load_mix_gate_u(gate, proj, r0, m, exp2, one32, u_base)
+            if fp32_h == 1 {
+                buffer h[c] fp32[m, d_pad]
+                run_seg2_mix_h(h, gate, proj, r0, m, do_extra, pack2, u_base, u_cnt, low, zero, eps_w, exp2, to_exp2, one32)
+            } else {
+                buffer h[c] bf16[m, d_pad]
+                run_seg2_mix_h(h, gate, proj, r0, m, do_extra, pack2, u_base, u_cnt, low, zero, eps_w, exp2, to_exp2, one32)
+            }
+        } else {
+            if do_extra == 1 {
+                emit_extras(proj, r0, m, exp2, one32)
+            }
+            sink_body(proj, r0, m, low, zero, eps_w, exp2, to_exp2, one32, 0)
+        }
+    }
+}
+
+def load_seg2_proj_nostore(proj, r0, m, src_mode, one32) {
+    if src_mode == 1 {
+        load_proj_full(proj, r0, m, one32)
+    } else {
+        reduce_scratch_proj(proj, r0, m, one32)
+    }
+}
+
+def run_seg2_mix_only(r0, src_mode) {
+    segment {
+        exchange
+        one32 = load unity32
+        exp2 = load exp2_table
+        buffer proj fp32[1, k_pad]
+        if shifted == 0 {
+            load_seg2_proj_nostore(proj, r0, 1, src_mode, one32)
+        }
+        run_mix(proj, r0, 1, exp2, one32)
+    }
+}
+
+def run_seg2_dispatch(src_mode) {
+    if rows == 1 && seg2_mix == 1 {
+        if core == 0 {
+            run_seg2_sink(0, 1, 1, src_mode, 0, 0)
+        } else {
+            if core == 1 {
+                run_seg2_mix_only(0, src_mode)
+            } else {
+                if core == 2 && n_extra > 0 {
+                    segment {
+                        exchange
+                        one32 = load unity32
+                        exp2 = load exp2_table
+                        buffer proj fp32[1, k_pad]
+                        load_seg2_proj_nostore(proj, 0, 1, src_mode, one32)
+                        emit_extras(proj, 0, 1, exp2, one32)
+                    }
+                } else {
+                    segment {
+                        exchange
+                        one32 = load unity32
+                    }
+                }
+            }
+        }
+    } else {
+        if rows == 2 && seg2_mix == 1 {
+            if core < 2 {
+                run_seg2_sink(core, 1, 1, src_mode, 1, 0)
+            } else {
+                run_seg2_mix_only(core - 2, src_mode)
+            }
+        } else {
+            let s_cores = min(4, rows)
+            if core < s_cores {
+                let r_start = core * rows / s_cores
+                let r_end = (core + 1) * rows / s_cores
+                let r_own = r_end - r_start
+                for b in 0..div_ceil(r_own, tile_m) {
+                    let r0 = r_start + b * tile_m
+                    let m = min(tile_m, r_end - r0)
+                    run_seg2_sink(r0, m, b == 0, src_mode, 1, seg2_mix)
+                }
+            } else {
+                segment {
+                    exchange
+                    one32 = load unity32
+                }
+            }
+        }
+    }
+}
+
+def run_seg2_keep_sink(mix_keep, r0, m, d0, d_own, do_extra) {
+    let pack2 = (m == 2 && 2 * c <= 8 && parts >= 2)
+    let overlap = ((m == 1 || pack2 == 1) && parts >= 2 && d_own >= 32)
+    let u_base = 2 * overlap
+    let u_cnt = 2 * overlap + min(parts, d_own / 16) * (overlap == 0)
+    segment {
+        exchange
+        one32 = load unity32
+        zero = load zero32
+        low = load least
+        eps_w = load sink_eps
+        exp2 = load exp2_table
+        to_exp2 = load log2e
+        buffer ps[4] fp32[rows, sc_w]
+        load_ps_sum(ps, 0, rows)
+        buffer s_row_m fp32[1, div_ceil(rows, 16) * 16]
+        let msq_c = (fp32[div_ceil(rows, 16) * 16, 1] of s_row_m)[..rows, :]
+        msq_c[:] = teng.mul(ps[0][:, k + rms..k + rms + 1], one32) on teng[u_base]
+        buffer proj fp32[m, k_pad]
+        reduce_ps_proj(proj, ps[0], r0, m, one32)
+        store_proj_slice(proj, r0, m, 0, k, k_pad, one32)
+        if do_extra == 1 {
+            emit_extras(proj, r0, m, exp2, one32)
+        }
+        finish_mix_keep_col(mix_keep, msq_c, d0, d_own, u_base, u_cnt)
+        sink_body(proj, r0, m, low, zero, eps_w, exp2, to_exp2, one32, pack2)
+    }
+}
+
+def run_seg2_keep_only(mix_keep, d0, d_own, do_extra) {
+    segment {
+        exchange
+        one32 = load unity32
+        exp2 = load exp2_table
+        buffer ps[4] fp32[rows, sc_w]
+        load_ps_sum(ps, 0, rows)
+        if do_extra == 1 {
+            buffer proj fp32[rows, k_pad]
+            reduce_ps_proj(proj, ps[0], 0, rows, one32)
+            emit_extras(proj, 0, rows, exp2, one32)
+        }
+        finish_mix_keep_col(mix_keep, ps[0][:, k + rms..k + rms + 1], d0, d_own, 0, min(parts, d_own / 16))
+    }
+}
+
+if has_update == 1 {
+    let d_blocks = d / 16
+    let db0 = core * d_blocks / 4
+    let db1 = (core + 1) * d_blocks / 4
+    let d0 = db0 * 16
+    let d_own = (db1 - db0) * 16
+    if ex_split == 2 {
+        if need_mix_sq == 1 {
+            segment {
+                keep buffer mix_keep fp32[rows, d_own]
+                upd_seg1_run(mix_keep, 0, rows, d0, d_own, 1)
+            }
+            if rows == 1 {
+                if core == 0 {
+                    run_seg2_keep_sink(mix_keep, 0, 1, d0, d_own, 0)
+                } else {
+                    run_seg2_keep_only(mix_keep, d0, d_own, core == 1 && n_extra > 0)
+                }
+            } else {
+                let s_cores = min(4, rows)
+                if core < s_cores {
+                    let r_start = core * rows / s_cores
+                    let r_end = (core + 1) * rows / s_cores
+                    run_seg2_keep_sink(mix_keep, r_start, r_end - r_start, d0, d_own, 1)
+                } else {
+                    run_seg2_keep_only(mix_keep, d0, d_own, 0)
+                }
+            }
+        } else {
+            for b in 0..div_ceil(rows, tile_m) {
+                let r0 = b * tile_m
+                let m = min(tile_m, rows - r0)
+                segment {
+                    buffer dummy fp32[1, 16]
+                    upd_seg1_run(dummy, r0, m, d0, d_own, 0)
+                }
+            }
+            run_seg2_dispatch(2)
+        }
+    } else {
+        let k0 = core * k / 4
+        let own = (core + 1) * k / 4 - k0
+        let own_pad = div_ceil(own, 16) * 16
+        for b in 0..div_ceil(rows, tile_m) {
+            let r0 = b * tile_m
+            let m = min(tile_m, rows - r0)
+            segment {
+                one32 = load unity32
+                zero = load zero32
+                exp2 = load exp2_table
+                buffer proj fp32[m, own_pad]
+                if fp32_h == 1 {
+                    buffer h_curr[c] fp32[m, d_pad]
+                    upd_ksplit_seg1(proj, h_curr, r0, m, d0, d_own, k0, own, own_pad, one32, zero, exp2)
+                } else {
+                    buffer h_curr[c] bf16[m, d_pad]
+                    upd_ksplit_seg1(proj, h_curr, r0, m, d0, d_own, k0, own, own_pad, one32, zero, exp2)
+                }
+                store_proj_slice(proj, r0, m, k0, own, own_pad, one32)
+            }
+        }
+        run_seg2_dispatch(1)
+    }
+} else {
+    if ex_split == 2 {
+        let n_blocks = n / 16
+        let b0 = core * n_blocks / 4
+        let b1 = (core + 1) * n_blocks / 4
+        let n0 = b0 * 16
+        let n_own = (b1 - b0) * 16
+        for b in 0..div_ceil(rows, tile_m) {
+            let r0 = b * tile_m
+            let m = min(tile_m, rows - r0)
+            segment {
+                proj_conv_part(r0, m, n0, n_own)
+            }
+        }
+        run_seg2_dispatch(2)
+    } else {
+        let k0 = core * k / 4
+        let own = (core + 1) * k / 4 - k0
+        let own_pad = div_ceil(own, 16) * 16
+        for b in 0..div_ceil(rows, tile_m) {
+            let r0 = b * tile_m
+            let m = min(tile_m, rows - r0)
+            segment {
+                one32 = load unity32
+                zero = load zero32
+                buffer proj fp32[m, own_pad]
+                proj_tiled(proj, r0, m, k0, own, own_pad, one32, zero)
+                store_proj_slice(proj, r0, m, k0, own, own_pad, one32)
+            }
+        }
+        run_seg2_dispatch(1)
+    }
+}

@@ -1,10 +1,10 @@
-//! Shared Sinkhorn-Knopp chain matcher for 4-stream mHC rules.
+//! Shared Sinkhorn-Knopp chain matcher for mHC rules.
 
 use tessera_graph::{Op, Stage, View};
 use tessera_lower::{T, Term, Tree};
 
 /// Peels one bare or padded Sinkhorn row step.
-fn peel_sinkhorn_step(tree: &Tree, cur: T, rank: usize) -> Option<(T, Option<f32>)> {
+fn peel_sinkhorn_step(tree: &Tree, cur: T, rank: usize, c: usize) -> Option<(T, Option<f32>)> {
     let n = tree.node(cur);
     if n.shape.len() != rank {
         return None;
@@ -18,7 +18,7 @@ fn peel_sinkhorn_step(tree: &Tree, cur: T, rank: usize) -> Option<(T, Option<f32
     else {
         return None;
     };
-    if axis as usize != rank - 1 || tree.eval(start) != Some(0) || n.shape[rank - 1] != 4 {
+    if axis as usize != rank - 1 || tree.eval(start) != Some(0) || n.shape[rank - 1] != c {
         return None;
     }
     let us = n.args[0];
@@ -36,7 +36,7 @@ fn peel_sinkhorn_step(tree: &Tree, cur: T, rank: usize) -> Option<(T, Option<f32
     if tree.root(pad)
         || xn.shape.len() != rank
         || pn.shape.len() != rank
-        || xn.shape[rank - 1] != 4
+        || xn.shape[rank - 1] != c
         || pn.shape[rank - 1] != 1
     {
         return None;
@@ -84,23 +84,28 @@ pub fn swaps_tail(order: &[u32], rank: usize) -> bool {
             .all(|(i, &ax)| ax as usize == i)
 }
 
-/// Matches a Sinkhorn chain, returning softmax input, iterations and eps.
-pub fn sinkhorn_chain(tree: &Tree, at: T) -> Option<(T, usize, f32)> {
+/// Matches any square `c >= 2` Sinkhorn chain.
+pub fn sinkhorn_square(tree: &Tree, at: T) -> Option<(T, usize, usize, f32, bool)> {
     let end = tree.node(at);
     let rank = end.shape.len();
-    if rank < 2 || end.shape[rank - 2..] != [4, 4] {
+    if rank < 2 {
         return None;
     }
-    let (mut cur, mut steps, mut pad_eps) = (at, 0usize, None::<f32>);
-    while let Some((perm_id, pe)) = peel_sinkhorn_step(tree, cur, rank) {
+    let c = end.shape[rank - 1];
+    if c < 2 || end.shape[rank - 2] != c {
+        return None;
+    }
+    let (mut cur, mut steps, mut pads, mut pad_eps) = (at, 0usize, 0usize, None::<f32>);
+    while let Some((perm_id, pe)) = peel_sinkhorn_step(tree, cur, rank, c) {
         if cur != at && tree.root(cur) {
             return None;
         }
         if let Some(v) = pe {
-            if pad_eps.is_some_and(|p| (p - v).abs() > 1e-12) {
+            if !v.is_finite() || pad_eps.is_some_and(|p| (p - v).abs() > 1e-12) {
                 return None;
             }
             pad_eps = Some(v);
+            pads += 1;
         }
         let perm = tree.node(perm_id);
         let Term::Op(Op::View(View::Permute(ref order))) = perm.term else {
@@ -115,18 +120,24 @@ pub fn sinkhorn_chain(tree: &Tree, at: T) -> Option<(T, usize, f32)> {
         cur = perm.args[0];
         steps += 1;
     }
-    if steps == 0 || steps.is_multiple_of(2) || tree.root(cur) {
+    if steps == 0 || steps.is_multiple_of(2) || (pads != 0 && pads != steps) || tree.root(cur) {
         return None;
     }
     let Term::Stage(Stage::Shift(eps)) = tree.node(cur).term else {
         return None;
     };
-    if pad_eps.is_some_and(|p| (p - eps).abs() > 1e-12) {
+    if !eps.is_finite() || pad_eps.is_some_and(|p| (p - eps).abs() > 1e-12) {
         return None;
     }
     let sm = tree.node(cur).args[0];
     if tree.root(sm) || tree.node(sm).term != Term::Stage(Stage::Softmax) {
         return None;
     }
-    Some((tree.node(sm).args[0], steps.div_ceil(2), eps))
+    Some((tree.node(sm).args[0], c, steps.div_ceil(2), eps, pads > 0))
+}
+
+/// Matches a 4x4 Sinkhorn chain, returning input, iterations and eps.
+pub fn sinkhorn_chain(tree: &Tree, at: T) -> Option<(T, usize, f32)> {
+    let (input, c, iters, eps, _) = sinkhorn_square(tree, at)?;
+    (c == 4).then_some((input, iters, eps))
 }

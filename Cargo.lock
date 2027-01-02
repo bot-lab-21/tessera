@@ -4708,6 +4708,7 @@ name = "tessera-npu-hyper"
 version = "0.1.0"
 dependencies = [
  "tessera-ax8860-axk",
+ "tessera-ax8860-rows",
  "tessera-composites",
  "tessera-graph",
  "tessera-interp",
