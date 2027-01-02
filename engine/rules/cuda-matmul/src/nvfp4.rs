@@ -232,50 +232,26 @@ mod base {
         };
         check_grid(kernel.grid())?;
         if packed {
-            let groups = m * k / 16;
-            u32::try_from(groups).ok()?;
             let (pack_mode, words, pack_scale) = if mode == FastMode::MmaPfTiled {
-                let nc = k / 64;
-                let m_blk = m.div_ceil(128);
-                let words = m_blk.checked_mul(nc)?.checked_mul(4096)?;
+                let words = m.div_ceil(128).checked_mul(k / 64)?.checked_mul(4096)?;
                 words.checked_mul(4)?;
                 (PackMode::Bf16Tiled, words, None)
             } else if dyn_a4 {
-                let ns = k.div_ceil(128);
-                let m_blk = m.div_ceil(256).checked_mul(2)?;
-                let words = m_blk
-                    .checked_mul(ns)?
-                    .checked_mul(2304)?
-                    .checked_add(m_blk.checked_mul(128)?)?;
-                words.checked_mul(4)?;
-                (PackMode::DynTiled, words, None)
+                crate::nvfp4_large_m::tiled_pack_layout(m, k, true, None)?
             } else {
                 let s = scale?;
                 match mode {
                     FastMode::A4M16 | FastMode::A4M32 | FastMode::A4M64 => {
-                        (PackMode::Planar, groups / 4 * 9, Some(s))
+                        (PackMode::Planar, m * k / 64 * 9, Some(s))
                     }
                     FastMode::A4Pf => {
-                        let ns = k.div_ceil(128);
-                        let m_blk = m.div_ceil(256).checked_mul(2)?;
-                        let words = m_blk.checked_mul(ns)?.checked_mul(2304)?;
-                        words.checked_mul(4)?;
-                        (PackMode::Tiled, words, Some(s))
+                        crate::nvfp4_large_m::tiled_pack_layout(m, k, false, Some(s))?
                     }
-                    _ => (PackMode::Legacy, groups / 4 * 9, Some(s)),
+                    _ => (PackMode::Legacy, m * k / 64 * 9, Some(s)),
                 }
             };
-            let pack = Pack {
-                groups,
-                m,
-                k,
-                words,
-                scale: pack_scale,
-                bf: site.x_bf16,
-                mode: pack_mode,
-                tune,
-            };
-            check_grid(pack.grid())?;
+            let layout = (pack_mode, words, pack_scale);
+            let pack_d = pack_draft(site.x_t, site.x_bf16, (m, k), layout, tune)?;
             let make_mm = |src: Read| {
                 scale
                     .filter(|_| mode == FastMode::A4Pf)
@@ -296,10 +272,7 @@ mod base {
                     })
                     .unwrap_or_else(|| group.draft(kernel, src, m))
             };
-            let mut drafts = vec![
-                Draft::new(pack, [site.x_t], words).choice(0),
-                make_mm(Read::Draft(0)).choice(0),
-            ];
+            let mut drafts = vec![pack_d.choice(0), make_mm(Read::Draft(0)).choice(0)];
             if let Some(fused) = crate::nvfp4_fuse::try_fused_pack(
                 tree, at, site.x_t, m, k, pack_mode, words, pack_scale,
             ) {
@@ -329,6 +302,41 @@ mod base {
         }
         Some(Ok(vec![group.draft(kernel, Read::Node(site.x_t), m)]))
     }
+}
+
+pub(crate) use base::Tune as Nv4Tune;
+
+pub(crate) fn nv4_tune(tree: &Tree, m: usize) -> Nv4Tune {
+    PORT.tune(
+        &tree.knobs,
+        &Target {
+            rows: m as u64,
+            chip: &tree.chip,
+        },
+    )
+}
+
+pub(crate) fn pack_draft(
+    x_t: T,
+    bf: bool,
+    (m, k): (usize, usize),
+    (mode, words, scale): (PackMode, usize, Option<f32>),
+    tune: Nv4Tune,
+) -> Option<Draft> {
+    let groups = m * k / 16;
+    u32::try_from(groups).ok()?;
+    let pack = Pack {
+        groups,
+        m,
+        k,
+        words,
+        scale,
+        bf,
+        mode,
+        tune,
+    };
+    check_grid(pack.grid())?;
+    Some(Draft::new(pack, [x_t], words))
 }
 
 #[allow(clippy::too_many_arguments)]

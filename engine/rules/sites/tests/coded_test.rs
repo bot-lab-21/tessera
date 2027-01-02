@@ -10,7 +10,7 @@ use tessera_lower::testing::{
     reshape_one, stage,
 };
 use tessera_lower::{ByBackend, Device, Draft, Kernel, Needs, Source, T, Tree, Wants, lower};
-use tessera_sites::Coded;
+use tessera_sites::{Coded, conv_halo_words};
 use tessera_testkit::graphs::push_node;
 
 #[derive(Clone, Copy, Debug, Kernel)]
@@ -174,5 +174,16 @@ fn clamp_swiglu_posts() {
         } else {
             assert_eq!(lower(&g, 0, &[(Rows, 8)], &dev).unwrap().steps.len(), 1);
         }
+    }
+}
+
+#[test]
+fn conv_halo_15480() {
+    let (m, n, tile_m) = (15_480usize, 7_680usize, 256usize);
+    let mb = m.div_ceil(tile_m);
+    for seqs in [1usize, 4, 64] {
+        let got = conv_halo_words(m, n, seqs, tile_m).unwrap();
+        assert!(got >= mb * 2 * n + seqs * 3 * n);
+        assert!(got >= seqs * 4 * n + (n / 128) * 2 * seqs);
     }
 }

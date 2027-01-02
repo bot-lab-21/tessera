@@ -476,6 +476,69 @@ TESSERA_FN void nv4_emit_fp4_tile(
 }
 #endif
 
+TESSERA_FN uint4 nv4_bf16_shfl_x4(u32 p0, u32 p1, u32 p2, u32 p3, u32 q) {
+    u32 s01 = __shfl_xor_sync(0xffffffffu, (q & 1u) ? p0 : p1, 1u, 4);
+    u32 s23 = __shfl_xor_sync(0xffffffffu, (q & 1u) ? p2 : p3, 1u, 4);
+    u32 lo0 = (q & 1u) ? s01 : p0;
+    u32 lo1 = (q & 1u) ? p1  : s01;
+    u32 hi0 = (q & 1u) ? s23 : p2;
+    u32 hi1 = (q & 1u) ? p3  : s23;
+    u32 x0 = __shfl_xor_sync(0xffffffffu, (q & 2u) ? lo0 : hi0, 2u, 4);
+    u32 x1 = __shfl_xor_sync(0xffffffffu, (q & 2u) ? lo1 : hi1, 2u, 4);
+    return make_uint4(
+        (q & 2u) ? x0  : lo0,
+        (q & 2u) ? x1  : lo1,
+        (q & 2u) ? hi0 : x0,
+        (q & 2u) ? hi1 : x1);
+}
+
+// Zero-SMEM vectorized BF16 epilogue using 4-shuffle quad transpose.
+template <u32 MI, bool FULL_TILE, u32 DYN_MODE>
+TESSERA_FN void nv4_epi_bf16_shfl(
+    const float (&acc)[MI][4][4], u16* y16,
+    u64 r0_base, u64 c0_base, u32 m, u32 nt,
+    float w_head, float static_head, bool dyn_sc, const float* row_scales,
+    u32 r, u32 q) {
+    u64 cc = c0_base + (u64(q) << 3u);
+    bool c_ok = FULL_TILE || (cc + 7u < nt);
+#pragma unroll
+    for (u32 j = 0u; j < MI; j++) {
+        u64 r_a = r0_base + j * 16u + r;
+        float h0, h1;
+        if constexpr (DYN_MODE == 0u) {
+            h0 = static_head;
+            h1 = static_head;
+        } else if constexpr (DYN_MODE == 1u) {
+            if constexpr (FULL_TILE) {
+                h0 = w_head * __ldg(row_scales + r_a);
+                h1 = w_head * __ldg(row_scales + r_a + 8u);
+            } else {
+                h0 = w_head * ((r_a < m) ? __ldg(row_scales + r_a) : 0.0f);
+                h1 = w_head * ((r_a + 8u < m) ? __ldg(row_scales + r_a + 8u) : 0.0f);
+            }
+        } else {
+            h0 = dyn_sc ? (w_head * ((r_a < m) ? __ldg(row_scales + r_a) : 0.0f)) : static_head;
+            h1 = dyn_sc ? (w_head * ((r_a + 8u < m) ? __ldg(row_scales + r_a + 8u) : 0.0f)) : static_head;
+        }
+        uint4 v0 = nv4_bf16_shfl_x4(
+            tessera::prim::to_bf16x2(acc[j][0][0] * h0, acc[j][0][1] * h0),
+            tessera::prim::to_bf16x2(acc[j][1][0] * h0, acc[j][1][1] * h0),
+            tessera::prim::to_bf16x2(acc[j][2][0] * h0, acc[j][2][1] * h0),
+            tessera::prim::to_bf16x2(acc[j][3][0] * h0, acc[j][3][1] * h0), q);
+        if (FULL_TILE || (r_a < m && c_ok)) {
+            nv4_st_cs_u4(reinterpret_cast<uint4*>(y16 + r_a * nt + cc), v0);
+        }
+        uint4 v1 = nv4_bf16_shfl_x4(
+            tessera::prim::to_bf16x2(acc[j][0][2] * h1, acc[j][0][3] * h1),
+            tessera::prim::to_bf16x2(acc[j][1][2] * h1, acc[j][1][3] * h1),
+            tessera::prim::to_bf16x2(acc[j][2][2] * h1, acc[j][2][3] * h1),
+            tessera::prim::to_bf16x2(acc[j][3][2] * h1, acc[j][3][3] * h1), q);
+        if (FULL_TILE || (r_a + 8u < m && c_ok)) {
+            nv4_st_cs_u4(reinterpret_cast<uint4*>(y16 + (r_a + 8u) * nt + cc), v1);
+        }
+    }
+}
+
 // DYN_MODE: 0 static, 1 dynamic, 2 runtime.
 template <u32 MI, u32 EPI_STRIDE, bool FULL_TILE, u32 DYN_MODE, bool DUAL_ROW>
 TESSERA_FN void nv4_epi_bf16_vec(

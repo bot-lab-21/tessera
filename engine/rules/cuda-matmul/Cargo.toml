@@ -12,8 +12,10 @@ tessera-device = { workspace = true }
 tessera-graph = { workspace = true }
 tessera-linear = { workspace = true }
 tessera-lower = { workspace = true }
+tessera-sites = { workspace = true }
 
 [dev-dependencies]
+tessera-cuda-conv = { workspace = true }
 tessera-device-linear = { workspace = true }
 tessera-gpukit = { workspace = true }
 tessera-interp = { workspace = true }

@@ -349,3 +349,67 @@ pub fn ref_out(g: &Graph, weights: &[Tensor], ins: &[Tensor]) -> Vec<f32> {
         .to_f32()
         .expect("to_f32")
 }
+
+/// Ragged `matmul -> conv_rows -> silu [-> rms [-> scale]]` test graph.
+pub fn conv_rows_graph(m_max: u64, k: u64, n: u64, rms_dim: u64, scale: f32) -> Graph {
+    use tessera_graph::DimName::{Ffn, Hidden};
+    use tessera_graph::{Act, DimExpr, EntryKind, Port, Role};
+    use tessera_trace::{Linear, Model, Taps, Weights};
+
+    const WIN: DimName = DimName::named("Win");
+
+    #[derive(Weights)]
+    struct ConvW {
+        #[shape(Hidden, Ffn)]
+        w: Linear,
+        #[shape(Ffn, WIN)]
+        cw: Taps,
+    }
+
+    let m = Model::new(vec![
+        Dim::fixed(Seqs, 2),
+        Dim::bounded(Rows, m_max),
+        Dim::fixed(Hidden, k),
+        Dim::fixed(Ffn, n),
+        Dim::fixed(WIN, 4),
+    ]);
+    let w: ConvW = tessera_trace::declare(&m);
+    let st = m.kept(TensorType::new(
+        vec![Seqs.into(), 3u64.into(), Ffn.into()],
+        DType::F32,
+    ));
+    let [x, slots, pos] = m.entry(
+        EntryKind::Forward,
+        [
+            Port {
+                role: Role::Logits,
+                ty: TensorType::new(vec![Rows.into(), Hidden.into()], DType::F32),
+            },
+            Port {
+                role: Role::Slots,
+                ty: TensorType::new(vec![Rows.into()], DType::U32),
+            },
+            Port {
+                role: Role::Positions,
+                ty: TensorType::new(vec![Rows.into()], DType::U32),
+            },
+        ],
+    );
+    let mut y = x
+        .matmul(&w.w)
+        .conv_rows(&w.cw, 1, &st, [&slots, &pos])
+        .act(Act::Silu);
+    if let Some(heads) = n.checked_div(rms_dim) {
+        y = y
+            .reshape(vec![
+                Rows.into(),
+                DimExpr::from(heads),
+                DimExpr::from(rms_dim),
+            ])
+            .rms(1e-6);
+        if scale != 1.0 {
+            y = y.scale(scale);
+        }
+    }
+    opt_bf16_x(m.finish([(Role::Logits, &y)]), true)
+}

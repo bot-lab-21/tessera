@@ -6,15 +6,18 @@ use common::{
     edge_rows, live_cuda, logits_port, make_dev, quant_dyn_rows, quant_static, run_plan,
     set_bf16_inputs,
 };
+use tessera_cuda_conv as _;
 use tessera_cuda_matmul as _;
 use tessera_device_linear as _;
-use tessera_graph::{Act, DType, Dim, DimExpr, DimName::Rows, Graph, PathSeg, TensorType};
+use tessera_graph::DimName::{Rows, Seqs};
+use tessera_graph::{Act, DType, Dim, DimExpr, Graph, PathSeg, TensorType};
+use tessera_interp::Tensor;
 use tessera_kernels as _;
 use tessera_linear as _;
-use tessera_lower::form::{BF16_FORM, F32_FORM, named};
-use tessera_lower::{Pins, Settings, lower};
+use tessera_lower::form::{BF16_FORM, F32_FORM, Load as Stored, named};
+use tessera_lower::{Compute, Device, Pins, Settings, lower};
 use tessera_rule_cases::testing::cuda::{
-    assert_close, gpu_out, opt_bf16_x, ref_out, step_text, with_knobs,
+    assert_close, conv_rows_graph, cuda_gb10, gpu_out, opt_bf16_x, ref_out, step_text, with_knobs,
 };
 use tessera_rule_cases::testing::linear::{pin_projs, prefix_def, proj_graph, rand_tensor};
 use tessera_rule_cases::testing::picked::act_in;
@@ -603,4 +606,228 @@ fn pna_glu_resid() {
     assert_eq!(got[1], want[1], "preserved residual must be bit-exact");
     assert!(got[0].iter().all(|v| v.is_finite()));
     assert_close(&want[0], &got[0], 0.9999, 0.25, "pna_glu_pack_down");
+}
+
+fn conv_dev(w_form: &'static dyn Stored, y_form: &'static dyn Stored, knobs: &[&str]) -> Device {
+    let nv = named("nvfp4").unwrap();
+    let mut pins = Pins::all(BF16_FORM).pin("w", nv).pin("cw", w_form);
+    (pins.activations, pins.outputs) = (BF16_FORM, y_form);
+    let mut dev = Device::guess(&Settings::default())
+        .on(cuda_gb10("sm_121"))
+        .pinned(pins)
+        .with_compute(Compute::Bf16);
+    dev.knobs.parse("nvfp4:a4=2").unwrap();
+    for k in knobs {
+        dev.knobs.parse(k).unwrap();
+    }
+    dev
+}
+
+#[test]
+fn nvfp4_conv_parity() {
+    let nv = named("nvfp4").unwrap();
+    let live = live_cuda(true);
+    let mut rng = Noise(0x4C0F);
+    let cases = [
+        (
+            258usize,
+            256usize,
+            256usize,
+            0u64,
+            1.0f32,
+            BF16_FORM,
+            BF16_FORM,
+            "cuda_nvfp4_large_m_conv_silu",
+        ),
+        (
+            385,
+            192,
+            512,
+            128,
+            0.08838835,
+            BF16_FORM,
+            BF16_FORM,
+            "cuda_nvfp4_large_m_conv_rms",
+        ),
+        (
+            260,
+            256,
+            256,
+            64,
+            1.0,
+            F32_FORM,
+            F32_FORM,
+            "cuda_nvfp4_large_m_conv_rms",
+        ),
+        (
+            260,
+            256,
+            256,
+            32,
+            0.5,
+            BF16_FORM,
+            BF16_FORM,
+            "cuda_nvfp4_large_m_conv_rms",
+        ),
+    ];
+    for (m, k, n, rms, sc, cw_form, y_form, want_k) in cases {
+        let g = conv_rows_graph(512, k as u64, n as u64, rms, sc);
+        let d_on = conv_dev(cw_form, y_form, &[]);
+        let d_off = conv_dev(cw_form, y_form, &["nvfp4_conv_fuse:enabled=0"]);
+        let p_on = lower(&g, 0, &[(Seqs, 2), (Rows, m as u64)], &d_on).unwrap();
+        let p_off = lower(&g, 0, &[(Seqs, 2), (Rows, m as u64)], &d_off).unwrap();
+        let ns_on: Vec<_> = p_on.steps.iter().map(|s| s.kernel.name()).collect();
+        let ns_off: Vec<_> = p_off.steps.iter().map(|s| s.kernel.name()).collect();
+        assert!(ns_on.contains(&want_k), "{ns_on:?}");
+        assert!(!ns_on.contains(&"conv_span_cuda_bf16"));
+        assert!(!ns_on.contains(&"conv_span_cuda_f32"));
+        assert!(!ns_off.contains(&want_k));
+
+        let Some(set) = &live else { continue };
+        let w = rand_tensor(&mut rng, vec![n, k], 0.08, nv);
+        let cw = rand_tensor(&mut rng, vec![n, 4], 0.5, cw_form);
+        let mk_x = |r: &mut Noise, rows: usize| {
+            let v: Vec<f32> = (0..rows * k).map(|_| r.draw()).collect();
+            act_in(vec![rows, k], &v, true)
+        };
+        let (x0, x1) = (mk_x(&mut rng, m), mk_x(&mut rng, 256));
+        let s0 = Tensor::u32(vec![m], vec![0; m]);
+        let p0 = Tensor::u32(vec![m], (0..m as u32).collect());
+        let s1 = Tensor::u32(vec![256], vec![0; 256]);
+        let p1 = Tensor::u32(vec![256], (m as u32..(m + 256) as u32).collect());
+        let sr = Tensor::u32(vec![256], (0..256).map(|i| (i & 1) as u32).collect());
+        let pr = Tensor::u32(
+            vec![256],
+            (0..256)
+                .map(|i| match i {
+                    10 | 12 => 5,
+                    40 => 0,
+                    _ => (i / 2) as u32,
+                })
+                .collect(),
+        );
+        let run_seq = |knobs: &[&str]| {
+            let dev = conv_dev(cw_form, y_form, knobs);
+            let pl0 = lower(&g, 0, &[(Seqs, 2), (Rows, m as u64)], &dev).unwrap();
+            let pl1 = lower(&g, 0, &[(Seqs, 2), (Rows, 256)], &dev).unwrap();
+            let mut r = tessera_run::open(pl0, set).unwrap();
+            r.load(0, w.view()).unwrap();
+            r.load(1, cw.view()).unwrap();
+            let o0 = r.run(&[x0.view(), s0.view(), p0.view()]).unwrap()[0]
+                .floats()
+                .unwrap()
+                .to_vec();
+            r.replan(&pl1).unwrap();
+            let o1 = r.run(&[x1.view(), s1.view(), p1.view()]).unwrap()[0]
+                .floats()
+                .unwrap()
+                .to_vec();
+            let o2 = r.run(&[x1.view(), sr.view(), pr.view()]).unwrap()[0]
+                .floats()
+                .unwrap()
+                .to_vec();
+            (o0, o1, o2)
+        };
+        let (w0, w1, w2) = run_seq(&["nvfp4_conv_fuse:enabled=0"]);
+        let (g0, g1, g2) = run_seq(&[]);
+        assert_close(&w0, &g0, 0.9998, 5e-2, &format!("single_m{m}_r{rms}"));
+        assert_close(&w1, &g1, 0.9998, 5e-2, &format!("cont_m{m}_r{rms}"));
+        assert_close(&w2, &g2, 0.9998, 5e-2, &format!("ragged_m{m}_r{rms}"));
+    }
+}
+
+#[test]
+fn nvfp4_conv_c4_15480() {
+    let (m, k, n, seqs) = (15_480usize, 256usize, 512usize, 2usize);
+    let g = conv_rows_graph(16_384, k as u64, n as u64, 128, 0.08838835);
+    let d_on = conv_dev(BF16_FORM, BF16_FORM, &[]);
+    let p_on = lower(&g, 0, &[(Seqs, seqs as u64), (Rows, m as u64)], &d_on).unwrap();
+    let conv_step = p_on
+        .steps
+        .iter()
+        .find(|s| s.kernel.name() == "cuda_nvfp4_large_m_conv_rms")
+        .expect("conv rms step at M=15480");
+    assert_eq!(
+        p_on.steps
+            .iter()
+            .filter(|s| s.kernel.name() == "conv_span_cuda_bf16")
+            .count(),
+        0
+    );
+    let mb = m.div_ceil(256);
+    assert!(conv_step.also[0].len >= mb * 2 * n + seqs * 3 * n);
+
+    let Some(set) = live_cuda(true) else { return };
+    let nv = named("nvfp4").unwrap();
+    let mut rng = Noise(0xC415);
+    let mc = 520usize;
+    let gc = conv_rows_graph(520, k as u64, n as u64, 128, 0.08838835);
+    let w = rand_tensor(&mut rng, vec![n, k], 0.08, nv);
+    let cw = rand_tensor(&mut rng, vec![n, 4], 0.5, BF16_FORM);
+    let xv: Vec<f32> = (0..mc * k).map(|_| rng.draw()).collect();
+    let x = act_in(vec![mc, k], &xv, true);
+    // C4 multi-seq, bucket-padded, exact-256-padded, and cross-tile duplicate.
+    let cases: [(&str, Vec<u32>, Vec<u32>); 4] = [
+        (
+            "c4_mix",
+            (0..mc)
+                .map(|i| if (1..=399).contains(&i) { 1 } else { 0 })
+                .collect(),
+            (0..mc)
+                .map(|i| match i {
+                    0 => 10,
+                    1..=399 => (i - 1) as u32,
+                    _ => (i - 400 + 11) as u32,
+                })
+                .collect(),
+        ),
+        (
+            "pad_tail",
+            vec![0; mc],
+            (0..mc).map(|i| i.min(399) as u32).collect(),
+        ),
+        (
+            "pad_256",
+            vec![0; mc],
+            (0..mc).map(|i| i.min(255) as u32).collect(),
+        ),
+        (
+            "xdup_256",
+            (0..mc)
+                .map(|i| if (251..256).contains(&i) { 1 } else { 0 })
+                .collect(),
+            (0..mc)
+                .map(|i| match i {
+                    250 => 5,
+                    251..256 => (i - 251) as u32,
+                    256.. => (i - 251) as u32,
+                    _ => i as u32,
+                })
+                .collect(),
+        ),
+    ];
+    for (tag, sv, pv) in cases {
+        let s = Tensor::u32(vec![mc], sv);
+        let p = Tensor::u32(vec![mc], pv);
+        let run = |knobs: &[&str]| {
+            let dev = conv_dev(BF16_FORM, BF16_FORM, knobs);
+            let pl = lower(&gc, 0, &[(Seqs, seqs as u64), (Rows, mc as u64)], &dev).unwrap();
+            let mut r = tessera_run::open(pl, &set).unwrap();
+            r.load(0, w.view()).unwrap();
+            r.load(1, cw.view()).unwrap();
+            let o0 = r.run(&[x.view(), s.view(), p.view()]).unwrap()[0]
+                .floats()
+                .unwrap()
+                .to_vec();
+            let o1 = r.run(&[x.view(), s.view(), p.view()]).unwrap()[0]
+                .floats()
+                .unwrap()
+                .to_vec();
+            (o0, o1)
+        };
+        let (w0, w1) = run(&["nvfp4_conv_fuse:enabled=0"]);
+        let (g0, g1) = run(&[]);
+        assert_close(&w0, &g0, 0.9998, 5e-2, &format!("{tag}_s0"));
+        assert_close(&w1, &g1, 0.9998, 5e-2, &format!("{tag}_s1"));
+    }
 }

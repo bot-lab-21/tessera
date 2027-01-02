@@ -1,7 +1,8 @@
 //! Matched causal conv sites and fused post-ops.
 
 use tessera_graph::{Act, Op, Stage, View};
-use tessera_lower::{T, Term, Tree};
+use tessera_lower::form::{Load as Stored, plain};
+use tessera_lower::{Keeping, T, Term, Tree};
 
 /// A fused conv site: node, post mode, scale, residual.
 pub struct ConvSite {
@@ -131,6 +132,89 @@ fn rms_silu_conv(tree: &Tree, at: T) -> Option<ConvSite> {
         mid_flags: silu_mid | (u8::from(rms_bf) << 2),
         rms_dim,
         eps,
+    })
+}
+
+/// Scratch words for tiled causal-conv halo and ragged history.
+pub fn conv_halo_words(m: usize, n: usize, seqs: usize, tile_m: usize) -> Option<usize> {
+    let mb = m.div_ceil(tile_m);
+    let halo = mb.checked_mul(4)?.checked_mul(n)?.div_ceil(2);
+    let state = seqs.checked_mul(3)?.checked_mul(n)?;
+    let slow = seqs.checked_mul(4)?.checked_mul(n)?;
+    let meta = (n / 128).checked_mul(2)?.checked_mul(seqs)?;
+    Some(halo.checked_add(state)?.max(slow.checked_add(meta)?))
+}
+
+/// Parsed stateful 4-tap conv site above a matmul output.
+pub struct ConvRaw {
+    pub raw_x: T,
+    pub conv_w: T,
+    pub slots: T,
+    pub pos: T,
+    pub st_idx: u32,
+    pub seqs: usize,
+    pub rms_dim: usize,
+    pub y_bf16: bool,
+    pub io_flags: u8,
+    pub eps: f32,
+    pub conv_scale: f32,
+    pub w_form: &'static dyn Stored,
+}
+
+/// Matches a stateful 4-tap conv+SiLU[+RMS+scale] site above an unshared input.
+pub fn match_conv_raw(tree: &Tree, at: T) -> Option<ConvRaw> {
+    if tree.keeping() != Keeping::Stores {
+        return None;
+    }
+    let site = match_conv_site(tree, at)?;
+    if !matches!(site.post, 4 | 5) || site.res.is_some() {
+        return None;
+    }
+    let rms_dim = if site.post == 5 { site.rms_dim } else { 0 };
+    if rms_dim != 0 && !matches!(rms_dim, 4 | 8 | 16 | 32 | 64 | 128) {
+        return None;
+    }
+    let cnode = tree.node(site.conv);
+    let Term::Op(Op::Conv(c)) = cnode.term else {
+        return None;
+    };
+    let (Some(st_idx), &[raw_x, conv_w, slots, pos]) = (c.state, &cnode.args[..]) else {
+        return None;
+    };
+    if c.dilation != 1
+        || cnode.shape.len() != 2
+        || tree.root(raw_x)
+        || tree.outputs.iter().any(|(o, _)| *o == raw_x)
+        || tree.appends(raw_x)
+    {
+        return None;
+    }
+    let w_form = plain(tree.node(conv_w).form);
+    if !f32_or_bf16(w_form.name()) {
+        return None;
+    }
+    let y_bf16 = match plain(tree.node(at).form).name() {
+        "bf16" => true,
+        "f32" => false,
+        _ => return None,
+    };
+    let seqs = *tree.fixed_kept(st_idx)?.first()?;
+    if seqs == 0 {
+        return None;
+    }
+    Some(ConvRaw {
+        raw_x,
+        conv_w,
+        slots,
+        pos,
+        st_idx,
+        seqs,
+        rms_dim,
+        y_bf16,
+        io_flags: 1u8 | (u8::from(y_bf16) << 2) | (site.mid_flags << 3),
+        eps: site.eps,
+        conv_scale: site.scale,
+        w_form,
     })
 }
 
