@@ -8,6 +8,7 @@ description = "AX8860P rules for kept rows, rotary positions and attention"
 
 [dependencies]
 tessera-ax8860-axk = { workspace = true }
+tessera-composites = { workspace = true }
 tessera-graph = { workspace = true }
 tessera-kernels = { workspace = true }
 tessera-lower = { workspace = true }
@@ -15,6 +16,7 @@ tessera-sites = { workspace = true }
 
 [dev-dependencies]
 tessera-ax8860-axk = { workspace = true, features = ["testutil"] }
+tessera-ax8860-rows = { workspace = true }
 tessera-interp = { workspace = true }
 tessera-rule-cases = { workspace = true }
 tessera-testkit = { workspace = true }

@@ -79,6 +79,21 @@ pub(crate) fn swap_words(rope: usize, pad: usize, halves: bool) -> Vec<i32> {
         bf16s[c0 * pad + c1] = neg_one;
         bf16s[c1 * pad + c0] = pos_one;
     }
+    pack_bf16_words(&bf16s)
+}
+
+/// Packs a 128-row bf16 matrix that duplicates each column twice.
+pub(crate) fn dup_words(half: usize) -> Vec<i32> {
+    let mut bf16s = vec![0u16; 128 * half];
+    let one = (1.0f32.to_bits() >> 16) as u16;
+    for p in 0..half {
+        bf16s[(2 * p) * half + p] = one;
+        bf16s[(2 * p + 1) * half + p] = one;
+    }
+    pack_bf16_words(&bf16s)
+}
+
+fn pack_bf16_words(bf16s: &[u16]) -> Vec<i32> {
     let mut words = Vec::with_capacity(bf16s.len() / 2);
     for &[a, b] in bf16s.as_chunks::<2>().0 {
         words.push((u32::from(a) | (u32::from(b) << 16)) as i32);

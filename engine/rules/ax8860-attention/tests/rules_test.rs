@@ -1,11 +1,12 @@
 //! Runs the rules on the simulated chip.
 use tessera_ax8860_attention as _;
 use tessera_ax8860_axk::testutil::{Board, Parity, bf16_pins, device};
+use tessera_ax8860_rows as _;
 use tessera_graph::{DimName::*, *};
 use tessera_interp::{Store, Tensor, run_kept as rk};
 use tessera_lower::{Backend::Ax8860, Device, PEEK, Pins, Source::Fixed as F, kept, lower};
-use tessera_rule_cases::testing::sparse_index::{Case, Kind, build, graph};
-use tessera_testkit::{graphs::*, group_index::*, max_abs_diff as diff};
+use tessera_rule_cases::testing::{rope_tail as rt, sparse_index::*};
+use tessera_testkit::{Noise, graphs::*, group_index::*, max_abs_diff as diff};
 use tessera_trace::{EntryKind::*, Model, Norm, Role, Role::Logits, Weights};
 
 fn steps(mut p: Parity, first: Vec<[u32; 2]>, st: [u32; 3], at: [usize; 2], r: &[&str]) {
@@ -447,4 +448,27 @@ fn runs_sparse_index() {
     }
     let (g, _) = graph(&Case::dense(16).dims(2, 24));
     assert!(lower(&g, 0, &[], &device(Pins::default())).is_err());
+}
+
+#[test]
+fn runs_rope_tail() {
+    let (mut rng, bf, f3) = (Noise(19), bf16_pins(), Pins::default());
+    let (bfo, rk) = (bf.clone().outputs(bf.weights), "ax8860_rope_tail");
+    for (h, n, r, inv, sl, rows, pins, tol) in [
+        (Some(16), 448, 64, false, None, 1, &bfo, 2e-2),
+        (Some(32), 64, 64, false, Some(3), 8, &bf, 2e-2),
+        (None, 448, 64, true, None, 8, &f3, 1e-4),
+        (None, 64, 32, false, Some(2), 1, &bfo, 2e-2),
+    ] {
+        let g = rt::rope_graph(h, n, r, inv, false, sl);
+        let x = rt::build_inputs(&mut rng, h, (n, r, sl), rows, tol > 1e-3);
+        let mut p = Parity::new(&g, pins.clone());
+        let ks = &["row_tile=2", "head_tile=4"][..usize::from(rows == 8) * 2];
+        ks.iter()
+            .for_each(|k| p.device.knobs.parse(&format!("{rk}:{k}")).unwrap());
+        assert!(p.step(&[(Rows, rows as u64)], &x, &["ax8860_map", rk]) < tol);
+    }
+    let bad = rt::rope_graph(None, 40, 64, false, false, None);
+    let pl = lower(&bad, 0, &[(Rows, 1)], &device(bf)).unwrap();
+    assert!(pl.steps.iter().all(|s| s.rule != rk));
 }

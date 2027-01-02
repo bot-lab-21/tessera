@@ -1,0 +1,172 @@
+# Partial-RoPE tail with precomputed cos/sin tables.
+kernel rope_tail
+
+param n_cores = 1 in [1, 4]
+param batch = 1
+param heads = 1
+param nope = 64
+param half = 32
+param cos_rows = 1
+param sin_rows = 1
+param cos_off = 0
+param inv = 0 in [0, 1]
+param fp32_x = 0 in [0, 1]
+param fp32_c = 0 in [0, 1]
+param fp32_s = 0 in [0, 1]
+param fp32_out = 0 in [0, 1]
+param split_heads = 0 in [0, 1]
+param head_tile = 1
+param row_tile = 1
+
+cores n_cores
+
+let rope = 2 * half
+let dim = nope + rope
+let r_start = (1 - split_heads) * (core * batch / cores)
+let r_own = split_heads * batch + (1 - split_heads) * ((core + 1) * batch / cores - r_start)
+let h_start = split_heads * (core * heads / cores)
+let h_own = (1 - split_heads) * heads + split_heads * ((core + 1) * heads / cores - h_start)
+assert r_own > 0 && h_own > 0, "each core must own work"
+assert nope % 16 == 0 && half % 16 == 0 && rope <= 128, "invalid tail dims"
+
+if fp32_x == 1 {
+    input x fp32[batch * heads, dim]
+} else {
+    input x bf16[batch * heads, dim]
+}
+if fp32_c == 1 {
+    input cos_in fp32[cos_rows, half]
+} else {
+    input cos_in bf16[cos_rows, half]
+}
+if fp32_s == 1 {
+    input sin_in fp32[sin_rows, half]
+} else {
+    input sin_in bf16[sin_rows, half]
+}
+if fp32_out == 1 {
+    output out fp32[batch * heads, dim]
+} else {
+    output out bf16[batch * heads, dim]
+}
+
+include "ids.axk"
+include "int_math.axk"
+const unity32 = teng.fp32(1.0)
+const zero32 = teng.fp32(0.0)
+include "rope_common.axk"
+include "constants"
+
+# Duplicates each column of `src[r_n, half]` into adjacent pairs in `dst[r_n, rope]`.
+def expand_cs(dst, src, dup_m, r_n, is_fp32, negate, one, one32, z0) {
+    if is_fp32 == 1 {
+        buffer hi bf16[r_n, half]
+        buffer lo bf16[r_n, half]
+        buffer resid fp32[r_n, half]
+        buffer d_hi fp32[r_n, 128]
+        buffer d_lo fp32[r_n, 128]
+        hi[:] = teng.mul(src, one32) on teng[0]
+        resid[:] = teng.sub(src, hi) on teng[0]
+        lo[:] = teng.mul(resid, one32) on teng[0]
+        d_hi[:] = conv.bf16(hi, dup_m, one) on conv[0]
+        d_lo[:] = conv.bf16(lo, dup_m, one) on conv[1]
+        dst[:] = teng.add(d_hi[:, ..rope], d_lo[:, ..rope]) on teng[0]
+    } else {
+        buffer d_hi fp32[r_n, 128]
+        d_hi[:] = conv.bf16(src, dup_m, one) on conv[0]
+        dst[:] = teng.mul(d_hi[:, ..rope], one32) on teng[0]
+    }
+    if negate == 1 {
+        dst[:] = teng.sub(z0, dst) on teng[0]
+    }
+}
+
+# Copies `nope` and rotates the `rope` tail for `n_rows` contiguous rows.
+def apply_tail(row0, n_rows, cos_row, sin_row, swap_m, one, one32) {
+    if fp32_x == 0 {
+        buffer xb bf16[n_rows, dim]
+        xb[:] = load x[row0..+n_rows, :] on sdma[0]
+        buffer tb bf16[n_rows, rope]
+        buffer tail_f fp32[n_rows, rope]
+        buffer rot_b fp32[n_rows, 128]
+        buffer prod fp32[n_rows, rope]
+        tb[:] = teng.mul(xb[:, nope..], one32) on teng[0]
+        tail_f[:] = teng.mul(tb, one32) on teng[1]
+        rot_b[:] = conv.bf16(tb, swap_m, one) on conv[0]
+        prod[:] = teng.mul(rot_b[:, ..rope], sin_row) on teng[0]
+        tail_f[:] = teng.mul_add(tail_f, cos_row, prod) on teng[0]
+        if fp32_out == 0 {
+            xb[:, nope..] = teng.mul(tail_f, one32) on teng[0]
+            out[row0..+n_rows, :] = store xb[:] on sdma[1]
+        } else {
+            buffer yf fp32[n_rows, dim]
+            yf[:, ..nope] = teng.mul(xb[:, ..nope], one32) on teng[0]
+            yf[:, nope..] = teng.mul(tail_f, one32) on teng[1]
+            out[row0..+n_rows, :] = store yf[:] on sdma[1]
+        }
+    } else {
+        buffer xf fp32[n_rows, dim]
+        xf[:] = load x[row0..+n_rows, :] on sdma[0]
+        buffer tf fp32[n_rows, rope]
+        buffer tail_y fp32[n_rows, rope]
+        tf[:] = teng.mul(xf[:, nope..], one32) on teng[0]
+        rot_swap(tail_y, tf, cos_row, sin_row, swap_m, n_rows, rope, one, one32)
+        if fp32_out == 1 {
+            xf[:, nope..] = teng.mul(tail_y, one32) on teng[0]
+            out[row0..+n_rows, :] = store xf[:] on sdma[1]
+        } else {
+            buffer yb bf16[n_rows, dim]
+            yb[:, ..nope] = teng.mul(xf[:, ..nope], one32) on teng[0]
+            yb[:, nope..] = teng.mul(tail_y, one32) on teng[1]
+            out[row0..+n_rows, :] = store yb[:] on sdma[1]
+        }
+    }
+}
+
+for rb in 0..div_ceil(r_own, row_tile) {
+    let r0 = r_start + rb * row_tile
+    let r_n = min(row_tile, r_start + r_own - r0)
+    segment {
+        one = load one_scale
+        one32 = load unity32
+        z0 = load zero32
+        dw = load dup_words
+        let dup_m = bf16[128, half] of dw
+        sw = load swap_words
+        let swap_m = bf16[128, rope] of sw
+
+        buffer cos_v fp32[r_n, rope]
+        buffer sin_v fp32[r_n, rope]
+        if fp32_c == 1 {
+            buffer c_raw fp32[r_n, half]
+            c_raw[:] = load cos_in[cos_off + r0..+r_n, :] on sdma[0]
+            expand_cs(cos_v, c_raw, dup_m, r_n, 1, 0, one, one32, z0)
+        } else {
+            buffer c_raw bf16[r_n, half]
+            c_raw[:] = load cos_in[cos_off + r0..+r_n, :] on sdma[0]
+            expand_cs(cos_v, c_raw, dup_m, r_n, 0, 0, one, one32, z0)
+        }
+        if fp32_s == 1 {
+            buffer s_raw fp32[r_n, half]
+            s_raw[:] = load sin_in[cos_off + r0..+r_n, :] on sdma[1]
+            expand_cs(sin_v, s_raw, dup_m, r_n, 1, inv, one, one32, z0)
+        } else {
+            buffer s_raw bf16[r_n, half]
+            s_raw[:] = load sin_in[cos_off + r0..+r_n, :] on sdma[1]
+            expand_cs(sin_v, s_raw, dup_m, r_n, 0, inv, one, one32, z0)
+        }
+
+        if heads == 1 {
+            apply_tail(r0, r_n, cos_v, sin_v, swap_m, one, one32)
+        } else {
+            for ri in 0..r_n {
+                for hb in 0..div_ceil(h_own, head_tile) {
+                    let h0 = h_start + hb * head_tile
+                    let h_n = min(head_tile, h_start + h_own - h0)
+                    let row0 = (r0 + ri) * heads + h0
+                    apply_tail(row0, h_n, cos_v[ri..+1, :], sin_v[ri..+1, :], swap_m, one, one32)
+                }
+            }
+        }
+    }
+}
