@@ -1,6 +1,7 @@
 //! Launches that the driver keeps and runs again.
 
 use crate::driver::{Driver, KernelHandle};
+use crate::line::Kept;
 use crate::program::Program;
 use std::cell::RefCell;
 use std::sync::Arc;
@@ -37,7 +38,7 @@ pub(crate) enum GraphStep {
 
 /// Kept launches, with one or more resident kernels covering them.
 #[derive(Clone, Default)]
-pub struct Graph(Vec<LaunchOf>, pub(crate) Vec<GraphStep>, ReplayMode);
+pub struct Graph(Arc<Kept>, pub(crate) Vec<GraphStep>, ReplayMode);
 
 impl Graph {
     /// Reports how this graph replays on the device.
@@ -140,22 +141,31 @@ impl Driver {
                 },
             )
         };
-        Ok(Graph(launches, steps, mode))
+        Ok(Graph(Arc::new(Kept::new(launches)), steps, mode))
     }
 
-    pub fn replay(&self, Graph(launches, steps, _): &Graph) -> Result<(), String> {
+    pub fn replay(&self, Graph(kept, steps, _): &Graph) -> Result<(), String> {
+        let launches = &kept.launches;
+        if let Some(lines) = self.lines()
+            && !launches.is_empty()
+            && lines.replay(self, kept)?
+        {
+            return Ok(());
+        }
         if !steps.is_empty() {
             for step in steps {
                 match step {
                     GraphStep::Program(program) => self.run_program(program)?,
-                    GraphStep::Single((kernel, ins, outs)) => self.enqueue(kernel, ins, outs)?,
+                    GraphStep::Single((kernel, ins, outs)) => {
+                        self.enqueue_now(kernel, ins, outs)?
+                    }
                 }
             }
             return Ok(());
         }
         if !self.is_host_mapped() {
             for (kernel, ins, outs) in launches {
-                self.enqueue(kernel, ins, outs)?;
+                self.enqueue_now(kernel, ins, outs)?;
             }
             return Ok(());
         }

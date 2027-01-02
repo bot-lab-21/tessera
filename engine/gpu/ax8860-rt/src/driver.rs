@@ -7,7 +7,11 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
 use std::time::Duration;
 
+#[cfg(any(test, feature = "testutil"))]
+pub use crate::simulate::simulate;
+
 use crate::axcl::{AxclDriver, AxclModel, load_fn};
+use crate::line::{Lines, Stops};
 use crate::program::{BlockCache, Program, ProgramKind, Programs, ShotModel};
 pub(crate) use crate::queue::{CompletionToken, PendingQueue, on_task_finish};
 use crate::session::{Block, Host, Session, Stay, Task};
@@ -74,7 +78,7 @@ pub(crate) fn resolve_cmm(a: &CmmMap, vir: u64, sz: usize) -> Result<CmmBlock, S
     Err(format!("unknown CMM span {vir:#x}+{sz}"))
 }
 
-struct Api {
+pub(crate) struct Api {
     alloc: AllocFn,
     alloc_cached: Option<AllocFn>,
     free: unsafe extern "C" fn(u64, Ptr) -> c_int,
@@ -92,7 +96,7 @@ unsafe impl Send for Api {}
 unsafe impl Sync for Api {}
 
 impl Api {
-    fn load(find: &dyn Fn(&str) -> Option<Ptr>) -> Result<Self, String> {
+    pub(crate) fn load(find: &dyn Fn(&str) -> Option<Ptr>) -> Result<Self, String> {
         type VoidFn = unsafe extern "C" fn() -> c_int;
         type InitFn = unsafe extern "C" fn(CPtr) -> c_int;
         unsafe {
@@ -138,50 +142,10 @@ impl Api {
     }
 }
 
-static API: OnceLock<Result<Api, String>> = OnceLock::new();
+pub(crate) static API: OnceLock<Result<Api, String>> = OnceLock::new();
 
 fn api() -> Result<&'static Api, String> {
     API.get_or_init(Api::open).as_ref().map_err(Clone::clone)
-}
-
-/// Routes driver calls to an in-process simulator server.
-#[cfg(any(test, feature = "testutil"))]
-pub fn simulate() {
-    API.get_or_init(|| {
-        use npu_client::{interpreter as npu, sys};
-        let listener = std::net::TcpListener::bind("127.0.0.1:0")
-            .map_err(|e| format!("bind simulator: {e}"))?;
-        let addr = listener
-            .local_addr()
-            .map_err(|e| format!("simulator addr: {e}"))?;
-        // SAFETY: set once before the client connects.
-        unsafe { std::env::set_var("NPU_SIM_SERVER", addr.to_string()) };
-        std::thread::spawn(move || {
-            let _ = npu_sim::server::serve(&listener, None);
-        });
-        Api::load(&|name| {
-            Some(match name {
-                "AX_SYS_Init" => sys::AX_SYS_Init as *const () as Ptr,
-                "AX_SYS_Deinit" => sys::AX_SYS_Deinit as *const () as Ptr,
-                "AX_SYS_MemAlloc" => sys::AX_SYS_MemAlloc as *const () as Ptr,
-                "AX_SYS_MemAllocCached" => sys::AX_SYS_MemAllocCached as *const () as Ptr,
-                "AX_SYS_MemFree" => sys::AX_SYS_MemFree as *const () as Ptr,
-                "AX_SYS_MflushCache" => sys::AX_SYS_MflushCache as *const () as Ptr,
-                "AX_SYS_MinvalidateCache" => sys::AX_SYS_MinvalidateCache as *const () as Ptr,
-                "AX_NPU_Init_with_attr" => npu::AX_NPU_Init_with_attr as *const () as Ptr,
-                "AX_NPU_Create_handle" => npu::AX_NPU_Create_handle as *const () as Ptr,
-                "AX_NPU_Destroy_handle" => npu::AX_NPU_Destroy_handle as *const () as Ptr,
-                "AX_NPU_Get_io_info" => npu::AX_NPU_Get_io_info as *const () as Ptr,
-                "AX_NPU_Create_stream" => npu::AX_NPU_Create_stream as *const () as Ptr,
-                "AX_NPU_Destroy_stream" => npu::AX_NPU_Destroy_stream as *const () as Ptr,
-                "AX_NPU_Create_task" => npu::AX_NPU_Create_task as *const () as Ptr,
-                "AX_NPU_Cancel_task" => npu::AX_NPU_Cancel_task as *const () as Ptr,
-                _ => return None,
-            })
-        })
-    })
-    .as_ref()
-    .expect("simulator driver initialized");
 }
 
 fn raw_alloc(api: &Api, sz: usize, cached: bool) -> Result<(u64, u64, usize), String> {
@@ -578,6 +542,17 @@ impl Driver {
         self.axcl().map(|a| a.shots())
     }
 
+    pub(crate) fn lines(&self) -> Option<&Lines> {
+        self.axcl().map(|a| a.lines())
+    }
+
+    /// The card, after the line on it ends.
+    fn free_axcl(&self) -> Result<Option<&Arc<AxclDriver>>, String> {
+        let axcl = self.axcl();
+        axcl.map_or(Ok(()), |a| a.lines().stop())?;
+        Ok(axcl)
+    }
+
     pub(crate) fn axcl(&self) -> Option<&Arc<AxclDriver>> {
         match &self.0 {
             DriverInner::Axcl(a) => Some(a),
@@ -620,6 +595,9 @@ impl Driver {
     }
 
     pub fn free_cmm(&self, ptr: u64) {
+        if let Some(Err(e)) = self.lines().map(Lines::stop) {
+            eprintln!("warning: an NPU line did not stop: {e}");
+        }
         match self.axcl() {
             Some(a) => a.free(ptr),
             None => {
@@ -880,6 +858,17 @@ impl Driver {
     }
 
     pub fn enqueue(&self, k: &KernelHandle, ins: &[u64], outs: &[u64]) -> Result<(), String> {
+        self.free_axcl()?;
+        self.enqueue_now(k, ins, outs)
+    }
+
+    /// Enqueues a kernel. There is no line on the card.
+    pub(crate) fn enqueue_now(
+        &self,
+        k: &KernelHandle,
+        ins: &[u64],
+        outs: &[u64],
+    ) -> Result<(), String> {
         match (&self.0, &k.0) {
             (DriverInner::Native(_), KernelInner::Native(_)) => {
                 let bufs = self.resolve_io(k, ins, outs)?;
@@ -892,7 +881,15 @@ impl Driver {
 
     pub fn drain(&self, close: bool) -> Result<(), String> {
         if let Some(a) = self.axcl() {
-            return a.drain(close);
+            if close {
+                let stopped = a.lines().stop();
+                return a.drain(true).and(stopped);
+            }
+            return if a.lines().wait()? {
+                Ok(())
+            } else {
+                a.drain(false)
+            };
         }
         let nd = self.native_driver()?;
         if !close {
@@ -912,7 +909,11 @@ impl Driver {
 
     pub fn upload(&self, ptr: u64, b: &[u8]) -> Result<(), String> {
         if let Some(a) = self.axcl() {
-            return a.upload(ptr, b);
+            return if a.lines().wait()? {
+                a.write_now(ptr, b)
+            } else {
+                a.upload(ptr, b)
+            };
         }
         self.host_write(ptr, b.len(), |d| unsafe {
             copy_nonoverlapping(b.as_ptr(), d, b.len())
@@ -921,26 +922,47 @@ impl Driver {
 
     pub fn download(&self, ptr: u64, b: &mut [u8]) -> Result<(), String> {
         if let Some(a) = self.axcl() {
-            return a.download(ptr, b);
+            return if a.lines().wait()? {
+                a.read_now(ptr, b)
+            } else {
+                a.download(ptr, b)
+            };
         }
-        let nd = self.native_driver()?;
+        self.native_driver()?.drain_ready()?;
+        self.read_now(ptr, b)
+    }
+
+    /// Reads while a kernel waits for the host.
+    pub(crate) fn read_now(&self, ptr: u64, b: &mut [u8]) -> Result<(), String> {
+        if let Some(a) = self.axcl() {
+            return a.read_now(ptr, b);
+        }
         if !b.is_empty() {
-            nd.drain_ready()?;
             self.cache_op(ptr, b.len(), false, true)?;
             unsafe { copy_nonoverlapping(ptr as *const u8, b.as_mut_ptr(), b.len()) };
         }
         Ok(())
     }
 
-    pub fn zero(&self, ptr: u64, size: usize) -> Result<(), String> {
+    /// Writes while a kernel waits for the host.
+    pub(crate) fn write_now(&self, ptr: u64, b: &[u8]) -> Result<(), String> {
         if let Some(a) = self.axcl() {
+            return a.write_now(ptr, b);
+        }
+        self.write_with(ptr, b.len(), |d| unsafe {
+            copy_nonoverlapping(b.as_ptr(), d, b.len())
+        })
+    }
+
+    pub fn zero(&self, ptr: u64, size: usize) -> Result<(), String> {
+        if let Some(a) = self.free_axcl()? {
             return a.zero(ptr, size);
         }
         self.host_write(ptr, size, |d| unsafe { write_bytes(d, 0, size) })
     }
 
     pub fn copy_d2d(&self, dst: u64, src: u64, n: usize) -> Result<(), String> {
-        if let Some(a) = self.axcl() {
+        if let Some(a) = self.free_axcl()? {
             return a.copy_d2d(dst, src, n);
         }
         let nd = self.native_driver()?;
@@ -953,9 +975,14 @@ impl Driver {
     }
 
     fn host_write(&self, ptr: u64, n: usize, f: impl FnOnce(*mut u8)) -> Result<(), String> {
-        let nd = self.native_driver()?;
         if n > 0 {
-            nd.drain_ready()?;
+            self.native_driver()?.drain_ready()?;
+        }
+        self.write_with(ptr, n, f)
+    }
+
+    fn write_with(&self, ptr: u64, n: usize, f: impl FnOnce(*mut u8)) -> Result<(), String> {
+        if n > 0 {
             self.resolve_span(ptr, n)?;
             f(ptr as *mut u8);
             self.cache_op(ptr, n, true, true)?;

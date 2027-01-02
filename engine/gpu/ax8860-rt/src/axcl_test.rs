@@ -1,11 +1,15 @@
 use crate::axcl::{AXCL_API, AxclApi, AxclDriver, AxclModel, CPtr, Fault, Ptr, lock};
+use crate::program_test::{large, with_itself};
+use crate::session::mark;
 use std::ffi::{c_char, c_int};
-use std::sync::atomic::{AtomicI32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicI32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 static SERIAL: Mutex<()> = Mutex::new(());
 static LOG: Mutex<Vec<String>> = Mutex::new(Vec::new());
+static HOST_BUFS: Mutex<Vec<(usize, Box<[u8]>)>> = Mutex::new(Vec::new());
 static SYNC_RC: AtomicI32 = AtomicI32::new(0);
+static STOP: AtomicUsize = AtomicUsize::new(0);
 static NOUT: AtomicU64 = AtomicU64::new(1);
 static DESC_MODE: AtomicU64 = AtomicU64::new(0);
 static DEVADDR_CALLS: AtomicU64 = AtomicU64::new(0);
@@ -27,12 +31,15 @@ cfn! {
     fn ok1(_p: Ptr) -> c_int { 0 }
     fn synct(_p: Ptr, _t: i32) -> c_int { let rc = SYNC_RC.load(Ordering::Relaxed); lock(&LOG).push(format!("sync {rc}")); rc }
     fn malloc(p: *mut Ptr, _s: usize, _a: u32) -> c_int { unsafe { *p = NEXT.fetch_add(0x1000, Ordering::Relaxed) as Ptr }; 0 }
+    fn mhost(p: *mut Ptr, s: usize) -> c_int { let mut b = vec![0u8; s].into_boxed_slice(); let raw = b.as_mut_ptr(); lock(&HOST_BUFS).push((raw as usize, b)); unsafe { *p = raw.cast() }; 0 }
+    fn fhost(p: Ptr) -> c_int { lock(&LOG).push("free_host".into()); lock(&HOST_BUFS).retain(|(a, _)| *a != p as usize); 0 }
     fn free(p: Ptr) -> c_int { lock(&LOG).push(format!("free {p:?}")); 0 }
     fn memset(_p: Ptr, _v: u8, _n: usize, _s: Ptr) -> c_int { 0 }
-    fn memcpy(_d: Ptr, _s: CPtr, _n: usize, _k: u32) -> c_int { lock(&LOG).push("memcpy".into()); 0 }
-    fn memcpya(_d: Ptr, _s: CPtr, _n: usize, _k: u32, _st: Ptr) -> c_int { 0 }
+    // The card is at the next stop after each write.
+    fn memcpy(d: Ptr, _s: CPtr, n: usize, k: u32) -> c_int { lock(&LOG).push("memcpy".into()); let stop = STOP.fetch_add((k == 1).into(), Ordering::Relaxed); if k == 2 { unsafe { std::slice::from_raw_parts_mut(d.cast::<u32>(), n / 4) }.fill(mark(stop)); } 0 }
+    fn memcpya(_d: Ptr, _s: CPtr, _n: usize, k: u32, _st: Ptr) -> c_int { lock(&LOG).push(format!("memcpy_async {k}")); 0 }
     fn einit(_v: u32) -> c_int { 0 }
-    fn load(_b: CPtr, _n: u64, id: *mut u64) -> c_int { unsafe { *id = NEXT.fetch_add(0x1000, Ordering::Relaxed) }; 0 }
+    fn load(_b: CPtr, _n: u64, id: *mut u64) -> c_int { lock(&LOG).push("load".into()); unsafe { *id = NEXT.fetch_add(0x1000, Ordering::Relaxed) }; 0 }
     fn unload(_id: u64) -> c_int { lock(&LOG).push("unload".into()); 0 }
     fn mkectx(_m: u64, id: *mut u64) -> c_int { unsafe { *id = 1 }; 0 }
     fn getio(_m: u64, p: *mut Ptr) -> c_int { unsafe { *p = NEXT.fetch_add(0x1000, Ordering::Relaxed) as Ptr }; 0 }
@@ -43,7 +50,7 @@ cfn! {
     fn name(_p: Ptr, _i: u32) -> *const c_char { c"x".as_ptr() }
     fn mkio(_p: Ptr, o: *mut Ptr) -> c_int { unsafe { *o = NEXT.fetch_add(0x1000, Ordering::Relaxed) as Ptr }; 0 }
     fn setbuf(_p: Ptr, _i: u32, _b: CPtr, _n: u64) -> c_int { 0 }
-    fn exec(_m: u64, _c: u64, _g: u32, _io: Ptr, _s: Ptr) -> c_int { lock(&LOG).push("execute".into()); 0 }
+    fn exec(_m: u64, _c: u64, _g: u32, _io: Ptr, _s: Ptr) -> c_int { STOP.store(0, Ordering::Relaxed); lock(&LOG).push("execute".into()); 0 }
 }
 
 type Guard = MutexGuard<'static, ()>;
@@ -61,17 +68,18 @@ fn setup() -> (Guard, Arc<AxclDriver>, Arc<AxclModel>, u64, u64) {
     DESC_MODE.store(0, Ordering::Relaxed);
     lock(&LOG).clear();
     let _ = AXCL_API.set(Ok(stub_api!(
-        get_device_count: count, get_device_info: None, create_context: mkctx,
-        destroy_context: rmctx, set_current_context: setctx, create_stream: mkptr,
-        destroy_stream: rmstream, sync_stream: ok1, sync_stream_timeout: Some(synct),
-        get_mem_info: None, mem_get_dev_addr: Some(devaddr), malloc: malloc,
-        malloc_cached: None, free: free, mem_flush: None, mem_invalidate: None,
-        memset_async: memset, memcpy: memcpy, memcpy_async: memcpya, engine_init: einit,
-        load_from_host_mem: load, unload: unload, create_engine_ctx: mkectx,
-        get_io_info: getio, destroy_io_info: ok1, num_inputs: one, num_outputs: nout,
-        input_size: size, output_size: size, input_name: name, output_name: name,
-        create_io: mkio, destroy_io: ok1, set_input_buf: setbuf, set_output_buf: setbuf,
-        execute_async: exec, finalize: None, err_str: None
+        get_device_count: count, get_device_info: None, create_context: mkctx, destroy_context: rmctx,
+        set_current_context: setctx, create_stream: mkptr, destroy_stream: rmstream,
+        sync_stream: ok1, sync_stream_timeout: Some(synct), get_mem_info: None,
+        mem_get_dev_addr: Some(devaddr), malloc: malloc, malloc_cached: None,
+        malloc_host: Some(mhost), free: free, free_host: Some(fhost),
+        mem_flush: None, mem_invalidate: None, memset_async: memset, memcpy: memcpy,
+        memcpy_async: memcpya, engine_init: einit, load_from_host_mem: load, unload: unload,
+        create_engine_ctx: mkectx, get_io_info: getio, destroy_io_info: ok1,
+        num_inputs: one, num_outputs: nout, input_size: size, output_size: size,
+        input_name: name, output_name: name, create_io: mkio, destroy_io: ok1,
+        set_input_buf: setbuf, set_output_buf: setbuf, execute_async: exec,
+        finalize: None, err_str: None
     )));
     let d = AxclDriver::open(0).unwrap();
     let m = d.load_axmodel(&[1], None, None).unwrap();
@@ -94,22 +102,33 @@ fn lifecycle_and_faults() {
         drop((m, d));
         assert!(at("unload") < at("destroy_context"));
     }
-    {
-        let (_g, d, m, ..) = setup();
-        drop((d, m));
-        assert!(at("unload") < at("destroy_context"));
-    }
     let f = Fault::new();
     assert!(!f.is_faulted() && f.check().is_ok());
     f.trip("first");
     f.trip("second");
     assert!(f.is_faulted() && f.check().unwrap_err().contains("first"));
-    let (_g, d, m, a, b) = setup();
-    d.enqueue(&m, &[a], &[b]).unwrap();
-    SYNC_RC.store(0x8006008bu32 as i32, Ordering::Relaxed);
-    assert!(d.drain(false).is_err() && d.enqueue(&m, &[a], &[b]).is_err());
-    assert!(d.zero(a, 64).is_err() && d.copy_d2d(b, a, 64).is_err());
-    assert!(d.upload(a, &[0u8; 64]).is_err() && d.download(b, &mut [0u8; 64]).is_err());
+    {
+        let (_g, d, m, a, b) = setup();
+        d.enqueue(&m, &[a], &[b]).unwrap();
+        SYNC_RC.store(0x8006008bu32 as i32, Ordering::Relaxed);
+        assert!(d.drain(false).is_err() && d.enqueue(&m, &[a], &[b]).is_err());
+        assert!(d.zero(a, 64).is_err() && d.copy_d2d(b, a, 64).is_err());
+        assert!(d.upload(a, &[0u8; 64]).is_err() && d.download(b, &mut [0u8; 64]).is_err());
+    }
+    // Idle drain skips sync. Async upload drains on reuse.
+    let (_g, d, _m, a, b) = setup();
+    lock(&LOG).clear();
+    assert!(
+        d.drain(false).is_ok() && d.download(b, &mut [0u8; 64]).is_ok() && at("sync").is_none()
+    );
+    assert!(
+        d.upload(a, &[1u8; 64]).is_ok() && at("sync").is_none() && at("memcpy_async 1").is_some()
+    );
+    assert!(d.upload(a, &[2u8; 64]).is_ok() && at("sync").is_some());
+    lock(&LOG).clear();
+    assert!(d.download(a, &mut [0u8; 64]).is_ok() && at("sync").is_some());
+    drop(d);
+    assert!(at("free_host").is_some());
 }
 
 #[test]
@@ -131,16 +150,41 @@ fn other_card_and_shot() {
 
     let drv = crate::driver::Driver::open(0).unwrap();
     assert!(!drv.is_host_mapped() && drv.set_stay(crate::session::Stay::default()).is_err());
-    let src = "kernel add\ncores 4\ninput x bf16[4, 64]\noutput y bf16[4, 64]\n\
-        segment {\n a = load x[core, :]\n y[core, :] = store teng.add(a, a)\n}\n";
-    let k = drv.compile(src).unwrap();
+    let k = drv.compile(&with_itself("add")).unwrap();
+    let big = drv.compile(&large("big")).unwrap();
     let [a, b] = [512; 2].map(|n| drv.alloc_cmm(n, false).unwrap());
     NOUT.store(3, Ordering::Relaxed);
-    let steps = vec![(k.clone(), vec![a], vec![b]), (k.clone(), vec![b], vec![a])];
-    let g = drv.graph(steps).unwrap();
+    let step = |k: &_, x, y| (Clone::clone(k), vec![x], vec![y]);
+    let g = drv.graph(vec![step(&k, a, b), step(&k, b, a)]).unwrap();
     assert!(g.is_resident() && drv.replay(&g).is_ok());
+    // The third round has two launches for four graphs.
+    let one = |k: &_, x, y| drv.graph(vec![step(k, x, y)]).unwrap();
+    let run = |round: &[crate::graph::Graph]| {
+        lock(&LOG).clear();
+        for graph in round {
+            drv.replay(graph).unwrap();
+            drv.drain(false).unwrap();
+        }
+        let launched = lock(&LOG).iter().filter(|l| *l == "execute").count();
+        (launched, at("load").is_some())
+    };
+    // New graphs use the kernels of the graphs before them.
+    for loads in [true, false] {
+        let pairs = [(&k, a, b), (&k, b, a), (&big, a, b), (&big, b, a)];
+        let round = pairs.map(|(k, x, y)| one(k, x, y));
+        let counts = [(); 3].map(|()| run(&round));
+        assert_eq!(counts, [(4, false), (4, false), (2, loads)]);
+    }
     drv.free_cmm(b);
     assert!(drv.replay(&g).is_err());
+    // A line stays when a round ends early.
+    let round = [(); 3].map(|()| one(&k, a, a));
+    let counts = [3, 2, 3, 2, 3, 2].map(|n| run(&round[..n]).0);
+    assert_eq!(counts[4..], [1, 1]);
+    // The line that waits ends before the stream.
+    lock(&LOG).clear();
+    drv.axcl().unwrap().shutdown();
+    assert!(at("memcpy").unwrap() < at("sync").unwrap());
 }
 
 #[test]

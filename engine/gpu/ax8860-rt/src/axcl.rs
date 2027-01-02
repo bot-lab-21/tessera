@@ -1,6 +1,9 @@
 //! Host-side AXCL runtime over `libaxcl_rt.so` and `libaxcl_engine.so`.
 
+pub(crate) use crate::axcl_stage::Fault;
+use crate::axcl_stage::HostStage;
 use crate::driver::IoSpec;
+use crate::line::Lines;
 use crate::program::{BlockCache, ShotModel};
 use npu_tinyc::compile::Source;
 use std::collections::HashMap;
@@ -17,9 +20,6 @@ const MEM_HUGE_FIRST: u32 = 0;
 const MEM_ATTR_CMM: u32 = 0;
 const DEV_ATTR_CARD_ID: u32 = 15;
 const INVALID_CARD_ID: u64 = 0xffff_ffff;
-const MEMCPY_H2D: u32 = 1;
-const MEMCPY_D2H: u32 = 2;
-const MEMCPY_D2D: u32 = 3;
 const VNPU_DISABLE: u32 = 0;
 
 const RT_LIBS: &[&str] = &[
@@ -72,7 +72,9 @@ pub(crate) struct AxclApi {
         Option<unsafe extern "C" fn(CPtr, u64, *mut AxclDevMemDesc) -> c_int>,
     pub(crate) malloc: unsafe extern "C" fn(*mut Ptr, usize, u32) -> c_int,
     pub(crate) malloc_cached: Option<unsafe extern "C" fn(*mut Ptr, usize, u32) -> c_int>,
+    pub(crate) malloc_host: Option<unsafe extern "C" fn(*mut Ptr, usize) -> c_int>,
     pub(crate) free: unsafe extern "C" fn(Ptr) -> c_int,
+    pub(crate) free_host: Option<unsafe extern "C" fn(Ptr) -> c_int>,
     pub(crate) mem_flush: Option<unsafe extern "C" fn(Ptr, usize) -> c_int>,
     pub(crate) mem_invalidate: Option<unsafe extern "C" fn(Ptr, usize) -> c_int>,
     pub(crate) memset_async: unsafe extern "C" fn(Ptr, u8, usize, Ptr) -> c_int,
@@ -168,7 +170,7 @@ pub(crate) fn check_c_err(
 }
 
 impl AxclApi {
-    fn check(&self, rc: c_int, op: &str) -> Result<(), String> {
+    pub(crate) fn check(&self, rc: c_int, op: &str) -> Result<(), String> {
         check_c_err(rc, op, self.err_str)
     }
 
@@ -198,7 +200,9 @@ impl AxclApi {
                 mem_get_dev_addr: load_fn(&find, "axclrtMemGetDevAddr").ok(),
                 malloc: load_fn(&find, "axclrtMalloc")?,
                 malloc_cached: load_fn(&find, "axclrtMallocCached").ok(),
+                malloc_host: load_fn(&find, "axclrtMallocHost").ok(),
                 free: load_fn(&find, "axclrtFree")?,
+                free_host: load_fn(&find, "axclrtFreeHost").ok(),
                 mem_flush: load_fn(&find, "axclrtMemFlush").ok(),
                 mem_invalidate: load_fn(&find, "axclrtMemInvalidate").ok(),
                 memset_async: load_fn(&find, "axclrtMemsetAsync")?,
@@ -250,6 +254,10 @@ fn find_span(
     ptr: u64,
     size: usize,
 ) -> Result<(u64, AllocEntry), String> {
+    if let Some(&entry) = allocs.get(&ptr) {
+        need(size <= entry.size, "AXCL span out of bounds")?;
+        return Ok((ptr, entry));
+    }
     for (&base, &entry) in allocs {
         let off = match ptr.checked_sub(base).and_then(|o| usize::try_from(o).ok()) {
             Some(o) if o < entry.size => o,
@@ -270,36 +278,9 @@ pub(crate) type SpanId = (u64, usize, u64);
 /// Resolved physical addresses and their tracked source spans.
 pub(crate) type TrackedTensors = (Vec<u64>, Vec<SpanId>);
 
-/// Explicit fault latch for an AXCL context.
-pub(crate) struct Fault(Mutex<Option<String>>);
-
-impl Fault {
-    pub(crate) fn new() -> Self {
-        Self(Mutex::new(None))
-    }
-
-    pub(crate) fn is_faulted(&self) -> bool {
-        lock(&self.0).is_some()
-    }
-
-    pub(crate) fn check(&self) -> Result<(), String> {
-        match lock(&self.0).as_ref() {
-            Some(reason) => Err(format!("AXCL context faulted: {reason}")),
-            None => Ok(()),
-        }
-    }
-
-    pub(crate) fn trip(&self, reason: &str) {
-        let mut state = lock(&self.0);
-        if state.is_none() {
-            *state = Some(reason.to_string());
-        }
-    }
-}
-
 /// Shared AXCL runtime context handle.
 pub(crate) struct AxclContext {
-    api: &'static AxclApi,
+    pub(crate) api: &'static AxclApi,
     raw: Ptr,
 }
 
@@ -360,8 +341,8 @@ impl Drop for AxclModel {
     }
 }
 
-struct StreamState {
-    stream: Option<Ptr>,
+pub(crate) struct StreamState {
+    pub(crate) stream: Option<Ptr>,
     pending: Vec<(Arc<AxclModel>, Ptr)>,
 }
 
@@ -372,15 +353,19 @@ pub(crate) struct AxclDriver {
     device_id: i32,
     zero: u64,
     closed: AtomicBool,
-    fault: Fault,
+    pub(crate) dirty: AtomicBool,
+    pub(crate) sync_gen: AtomicU64,
+    pub(crate) fault: Fault,
     allocs: Mutex<HashMap<u64, AllocEntry>>,
     next_alloc: AtomicU64,
     free_gen: AtomicU64,
-    stream: Mutex<StreamState>,
+    pub(crate) stream: Mutex<StreamState>,
+    pub(crate) stage: Mutex<HostStage>,
     shots: Mutex<BlockCache<ShotModel>>,
+    lines: Lines,
     timeout_ms: AtomicU64,
     drain_fails: AtomicU64,
-    ctx: Arc<AxclContext>,
+    pub(crate) ctx: Arc<AxclContext>,
 }
 
 unsafe impl Send for AxclDriver {}
@@ -397,10 +382,12 @@ impl AxclDriver {
         if self.closed.swap(true, Ordering::AcqRel) || FINALIZED.load(Ordering::Acquire) {
             return;
         }
-        let drained = self.drain(true);
+        let stopped = self.lines.stop();
+        let drained = self.drain(true).and(stopped);
         if drained.is_ok() && !self.fault.is_faulted() {
             lock(&self.shots).clear();
             let _ = self.bind();
+            lock(&self.stage).free_all(self.ctx.api);
             for (ptr, _) in lock(&self.allocs).drain() {
                 let _ = unsafe { (self.ctx.api.free)(ptr as Ptr) };
             }
@@ -466,6 +453,8 @@ impl AxclDriver {
             device_id,
             zero: zero_ptr as u64,
             closed: AtomicBool::new(false),
+            dirty: AtomicBool::new(false),
+            sync_gen: AtomicU64::new(0),
             fault: Fault::new(),
             allocs: Mutex::default(),
             next_alloc: AtomicU64::new(1),
@@ -474,7 +463,9 @@ impl AxclDriver {
                 stream: Some(stream),
                 pending: Vec::new(),
             }),
+            stage: Mutex::default(),
             shots: Mutex::default(),
+            lines: Lines::default(),
             timeout_ms: AtomicU64::new(30_000),
             drain_fails: AtomicU64::new(0),
             ctx,
@@ -509,10 +500,12 @@ impl AxclDriver {
     }
 
     pub fn with_stream<T>(&self, f: impl FnOnce(Ptr) -> Result<T, String>) -> Result<T, String> {
+        self.lines.stop()?;
         self.fault.check()?;
         self.bind()?;
         let st = lock(&self.stream);
         let stream = st.stream.ok_or_else(|| "AXCL stream closed".to_string())?;
+        self.dirty.store(true, Ordering::Release);
         f(stream)
     }
 
@@ -833,6 +826,7 @@ impl AxclDriver {
                 "axclrtEngineExecuteAsync",
             )?;
             st.pending.push((Arc::clone(model), io));
+            self.dirty.store(true, Ordering::Release);
             Ok(())
         })();
         if bind_res.is_err() {
@@ -844,6 +838,12 @@ impl AxclDriver {
     pub fn drain(&self, close: bool) -> Result<(), String> {
         if !close {
             self.fault.check()?;
+            if !self.dirty.load(Ordering::Acquire) {
+                let st = lock(&self.stream);
+                if !self.dirty.load(Ordering::Acquire) && st.pending.is_empty() {
+                    return Ok(());
+                }
+            }
         }
         let bind_res = self.bind();
         let (res, dropped) = {
@@ -852,6 +852,8 @@ impl AxclDriver {
                 self.fault.check()
             } else if let Err(e) = bind_res {
                 Err(e)
+            } else if !close && !self.dirty.load(Ordering::Acquire) && st.pending.is_empty() {
+                Ok(())
             } else {
                 match st.stream {
                     Some(stream) => {
@@ -870,6 +872,8 @@ impl AxclDriver {
             };
             let mut dropped = Vec::new();
             if res.is_ok() {
+                self.dirty.store(false, Ordering::Release);
+                self.sync_gen.fetch_add(1, Ordering::AcqRel);
                 for (model, io) in st.pending.drain(..) {
                     lock(&model.free_io).push(io);
                     dropped.push(model);
@@ -901,66 +905,11 @@ impl AxclDriver {
         self.drain_fails.load(Ordering::Acquire)
     }
 
+    pub(crate) fn lines(&self) -> &Lines {
+        &self.lines
+    }
+
     pub(crate) fn shots(&self) -> &Mutex<BlockCache<ShotModel>> {
         &self.shots
-    }
-
-    pub fn upload(&self, ptr: u64, b: &[u8]) -> Result<(), String> {
-        self.fault.check()?;
-        if b.is_empty() {
-            return Ok(());
-        }
-        self.drain(false)?;
-        self.resolve_span(ptr, b.len())?;
-        self.ctx.api.check(
-            unsafe { (self.ctx.api.memcpy)(ptr as Ptr, b.as_ptr().cast(), b.len(), MEMCPY_H2D) },
-            "axclrtMemcpy(H2D)",
-        )
-    }
-
-    pub fn download(&self, ptr: u64, b: &mut [u8]) -> Result<(), String> {
-        self.fault.check()?;
-        if b.is_empty() {
-            return Ok(());
-        }
-        self.drain(false)?;
-        self.resolve_span(ptr, b.len())?;
-        self.ctx.api.check(
-            unsafe {
-                (self.ctx.api.memcpy)(b.as_mut_ptr().cast(), ptr as CPtr, b.len(), MEMCPY_D2H)
-            },
-            "axclrtMemcpy(D2H)",
-        )
-    }
-
-    pub fn zero(&self, ptr: u64, size: usize) -> Result<(), String> {
-        self.fault.check()?;
-        if size == 0 {
-            return Ok(());
-        }
-        self.bind()?;
-        self.resolve_span(ptr, size)?;
-        let st = lock(&self.stream);
-        let stream = st.stream.ok_or_else(|| "AXCL stream closed".to_string())?;
-        self.ctx.api.check(
-            unsafe { (self.ctx.api.memset_async)(ptr as Ptr, 0, size, stream) },
-            "axclrtMemsetAsync",
-        )
-    }
-
-    pub fn copy_d2d(&self, dst: u64, src: u64, n: usize) -> Result<(), String> {
-        self.fault.check()?;
-        if n == 0 || dst == src {
-            return Ok(());
-        }
-        self.bind()?;
-        self.resolve_span(dst, n)?;
-        self.resolve_span(src, n)?;
-        let st = lock(&self.stream);
-        let stream = st.stream.ok_or_else(|| "AXCL stream closed".to_string())?;
-        self.ctx.api.check(
-            unsafe { (self.ctx.api.memcpy_async)(dst as Ptr, src as CPtr, n, MEMCPY_D2D, stream) },
-            "axclrtMemcpyAsync(D2D)",
-        )
     }
 }

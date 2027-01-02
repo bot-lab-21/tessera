@@ -3,7 +3,8 @@
 use crate::axcl::SpanId;
 use crate::driver::{Driver, KernelHandle, KernelKey};
 use crate::graph::{GraphStep, LaunchOf, ReplayMode};
-use crate::session::{Chain, Entry, Session, Stay, encode_shot};
+use crate::line::Stops;
+use crate::session::{Chain, Entry, Session, Stay, all_have, encode_shot, end_shot, mark};
 use npu_tinyc::asm::Module;
 use npu_tinyc::compile::{Commands, Source};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -51,9 +52,11 @@ fn unique_keys(keys: &[KernelKey]) -> Vec<KernelKey> {
     out
 }
 
-/// Weak cache of resident artifacts and refused sets.
+/// Cache of resident artifacts and refused sets.
 pub(crate) struct BlockCache<T> {
     entries: Vec<(Vec<KernelKey>, Weak<T>)>,
+    /// Artifacts that stay while their kernels stay.
+    held: Vec<(Vec<KernelKey>, Arc<T>)>,
     refused: Vec<(Vec<KernelKey>, String)>,
 }
 
@@ -61,6 +64,7 @@ impl<T> Default for BlockCache<T> {
     fn default() -> Self {
         Self {
             entries: Vec::new(),
+            held: Vec::new(),
             refused: Vec::new(),
         }
     }
@@ -97,6 +101,11 @@ impl<T> BlockCache<T> {
         self.entries.push((keys, Arc::downgrade(value)));
     }
 
+    /// Keeps `value` while its kernels stay.
+    pub fn hold(&mut self, keys: Vec<KernelKey>, value: Arc<T>) {
+        self.held.push((keys, value));
+    }
+
     pub fn check_refused(&mut self, set: &[KernelKey]) -> Option<String> {
         self.refused
             .retain(|(k, _)| k.iter().all(KernelKey::is_alive));
@@ -123,10 +132,13 @@ impl<T> BlockCache<T> {
 
     pub fn clear(&mut self) {
         self.entries.clear();
+        self.held.clear();
         self.refused.clear();
     }
 
     fn prune(&mut self, keep: &mut impl FnMut(&T) -> bool) {
+        self.held
+            .retain(|(k, v)| k.iter().all(KernelKey::is_alive) && keep(v));
         self.entries.retain(|(k, w)| {
             k.iter().all(KernelKey::is_alive) && w.upgrade().is_some_and(|v| keep(&v))
         });
@@ -177,6 +189,9 @@ pub(crate) struct Shot {
     command: u64,
     shared: u64,
     done: u64,
+    /// The first words of the steps that the host starts.
+    starts: Vec<Vec<u32>>,
+    end: Vec<u32>,
     spans: Vec<SpanId>,
     checked_gen: AtomicU64,
     _bufs: DevBufs,
@@ -207,6 +222,7 @@ impl Shot {
         driver: &Driver,
         model: Arc<ShotModel>,
         steps: &[Vec<Entry>],
+        stops: &[usize],
         spans: Vec<SpanId>,
         free_gen: u64,
     ) -> Result<Self, String> {
@@ -221,7 +237,7 @@ impl Shot {
         let (done, _) = bufs.alloc_zero(model.cores * cmd_bytes)?;
         let (slab_ptr, slab_pa) = bufs.alloc_zero(total_words * size_of::<u32>())?;
         let mut slab = vec![0u32; cmd_words.next_multiple_of(ALIGN_WORDS)];
-        let first = encode_shot(&model.commands, steps, slab_pa, |w| {
+        let (first, mut starts) = encode_shot(&model.commands, steps, stops, slab_pa, |w| {
             let off = slab.len();
             slab.extend_from_slice(w);
             let pad = slab.len().next_multiple_of(ALIGN_WORDS);
@@ -229,6 +245,8 @@ impl Shot {
             Ok(slab_pa + (off * size_of::<u32>()) as u64)
         })?;
         slab[..cmd_words].copy_from_slice(&first);
+        starts.iter_mut().for_each(|s| s.truncate(ALIGN_WORDS));
+        let end = end_shot(&model.commands, slab_pa)?;
         driver.upload(slab_ptr, &words_as_bytes(&slab))?;
         driver.upload(command, &words_as_bytes(&first))?;
         Ok(Self {
@@ -237,6 +255,8 @@ impl Shot {
             command,
             shared,
             done,
+            starts,
+            end,
             spans,
             checked_gen: AtomicU64::new(free_gen),
             _bufs: bufs,
@@ -248,8 +268,41 @@ impl Shot {
     pub(crate) fn model(&self) -> &Arc<ShotModel> {
         &self.model
     }
+}
 
-    pub(crate) fn run(&self) -> Result<(), String> {
+impl Stops for Shot {
+    fn stops(&self) -> usize {
+        self.starts.len()
+    }
+
+    fn is_at(&self, stop: usize) -> Result<bool, String> {
+        let words = self.model.commands.words as usize;
+        let mut bytes = vec![0; self.model.cores * words * size_of::<u32>()];
+        self.driver.read_now(self.done, &mut bytes)?;
+        let done: Vec<u32> = bytes
+            .as_chunks()
+            .0
+            .iter()
+            .map(|b| u32::from_le_bytes(*b))
+            .collect();
+        Ok(all_have(&done, words, mark(stop)))
+    }
+
+    fn release(&self, stop: usize) -> Result<(), String> {
+        let words = &self.starts[stop];
+        self.driver.write_now(self.command, &words_as_bytes(words))
+    }
+
+    /// The start word is last.
+    fn end(&self) -> Result<(), String> {
+        let bytes = words_as_bytes(&self.end);
+        let (first, rest) = bytes.split_at(ALIGN_WORDS * size_of::<u32>());
+        let rest_at = self.command + first.len() as u64;
+        self.driver.write_now(rest_at, rest)?;
+        self.driver.write_now(self.command, first)
+    }
+
+    fn run(&self) -> Result<(), String> {
         let cur = self.driver.free_gen();
         if cur != self.checked_gen.load(Ordering::Acquire) {
             for &(ptr, sz, id) in &self.spans {
@@ -257,7 +310,7 @@ impl Shot {
             }
             self.checked_gen.store(cur, Ordering::Release);
         }
-        self.driver.enqueue(
+        self.driver.enqueue_now(
             &self.model.kernel,
             &[self.unused],
             &[self.command, self.shared, self.done],
@@ -445,10 +498,10 @@ fn repeat(kernels: &[usize]) -> Option<(usize, usize)> {
     best
 }
 
-/// One pass of the block runs one repeat of `kernels`.
-pub(crate) fn layout(kernels: &[usize]) -> Layout {
+/// Launches in `breaks` start a step. `once` prevents repeats.
+pub(crate) fn layout(kernels: &[usize], breaks: &[usize], once: bool) -> Layout {
     let mut block = Vec::new();
-    if let Some((start, length)) = repeat(kernels) {
+    if !once && let Some((start, length)) = repeat(kernels) {
         let repeated = &kernels[start..start + length];
         for kernel in &kernels[..start] {
             if !repeated.contains(kernel) && !block.contains(kernel) {
@@ -460,6 +513,10 @@ pub(crate) fn layout(kernels: &[usize]) -> Layout {
     let mut steps: Vec<Vec<(usize, usize)>> = Vec::new();
     let mut from = 0;
     for (launch, kernel) in kernels.iter().enumerate() {
+        let is_break = breaks.contains(&launch);
+        if is_break {
+            from = 0;
+        }
         let after = block[from..].iter().position(|k| k == kernel);
         let first = block.iter().position(|k| k == kernel);
         let command = match (after, first) {
@@ -471,7 +528,7 @@ pub(crate) fn layout(kernels: &[usize]) -> Layout {
             }
         };
         match steps.last_mut() {
-            Some(step) if command >= from => step.push((command, launch)),
+            Some(step) if command >= from && !is_break => step.push((command, launch)),
             _ => steps.push(vec![(command, launch)]),
         }
         from = command + 1;
@@ -492,6 +549,98 @@ fn compile_block(block: &[&Source]) -> Result<(Module, Commands), String> {
     Ok((module, commands))
 }
 
+/// The kernels of `launches` as one block.
+pub(crate) struct Block<'a> {
+    sources: Vec<&'a Source>,
+    keys: Vec<KernelKey>,
+    names: Vec<String>,
+    layout: Layout,
+    set_wide: bool,
+}
+
+impl<'a> Block<'a> {
+    pub fn new(
+        driver: &Driver,
+        launches: impl Iterator<Item = &'a LaunchOf>,
+        breaks: &[usize],
+        once: bool,
+    ) -> Result<Self, String> {
+        let mut sources: Vec<(&Source, KernelKey)> = Vec::new();
+        let mut kernels = Vec::new();
+        for (kernel, ..) in launches {
+            let source = driver
+                .kernel_source(kernel)
+                .ok_or_else(|| "missing kernel source".to_string())?;
+            let known = sources.iter().position(|(s, _)| std::ptr::eq(*s, source));
+            kernels.push(known.unwrap_or(sources.len()));
+            if known.is_none() {
+                sources.push((source, kernel.key()));
+            }
+        }
+        let layout = layout(&kernels, breaks, once);
+        Ok(Self {
+            set_wide: layout.block.len() == sources.len(),
+            keys: layout.block.iter().map(|&k| sources[k].1.clone()).collect(),
+            names: (0..layout.block.len()).map(|i| format!("k{i}")).collect(),
+            sources: layout.block.iter().map(|&k| sources[k].0).collect(),
+            layout,
+        })
+    }
+
+    pub fn steps(&self, resolved: &[Vec<u64>]) -> Vec<Vec<Entry<'_>>> {
+        let entry = |&(command, launch): &(usize, usize)| Entry {
+            name: &self.names[command],
+            tensors: resolved[launch].clone(),
+            flags: Vec::new(),
+        };
+        let steps = self.layout.steps.iter();
+        steps.map(|s| s.iter().map(entry).collect()).collect()
+    }
+
+    /// The kernels, without repeats.
+    pub fn set(&self) -> Vec<KernelKey> {
+        unique_keys(&self.keys)
+    }
+
+    /// The steps that start with these launches.
+    pub fn steps_at(&self, launches: &[usize]) -> Vec<usize> {
+        let is_at = |s: &Vec<(usize, usize)>| launches.contains(&s[0].1);
+        let steps = self.layout.steps.iter().enumerate();
+        steps.filter(|(_, s)| is_at(s)).map(|(i, _)| i).collect()
+    }
+
+    /// The shot model. The inner error is the compiler's.
+    pub fn shot_model(&self, driver: &Driver) -> Result<Result<Arc<ShotModel>, String>, String> {
+        let shots = || {
+            driver
+                .shots()
+                .map(|s| s.lock().unwrap_or_else(|e| e.into_inner()))
+        };
+        let cached = shots().and_then(|mut s| s.find(&self.keys, |_| true, |_| true));
+        if let Some(model) = cached {
+            return Ok(Ok(model));
+        }
+        let (module, commands) = match compile_block(&self.sources) {
+            Ok(built) => built,
+            Err(err) => return Ok(Err(err)),
+        };
+        let model = Arc::new(ShotModel::from_module(driver, &module, commands)?);
+        if let Some(mut s) = shots() {
+            s.insert(self.keys.clone(), &model, |_| true, |_| true);
+            s.hold(self.keys.clone(), model.clone());
+        }
+        Ok(Ok(model))
+    }
+}
+
+/// The buffers of a shot, without repeats.
+pub(crate) fn all_spans(tracked: &[Vec<SpanId>]) -> Vec<SpanId> {
+    let mut spans: Vec<SpanId> = tracked.iter().flatten().copied().collect();
+    spans.sort_unstable();
+    spans.dedup();
+    spans
+}
+
 fn build_one(
     driver: &Driver,
     launches: &[LaunchOf],
@@ -499,50 +648,23 @@ fn build_one(
     tracked: &[Vec<SpanId>],
     free_gen: u64,
 ) -> Result<BuildTry, String> {
-    let mut sources: Vec<(&Source, KernelKey)> = Vec::new();
-    let mut kernels = Vec::with_capacity(launches.len());
-    for (kernel, ..) in launches {
-        let source = driver
-            .kernel_source(kernel)
-            .ok_or_else(|| "missing kernel source".to_string())?;
-        let known = sources.iter().position(|(s, _)| std::ptr::eq(*s, source));
-        kernels.push(known.unwrap_or(sources.len()));
-        if known.is_none() {
-            sources.push((source, kernel.key()));
-        }
-    }
-    let plan = layout(&kernels);
-    let set_wide = plan.block.len() == sources.len();
-    let block_keys: Vec<KernelKey> = plan.block.iter().map(|&k| sources[k].1.clone()).collect();
-    let names: Vec<String> = (0..plan.block.len()).map(|i| format!("k{i}")).collect();
-    let mut steps = Vec::with_capacity(plan.steps.len());
-    for step in &plan.steps {
-        let mut entries = Vec::with_capacity(step.len());
-        for &(command, launch) in step {
-            entries.push(Entry {
-                name: &names[command],
-                tensors: resolved[launch].clone(),
-                flags: Vec::new(),
-            });
-        }
-        steps.push(entries);
-    }
-    let block_sources = || -> Vec<&Source> { plan.block.iter().map(|&k| sources[k].0).collect() };
+    let block = Block::new(driver, launches.iter(), &[], false)?;
+    let (set_wide, steps) = (block.set_wide, block.steps(resolved));
     let kind = if driver.is_host_mapped() {
         let stay = driver.stay();
         let cached = driver
             .programs()
-            .and_then(|p| lock_programs(p).find(&block_keys, stay));
+            .and_then(|p| lock_programs(p).find(&block.keys, stay));
         let session = match cached {
             Some(session) => session,
             None => {
-                let (module, commands) = match compile_block(&block_sources()) {
+                let (module, commands) = match compile_block(&block.sources) {
                     Ok(built) => built,
                     Err(err) => return Ok(BuildTry::Overflow { err, set_wide }),
                 };
                 let session = Arc::new(driver.resident_module(&module, commands, stay)?);
                 if let Some(p) = driver.programs() {
-                    lock_programs(p).insert(block_keys, &session);
+                    lock_programs(p).insert(block.keys.clone(), &session);
                 }
                 session
             }
@@ -550,34 +672,19 @@ fn build_one(
         let chain = session.chain(&steps)?;
         ProgramKind::Resident { session, chain }
     } else {
-        let cached = driver.shots().and_then(|s| {
-            s.lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .find(&block_keys, |_| true, |_| true)
-        });
-        let model = match cached {
-            Some(model) => model,
-            None => {
-                let (module, commands) = match compile_block(&block_sources()) {
-                    Ok(built) => built,
-                    Err(err) => return Ok(BuildTry::Overflow { err, set_wide }),
-                };
-                let model = Arc::new(ShotModel::from_module(driver, &module, commands)?);
-                if let Some(s) = driver.shots() {
-                    s.lock().unwrap_or_else(|e| e.into_inner()).insert(
-                        block_keys,
-                        &model,
-                        |_| true,
-                        |_| true,
-                    );
-                }
-                model
-            }
+        let model = match block.shot_model(driver)? {
+            Ok(model) => model,
+            Err(err) => return Ok(BuildTry::Overflow { err, set_wide }),
         };
-        let mut spans: Vec<SpanId> = tracked.iter().flatten().copied().collect();
-        spans.sort_unstable();
-        spans.dedup();
-        ProgramKind::Shot(Shot::from_model(driver, model, &steps, spans, free_gen)?)
+        let spans = all_spans(tracked);
+        ProgramKind::Shot(Shot::from_model(
+            driver,
+            model,
+            &steps,
+            &[],
+            spans,
+            free_gen,
+        )?)
     };
     Ok(BuildTry::Built(Program {
         kind,
@@ -585,7 +692,7 @@ fn build_one(
     }))
 }
 
-fn check_refused(driver: &Driver, set: &[KernelKey]) -> Option<String> {
+pub(crate) fn check_refused(driver: &Driver, set: &[KernelKey]) -> Option<String> {
     if let Some(p) = driver.programs() {
         return lock_programs(p).check_refused(set);
     }
@@ -596,7 +703,7 @@ fn check_refused(driver: &Driver, set: &[KernelKey]) -> Option<String> {
     })
 }
 
-fn record_refused(driver: &Driver, set: Vec<KernelKey>, err: String) {
+pub(crate) fn record_refused(driver: &Driver, set: Vec<KernelKey>, err: String) {
     if let Some(p) = driver.programs() {
         lock_programs(p).record_refused(set, err);
     } else if let Some(s) = driver.shots() {

@@ -1,4 +1,5 @@
 use crate::driver::*;
+use crate::program_test::with_itself;
 use crate::session::Stay;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -64,19 +65,17 @@ fn concurrent_drain_waits() {
 fn plans_take_turns() {
     simulate();
     let driver = Driver::open(0).unwrap();
-    let [a, b, c, d] = [(); 4].map(|()| driver.alloc_cmm(256, false).unwrap());
+    let [a, b, c, d] = [(); 4].map(|()| driver.alloc_cmm(512, false).unwrap());
     let [(double, doubles), (_, squares)] = ["add", "mul"].map(|op| {
-        let load = "input x bf16[8, 16]\noutput y bf16[8, 16]\nsegment {\na = load x[:]";
-        let text = format!("kernel {op}\n{load}\ny[:] = store teng.{op}(a, a)\n}}\n");
-        let kernel = driver.compile(&text).unwrap();
+        let kernel = driver.compile(&with_itself(op)).unwrap();
         let steps = [(a, b), (b, a)].map(|(x, y)| (kernel.clone(), vec![x], vec![y]));
         (kernel, driver.graph(steps.to_vec()).unwrap())
     });
-    let set = |at, value: f32| driver.upload(at, &value.to_le_bytes()[2..].repeat(128));
+    let set = |at, value: f32| driver.upload(at, &value.to_le_bytes()[2..].repeat(256));
     let is = |at, value: f32| {
-        let mut bytes = [0; 256];
+        let mut bytes = [0; 512];
         driver.download(at, &mut bytes)?;
-        Ok::<_, String>(bytes[..] == value.to_le_bytes()[2..].repeat(128))
+        Ok::<_, String>(bytes[..] == value.to_le_bytes()[2..].repeat(256))
     };
     let pair = |x, y| {
         [(x, y), (y, x)]

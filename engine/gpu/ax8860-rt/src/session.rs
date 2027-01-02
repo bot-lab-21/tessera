@@ -276,13 +276,33 @@ pub(crate) fn encode_step(
     Ok(words)
 }
 
-/// Encodes a self-resetting single-shot command chain.
+/// The number of the command before stop `at`.
+pub(crate) fn mark(at: usize) -> u32 {
+    LAST + 1 + at as u32
+}
+
+/// The command that ends a shot.
+pub(crate) fn end_shot(commands: &Commands, first_pa: u64) -> Result<Vec<u32>> {
+    let next = commands.next.ok_or("the kernel needs command_chain=1")?;
+    let mut words = vec![0; commands.words as usize];
+    (words[START], words[NUMBER]) = (1, LAST);
+    set_address(&mut words, next, first_pa)?;
+    Ok(words)
+}
+
+/// Whether the rows of `done` all have this number.
+pub(crate) fn all_have(done: &[u32], words: usize, number: u32) -> bool {
+    done.chunks(words).all(|row| row[NUMBER] == number)
+}
+
+/// Encodes a self-resetting chain. The host starts `stops`.
 pub(crate) fn encode_shot(
     commands: &Commands,
     steps: &[Vec<Entry>],
+    stops: &[usize],
     first_pa: u64,
     mut alloc_block: impl FnMut(&[u32]) -> Result<u64>,
-) -> Result<Vec<u32>> {
+) -> Result<(Vec<u32>, Vec<Vec<u32>>)> {
     let next = commands.next.ok_or("the kernel needs command_chain=1")?;
     let words = commands.words as usize;
     if steps.is_empty() || words <= NUMBER {
@@ -290,6 +310,7 @@ pub(crate) fn encode_shot(
     }
     let mut following = first_pa;
     let mut first = Vec::new();
+    let mut starts = vec![Vec::new(); stops.len()];
     for (at, step) in steps.iter().enumerate().rev() {
         let mut cmd = encode_step(commands, step, &mut alloc_block)?;
         let is_last = at + 1 == steps.len();
@@ -297,14 +318,21 @@ pub(crate) fn encode_shot(
             cmd[CONTINUE] = 0;
             cmd[NUMBER] = LAST;
         }
+        if let Some(stop) = stops.iter().position(|&s| s == at + 1) {
+            cmd[NUMBER] = mark(stop);
+        }
         set_address(&mut cmd, next, following)?;
+        if let Some(stop) = stops.iter().position(|&s| s == at) {
+            starts[stop] = cmd.clone();
+            cmd[START] = 0;
+        }
         if at > 0 {
             following = alloc_block(&cmd)?;
         } else {
             first = cmd;
         }
     }
-    Ok(first)
+    Ok((first, starts))
 }
 
 impl Shared {
