@@ -14,6 +14,7 @@ testing = []
 [dependencies]
 tessera-engine = { workspace = true }
 tessera-frontend-registry = { workspace = true }
+tessera-frontend-settings = { workspace = true }
 tessera-checkpoint = { workspace = true }
 tessera-exlr8 = { workspace = true }
 tessera-fitq = { workspace = true }

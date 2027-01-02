@@ -5,9 +5,12 @@ mod stream;
 
 use crate::names::Rule;
 use crate::{Bundle, Failure, Stream, apply_overlays};
+use source::{
+    Source, default_device, is_overlay, is_router, keep_csa_native, repack_direct_2d,
+    repack_nvfp4_3d, supports_2d_form,
+};
 #[cfg(test)]
-pub(crate) use source::run_chunks;
-use source::{Source, repack_nvfp4_3d};
+pub(crate) use source::{matmul_graph, run_chunks};
 use stream::{RepackStream, repack_at};
 pub use stream::{Streamed, stream};
 use tessera_checkpoint::Offer;
@@ -161,23 +164,6 @@ pub fn pins(
     Ok(crate::names::attach_mixed(pins, graph, offer, &claims))
 }
 
-fn keep_csa_native(path: &[PathSeg]) -> bool {
-    matches!(path.first(), Some(PathSeg::Field(f)) if f == "csa")
-        && path.iter().any(|s| {
-            matches!(s, PathSeg::Field(f)
-            if matches!(f.as_str(), "w_kc" | "w_vc" | "indexer"))
-        })
-}
-
-fn is_router(path: &[PathSeg]) -> bool {
-    matches!(path.last(), Some(PathSeg::Field(f)) if f == "router")
-}
-
-fn is_overlay(path: &[PathSeg]) -> bool {
-    path.iter()
-        .any(|s| matches!(s, PathSeg::Field(f) if f == "overlay"))
-}
-
 pub fn is_head(path: &[PathSeg]) -> bool {
     matches!(path, [PathSeg::Field(f)] if f == "head")
 }
@@ -301,7 +287,7 @@ fn fits_placement(target: Repack, dims: MatrixDims, placement: Placement, parts:
     if (outer.is_some() && !REPACK_3D.contains(&target.form.name())) || !target.fits([r, c]) {
         return false;
     }
-    let dn = target.form.name() == "mxfp4p" && target.align[1] == 64;
+    let dn = outer.is_some() && target.form.name() == "mxfp4p" && target.align[1] == 64;
     if parts.ranks() <= 1 {
         return !dn || c <= 576;
     }
@@ -626,6 +612,7 @@ fn repack_graph(
     (weight, head, router): (Option<&str>, Option<&str>, Option<&str>),
     parts: &Parts,
     moe: MoeShard,
+    device: &tessera_engine::Device,
 ) -> Result<(crate::Weights, Pins), Failure> {
     let keep_head = head == Some("native");
     let (dense, planar4) = weight
@@ -646,12 +633,21 @@ fn repack_graph(
         .and_then(|_| Repack::mxfp8());
     let router = router.map(router_repack).transpose()?;
     let want_p8 = dense.is_some_and(|w| w.form.name() == "mxfp8p");
+    let p4_2d = planar4
+        .filter(|p| p.form.name() == "mxfp4p" && supports_2d_form(device, p.form))
+        .and_then(|_| Repack::named("mxfp4p", [1, 64], 64));
     let matmuls = dense.map(|_| graph.matmul_weights());
-    let direct = want_p8.then(|| {
+    let direct = (want_p8 || p4_2d.is_some()).then(|| {
         (
             graph.direct_matmul_weights(),
             graph.stacked_matmul_weights(),
         )
+    });
+    let mxfp4_2d = p4_2d.zip(pins.as_ref()).map(|(_, p)| {
+        let d = &direct.as_ref().unwrap().0;
+        (0..graph.weights.len())
+            .map(|i| d[i] && p.form(&graph.weights[i].path).name() == "mxfp4")
+            .collect::<Vec<_>>()
     });
     let mut quant = weights
         .stream_ref()
@@ -689,11 +685,14 @@ fn repack_graph(
                 _ => [None, None],
             };
         }
+        if mxfp4_2d.as_ref().is_some_and(|m| m[idx]) {
+            return [p4_2d, None];
+        }
         if !matmuls.as_ref().is_some_and(|m| m[idx])
             || (only_quant && !quant.get(idx).copied().unwrap_or(false))
         {
             [None, None]
-        } else if direct.as_ref().is_some_and(|(d, s)| !d[idx] && !s[idx]) {
+        } else if want_p8 && direct.as_ref().is_some_and(|(d, s)| !d[idx] && !s[idx]) {
             [fallback, None]
         } else {
             [dense, fallback]
@@ -728,12 +727,13 @@ pub(crate) fn repack_weights(
     repack_bundle(bundle, (weight, head, None), parts, moe)
 }
 
-/// Repacks bundle weights with optional `router` quant opt-in.
-pub(crate) fn repack_bundle(
+/// Repacks bundle weights for `device` with optional `router` quant opt-in.
+pub(crate) fn repack_on(
     mut bundle: crate::Bundle,
     forms: (Option<&str>, Option<&str>, Option<&str>),
     parts: &Parts,
     moe: MoeShard,
+    device: &tessera_engine::Device,
 ) -> Result<crate::Bundle, Failure> {
     if forms.0.is_none() && (forms.1.is_none() || forms.1 == Some("native")) && forms.2.is_none() {
         return Ok(bundle);
@@ -745,9 +745,20 @@ pub(crate) fn repack_bundle(
         forms,
         parts,
         moe,
+        device,
     )?;
     (bundle.weights, bundle.pins) = (w, Some(p));
     Ok(bundle)
+}
+
+/// Repacks bundle weights with optional `router` quant opt-in.
+pub(crate) fn repack_bundle(
+    bundle: crate::Bundle,
+    forms: (Option<&str>, Option<&str>, Option<&str>),
+    parts: &Parts,
+    moe: MoeShard,
+) -> Result<crate::Bundle, Failure> {
+    repack_on(bundle, forms, parts, moe, &default_device())
 }
 
 /// Repacks float matmul weights of a hidden-state graph into `weight`.
@@ -758,27 +769,23 @@ pub fn repack_hidden(
     let Some(form) = weight else {
         return Ok(hidden);
     };
-    let (weights, pins) = repack_graph(
+    let (p1, dev) = (Parts::even(1), default_device());
+    (hidden.weights, hidden.pins) = repack_graph(
         &hidden.graph,
         hidden.weights,
         Some(hidden.pins),
         (Some(form), None, None),
-        &Parts::even(1),
+        &p1,
         MoeShard::Ep,
+        &dev,
     )?;
-    hidden.weights = weights;
-    hidden.pins = pins;
     Ok(hidden)
 }
 
 /// Repacks an untied float `head` projection of `bundle` into `form`.
-pub fn repack_head(
-    bundle: crate::Bundle,
-    form: &str,
-    ranks: usize,
-) -> Result<crate::Bundle, Failure> {
+pub fn repack_head(b: crate::Bundle, form: &str, ranks: usize) -> Result<crate::Bundle, Failure> {
     repack_weights(
-        bundle,
+        b,
         None,
         Some(form),
         &Parts::even(ranks.max(1)),
@@ -797,7 +804,8 @@ pub(crate) fn repack_weight(
         Weight::Floats(_) => target.name() == "f32",
         Weight::Packed(src, _) | Weight::Filed(src, _) => src.name() == target.name(),
     };
-    if !can_repack_into(target) || same || target.name() == "mxfp4p" {
+    let skip_p4 = target.name() == "mxfp4p" && dims.is_some_and(|(o, _)| o.is_some());
+    if !can_repack_into(target) || same || skip_p4 {
         return Ok(w);
     }
     let held = match w.held(Reads::default())? {
@@ -877,7 +885,7 @@ fn repack_2d(
     let ec = target.name() == "ec_mxfp8" && c_cnt.is_multiple_of(tessera_engine::ec_mxfp8::CHUNK);
     if ec || (target.name() == "mxint8_soa" && c_cnt.is_multiple_of(32)) {
         let (base, win) = (if ec { "mxfp8" } else { "mxint8" }, [r0, r_cnt, c0, c_cnt]);
-        let raw = match src.slice_mx33(base, stride, win) {
+        let raw = match src.slice_mx(base, 33, stride, win) {
             Some(b) => b,
             None => repack_2d(src, stride, win, None, named(base).expect(base))?.into(),
         };
@@ -891,26 +899,14 @@ fn repack_2d(
         && let Some(mx) = named("mxfp8")
     {
         let win = [r0, r_cnt, c0, c_cnt];
-        let raw = match src.slice_mx33("mxfp8", stride, win) {
+        let raw = match src.slice_mx("mxfp8", 33, stride, win) {
             Some(b) => b,
             None => repack_2d(src, stride, win, None, mx)?.into(),
         };
         return Ok(to_planar(&raw, r_cnt * c_cnt));
     }
-    if target.name() == "nvfp4p"
-        && let Some(sliced) = src.slice_nvfp4(stride, [r0, r_cnt, c0, c_cnt])
-    {
-        let (ts, raw) = sliced?;
-        return tessera_engine::nvfp4p::from_blocks(&raw, ts).map_err(Into::into);
-    }
-    if target.name() == tessera_engine::screen::NAME
-        && c_cnt.is_multiple_of(tessera_engine::screen::RECORD)
-    {
-        return Ok(tessera_engine::screen::Int4Bf16::pack_rows(
-            r_cnt,
-            c_cnt,
-            |dr, dst| src.row(r0 + dr, c0, stride, dst),
-        ));
+    if let Some(res) = repack_direct_2d(src, stride, [r0, r_cnt, c0, c_cnt], target) {
+        return res;
     }
     if target.bytes(0) != 0 || !c_cnt.is_multiple_of(target.block()) {
         let mut all = vec![0.0f32; r_cnt * c_cnt];
@@ -973,7 +969,8 @@ pub fn repack_draft(
         return Ok((weights, pins));
     };
     let forms = (Some(spec.as_str()), Some("native"), None);
-    repack_graph(graph, weights, Some(pins), forms, parts, moe)
+    let dev = default_device();
+    repack_graph(graph, weights, Some(pins), forms, parts, moe, &dev)
 }
 
 /// Applies overlays and optional weight dtype repacking.

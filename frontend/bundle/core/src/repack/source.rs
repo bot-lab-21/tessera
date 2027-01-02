@@ -69,28 +69,33 @@ impl<'a> Source<'a> {
         Some(Ok((ts, raw)))
     }
 
-    /// Slices raw 33-byte MX blocks when already `want`.
-    pub(super) fn slice_mx33(
+    /// Slices raw MX blocks when already `want`.
+    pub(super) fn slice_mx(
         &self,
         want: &str,
+        block_bytes: usize,
         stride: usize,
         [r0, r_cnt, c0, c_cnt]: [usize; 4],
     ) -> Option<std::borrow::Cow<'a, [u8]>> {
         let Source::Form(f, b) = *self else {
             return None;
         };
-        if f.name() != want || !c0.is_multiple_of(32) || !stride.is_multiple_of(32) {
+        if f.name() != want
+            || !c0.is_multiple_of(32)
+            || !c_cnt.is_multiple_of(32)
+            || !stride.is_multiple_of(32)
+        {
             return None;
         }
-        let row_out = (c_cnt / 32) * 33;
+        let row_out = (c_cnt / 32) * block_bytes;
         if r0 == 0 && c0 == 0 && c_cnt == stride && b.len() == r_cnt * row_out {
             return Some(std::borrow::Cow::Borrowed(b));
         }
-        let (src_row, col_off) = ((stride / 32) * 33, (c0 / 32) * 33);
+        let (src_row, col_off) = ((stride / 32) * block_bytes, (c0 / 32) * block_bytes);
         let mut raw = vec![0u8; r_cnt * row_out];
         for r in 0..r_cnt {
             let s = (r0 + r) * src_row + col_off;
-            raw[r * row_out..(r + 1) * row_out].copy_from_slice(&b[s..s + row_out]);
+            raw[r * row_out..(r + 1) * row_out].copy_from_slice(b.get(s..s + row_out)?);
         }
         Some(std::borrow::Cow::Owned(raw))
     }
@@ -201,4 +206,144 @@ pub(super) fn repack_nvfp4_3d(
         }
     }
     Some(tessera_engine::nvfp4p::from_blocks(&raw, ts).map_err(Into::into))
+}
+
+/// Repacks 2D sliced MXFP4 blocks into planar `mxfp4p` without requantizing.
+fn repack_mxfp4_2d(src: Source<'_>, stride: usize, win: [usize; 4]) -> Result<Vec<u8>, Failure> {
+    let Some(raw) = src.slice_mx("mxfp4", 17, stride, win) else {
+        return Err("mxfp4p 2D repack requires aligned mxfp4 source".into());
+    };
+    let (blocks, _) = raw.as_chunks::<17>();
+    let mut out = vec![0u8; blocks.len() * 17];
+    let (codes, scales) = out.split_at_mut(blocks.len() * 16);
+    for (i, blk) in blocks.iter().enumerate() {
+        scales[i] = blk[0];
+        codes[i * 16..(i + 1) * 16].copy_from_slice(&blk[1..]);
+    }
+    Ok(out)
+}
+
+/// Repacks 2D formats with direct planar or row-packed encoders.
+pub(super) fn repack_direct_2d(
+    src: Source<'_>,
+    stride: usize,
+    win @ [r0, r_cnt, c0, c_cnt]: [usize; 4],
+    target: &'static dyn Load,
+) -> Option<Result<Vec<u8>, Failure>> {
+    if target.name() == "mxfp4p" {
+        return Some(repack_mxfp4_2d(src, stride, win));
+    }
+    if target.name() == "nvfp4p"
+        && let Some(sliced) = src.slice_nvfp4(stride, win)
+    {
+        return Some(sliced.map_err(Failure::from).and_then(|(ts, raw)| {
+            tessera_engine::nvfp4p::from_blocks(&raw, ts).map_err(Into::into)
+        }));
+    }
+    if target.name() == tessera_engine::screen::NAME
+        && c_cnt.is_multiple_of(tessera_engine::screen::RECORD)
+    {
+        return Some(Ok(tessera_engine::screen::Int4Bf16::pack_rows(
+            r_cnt,
+            c_cnt,
+            |dr, dst| src.row(r0 + dr, c0, stride, dst),
+        )));
+    }
+    None
+}
+
+/// Active target device guessed from current frontend settings.
+pub(super) fn default_device() -> tessera_engine::Device {
+    tessera_engine::Device::guess(&tessera_frontend_settings::read())
+}
+
+/// Whether `path` belongs to native CSA projection weights.
+pub(super) fn keep_csa_native(path: &[tessera_engine::PathSeg]) -> bool {
+    use tessera_engine::PathSeg;
+    matches!(path.first(), Some(PathSeg::Field(f)) if f == "csa")
+        && path.iter().any(|s| {
+            matches!(s, PathSeg::Field(f)
+            if matches!(f.as_str(), "w_kc" | "w_vc" | "indexer"))
+        })
+}
+
+pub(super) fn is_router(path: &[tessera_engine::PathSeg]) -> bool {
+    matches!(path.last(), Some(tessera_engine::PathSeg::Field(f)) if f == "router")
+}
+
+pub(super) fn is_overlay(path: &[tessera_engine::PathSeg]) -> bool {
+    path.iter()
+        .any(|s| matches!(s, tessera_engine::PathSeg::Field(f) if f == "overlay"))
+}
+
+/// Single-matmul graph `[1, k] @ [n, k]`, optionally row-sliced.
+pub(crate) fn matmul_graph(n: u64, k: u64, slice_n: Option<u64>) -> tessera_engine::Graph {
+    use tessera_engine::graph::{
+        DType, Entry, EntryKind, Graph, Node, NodeId, Numerics, Op, Output, PathSeg, Port, Role,
+        TensorType, View, Weight as GraphWeight,
+    };
+    let ty = |r: u64, c: u64| TensorType::new(vec![r.into(), c.into()], DType::F32);
+    let mut g = Graph::new(Vec::new());
+    g.weights.push(GraphWeight {
+        path: vec![PathSeg::Field("w".into())],
+        ty: ty(n, k),
+    });
+    g.nodes.push(Node {
+        op: Op::Input { entry: 0, port: 0 },
+        args: Vec::new(),
+        ty: ty(1, k),
+        numerics: None,
+    });
+    g.nodes.push(Node {
+        op: Op::Weight(0),
+        args: Vec::new(),
+        ty: ty(n, k),
+        numerics: None,
+    });
+    let (rhs, out_n) = match slice_n {
+        Some(sn) => {
+            g.nodes.push(Node {
+                op: Op::View(View::Slice {
+                    axis: 0,
+                    start: 0.into(),
+                    len: sn.into(),
+                }),
+                args: vec![NodeId(1)],
+                ty: ty(sn, k),
+                numerics: None,
+            });
+            (NodeId(2), sn)
+        }
+        None => (NodeId(1), n),
+    };
+    let mm = NodeId(g.nodes.len() as u32);
+    g.nodes.push(Node {
+        op: Op::Matmul,
+        args: vec![NodeId(0), rhs],
+        ty: ty(1, out_n),
+        numerics: Some(Numerics::default()),
+    });
+    g.entries.push(Entry {
+        kind: EntryKind::Forward,
+        inputs: vec![Port {
+            role: Role::Tokens,
+            ty: ty(1, k),
+        }],
+        outputs: vec![Output {
+            role: Role::Logits,
+            node: mm,
+        }],
+    });
+    g
+}
+
+/// Whether `device` lowers a 2D `form` matmul on GPU.
+pub(super) fn supports_2d_form(device: &tessera_engine::Device, form: &'static dyn Load) -> bool {
+    let g = matmul_graph(64, 64, None);
+    let dev = device.clone().pinned(tessera_engine::Pins::all(form));
+    tessera_engine::lower_select(&g, 0, &[], &dev).is_ok_and(|sel| {
+        sel.ops.iter().any(|op| {
+            op.kernel.runs_on() == tessera_engine::ZoneKind::Gpu && op.kernel.accepts(1, form)
+        })
+    })
 }

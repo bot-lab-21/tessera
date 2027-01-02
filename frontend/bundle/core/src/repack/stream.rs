@@ -14,13 +14,16 @@ fn lcm_usize(mut a: usize, mut b: usize) -> usize {
     prod / a.max(1)
 }
 
-/// Records input-axis alignment for `mxfp8p` upgrades stricter than `block()`.
+/// Records input-axis alignment for planar upgrades stricter than `block()`.
 pub(super) fn apply_share_align(pins: &mut Pins, graph: &Graph, upgrades: &[Option<Upgrade>]) {
     for (i, slot) in upgrades.iter().enumerate() {
-        let Some((target, _, _, _)) = *slot else {
+        let Some((target, _, (stack, _), _)) = *slot else {
             continue;
         };
-        if target.form.name() == "mxfp8p" && target.align[1] > target.form.block() {
+        let wide = target.align[1] > target.form.block();
+        let want =
+            target.form.name() == "mxfp8p" || (stack.is_none() && target.form.name() == "mxfp4p");
+        if wide && want {
             let path = PathSeg::dotted(&graph.weights[i].path);
             let map = std::sync::Arc::make_mut(&mut pins.share_align);
             let [out_a, in_a] = map.get(&path).copied().unwrap_or([1, 1]);

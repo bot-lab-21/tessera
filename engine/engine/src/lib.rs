@@ -22,7 +22,7 @@ use tessera_engine_forward::retune::Loaded;
 use tessera_engine_hooks::{Head, resolve_engine, stored_device};
 use tessera_engine_hooks::{guide, kept, lanes, sample, visual};
 use tessera_graph::DimName::{Context, EditWords, Segments, Seqs, VocabWords};
-use tessera_lower::{Cache, Device};
+use tessera_lower::Cache;
 use tessera_run::{Run, lowered_unified_floor, open};
 use tessera_run_device as _;
 
@@ -123,9 +123,9 @@ pub use tessera_kv::steering::{SteerSelection, SteeringPlan};
 pub use tessera_lower::kept::LAYOUTS;
 pub use tessera_lower::module::{BASES, Entry as KnobEntry, MODULES, Target};
 pub use tessera_lower::{
-    Compute, Dtype, Filed, KNOB_TABLES, KnobRead, KnobTable, Knobs, Pick, Pins, Plan, Recipe,
-    Report, SITES, Settings, Site, Slot, Tag, Wants, Weight, WeightShare, form, kept_row_widths,
-    knobs, labels, rules,
+    Compute, Device, Dtype, Filed, KNOB_TABLES, KnobRead, KnobTable, Knobs, Limits, LowerPlatform,
+    Pick, Pins, Plan, Recipe, Report, SITES, Settings, Site, Slot, Tag, Wants, Weight, WeightShare,
+    ZoneKind, form, kept_row_widths, knobs, labels, rules, select as lower_select,
 };
 pub use tessera_mem::{
     block, ec_mxfp8, fitq, form as storage, mxfp8, mxint8_soa, nvfp4p, rocmfpx, screen, trellis,
