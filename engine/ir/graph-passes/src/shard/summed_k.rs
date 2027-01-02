@@ -932,7 +932,14 @@ pub(super) fn gather_heavy(out: &mut Graph, fit: &Fit, whole: &mut Vec<Whole>) {
             continue;
         };
         let (n, k) = (n as usize, k as usize);
-        if k < MIN_GATHER_K || n.checked_mul(k).is_none_or(|e| e < fit.min_gather) {
+        let worth = match &fit.gather_cost {
+            Some(model) => {
+                let w_bytes = (model.bytes)(wi, &[n, k]);
+                model.cost.worth_sharding(fit.parts, w_bytes, n)
+            }
+            None => k >= MIN_GATHER_K && n.checked_mul(k).is_some_and(|e| e >= fit.min_gather),
+        };
+        if !worth {
             continue;
         }
         let gather_at = sole_unary_act(out, id).unwrap_or(id);

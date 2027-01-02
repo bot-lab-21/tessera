@@ -3,10 +3,13 @@
 use crate::Error;
 use tessera_engine_comm::Transport;
 use tessera_graph::{DType, DimName, Graph, Parts};
-use tessera_graph_passes::{DEFAULT_MIN_GATHER_ELEMS, MoeShard, Whole, shard_with};
+use tessera_graph_passes::{
+    DEFAULT_MIN_GATHER_ELEMS, GatherCost, MoeShard, Whole, shard_with, shard_with_cost,
+};
 use tessera_lower::form::{BF16_FORM, F32_FORM};
 use tessera_lower::{
-    Cluster, Compute, Device, Knobs, Pins, Recipe, Settings, Site, Tag, Wires, ZoneKind, lower,
+    Cluster, Compute, Device, Knobs, LowerPlatform, Pins, Recipe, Settings, Site, Tag, Wires,
+    ZoneKind, lower,
 };
 use tessera_run::{Run, Sum, sum_wire};
 use tessera_run_rank::Rank;
@@ -14,6 +17,9 @@ use tessera_run_rank::Rank;
 tessera_lower::knob_table! {
     kernel "shard" as ShardKnobs;
     min_gather_elems = DEFAULT_MIN_GATHER_ELEMS, knob 0..=usize::MAX as u64;
+    gather_stop_us = 0, knob 0..=100_000;
+    gather_link_gb_x10 = 0, knob 0..=100_000;
+    gather_rows = 1, knob 1..=1024;
     own_unshard_elems = 0, knob 0..=usize::MAX as u64;
     own_shared = 0, knob 0..=1;
 }
@@ -43,6 +49,8 @@ pub struct Place {
     pub rank: u32,
     /// A persistent grid for the sums, if any.
     pub grid: Option<Box<dyn Sum>>,
+    /// Whether this rank runs collectives through a device grid.
+    has_grid: bool,
     /// How routed experts split across ranks.
     pub moe: MoeShard,
     /// The wire dtype for sums the model leaves unpinned.
@@ -58,6 +66,7 @@ impl Place {
             parts,
             rank,
             grid: None,
+            has_grid: false,
             moe: MoeShard::Ep,
             wire: None,
         }
@@ -65,8 +74,14 @@ impl Place {
 
     /// Runs the sums through `grid`.
     pub fn with_grid(mut self, grid: Option<Box<dyn Sum>>) -> Self {
+        self.has_grid = grid.is_some();
         self.grid = grid;
         self
+    }
+
+    /// Whether collectives run on a device grid.
+    pub fn uses_grid(&self) -> bool {
+        self.has_grid || self.grid.is_some()
     }
 
     /// Sends unpinned sums' parts as `wire`. `None`: the transport's dtype.
@@ -83,6 +98,7 @@ impl Place {
 
     /// Settles the wire dtype from transport and activation form.
     pub fn settle(&mut self, grid: Option<&dyn Sum>, pins: &Pins) {
+        self.has_grid = grid.is_some();
         if self.wire.is_none() && grid.is_none() && pins.activations.name() == "bf16" {
             self.wire = Some(DType::Bf16);
         } else {
@@ -135,6 +151,57 @@ impl Place {
         }
     }
 
+    /// Derives an `AllGather` cost model from device and links.
+    pub fn gather_cost(&self, device: &Device, pins: &Pins, knobs: &Knobs) -> Option<GatherCost> {
+        let ranks = self.parts.ranks();
+        if ranks <= 1 || knobs.get("shard", "min_gather_elems").is_some() {
+            return None;
+        }
+        let dram_bw = device.platform.bandwidth;
+        if dram_bw <= 0.0 || !dram_bw.is_finite() {
+            return None;
+        }
+        let sk = ShardKnobs::of(knobs);
+        let zones: Vec<usize> = (0..ranks).collect();
+        let cluster_stop = self.cluster.half_ring(&zones, 0.0).unwrap_or(0.0);
+        let cluster_byte_s = self
+            .cluster
+            .half_ring(&zones, 1e6)
+            .map_or(0.0, |t| (t - cluster_stop).max(0.0) / 1e6);
+        let host_staged = !self.uses_grid() && device.platform.backend != LowerPlatform::HOST;
+        let stop_s = if sk.gather_stop_us() > 0 {
+            sk.gather_stop_us() as f64 * 1e-6
+        } else if host_staged
+            && let Some(us) = device.platform.host_stop_us()
+            && us > 0.0
+        {
+            cluster_stop.max(us * 1e-6)
+        } else {
+            return None;
+        };
+        let byte_s = if sk.gather_link_gb_x10() > 0 {
+            let factor = if host_staged {
+                1.0 + 1.0 / ranks as f64
+            } else {
+                (ranks - 1) as f64 / ranks as f64
+            };
+            factor / (sk.gather_link_gb_x10() as f64 * 1e8)
+        } else {
+            cluster_byte_s
+        };
+        let wire_bytes = self
+            .wire
+            .unwrap_or_else(|| pins.activations.dtype())
+            .bytes();
+        Some(GatherCost {
+            dram_bw,
+            stop_s,
+            byte_s,
+            wire_bytes,
+            rows: sk.gather_rows(),
+        })
+    }
+
     pub fn split(
         &self,
         g: &Graph,
@@ -142,6 +209,24 @@ impl Place {
     ) -> Result<Graph, Error> {
         let min_gather = ShardKnobs::of(knobs).min_gather_elems();
         let sharded = shard_with(g, &self.parts, &pins.shares(g), self.moe, min_gather)?;
+        self.log_whole(g, "", &sharded.whole);
+        Ok(self.resolve(sharded.graph, wires))
+    }
+
+    /// Shards `g` using `device` memory bandwidth and cluster link cost.
+    pub fn split_for(
+        &self,
+        g: &Graph,
+        device: &Device,
+        (pins, wires, knobs): (&Pins, &Wires, &Knobs),
+    ) -> Result<Graph, Error> {
+        let min_gather = ShardKnobs::of(knobs).min_gather_elems();
+        let cost = self.gather_cost(device, pins, knobs);
+        let weight_bytes =
+            |w: u32, shape: &[usize]| pins.form(&g.weights[w as usize].path).bytes_shape(shape);
+        let model = cost.map(|c| (c, &weight_bytes as &tessera_graph_passes::WeightBytes));
+        let sharded =
+            shard_with_cost(g, &self.parts, &pins.shares(g), self.moe, min_gather, model)?;
         self.log_whole(g, "", &sharded.whole);
         Ok(self.resolve(sharded.graph, wires))
     }

@@ -400,13 +400,15 @@ impl Drafter {
         let run = |plan| open_rank(plan, settings, run_sums, grid);
         let cfg = (graph, context, block, mask_token, recipe, settings);
         let res = Self::placed(cfg.0, cfg.1, cfg.2, cfg.3, cfg.4, cfg.5, Some(&place), run);
-        let mut out = crate::launch::agree_open_rank(comm.as_mut(), res, Self::open_sig)?;
+        let (mut out, place_ok) =
+            crate::launch::agree_open_rank_split(comm.as_mut(), res, Self::open_sig)?;
         agree_ple_mode(
             comm.as_mut(),
             out.ple.active(),
             out.ttt.mode_tag(),
             out.beam_mode_tag(),
         )?;
+        crate::launch::check_placement_match(place_ok)?;
         out.comm = comm;
         Ok(out)
     }
@@ -448,12 +450,22 @@ impl Drafter {
             && attach_shortlist_gumbel(&mut graph, draft_k);
         let graph = match place {
             Some(place) => {
-                let sharded = tessera_models::dflash_shard::shard_with(
+                let device = tessera_lower::Device::guess(settings).with(recipe);
+                let cost = place.gather_cost(&device, &recipe.pins, &device.knobs);
+                let weight_bytes = |w: u32, shape: &[usize]| {
+                    recipe
+                        .pins
+                        .form(&graph.weights[w as usize].path)
+                        .bytes_shape(shape)
+                };
+                let model = cost.map(|c| (c, &weight_bytes as &tessera_engine_hooks::WeightBytes));
+                let sharded = tessera_models::dflash_shard::shard_with_cost(
                     &graph,
                     &place.parts,
                     &recipe.pins.shares(&graph),
                     place.moe,
-                    min_gather_elems(&recipe.shape),
+                    min_gather_elems(&device.knobs),
+                    model,
                 )?;
                 place.log_whole(&graph, "drafter ", &sharded.whole);
                 place.resolve(sharded.graph, &recipe.sums)

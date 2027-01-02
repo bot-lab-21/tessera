@@ -72,6 +72,7 @@ pub use taps::{
     Pick, TapsBuf, TapsIn, TapsSlice, VerifyOut, VerifyRows, copy_pad_rows, read_cols_at,
     read_dev_cols, read_tap_row, split_taps,
 };
+pub use tessera_graph_passes::WeightBytes;
 pub use tessera_ple::{PleConfig, PleRowFormat, PleShard, PleStore, PleTable, Row, TrellisScales};
 pub use visual::{VisualPrompt, VisualSpan, match_key};
 pub use yoco::{store_cut, store_yoco_tail, yoco_tail_split};

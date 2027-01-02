@@ -10,6 +10,6 @@ pub use own::{
     set_own_sketch,
 };
 pub use shard::{
-    DEFAULT_MIN_GATHER_ELEMS, MoeShard, Sharded, Shares, Whole, adopt_split, coalesce_moe_sums,
-    shard, shard_aligned, shard_mode, shard_with,
+    DEFAULT_MIN_GATHER_ELEMS, GatherCost, MoeShard, Sharded, Shares, WeightBytes, Whole,
+    adopt_split, coalesce_moe_sums, shard, shard_aligned, shard_mode, shard_with, shard_with_cost,
 };

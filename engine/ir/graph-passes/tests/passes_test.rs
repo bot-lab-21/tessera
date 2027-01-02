@@ -283,7 +283,9 @@ fn weight_align_beyond_256() {
 fn gather_heavy_threshold() {
     use tessera_graph::DimName::Ffn;
     use tessera_graph::Placement::{Replicated, Split};
-    use tessera_graph_passes::{DEFAULT_MIN_GATHER_ELEMS, MoeShard, shard_mode, shard_with};
+    use tessera_graph_passes::{
+        DEFAULT_MIN_GATHER_ELEMS, GatherCost, MoeShard, shard_mode, shard_with, shard_with_cost,
+    };
 
     let mut g = Graph::new(vec![
         Dim::bounded(Rows, 64),
@@ -322,6 +324,23 @@ fn gather_heavy_threshold() {
     let rep = shard_with(&g, &parts, &all, MoeShard::Tp, 4_000_000).unwrap();
     assert_eq!(rep.graph.weights[0].ty.placement, Replicated);
     assert_eq!(rep.graph.nodes.iter().filter(|n| n.op == ag).count(), 0);
+    let c = GatherCost {
+        dram_bw: 240e9,
+        stop_s: 29e-6,
+        byte_s: 1.25 / 3.2e9,
+        wire_bytes: 2,
+        rows: 1,
+    };
+    let run = |mul: usize| {
+        let wb = move |_: u32, sh: &[usize]| sh[0] * sh[1] * mul;
+        shard_with_cost(&g, &parts, &all, MoeShard::Tp, 0, Some((c, &wb)))
+            .unwrap()
+            .graph
+            .weights[0]
+            .ty
+            .placement
+    };
+    assert_eq!((run(1), run(4)), (Replicated, split));
 }
 
 /// Sharding leaves an inserted sum outside a named composite.

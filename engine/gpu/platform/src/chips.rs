@@ -13,6 +13,8 @@ pub struct Chip {
     pub units: Option<usize>,
     /// Bytes per second.
     pub bandwidth: f64,
+    /// Measured host-staged collective stop latency in microseconds, if known.
+    pub host_stop_us: Option<f64>,
 }
 
 #[derive(Deserialize)]
@@ -27,6 +29,8 @@ struct Spec {
     #[serde(default)]
     units: Option<usize>,
     bandwidth_gb: f64,
+    #[serde(default)]
+    host_stop_us: Option<f64>,
 }
 
 fn specs() -> &'static [Spec] {
@@ -46,6 +50,7 @@ pub fn chip(backend: &str, arch: &str, name: &str) -> Option<Chip> {
             return Some(Chip {
                 units: spec.units,
                 bandwidth: spec.bandwidth_gb * 1e9,
+                host_stop_us: spec.host_stop_us,
             });
         }
     }

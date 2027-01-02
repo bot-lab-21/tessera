@@ -45,6 +45,7 @@ pub(super) fn group_overlap_misfit(
         parts: &ep_parts,
         shares: fit.shares,
         min_gather: fit.min_gather,
+        gather_cost: None,
     };
     super::coalesce::overlap_misfit(g, n, extra, &ep_fit)
 }

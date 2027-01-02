@@ -429,13 +429,37 @@ pub(crate) fn agree_open_rank<D>(
     res: Result<D, Error>,
     sig: impl FnOnce(&D) -> (&DraftCore, [u64; 4]),
 ) -> Result<D, Error> {
+    let (out, place_ok) = agree_open_rank_split(comm, res, sig)?;
+    check_placement_match(place_ok)?;
+    Ok(out)
+}
+
+pub(crate) fn check_placement_match(place_ok: bool) -> Result<(), Error> {
+    if !place_ok {
+        return Err(RunError::fatal(
+            "sharded placement differs across ranks; set shard:gather_stop_us or shard:min_gather_elems on all ranks",
+            RunError::Inconsistent,
+        )
+        .into());
+    }
+    Ok(())
+}
+
+pub(crate) fn agree_open_rank_split<D>(
+    comm: Option<&mut Box<dyn tessera_engine_comm::Transport>>,
+    res: Result<D, Error>,
+    sig: impl FnOnce(&D) -> (&DraftCore, [u64; 4]),
+) -> Result<(D, bool), Error> {
     let Some(comm) = comm.filter(|c| c.ranks() > 1) else {
-        return res;
+        return res.map(|out| (out, true));
     };
-    let mut msg = [0u8; 96];
+    let mut msg = [0u8; 104];
     let tag = match &res {
         Ok(out) => {
             let (core, extra) = sig(out);
+            let place_fp = u64::from_le_bytes(
+                tessera_engine_hooks::rank_wire::placement_fingerprint(&core.graph),
+            );
             let (has_l, page, cur, flags) = match &core.lanes {
                 Some(l) => (
                     1u64,
@@ -460,6 +484,7 @@ pub(crate) fn agree_open_rank<D>(
                 extra[1],
                 extra[2],
                 extra[3],
+                place_fp,
             ];
             for (i, w) in words.into_iter().enumerate() {
                 msg[i * 8..(i + 1) * 8].copy_from_slice(&w.to_le_bytes());
@@ -499,10 +524,11 @@ pub(crate) fn agree_open_rank<D>(
             .into()),
         };
     }
-    if !vs.iter().all(|v| v.as_slice() == msg) {
+    if !vs.iter().all(|v| v.get(..96) == Some(&msg[..96])) {
         return Err(Error::Rows);
     }
-    res
+    let place_ok = vs.iter().all(|v| v.get(96..104) == Some(&msg[96..104]));
+    res.map(|out| (out, place_ok))
 }
 
 impl DraftCore {

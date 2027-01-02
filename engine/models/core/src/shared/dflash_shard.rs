@@ -5,8 +5,8 @@ use tessera_graph::{
     Select, Shape, Stage, TensorType, VerifyError, View, verify,
 };
 use tessera_graph_passes::{
-    DEFAULT_MIN_GATHER_ELEMS, MoeShard, Sharded, Shares, adopt_split as fit_split,
-    shard_with as pass_shard_with,
+    DEFAULT_MIN_GATHER_ELEMS, GatherCost, MoeShard, Sharded, Shares, WeightBytes,
+    adopt_split as fit_split, shard_with_cost as pass_shard_with_cost,
 };
 
 pub fn insert_stage(g: &mut Graph, at: NodeId, stage: Stage) {
@@ -580,10 +580,22 @@ pub fn shard_with(
     moe: impl Into<MoeShard>,
     min_gather: usize,
 ) -> Result<Sharded, VerifyError> {
+    shard_with_cost(g, parts, shares, moe, min_gather, None)
+}
+
+/// Shards a drafter graph with an optional gather model.
+pub fn shard_with_cost(
+    g: &Graph,
+    parts: &Parts,
+    shares: &Shares,
+    moe: impl Into<MoeShard>,
+    min_gather: usize,
+    cost: Option<(GatherCost, &WeightBytes)>,
+) -> Result<Sharded, VerifyError> {
     let filtered = |w: u32, shape: &[usize], axis: usize, count: usize| {
         !is_small_bridge_weight(&g.weights[w as usize].path) && shares(w, shape, axis, count)
     };
-    let mut sharded = pass_shard_with(g, parts, &filtered, moe, min_gather)?;
+    let mut sharded = pass_shard_with_cost(g, parts, &filtered, moe, min_gather, cost)?;
     let out = &mut sharded.graph;
     // Shard `fc` (AllGather) and conv-wrapped `o`/`down` (AllReduce).
     let mut i = 0;

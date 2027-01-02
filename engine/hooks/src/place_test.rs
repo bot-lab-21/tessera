@@ -88,3 +88,73 @@ fn resolve_engine_bf16_fallback() {
         .pinned(Pins::default().native_activations());
     assert!(resolve_engine(&fail, &g, 0, &probe).is_err());
 }
+
+pub(crate) fn matmul_graph(n: u64, k: u64) -> Graph {
+    use tessera_graph::{DimExpr, DimName::Hidden, Node, NodeId, Numerics, PathSeg, Weight};
+    let mut g = Graph::new(vec![Dim::fixed(Rows, 1), Dim::fixed(Hidden, k)]);
+    let x_ty = TensorType::new([Rows, Hidden], DType::Bf16);
+    let w_ty = TensorType::new(vec![DimExpr::Const(n), DimExpr::Const(k)], DType::Bf16);
+    g.weights.push(Weight {
+        path: vec![PathSeg::Field("p".into())],
+        ty: w_ty.clone(),
+    });
+    let x = push_node(
+        &mut g,
+        Op::Input { entry: 0, port: 0 },
+        vec![],
+        x_ty.clone(),
+    );
+    let w = push_node(&mut g, Op::Weight(0), vec![], w_ty);
+    let y_ty = TensorType::new(vec![Rows.into(), DimExpr::Const(n)], DType::Bf16);
+    let mm = NodeId(g.nodes.len() as u32);
+    g.nodes.push(Node {
+        op: Op::Matmul,
+        args: vec![x, w],
+        ty: y_ty.clone(),
+        numerics: Some(Numerics::default()),
+    });
+    let out = push_node(&mut g, Op::Row(Row(vec![Stage::Add])), vec![mm, mm], y_ty);
+    g.entries.push(Entry {
+        kind: EntryKind::Forward,
+        inputs: vec![Port {
+            role: Role::Logits,
+            ty: x_ty,
+        }],
+        outputs: vec![Output {
+            role: Role::Logits,
+            node: out,
+        }],
+    });
+    g
+}
+
+#[test]
+fn place_gather_cost() {
+    use crate::Place;
+    use crate::rank_wire::placement_fingerprint;
+    use tessera_lower::{Knobs, Tag, Wires};
+
+    let (g, pins, wires, def) = (
+        matmul_graph(1280, 5120),
+        Pins::all(BF16_FORM),
+        Wires::default(),
+        Knobs::default(),
+    );
+    let cuda = Device::default().on(bf16_gpu());
+    let place = Place::mesh(4, vec![], true).with_link(2e-6, 25e9, Tag::Measured);
+    assert!(place.gather_cost(&cuda, &pins, &def).is_none());
+    let legacy = place.split(&g, (&pins, &wires, &def)).unwrap();
+    let cuda_g = place.split_for(&g, &cuda, (&pins, &wires, &def)).unwrap();
+    assert_eq!(
+        placement_fingerprint(&legacy),
+        placement_fingerprint(&cuda_g)
+    );
+    let mut npu = Device::default();
+    (npu.platform.backend, npu.platform.arch, npu.platform.name) =
+        ("ax8860".into(), "neutron-v7".into(), "AX8860P".into());
+    npu.platform.bandwidth = 240e9;
+    assert!((place.gather_cost(&npu, &pins, &def).unwrap().stop_s - 29e-6).abs() < 1e-12);
+    let mut manual = Knobs::default();
+    manual.parse("shard:min_gather_elems=10000000").unwrap();
+    assert!(place.gather_cost(&npu, &pins, &manual).is_none());
+}

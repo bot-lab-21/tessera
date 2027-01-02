@@ -6,9 +6,13 @@ mod coalesce_gather;
 mod coalesce_gather_test;
 #[cfg(test)]
 mod coalesce_test;
+mod gather_cost;
 mod grid_bal;
 mod ragged;
 mod summed_k;
+
+pub(crate) use gather_cost::{Fit, GatherModel};
+pub use gather_cost::{GatherCost, Sharded, WeightBytes, Whole};
 
 use coalesce::{
     attend_args, canon_ids, coalesce_moe_sums as coalesce_pass, gather_target, leave_region,
@@ -25,20 +29,6 @@ use tessera_graph::{
     EpPart, Graph, Node, NodeId, Numerics, Op, Outer, Parts, PathSeg, Placement, Row, Select,
     Stage, TypeError, VerifyError, View, infer, keeps_zero, poly, verify,
 };
-/// A split graph, and the splits it left out.
-#[derive(Clone, Debug)]
-pub struct Sharded {
-    pub graph: Graph,
-    pub whole: Vec<Whole>,
-}
-
-/// A weight a split would claim, kept whole, and why.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Whole {
-    pub weight: u32,
-    pub why: String,
-}
-
 /// Splits residual-bound matmuls and gathered sets that `parts` divides.
 pub fn shard(g: &Graph, parts: &Parts) -> Result<Sharded, VerifyError> {
     shard_aligned(g, parts, &|_, _, _, _| true)
@@ -92,11 +82,24 @@ pub fn shard_with(
     moe: impl Into<MoeShard>,
     min_gather: usize,
 ) -> Result<Sharded, VerifyError> {
+    shard_with_cost(g, parts, shares, moe, min_gather, None)
+}
+
+/// As `shard_with`, preferring a hardware bandwidth/latency gather model.
+pub fn shard_with_cost(
+    g: &Graph,
+    parts: &Parts,
+    shares: &Shares,
+    moe: impl Into<MoeShard>,
+    min_gather: usize,
+    cost: Option<(GatherCost, &WeightBytes)>,
+) -> Result<Sharded, VerifyError> {
     let moe = moe.into();
     let fit = &Fit {
         parts,
         shares,
         min_gather,
+        gather_cost: cost.map(|(cost, bytes)| GatherModel { cost, bytes }),
     };
     let mut out = g.clone();
     let mut fast = is_typed(&out);
@@ -251,11 +254,11 @@ fn settle(tried: Graph, was: &Graph, need_split: Option<NodeId>) -> Graph {
 
 /// Adopts `tried` into `out` when it types, with ragged fallback.
 pub fn adopt_split(out: &mut Graph, tried: Graph, parts: &Parts, shares: &Shares) -> bool {
-    let min_gather = DEFAULT_MIN_GATHER_ELEMS;
     let fit = Fit {
         parts,
         shares,
-        min_gather,
+        min_gather: DEFAULT_MIN_GATHER_ELEMS,
+        gather_cost: None,
     };
     adopt(out, tried, &fit, 0, None)
 }
@@ -301,16 +304,6 @@ fn adopt(
         });
     }
     false
-}
-
-/// The ranks' parts, form share check, and gather cutoff.
-pub(crate) struct Fit<'a> {
-    /// Per-rank partition weights.
-    pub(crate) parts: &'a Parts,
-    /// Checks whether a weight's byte layout splits cleanly.
-    pub(crate) shares: &'a Shares<'a>,
-    /// Minimum weight elements (`N * K`) to amortize `AllGather`.
-    pub(crate) min_gather: usize,
 }
 
 /// Whether `id` is an overlay weight node.

@@ -25,5 +25,5 @@
   { "backend": "intel", "arch": "0xe211", "bandwidth_gb": 456.0, "note": "Battlemage G21" },
   { "backend": "intel", "arch": "0xe212", "bandwidth_gb": 456.0, "note": "Battlemage G21" },
   { "backend": "intel", "arch": "0xe20d", "bandwidth_gb": 380.0 },
-  { "backend": "ax8860", "arch": "neutron-v7", "units": 4, "bandwidth_gb": 240.0, "note": "AX8860P, 256-bit LPDDR5X-7500" }
+  { "backend": "ax8860", "arch": "neutron-v7", "units": 4, "bandwidth_gb": 240.0, "host_stop_us": 29.0, "note": "AX8860P, 256-bit LPDDR5X-7500" }
 ]

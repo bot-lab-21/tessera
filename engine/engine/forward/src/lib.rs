@@ -264,7 +264,8 @@ impl StepRunner {
             .max(1);
         let mut device = Device::guess(settings).with(recipe);
         if let Some(place) = place {
-            let split_g = place.split(&graph, (&recipe.pins, &recipe.sums, &device.knobs))?;
+            let split_g =
+                place.split_for(&graph, &device, (&recipe.pins, &recipe.sums, &device.knobs))?;
             device = place.device(device);
             graph = tessera_graph_passes::coalesce_moe_sums(&split_g, place.parts.ranks());
         }

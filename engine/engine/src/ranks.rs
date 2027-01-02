@@ -72,20 +72,9 @@ impl Engine {
         crate::trim_heap();
         self.check_control()?;
         if let Some(control) = self.control.as_mut() {
-            let fp = hooks::rank_wire::guard_fingerprint(&self.graph);
             let host = tessera_run::sizer::host_id();
-            let mut msg = [0u8; 16];
-            msg[..8].copy_from_slice(&fp);
-            msg[8..].copy_from_slice(&host.to_le_bytes());
-            let parts = control.exchange(&msg).map_err(tessera_run::Error::from)?;
-            if parts.iter().any(|p| p.get(..8) != Some(fp.as_slice())) {
-                return Err(tessera_run::Error::fatal(
-                    "router guard configuration differs across ranks",
-                    tessera_run::Error::Inconsistent,
-                )
-                .into());
-            }
-            self.local_ranks = hooks::rank_wire::count_host_peers(&parts, host);
+            self.local_ranks =
+                hooks::rank_wire::ready_handshake(&mut **control, &self.graph, host)?;
         }
         if self.owned_sync.is_some() {
             return self.sync_owned_attn();

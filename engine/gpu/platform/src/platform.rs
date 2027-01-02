@@ -187,6 +187,11 @@ impl LowerPlatform {
             _ => self.bf16_tile().is_some(),
         }
     }
+
+    /// Measured host-staged collective stop latency in microseconds.
+    pub fn host_stop_us(&self) -> Option<f64> {
+        crate::chips::chip(&self.backend, &self.arch, &self.name)?.host_stop_us
+    }
 }
 
 impl From<Platform> for LowerPlatform {

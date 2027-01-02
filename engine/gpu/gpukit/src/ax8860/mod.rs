@@ -47,7 +47,8 @@ impl Context {
             driver: "ax_interpreter".into(),
             limits: LIMITS,
             units: 4,
-            bandwidth: 0.0,
+            bandwidth: tessera_platform::chips::chip("ax8860", "neutron-v7", "AX8860P")
+                .map_or(0.0, |c| c.bandwidth),
             integrated: true,
             memory: crate::platform::host_memory(),
         });

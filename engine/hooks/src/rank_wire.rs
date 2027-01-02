@@ -2,7 +2,7 @@
 
 use crate::{Error, VisualPrompt, VisualSpan};
 use tessera_engine_comm::{Reader, Transport, Writer};
-use tessera_graph::{DType, DimName, Graph, Op, PathSeg, Size, Stage};
+use tessera_graph::{DType, DimName, EpPart, Graph, Op, Outer, PathSeg, Placement, Size, Stage};
 use tessera_kv::Move;
 use tessera_run::{Error as RunError, sizer};
 
@@ -210,7 +210,7 @@ pub fn decode_visual(bytes: &[u8]) -> Option<(u32, Option<VisualPrompt>)> {
 }
 
 /// Fingerprints router-guard table digest, weights, and BOS shifts.
-pub fn guard_fingerprint(g: &Graph) -> [u8; 8] {
+pub(crate) fn guard_fingerprint(g: &Graph) -> [u8; 8] {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     let mut mix = |bytes: &[u8]| {
         for &b in bytes {
@@ -254,8 +254,114 @@ pub fn guard_fingerprint(g: &Graph) -> [u8; 8] {
     h.to_le_bytes()
 }
 
+/// Fingerprints all weight placements and collective ops across `g`.
+pub fn placement_fingerprint(g: &Graph) -> [u8; 8] {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut mix = |bytes: &[u8]| {
+        for &b in bytes {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(0x0100_0000_01b3);
+        }
+    };
+    let mix_place = |mix: &mut dyn FnMut(&[u8]), p: Placement| match p {
+        Placement::Replicated => mix(&[0]),
+        Placement::Split { axis, groups } => {
+            mix(&[1]);
+            mix(&axis.to_le_bytes());
+            mix(&groups.to_le_bytes());
+        }
+        Placement::Overlap { extra } => {
+            mix(&[2]);
+            mix(&extra.to_le_bytes());
+        }
+        Placement::Group {
+            axis,
+            tp,
+            outer,
+            groups,
+        } => {
+            mix(&[3]);
+            mix(&axis.to_le_bytes());
+            mix(&tp.to_le_bytes());
+            match outer {
+                Outer::Replicated => mix(&[0]),
+                Outer::Split => mix(&[1]),
+                Outer::Overlap { extra } => {
+                    mix(&[2]);
+                    mix(&extra.to_le_bytes());
+                }
+                Outer::Routed => mix(&[3]),
+            }
+            mix(&groups.to_le_bytes());
+        }
+        Placement::GroupEp { tp, kind } => {
+            mix(&[4]);
+            mix(&tp.to_le_bytes());
+            match kind {
+                EpPart::Split => mix(&[0]),
+                EpPart::Overlap { extra } => {
+                    mix(&[1]);
+                    mix(&extra.to_le_bytes());
+                }
+                EpPart::Routed => mix(&[2]),
+                EpPart::Partial => mix(&[3]),
+            }
+        }
+        Placement::Owned { axis } => {
+            mix(&[5]);
+            mix(&axis.to_le_bytes());
+        }
+        Placement::Partial => mix(&[6]),
+        Placement::Routed => mix(&[7]),
+    };
+    mix(&(g.weights.len() as u64).to_le_bytes());
+    for w in &g.weights {
+        mix_place(&mut mix, w.ty.placement);
+    }
+    for (i, n) in g.nodes.iter().enumerate() {
+        let tag = match &n.op {
+            Op::Row(r) if r.0 == [Stage::AllReduce] => 1u8,
+            Op::Row(r) if r.0 == [Stage::AllGather] => 2u8,
+            _ => continue,
+        };
+        mix(&[tag]);
+        mix(&(i as u64).to_le_bytes());
+        mix_place(&mut mix, n.ty.placement);
+    }
+    h.to_le_bytes()
+}
+
+/// Exchanges guard, host, and placement digests across ranks.
+pub fn ready_handshake(control: &mut dyn Transport, g: &Graph, host: u64) -> Result<usize, Error> {
+    let fp = guard_fingerprint(g);
+    let place_fp = placement_fingerprint(g);
+    let mut msg = [0u8; 24];
+    msg[..8].copy_from_slice(&fp);
+    msg[8..16].copy_from_slice(&host.to_le_bytes());
+    msg[16..24].copy_from_slice(&place_fp);
+    let parts = control.exchange(&msg).map_err(RunError::from)?;
+    if parts.iter().any(|p| p.get(..8) != Some(fp.as_slice())) {
+        return Err(RunError::fatal(
+            "router guard configuration differs across ranks",
+            RunError::Inconsistent,
+        )
+        .into());
+    }
+    if parts
+        .iter()
+        .any(|p| p.get(16..24) != Some(place_fp.as_slice()))
+    {
+        return Err(RunError::fatal(
+            "sharded placement differs across ranks; set shard:gather_stop_us or shard:min_gather_elems on all ranks",
+            RunError::Inconsistent,
+        )
+        .into());
+    }
+    Ok(count_host_peers(&parts, host))
+}
+
 /// Counts ranks in `ready` exchange payloads sharing `host`.
-pub fn count_host_peers(parts: &[Vec<u8>], host: u64) -> usize {
+pub(crate) fn count_host_peers(parts: &[Vec<u8>], host: u64) -> usize {
     let mut n = 0usize;
     for p in parts {
         if let Some(raw) = p.get(8..16).and_then(|s| s.try_into().ok())
