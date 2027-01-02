@@ -5,7 +5,7 @@ use tessera_ax8860_rows as _;
 use tessera_graph::{DimName::*, Mask::*, *};
 use tessera_interp::{Store, Tensor, run_kept as rk};
 use tessera_lower::{Backend::Ax8860, Device, PEEK, Pins, Source::Fixed as F, Wants, kept, lower};
-use tessera_rule_cases::testing::{rope_tail as rt, sparse_index::*};
+use tessera_rule_cases::testing::{qsa_spec, rope_tail as rt, sparse_index::*};
 use tessera_testkit::{Noise, graphs::*, group_index::*, max_abs_diff as diff};
 use tessera_trace::{EntryKind::*, Model, Norm, Role, Role::Logits, Weights};
 
@@ -403,21 +403,8 @@ fn runs_rope_qsa_group() {
         assert_eq!(lo(&g, &[], &pa.device), w != 24);
         assert!(w == 24 || pa.step(&[], &x, &["ax8860_rope_adj"]) < 5e-3);
     }
-    let mut q = QsaIndex {
-        seqs: 4,
-        context: 32,
-        max_rows: Some(16),
-        row_scale: 1,
-        heads: 2,
-        dim: 32,
-        compress: 4,
-        budget: 4,
-        rotary: 8,
-        theta: 1e4,
-        eps: 1e-6,
-        mrope: None,
-        block_cache: true,
-    };
+    let mut q = qsa_spec(4, 32, Some(16), [4, 4, 8]);
+    (q.heads, q.dim, q.block_cache) = (2, 32, true);
     let (gq, mut bp) = (pre(qsa_index(&q), 1, 4), bf16_pins());
     bp.kept = bp.activations;
     let qs: Steps = &[
@@ -432,6 +419,16 @@ fn runs_rope_qsa_group() {
     let mut pf = Parity::new(&gqf, bf16_pins());
     let xf = pf.inputs(&szf);
     assert_eq!(pf.step(&szf, &xf, &["ax8860_qsa"]), 0.0);
+    (q.seqs, q.context, q.max_rows) = (1, 256, Some(256));
+    (q.dim, q.compress, q.budget, q.block_cache) = (64, 8, 200, true);
+    let gl = qsa_index(&q);
+    let mut pl = Parity::new(&gl, Pins::default());
+    for at in [0..200, 200..233, 233..234] {
+        let sz = s3(1, at.len() as u64, 256);
+        let mut x = pl.inputs(&sz);
+        (x[2], x[3]) = (u32t(vec![0; at.len()]), u32t(at.collect()));
+        assert_eq!(pl.step(&sz, &x, &["ax8860_append", "ax8860_qsa"]), 0.0);
+    }
     let mut gs = GroupStep {
         heads: 2,
         dim: 32,

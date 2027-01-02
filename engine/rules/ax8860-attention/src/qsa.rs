@@ -1,13 +1,11 @@
 //! Compressed block sparse attention (`Op::Qsa`) indexer rule for the NPU.
 
-use crate::rope_util::{
-    ROPE_COMMON_AXK, compile_tiered, core_split, exact_offset, swap_words, turn_words,
-};
+use crate::rope_util::{ROPE_COMMON_AXK, core_split, exact_offset, swap_words, turn_words};
 use tessera_ax8860_axk::{
     AxKernel, Axk, Const, IDS_AXK, INT_MATH_AXK, KeptKernel, KeptOut, LACKS, fp32_flag,
 };
 use tessera_graph::Op;
-use tessera_lower::form::{U32_FORM, kv_read, plain};
+use tessera_lower::form::{F32_FORM, U32_FORM, kv_read, plain};
 use tessera_lower::{Draft, Keeping, Read, T, Term, Tree, plan_target};
 
 static KERNEL: Axk = Axk::including(
@@ -26,8 +24,15 @@ tessera_lower::knob_table! {
     bk_tile = 16, knob 1..=1024;
     copy_tile = 64, knob 1..=1024;
     score_tile = 128, knob 16..=1024;
-    seg_picks = 32, knob 1..=1024;
     seg_rows = 16, knob 1..=1024;
+    // Rows sorted in one pass.
+    row_batch = 8, knob 1..=8;
+    // Vector units that share a sort.
+    sort_units = 4, knob 1..=4;
+    // Instruction buffer size in kilobytes.
+    prog_kb = 1536, knob 256..=4096;
+    // Kilobytes for a program to try first.
+    least_kb = 360, knob 256..=4096;
     core_rows = 4, knob 1..=1024;
     max_cores = 4, knob 1..=4;
 }
@@ -36,8 +41,56 @@ fn fbits(v: f32) -> i32 {
     v.to_bits().cast_signed()
 }
 
-fn seq_words(n: usize) -> Vec<i32> {
-    (0..n.max(1)).map(|i| fbits(i as f32)).collect()
+/// The slot and position of each row of whole slots.
+fn whole_rows(rows: usize, queries: usize) -> Option<[Vec<i32>; 2]> {
+    let (mut slots, mut positions) = (Vec::new(), Vec::new());
+    for row in 0..rows.next_multiple_of(STEP) {
+        let row = row.min(rows - 1);
+        slots.push(i32::try_from(row / queries).ok()?);
+        positions.push(i32::try_from(row % queries).ok()?);
+    }
+    Some([slots, positions])
+}
+
+/// Byte offsets of the first row of each pass.
+fn pass_words(
+    [cores, active]: [usize; 2],
+    [rows, each, most]: [usize; 3],
+    [q_row, out_row]: [usize; 2],
+) -> Option<Vec<i32>> {
+    let mut words = vec![0i32; cores * (most + 1) * 8];
+    for (at, line) in words.as_chunks_mut::<8>().0.iter_mut().enumerate() {
+        let (core, pass) = (at / (most + 1), at % (most + 1));
+        let first = core * (rows / active) + core.min(rows % active);
+        let own = rows / active + usize::from(core < rows % active);
+        if core >= active || pass >= own.div_ceil(each) {
+            line[7] = 1;
+            continue;
+        }
+        let row = first + (pass * each).min(own - each);
+        let offsets = [
+            row * q_row,
+            0,
+            row * 4,
+            row * 4,
+            row * out_row,
+            0,
+            (at + 1) * 32,
+        ];
+        for (word, offset) in line.iter_mut().zip(offsets) {
+            *word = i32::try_from(offset).ok()?;
+        }
+    }
+    Some(words)
+}
+
+/// Byte offsets of the slots, one in each line.
+fn slot_offsets(slots: usize, slot_bytes: usize) -> Option<Vec<i32>> {
+    let mut words = vec![0i32; slots * 8];
+    for slot in 0..slots {
+        words[slot * 8] = i32::try_from(slot.checked_mul(slot_bytes)?).ok()?;
+    }
+    Some(words)
 }
 
 fn mask_words(n: usize, pad: usize) -> Vec<i32> {
@@ -47,6 +100,9 @@ fn mask_words(n: usize, pad: usize) -> Vec<i32> {
 }
 
 fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
+    if tree.lanes != STEP {
+        return None;
+    }
     let node = tree.node(at);
     let Term::Op(Op::Qsa(op)) = node.term else {
         return None;
@@ -150,12 +206,22 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let d_pad = dim.next_multiple_of(STEP);
     let r_pad = rotary.next_multiple_of(STEP).max(STEP);
     let b_pad = blocks.next_multiple_of(STEP).max(STEP);
-    let p_pad = picks.next_multiple_of(STEP);
     let use_conv = has_cache == 1 && fq == 0 && fbk == 0;
     let copy_tile = tune
         .copy_tile()
         .min(blocks.max(1))
         .min((65_536 / (d_pad * bk_eb)).max(1));
+    let row_batch = tune.row_batch().min(rows / active_cores);
+    let max_passes = rows.div_ceil(active_cores).div_ceil(row_batch);
+    let row_bytes = [
+        heads.checked_mul(dim)?.checked_mul(2 + 2 * fq)?,
+        picks.checked_mul(4)?,
+    ];
+    let steps = pass_words(
+        [n_cores, active_cores],
+        [rows, row_batch, max_passes],
+        row_bytes,
+    )?;
     let base_params = [
         ("n_cores", n_cores),
         ("active_cores", active_cores),
@@ -163,7 +229,6 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         ("has_cache", has_cache),
         ("slots", slots),
         ("rows", rows),
-        ("queries", queries),
         ("context", context),
         ("keys", keys),
         ("heads", heads),
@@ -177,8 +242,15 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         ("fp32_kn", fkn),
         ("fp32_bk", fbk),
         ("copy_tile", copy_tile),
+        ("seg_rows", tune.seg_rows().min(rows)),
+        ("row_batch", row_batch),
+        ("max_passes", max_passes),
+        ("phases", b_pad.next_power_of_two().ilog2() as usize),
+        ("sort_units", 1 << tune.sort_units().ilog2()),
+        ("prog_kb", tune.prog_kb()),
     ];
-    let consts = [
+    let [sl, pos] = whole_rows(rows, queries)?;
+    let consts = vec![
         ("inv_dim", Const::Value(1.0 / dim as f32)),
         ("eps_word", Const::Words(vec![fbits(op.eps)])),
         ("dim_mask", Const::Words(mask_words(dim, d_pad))),
@@ -188,39 +260,50 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
             Const::Words(turn_words(rotary, r_pad, rotary / 2, op.theta, true)),
         ),
         ("hswap_words", Const::Words(swap_words(rotary, r_pad, true))),
-        ("blk_idx_words", Const::Words(seq_words(b_pad))),
-        ("pick_idx_words", Const::Words(seq_words(p_pad))),
+        ("step_words", Const::Words(steps)),
+        ("row_slots", Const::Words(sl)),
+        ("row_positions", Const::Words(pos)),
     ];
     let keeping = cached_bk.map(|_| tree.keeping());
-    let copy_cache = usize::from(keeping == Some(Keeping::Peeks));
-    let mut p0 = base_params.to_vec();
-    p0.push(("copy_cache", copy_cache));
-    let max_bt = if has_cache == 0 {
-        tune.bk_tile().min(blocks.max(1))
-    } else {
-        1
-    };
+    let peeks = keeping == Some(Keeping::Peeks);
     let max_sg = (tune.score_tile().min(if use_conv { 128 } else { 1024 }) / STEP)
         .max(1)
         .min(b_pad / STEP);
-    let max_sp = tune.seg_picks().min(block_topk.max(1));
-    let max_sr = if has_cache == 1 {
-        tune.seg_rows().min(rows)
-    } else {
-        1
+    // A commit only updates the block keys.
+    let build = |commits: bool| {
+        let (copies, picking) = (peeks && !commits, usize::from(!commits));
+        let kept = if has_cache == 1 && !copies {
+            blocks_ctx
+        } else {
+            blocks
+        };
+        let begins = slot_offsets(slots, kept.checked_mul(dim)?.checked_mul(bk_eb)?)?;
+        let mut all = consts.clone();
+        all.push(("slot_offs", Const::Words(begins)));
+        let mut params = base_params.to_vec();
+        params.extend([("copy_cache", usize::from(copies)), ("picking", picking)]);
+        let mut bk_tile = if has_cache == 1 {
+            1
+        } else {
+            tune.bk_tile().min(blocks)
+        };
+        while bk_tile > 0 {
+            let mut params = params.clone();
+            params.push(("bk_tile", bk_tile));
+            if let Some((text, groups)) =
+                KERNEL.largest_with(tree, &params, &all, "score_groups", max_sg)
+            {
+                params.push(("score_groups", groups));
+                let least = ("prog_kb", tune.least_kb());
+                let small = KERNEL.least_with(tree, &params, &all, least);
+                return Some(small.unwrap_or(text));
+            }
+            bk_tile /= 2;
+        }
+        None
     };
-    let (text, sg, [bt, sp, sr]) = compile_tiered(
-        &KERNEL,
-        tree,
-        &p0,
-        &consts,
-        [
-            ("bk_tile", max_bt),
-            ("seg_picks", max_sp),
-            ("seg_rows", max_sr),
-        ],
-        ("score_groups", max_sg),
-    )?;
+    let text = build(false)?;
+    let commit_text = if peeks { Some(build(true)?) } else { None };
 
     let mut reads = vec![Read::Node(q), Read::Node(k), Read::Node(kn)];
     let mut read_forms = vec![qf, k_form, knf];
@@ -233,31 +316,15 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         read_forms.extend([U32_FORM, U32_FORM]);
     }
     let mut writes = vec![U32_FORM];
-    let (kept_out, commit_text) = match cached_bk {
+    let kept_out = match cached_bk {
         Some(bk) => {
-            let ct = if keeping == Some(Keeping::Peeks) {
-                let mut pc = base_params.to_vec();
-                pc.extend([
-                    ("copy_cache", 0),
-                    ("bk_tile", bt),
-                    ("seg_picks", sp),
-                    ("seg_rows", sr),
-                ]);
-                Some(
-                    KERNEL
-                        .largest_with(tree, &pc, &consts, "score_groups", sg)?
-                        .0,
-                )
-            } else {
-                None
-            };
             reads.push(Read::Kept(bk));
             let bf = bk_form?;
             read_forms.push(bf);
             writes.push(bf);
-            (KeptOut::Single(keeping?), ct)
+            KeptOut::Single(keeping?)
         }
-        None => (KeptOut::None, None),
+        None => KeptOut::None,
     };
     let out_len = rows * picks;
     let hit_blocks = rows.min(slots * blocks);
@@ -276,6 +343,14 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
             0
         })
     .max(1);
+    let scratch = if has_cache == 0 {
+        slots * blocks * dim
+    } else {
+        0
+    };
+    if scratch > 0 {
+        writes.push(F32_FORM);
+    }
     let base = AxKernel {
         name: "ax8860_qsa",
         text,
@@ -288,10 +363,10 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         base,
         kept_out,
         skip_tail: 0,
-        passes: 1,
+        passes: max_passes,
         commit_text,
     };
-    Some(vec![Draft::new(kernel, reads, out_len)])
+    Some(vec![Draft::new(kernel, reads, out_len).scratch(scratch)])
 }
 
 tessera_lower::rule!("ax8860_qsa", propose, lacks = LACKS);

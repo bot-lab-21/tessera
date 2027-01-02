@@ -1,7 +1,4 @@
-//! Shared RoPE tables and tiered compile helpers.
-
-use tessera_ax8860_axk::{Axk, Const};
-use tessera_lower::Tree;
+//! Shared RoPE tables.
 
 /// Active cores in `1..=4` and launch core count.
 pub(crate) fn core_split(rows: usize, core_rows: usize, max_cores: usize) -> (usize, usize) {
@@ -99,44 +96,4 @@ fn pack_bf16_words(bf16s: &[u16]) -> Vec<i32> {
         words.push((u32::from(a) | (u32::from(b) << 16)) as i32);
     }
     words
-}
-
-/// Compiles `kernel` by halving three outer knobs and `last`.
-pub(crate) fn compile_tiered(
-    kernel: &Axk,
-    tree: &Tree,
-    base: &[(&'static str, usize)],
-    consts: &[(&'static str, Const)],
-    knobs: [(&'static str, usize); 3],
-    last: (&'static str, usize),
-) -> Option<(&'static str, usize, [usize; 3])> {
-    let mut a = knobs[0].1.max(1);
-    loop {
-        let mut b = knobs[1].1.max(1);
-        loop {
-            let mut c = knobs[2].1.max(1);
-            loop {
-                let mut p = base.to_vec();
-                p.extend([(knobs[0].0, a), (knobs[1].0, b), (knobs[2].0, c)]);
-                if let Some((text, d)) =
-                    kernel.largest_with(tree, &p, consts, last.0, last.1.max(1))
-                {
-                    return Some((text, d, [a, b, c]));
-                }
-                if c == 1 {
-                    break;
-                }
-                c /= 2;
-            }
-            if b == 1 {
-                break;
-            }
-            b /= 2;
-        }
-        if a == 1 {
-            break;
-        }
-        a /= 2;
-    }
-    None
 }
