@@ -16,7 +16,7 @@ const SPAN_ROWS: usize = 65;
 const MAX_HIST: usize = 16;
 const DEFAULT_WARPS: usize = 2;
 const DEFAULT_SPAN_BLK: usize = 8;
-const DEFAULT_V8_BLK: usize = 16;
+const DEFAULT_V8_BLK: usize = 8;
 const MAX_SM_THREADS: usize = 1024;
 const ROWS_THREADS: usize = 32;
 const RTILE: usize = 16;
@@ -416,6 +416,16 @@ impl CudaConvTri {
     fn bf(&self, i: usize, bit: u8) -> bool {
         (self.io_flags[i] & (1 << bit)) != 0
     }
+    fn peek_v8(&self) -> bool {
+        self.walk
+            && self.keeping == Keeping::Peeks
+            && self.w_form.name() == "bf16"
+            && self.io_flags.iter().all(|&f| (f & 5) == 5)
+            && self.widths.iter().all(|w| w.is_multiple_of(8))
+    }
+    fn elem_vec(&self) -> usize {
+        if self.peek_v8() { 8 } else { TRI_VEC }
+    }
     fn threads(&self) -> usize {
         if self.walk { ROWS_THREADS } else { 64 }
     }
@@ -443,6 +453,9 @@ fn tri_source(k: &CudaConvTri) -> Source {
         W[(bf << 1) | usize::from(k.keeping == Keeping::Peeks)]
     };
     let mut defs = Vec::new();
+    if k.peek_v8() {
+        defs.push(("CC_TRI_V8", 1));
+    }
     if !k.walk && k.rtile != TRI_SPAN_RTILE {
         defs.push(("CC_TRI_RTILE", k.rtile));
     }
@@ -486,7 +499,7 @@ fn tri_load(k: &CudaConvTri, _: usize) -> Option<Load> {
     let blks: usize = k
         .widths
         .iter()
-        .map(|w| w.div_ceil(k.threads() * TRI_VEC))
+        .map(|w| w.div_ceil(k.threads() * k.elem_vec()))
         .sum();
     let ny = k.seqs.clamp(1, TRI_MAX_Y);
     let (groups, trips) = if k.walk && k.keeping == Keeping::Peeks {
@@ -517,7 +530,7 @@ fn tri_launches(k: &CudaConvTri, step: &Step) -> Vec<Launch> {
         | (usize::from(k.io_flags[2]) << 16)
         | (usize::from(k.early) << 24);
     let rd = |is: &[usize]| is.iter().map(|&i| step.read(i)).collect::<Vec<_>>();
-    let b = k.widths.map(|w| w.div_ceil(k.threads() * TRI_VEC));
+    let b = k.widths.map(|w| w.div_ceil(k.threads() * k.elem_vec()));
     let (b_tot, ny) = (b[0] + b[1] + b[2], k.seqs.clamp(1, TRI_MAX_Y));
     if k.walk && k.keeping == Keeping::Commits {
         let mut args = rd(&[0, 1, 2, 8, 4, 9, 6, 10]);
