@@ -173,6 +173,11 @@ pub(crate) fn select_with(
         trace: trace::sink().map(|_| trace::Trace::default()),
         offered: BTreeSet::new(),
         offered_seen,
+        can_cast: tessera_steps::KernelRef::new(crate::kernels::Widen {
+            len: 1,
+            form: form::BF16_FORM,
+        })
+        .fits(&device.platform),
     };
     for (t, _) in &tree.outputs {
         cover.wanted[t.0 as usize].push(EDGE);

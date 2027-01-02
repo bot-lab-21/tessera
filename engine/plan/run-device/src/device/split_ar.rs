@@ -6,7 +6,7 @@ use crate::lanes::LaneSync;
 use std::collections::HashMap;
 use tessera_gpukit::device::Device;
 use tessera_gpukit::launch::Launch;
-use tessera_lower::kernels::{AllGather, AllReduce, GatherRows, ReduceScatter};
+use tessera_lower::kernels::{AllGather, AllReduce, CopyBytes, GatherRows, ReduceScatter};
 use tessera_lower::{Slot, Step};
 use tessera_mem::DType;
 use tessera_run::fuse::{
@@ -468,6 +468,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> StepCtx<'_, D> {
         let (rel, _, step) = self.order[at];
         let sp = step.kernel.crosses()
             || step.kernel.staged().is_some()
+            || step.kernel.name() == CopyBytes::NAME
             || self.runner.resident[i]
             || self.split.wait_for(at).is_some();
         if self.waves.before(self.ordered, at, sp) {
@@ -507,6 +508,8 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> StepCtx<'_, D> {
                     at,
                     grid,
                 )?;
+            } else if step.kernel.name() == CopyBytes::NAME {
+                self.runner.run_copy_bytes(step)?;
             } else {
                 let subst = self.direct.write_subst(at);
                 for (k, launch) in self.runner.base.launches(i)?.iter().enumerate() {

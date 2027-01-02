@@ -3,12 +3,13 @@
 use npu_sim::exec::{Chip, Kernel as SimKernel, Memory};
 use npu_sim::timing::{Costs, simulate};
 use npu_tinyc::compile::flatten;
-use tessera_ax8860_axk::testutil::model;
+use tessera_ax8860_axk::testutil::{Board, model};
 use tessera_ax8860_axk::{
     AxKernel, IDS_AXK, INT_MATH_AXK, KeptKernel, KeptOut, fp32_flag, pick_cores,
 };
 use tessera_lower::form::{BF16_FORM, F32_FORM, U32_FORM};
-use tessera_lower::{Arg, Extent, Keeping, Kernel, KernelRef, Slot, Step};
+use tessera_lower::kernels::CopyBytes;
+use tessera_lower::{Arg, Extent, Keeping, Kernel, KernelRef, Output, Plan, Slot, Step, Tensor};
 
 fn buf(id: u32) -> Arg {
     Arg::Buffer(Slot::floats(id, 4), Extent::Fixed(0))
@@ -80,6 +81,22 @@ fn kept_kernel_bindings() {
         pc_args,
         vec![buf(1), buf(2), buf(3), buf(10), buf(3), buf(2)]
     );
+
+    let (s, d) = (Slot::floats(0, 4), Slot::floats(1, 4));
+    let copy = Step::new(KernelRef::new(CopyBytes { bytes: 16 }), "c", vec![s], d);
+    let plan = Plan {
+        steps: vec![copy],
+        buffers: vec![16, 16],
+        inputs: vec![s],
+        outputs: vec![Output {
+            slot: d,
+            shape: vec![4],
+        }],
+        ..Plan::default()
+    };
+    let t = Tensor::f32(vec![4], vec![1.5, -2.0, 3.25, 4.0]);
+    let out = Board::default().run(&plan, &[], std::slice::from_ref(&t));
+    assert_eq!(out[0], t.bytes());
 }
 
 #[test]

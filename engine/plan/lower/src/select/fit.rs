@@ -1,7 +1,8 @@
 //! Checks that a draft fits a zone and grid.
 
 use crate::form::F32_FORM;
-use crate::rule::Draft;
+use crate::rule::{Draft, Read};
+use crate::tree::{T, Tree};
 use crate::{Arg, Shape, Slot, Source, Step};
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
@@ -87,4 +88,40 @@ fn made(d: &Draft) -> bool {
     *known
         .entry(name)
         .or_insert_with(|| matches!(d.kernel.source(), Source::Made(_)))
+}
+
+/// True when `drafts` require a generated widen or narrow kernel.
+pub(crate) fn needs_cast(tree: &Tree, t: T, drafts: &[Draft]) -> bool {
+    let last = drafts.len().saturating_sub(1);
+    for (idx, d) in drafts.iter().enumerate() {
+        for (i, r) in d.reads.iter().enumerate() {
+            let node = match r {
+                Read::Node(a) => *a,
+                Read::Kept(k) => match tree.kept_rows(*k) {
+                    Some((a, _)) if !tree.kept_state(a) => a,
+                    _ => continue,
+                },
+                Read::Draft(_) => continue,
+            };
+            let form = tree.node(node).form;
+            if form.narrow() && !d.kernel.accepts(i, form) {
+                return true;
+            }
+        }
+        let out_form = d.write_form.unwrap_or_else(|| match d.writes {
+            Some(w) => tree.node(w).form,
+            None if idx == last => tree.node(t).form,
+            None => F32_FORM,
+        });
+        if out_form.narrow() && !d.kernel.emits_at(0, out_form) {
+            return true;
+        }
+        for (k, &(w, _)) in d.also.iter().enumerate() {
+            let form = tree.node(w).form;
+            if form.narrow() && !d.kernel.emits_at(k + 1, form) {
+                return true;
+            }
+        }
+    }
+    false
 }

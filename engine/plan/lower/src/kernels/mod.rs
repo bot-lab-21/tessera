@@ -30,3 +30,23 @@ pub(crate) use widen::Widen;
     launches = Vec::new(),
 )]
 pub(crate) struct Move;
+
+/// Copies raw bytes between equal-form slots via device copy.
+#[derive(Clone, Copy, Debug, Kernel)]
+#[launch(
+    crate = crate,
+    name = "copy_bytes",
+    sizes = [],
+    work = self.bytes,
+    // The runner copies bytes directly, so nothing compiles.
+    source = Map::plain(Vec::new()).source(),
+    launches = Vec::new(),
+)]
+pub struct CopyBytes {
+    pub bytes: usize,
+}
+
+impl CopyBytes {
+    /// Its kernel name. Runners dispatch D2D copies by it.
+    pub const NAME: &'static str = "copy_bytes";
+}

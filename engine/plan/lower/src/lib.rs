@@ -227,8 +227,10 @@ fn pack(
         picked
     };
     let max_buf = device.platform.limits.max_buffer_bytes;
+    let d2d = !KernelRef::new(kernels::Map::copy_for(4, form::F32_FORM, form::F32_FORM))
+        .fits(&device.platform);
     let mut plan = if Backend::named(&device.platform.backend) == Some(Backend::Metal) {
-        assign::assign_capped(picked, &schedule_waves(picked), true, false, max_buf)
+        assign::assign_capped(picked, &schedule_waves(picked), true, false, max_buf, d2d)
     } else {
         let side = assign::router_side(
             &device.knobs,
@@ -243,6 +245,7 @@ fn pack(
             side,
             max_buf,
             (heavy, device.knobs.phase_lane()),
+            d2d,
         )
     };
     plan.batch_rows = batch_rows;

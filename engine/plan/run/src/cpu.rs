@@ -14,6 +14,7 @@ use tessera_jit::exec::{self, ArgVal, Grid};
 use tessera_jit::{Buf, Ctx, Entry, THREADS};
 use tessera_lower::Precision;
 use tessera_lower::ir::{Body, Param, Ty};
+use tessera_lower::kernels::CopyBytes;
 use tessera_lower::{Arg, Extent, Launch, Plan, Shape, Source};
 use tessera_mem::{Buffer, Host};
 
@@ -425,8 +426,27 @@ impl Run for Runner {
     fn submit(&mut self, steps: Range<usize>) -> Result<(), Error> {
         for i in steps {
             let start = Instant::now();
-            for launch in self.base.launches(i)? {
-                self.launch(i, &launch)?;
+            if self.base.plan.steps[i].kernel.name() == CopyBytes::NAME {
+                let (src, dst) = (
+                    self.base.plan.steps[i].reads[0],
+                    self.base.plan.steps[i].write,
+                );
+                let bytes = src.bytes().min(dst.bytes());
+                if bytes > 0 && src != dst {
+                    let data = self
+                        .base
+                        .held
+                        .mapped_mut(&[(src.buffer, src.start(), bytes)])[0]
+                        .to_vec();
+                    self.base
+                        .held
+                        .mapped_mut(&[(dst.buffer, dst.start(), bytes)])[0]
+                        .copy_from_slice(&data);
+                }
+            } else {
+                for launch in self.base.launches(i)? {
+                    self.launch(i, &launch)?;
+                }
             }
             self.note_step(i, start.elapsed().as_secs_f64());
         }

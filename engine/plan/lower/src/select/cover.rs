@@ -145,6 +145,8 @@ pub(crate) struct Cover<'a> {
     pub(crate) offered: BTreeSet<&'static str>,
     /// Fast duplicate guard for `offered`, indexed by `rules`.
     pub(crate) offered_seen: Vec<bool>,
+    /// Whether the GPU platform runs generated widen/narrow kernels.
+    pub(crate) can_cast: bool,
 }
 
 /// A way's rule, kernels and estimated cost.
@@ -627,6 +629,12 @@ impl<'a> Cover<'a> {
         // A kernel the device cannot run is not a way.
         let platform = &self.device.platform;
         if drafts.iter().any(|d| !d.kernel.fits(platform)) {
+            return Err(Why::Platform);
+        }
+        if self.device.cluster.kind(zone as usize) == ZoneKind::Gpu
+            && !self.can_cast
+            && super::fit::needs_cast(self.tree, t, drafts)
+        {
             return Err(Why::Platform);
         }
         Ok(())

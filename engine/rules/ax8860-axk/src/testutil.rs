@@ -113,6 +113,18 @@ impl Board {
 
     fn exec(&mut self, steps: &[Step], at: &[u64]) {
         for step in steps {
+            if step.kernel.name() == tessera_lower::kernels::CopyBytes::NAME {
+                let (src, dst) = (step.reads[0], step.write);
+                let bytes = src.bytes().min(dst.bytes());
+                if bytes > 0 && src != dst {
+                    let mut buf = vec![0u8; bytes];
+                    let s_addr = at[src.buffer as usize] + src.start() as u64;
+                    let d_addr = at[dst.buffer as usize] + dst.start() as u64;
+                    self.memory.read(s_addr, &mut buf).unwrap();
+                    self.memory.write(d_addr, &buf).unwrap();
+                }
+                continue;
+            }
             let Source::Fixed { text, .. } = step.kernel.source() else {
                 panic!("{} has no text", step.rule)
             };
@@ -442,7 +454,29 @@ fn rms_error(got: &[Vec<u8>], plan: &Plan, want: &[Tensor]) -> f64 {
 pub fn assert_covered(g: &Graph, sizes: &[(DimName, u64)]) {
     let dev = device(Pins::all(BF16_FORM).activations(BF16_FORM));
     for step in lower(g, 0, sizes, &dev).unwrap().steps {
-        assert!(step.rule.starts_with("ax8860_"), "{}", step.rule);
+        if step.kernel.crosses() || step.launches().is_empty() {
+            continue;
+        }
+        assert!(
+            step.rule.starts_with("ax8860_") || step.rule.starts_with("npu_"),
+            "{}",
+            step.rule
+        );
+        match step.kernel.source() {
+            Source::Fixed { text, .. } => {
+                assert!(
+                    !text[Backend::Ax8860].is_empty(),
+                    "empty text: {}",
+                    step.rule
+                );
+            }
+            Source::Made(body) => {
+                panic!(
+                    "unexpected generated kernel {} for {}",
+                    body.entry, step.rule
+                );
+            }
+        }
     }
 }
 

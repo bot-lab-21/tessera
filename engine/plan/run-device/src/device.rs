@@ -16,6 +16,7 @@ use tessera_gpukit::device::{
 };
 use tessera_gpukit::launch::{KernelArgs, Launch};
 use tessera_graph::DimName;
+use tessera_lower::kernels::CopyBytes;
 use tessera_lower::{Dialect, Filed, Knobs, Launch as Call, Launching, Plan, Shape, Slot, Step};
 use tessera_mem::{Buffer, DType, Tensor, View};
 pub(crate) use tessera_run::zoned::device_buf;
@@ -399,13 +400,44 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
         let profile_skip = Dialect::of(D::BACKEND) != Dialect::Cuda && self.base.profile.is_some();
         let metal_skip = D::BACKEND == Backend::Metal && self.pager.is_some();
         let marked_skip = self.base.profile.is_some() && self.has_marked_step(steps);
+        let has_copy = self.base.plan.steps[steps.clone()]
+            .iter()
+            .any(|s| s.kernel.name() == CopyBytes::NAME);
         self.launching.graphs
             && self.ctx.graphs().is_some()
             && !profile_skip
             && !metal_skip
             && !marked_skip
+            && !has_copy
             && !self.resident[steps.clone()].contains(&true)
             && self.base.plan.id != 0
+    }
+
+    /// Copies raw bytes via device D2D copy.
+    pub(super) fn run_copy_bytes(&self, step: &Step) -> Result<(), Error> {
+        let (src, dst) = (step.reads[0], step.write);
+        let n = src.bytes().min(dst.bytes());
+        if n > 0 && src != dst {
+            self.ctx
+                .copy_d2d(self.slot_ptr(dst), self.slot_ptr(src), n)?;
+        }
+        Ok(())
+    }
+
+    /// Runs a plain step: D2D byte copy or kernel launches.
+    pub(super) fn run_plain_step(
+        &self,
+        i: usize,
+        step: &Step,
+        launches: &[Call],
+    ) -> Result<(), Error> {
+        if step.kernel.name() == CopyBytes::NAME {
+            return self.run_copy_bytes(step);
+        }
+        for (idx, launch) in launches.iter().enumerate() {
+            self.launch(i, idx, launch)?;
+        }
+        Ok(())
     }
 
     /// Launches every step, as a recorded graph when eligible.
@@ -716,24 +748,15 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Run for Runner<D> {
             record_lane(lane: u8, slot: usize) -> Result<(), Error> { Ok(lanes_of(self.ctx)?.record(lane, slot)?) };
             wait_lane(lane: u8, slot: usize) -> Result<(), Error> { Ok(lanes_of(self.ctx)?.wait(lane, slot)?) };
             clocked(steps: Range<usize>) -> Result<Option<f64>, Error> { self.run(steps, true, (true, true), false, None).map(|(s, _)| s) };
+            gather(plan: &Plan, jobs: &mut Vec<kernels::Pending>) -> () { let ctx = self.ctx; jobs.extend(self.compiled.pending(&plan.steps, D::BACKEND, |j| kernels::ready(ctx, j))); };
+            build(jobs: Vec<kernels::Pending>) -> Result<(), Error> { let mut jobs = jobs; kernels::merge(&mut jobs); self.build_jobs(&jobs, 0) };
+            refresh() -> Result<Vec<Reload>, Error> { self.check_ready()?; let mut all = std::mem::take(&mut self.missed); all.extend(self.reload_with(None)?); Ok(all) };
+            restore_state(d: u32, s: u32, k: u32) -> Result<bool, Error> { self.check_ready()?; crate::kv::restore_dev_state(self.ctx, &self.base, d, s, k, &self.snaps, |sl| self.buffer(sl).device_ptr()) };
+            download_state(s: u32, k: Option<u32>, dst: &mut [u8]) -> Result<bool, Error> { self.check_ready()?; crate::kv::download_dev_state(self.ctx, &self.base, s, k, dst, &self.snaps, |sl| self.buffer(sl).device_ptr()) };
+            upload_state(s: u32, src: &[u8]) -> Result<bool, Error> { self.check_ready()?; crate::kv::upload_dev_state(self.ctx, &self.base, s, src, &self.snaps, |sl| self.buffer(sl).device_ptr()) };
+            trim_scratch() -> Result<(), Error> { self.trim_scratch_impl() };
+            check_memory_pressure(p: usize, s: usize) -> Result<CacheTrim, Error> { let t = self.cache_pressure(p, s); if t != CacheTrim::None { self.trim_caches_with(None, t)?; } Ok(t) };
         }
-    }
-
-    fn gather(&mut self, plan: &Plan, jobs: &mut Vec<kernels::Pending>) {
-        let ctx = self.ctx;
-        jobs.extend((self.compiled).pending(&plan.steps, D::BACKEND, |j| kernels::ready(ctx, j)));
-    }
-
-    fn build(&mut self, mut jobs: Vec<kernels::Pending>) -> Result<(), Error> {
-        kernels::merge(&mut jobs);
-        self.build_jobs(&jobs, 0)
-    }
-
-    fn refresh(&mut self) -> Result<Vec<Reload>, Error> {
-        self.check_ready()?;
-        let mut all = std::mem::take(&mut self.missed);
-        all.extend(self.reload_with(None)?);
-        Ok(all)
     }
 
     fn knobs(&mut self, knobs: &Knobs, chip: &str) {
@@ -781,10 +804,9 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Run for Runner<D> {
         let l2 = self.resolve_l2_persist(0, &(step..step + 1));
         let res = self.waited(true, true, |r| {
             with_l2(r.ctx, l2, || {
+                let st = &r.base.plan.steps[step];
                 for _ in 0..times {
-                    for (idx, launch) in launches.iter().enumerate() {
-                        r.launch(step, idx, launch)?;
-                    }
+                    r.run_plain_step(step, st, &launches)?;
                 }
                 Ok(())
             })
@@ -804,35 +826,5 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Run for Runner<D> {
         let ok = self.kv.open(self.ctx, &self.base.plan, pages, page, by);
         self.clear_graphs()?;
         Ok(ok)
-    }
-
-    fn restore_state(&mut self, dst: u32, src: u32, snap: u32) -> Result<bool, Error> {
-        self.check_ready()?;
-        let p = |s| self.buffer(s).device_ptr();
-        crate::kv::restore_dev_state(self.ctx, &self.base, dst, src, snap, &self.snaps, p)
-    }
-
-    fn download_state(&mut self, s: u32, snap: Option<u32>, dst: &mut [u8]) -> Result<bool, Error> {
-        self.check_ready()?;
-        let p = |sl| self.buffer(sl).device_ptr();
-        crate::kv::download_dev_state(self.ctx, &self.base, s, snap, dst, &self.snaps, p)
-    }
-
-    fn upload_state(&mut self, slot: u32, src: &[u8]) -> Result<bool, Error> {
-        self.check_ready()?;
-        let p = |s| self.buffer(s).device_ptr();
-        crate::kv::upload_dev_state(self.ctx, &self.base, slot, src, &self.snaps, p)
-    }
-
-    fn trim_scratch(&mut self) -> Result<(), Error> {
-        self.trim_scratch_impl()
-    }
-
-    fn check_memory_pressure(&mut self, p: usize, s: usize) -> Result<CacheTrim, Error> {
-        let trim = self.cache_pressure(p, s);
-        if trim != CacheTrim::None {
-            self.trim_caches_with(None, trim)?;
-        }
-        Ok(trim)
     }
 }

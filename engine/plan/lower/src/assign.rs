@@ -1,7 +1,7 @@
 //! Packs values into arenas with the lowering copy kernel.
 
 use crate::form::Load;
-use crate::kernels::Map;
+use crate::kernels::{CopyBytes, Map};
 use crate::module::Target;
 use crate::select::Selected;
 use crate::{KernelRef, Knobs, Plan};
@@ -9,6 +9,16 @@ use tessera_steps::assign::{self as packing, Packing};
 
 fn copy(len: usize, from: &'static dyn Load, to: &'static dyn Load) -> KernelRef {
     KernelRef::new(Map::copy_for(len, from, to))
+}
+
+fn copy_bytes(len: usize, from: &'static dyn Load, to: &'static dyn Load) -> KernelRef {
+    if from.name() == to.name() {
+        KernelRef::new(CopyBytes {
+            bytes: from.bytes(len),
+        })
+    } else {
+        copy(len, from, to)
+    }
 }
 
 /// Buffers and steps for `s`, its ops in `order`.
@@ -41,6 +51,7 @@ pub(crate) fn assign_capped(
     waves: bool,
     side: bool,
     max_buf: Option<u64>,
+    d2d: bool,
 ) -> Plan {
     let how = Packing {
         waves,
@@ -48,7 +59,7 @@ pub(crate) fn assign_capped(
         max_buf,
         ..Packing::default()
     };
-    packing::assign(s, order, how, copy)
+    packing::assign(s, order, how, if d2d { copy_bytes } else { copy })
 }
 
 /// As [`assign_capped`] without waves, placing sum groups.
@@ -58,6 +69,7 @@ pub(crate) fn assign_phased(
     side: bool,
     max_buf: Option<u64>,
     (heavy, lane): (u64, u8),
+    d2d: bool,
 ) -> Plan {
     let how = Packing {
         waves: false,
@@ -66,7 +78,7 @@ pub(crate) fn assign_phased(
         heavy,
         lane,
     };
-    packing::assign(s, order, how, copy)
+    packing::assign(s, order, how, if d2d { copy_bytes } else { copy })
 }
 
 /// Runs ready ops in concurrent waves with low growth.

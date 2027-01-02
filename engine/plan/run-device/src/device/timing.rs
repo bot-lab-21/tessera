@@ -9,8 +9,7 @@ use std::ops::Range;
 use std::time::Instant;
 use tessera_gpukit::device::{CaptureOpts, Device, OVERLAP_LANE, capture, overlap};
 use tessera_gpukit::launch::Launch;
-use tessera_lower::Dialect;
-use tessera_lower::Step;
+use tessera_lower::{Dialect, Step};
 use tessera_run::cache::{self, Lru};
 use tessera_run::fuse::rs_scratch_bytes;
 use tessera_run::kernels;
@@ -238,9 +237,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
                 self.walk_marked(i, seq, mark, ptr, &mut state)?;
                 continue;
             }
-            for (idx, launch) in self.base.launches(i)?.iter().enumerate() {
-                self.launch(i, idx, launch)?;
-            }
+            self.run_plain_step(i, step, &self.base.launches(i)?)?;
             self.clock(start, seq, &mut state)?;
         }
         Ok(state)
