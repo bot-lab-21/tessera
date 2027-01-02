@@ -741,13 +741,21 @@ fn runs_rope_tail() {
     for (h, n, r, inv, sl, rows, pins, tol) in [
         (Some(16), 448, 64, false, None, 1, &bfo, 2e-2),
         (Some(32), 64, 64, false, Some(3), 8, &bf, 2e-2),
+        (Some(8), 32, 32, false, None, 64, &bfo, 2e-2),
         (None, 448, 32, true, Some(2), 8, &f3, 1e-4),
     ] {
         let g = rt::rope_graph(h, n, r, inv, false, sl);
         let x = rt::build_inputs(&mut rng, h, (n, r, sl), rows, tol > 1e-3);
         let mut p = Parity::new(&g, pins.clone());
-        let k = ["row_tile=2", "head_tile=4"][usize::from(h.is_some())];
-        let _ = (rows == 8).then(|| p.device.knobs.parse(&format!("{rk}:{k}")).unwrap());
+        let ks = match (rows, h.is_some()) {
+            (64, _) => &["row_tile=8", "sub_rows=4"][..],
+            (8, true) => &["head_tile=4"],
+            (8, false) => &["row_tile=2"],
+            _ => &[],
+        };
+        for k in ks {
+            p.device.knobs.parse(&format!("{rk}:{k}")).unwrap();
+        }
         assert!(p.step(&[(Rows, rows as u64)], &x, &["ax8860_map", rk]) < tol);
     }
     let bad = rt::rope_graph(None, 40, 64, false, false, None);

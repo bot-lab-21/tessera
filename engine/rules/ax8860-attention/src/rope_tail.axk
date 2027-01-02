@@ -25,8 +25,11 @@ param context = 1
 param ring = 0 in [0, 1]
 param use_at = 0 in [0, 1]
 param split_heads = 0 in [0, 1]
+param fast_pipe = 0 in [0, 1]
+param sub_r = 64
 param head_tile = 1
 param row_tile = 1
+param use_loop = 0 in [0, 1]
 
 cores n_cores
 
@@ -89,20 +92,23 @@ if append == 1 {
     }
 }
 
-include "ids.axk"
+const one_scale = conv.scale(1.0)
 const unity32 = teng.fp32(1.0)
 const zero32 = teng.fp32(0.0)
-include "int_math.axk"
-include "rope_common.axk"
-include "constants"
-
 if append == 1 {
+    const minus_one = teng.fp32(-1.0)
+    const byte_1 = teng.fp32(256.0)
+    const byte_2 = teng.fp32(65536.0)
     const slot_rows = teng.fp32(1.0 * context)
     const slots_lim = teng.fp32(1.0 * slots)
     const last_slot = teng.fp32(1.0 * (slots - 1))
     const ctx_lim = teng.fp32(1.0 * context)
     const last_ctx = teng.fp32(1.0 * (context - 1))
     const step_8 = teng.fp32(8.0)
+    const step_16 = teng.fp32(16.0)
+    const step_32 = teng.fp32(32.0)
+    const step_64 = teng.fp32(64.0)
+    const step_128 = teng.fp32(128.0)
     const ramp_init = sdma.words(1065353216, 1073741824, 1077936128, 1082130432, 1084227584, 1086324736, 1088421888, 1090519040)
     if ring == 1 {
         const ring_f = teng.fp32(1.0 * context)
@@ -115,73 +121,195 @@ if append == 1 {
     }
 }
 
-# Duplicates half columns into adjacent pairs.
-def expand_cs(dst, src, dup_m, r_n, is_fp32, negate, one, one32, z0) {
-    if is_fp32 == 1 {
-        buffer hi bf16[r_n, half]
-        buffer lo bf16[r_n, half]
-        buffer resid fp32[r_n, half]
-        buffer d_hi fp32[r_n, 128]
-        buffer d_lo fp32[r_n, 128]
-        hi[:] = teng.mul(src, one32) on teng[0]
-        resid[:] = teng.sub(src, hi) on teng[0]
-        lo[:] = teng.mul(resid, one32) on teng[0]
-        d_hi[:] = conv.bf16(hi, dup_m, one) on conv[0]
-        d_lo[:] = conv.bf16(lo, dup_m, one) on conv[1]
-        dst[:] = teng.add(d_hi[:, ..rope], d_lo[:, ..rope]) on teng[0]
-    } else {
-        buffer d_hi fp32[r_n, 128]
-        d_hi[:] = conv.bf16(src, dup_m, one) on conv[0]
-        dst[:] = teng.mul(d_hi[:, ..rope], one32) on teng[0]
+# Extracts unsigned bytes of s32 ids without a 32KB table.
+def to_digits(digits, ids, count) {
+    ri = load ramp_init
+    m1 = load minus_one
+    s8 = load step_8
+    s16 = load step_16
+    s32 = load step_32
+    s64 = load step_64
+    s128 = load step_128
+    one32 = load unity32
+    buffer r fp32[1, 128]
+    r[:, ..8] = teng.add(fp32[1, 8] of ri, m1) on teng[0]
+    r[:, 8..16] = teng.add(r[:, ..8], s8) on teng[0]
+    r[:, 16..32] = teng.add(r[:, ..16], s16) on teng[0]
+    r[:, 32..64] = teng.add(r[:, ..32], s32) on teng[0]
+    r[:, 64..128] = teng.add(r[:, ..64], s64) on teng[0]
+    buffer table bf16[2, 128]
+    table[0, :] = teng.mul(r, one32) on teng[0]
+    table[1, :] = teng.add(r, s128) on teng[0]
+    let d4 = fp4[16 * count] of digits
+    d4[:] = teng.lookup(u8[512] of table, u8[4 * count] of ids) on teng[0]
+}
+
+include "int_math.axk"
+include "constants"
+
+# Builds dup and swap matrices in OCM from compact blocks.
+def build_tables(dup_m, swap_m, one32, z0) {
+    dup_m[..rope, :] = teng.min(z0, z0) on teng[0]
+    swap_m[..rope / 2, :] = teng.min(z0, z0) on teng[1]
+    swap_m[rope / 2..rope, :] = teng.min(z0, z0) on teng[2]
+    d16 = load dup16
+    s16 = load swap16
+    let dm = bf16[32, 16] of d16
+    let sm = bf16[16, 16] of s16
+    for b in 0..half / 16 {
+        dup_m[b * 32..+32, b * 16..+16] = teng.mul(dm, one32) on teng[b % 2]
     }
-    if negate == 1 {
-        dst[:] = teng.sub(z0, dst) on teng[0]
+    for b in 0..rope / 16 {
+        swap_m[b * 16..+16, b * 16..+16] = teng.mul(sm, one32) on teng[b % 4]
     }
 }
 
-# Normalizes rows into fp32 level.
-def norm_rows(level, src, wf, n_rows, one32) {
-    share = load mean
-    eps = load epsilon
-    buffer sums fp32[max(n_rows, 2), 1]
-    buffer root fp32[n_rows, 1]
-    for g in 0..div_ceil(n_rows, 8) {
-        let begin = max(0, min(8 * g, n_rows - 2))
-        let at = begin..min(8 * g + 8, n_rows)
-        let unit = (g + begin - 8 * g) % 4
-        level[at, :] = teng.mul(src[at, :], one32) on teng[unit]
-        if n_rows > 1 {
-            sums[at, :] = teng.sum_squares(level[at, :]) on teng[unit]
+# Expands cos and sin half-columns into paired rows in parallel.
+def expand_cs_pair(cos_v, sin_v, c_raw, s_raw, dup_m, r_n, one, one32, z0) {
+    for off in 0..div_ceil(r_n, 256) {
+        let r0 = off * 256
+        let rn = min(256, r_n - r0)
+        if fp32_c == 1 {
+            buffer c_hi bf16[rn, half]
+            buffer c_lo bf16[rn, half]
+            buffer c_res fp32[rn, half]
+            buffer dc_hi fp32[rn, 128]
+            buffer dc_lo fp32[rn, 128]
+            c_hi[:] = teng.mul(c_raw[r0..+rn, :], one32) on teng[2]
+            c_res[:] = teng.sub(c_raw[r0..+rn, :], c_hi) on teng[2]
+            c_lo[:] = teng.mul(c_res, one32) on teng[2]
+            dc_hi[:] = conv.bf16(c_hi, dup_m, one) on conv[0]
+            dc_lo[:] = conv.bf16(c_lo, dup_m, one) on conv[1]
+            cos_v[r0..+rn, :] = teng.add(dc_hi[:, ..rope], dc_lo[:, ..rope]) on teng[2]
+        } else {
+            buffer dc_hi fp32[rn, 128]
+            dc_hi[:] = conv.bf16(c_raw[r0..+rn, :], dup_m, one) on conv[0]
+            cos_v[r0..+rn, :] = teng.mul(dc_hi[:, ..rope], one32) on teng[2]
+        }
+        if fp32_s == 1 {
+            buffer s_hi bf16[rn, half]
+            buffer s_lo bf16[rn, half]
+            buffer s_res fp32[rn, half]
+            buffer ds_hi fp32[rn, 128]
+            buffer ds_lo fp32[rn, 128]
+            s_hi[:] = teng.mul(s_raw[r0..+rn, :], one32) on teng[3]
+            s_res[:] = teng.sub(s_raw[r0..+rn, :], s_hi) on teng[3]
+            s_lo[:] = teng.mul(s_res, one32) on teng[3]
+            ds_hi[:] = conv.bf16(s_hi, dup_m, one) on conv[2]
+            ds_lo[:] = conv.bf16(s_lo, dup_m, one) on conv[3]
+            sin_v[r0..+rn, :] = teng.add(ds_hi[:, ..rope], ds_lo[:, ..rope]) on teng[3]
+        } else {
+            buffer ds_hi fp32[rn, 128]
+            ds_hi[:] = conv.bf16(s_raw[r0..+rn, :], dup_m, one) on conv[2]
+            sin_v[r0..+rn, :] = teng.mul(ds_hi[:, ..rope], one32) on teng[3]
+        }
+        if inv == 1 {
+            sin_v[r0..+rn, :] = teng.sub(z0, sin_v[r0..+rn, :]) on teng[3]
         }
     }
-    if n_rows == 1 {
+}
+
+# Applies fp32-split bf16 swap rotation on chosen units.
+def rot_swap_u(dst, src, cos_v, sin_v, swap_m, rows_n, rot_w, one, one32, tu, c0, c1) {
+    buffer x_hi bf16[rows_n, rot_w]
+    buffer x_lo bf16[rows_n, rot_w]
+    buffer resid fp32[rows_n, rot_w]
+    buffer rot_hi fp32[rows_n, 128]
+    buffer rot_lo fp32[rows_n, 128]
+    x_hi[:] = teng.mul(src, one32) on teng[tu]
+    resid[:] = teng.sub(src, x_hi) on teng[tu]
+    x_lo[:] = teng.mul(resid, one32) on teng[tu]
+    rot_hi[:] = conv.bf16(x_hi, swap_m, one) on conv[c0]
+    rot_lo[:] = conv.bf16(x_lo, swap_m, one) on conv[c1]
+    resid[:] = teng.add(rot_hi[:, ..rot_w], rot_lo[:, ..rot_w]) on teng[tu]
+    resid[:] = teng.mul(resid, sin_v) on teng[tu]
+    dst[:] = teng.mul_add(src, cos_v, resid) on teng[tu]
+}
+
+# Normalizes a slice of rows on one dedicated TENG unit.
+def norm_part(lv, src_p, wf, q, one32, share, eps, u) {
+    buffer sm fp32[max(q, 2), 1]
+    buffer rt fp32[q, 1]
+    lv[:] = teng.mul(src_p, one32) on teng[u]
+    if q == 1 {
         buffer parts fp32[2, 1]
-        parts[:] = teng.sum_squares(fp32[2, dim / 2] of level) on teng[0]
-        sums[..1, :] = teng.add(parts[..1, :], parts[1.., :]) on teng[0]
-    }
-    root[:] = teng.mul_add(sums[..n_rows, :], share, eps) on teng[0]
-    root[:] = teng.sqrt(root) on teng[0]
-    root[:] = teng.reciprocal(root) on teng[0]
-    for u in 0..min(4, n_rows) {
-        let at = u * n_rows / min(4, n_rows)..(u + 1) * n_rows / min(4, n_rows)
-        level[at, :] = teng.mul(level[at, :], root[at, :]) on teng[u]
-        if weighted == 1 {
-            level[at, :] = teng.mul(level[at, :], wf) on teng[u]
+        parts[:] = teng.sum_squares(fp32[2, dim / 2] of lv) on teng[u]
+        sm[..1, :] = teng.add(parts[..1, :], parts[1.., :]) on teng[u]
+    } else {
+        for g in 0..div_ceil(q, 8) {
+            let begin = max(0, min(8 * g, q - 2))
+            let at = begin..min(8 * g + 8, q)
+            sm[at, :] = teng.sum_squares(lv[at, :]) on teng[u]
         }
+    }
+    rt[:] = teng.mul_add(sm[..q, :], share, eps) on teng[u]
+    rt[:] = teng.sqrt(rt) on teng[u]
+    rt[:] = teng.reciprocal(rt) on teng[u]
+    lv[:] = teng.mul(lv, rt) on teng[u]
+    if weighted == 1 {
+        lv[:] = teng.mul(lv, wf) on teng[u]
     }
 }
 
-# Applies optional norm and RoPE tail.
-def tail_into(dst, src, n_rows, cos_row, sin_row, wf, swap_m, copy_nope, one, one32) {
+# Applies optional norm and RoPE tail on <= 256 rows.
+def tail_chunk(dst, src, n_rows, cos_row, sin_row, bcast_cs, wf, swap_m, copy_nope, one, one32) {
     if norm == 1 {
-        buffer level fp32[n_rows, dim]
-        norm_rows(level, src, wf, n_rows, one32)
+        share = load mean
+        eps = load epsilon
         buffer tf fp32[n_rows, rope]
         buffer tail_y fp32[n_rows, rope]
-        tf[:] = teng.mul(level[:, nope..], one32) on teng[0]
-        rot_swap(tail_y, tf, cos_row, sin_row, swap_m, n_rows, rope, one, one32)
-        dst[:, ..nope] = teng.mul(level[:, ..nope], one32) on teng[0]
-        dst[:, nope..] = teng.mul(tail_y, one32) on teng[0]
+        if n_rows >= 8 && n_rows * dim >= 2048 {
+            let q = n_rows / 4
+            let rem = n_rows - 4 * q
+            buffer lv[4] fp32[q, dim]
+            for u in 0..4 {
+                norm_part(lv[u], src[u * q..+q, :], wf, q, one32, share, eps, u)
+            }
+            for u in 0..4 {
+                tf[u * q..+q, :] = teng.mul(lv[u][:, nope..], one32) on teng[u]
+            }
+            if rem > 0 {
+                buffer lrem fp32[rem, dim]
+                norm_part(lrem, src[4 * q..+rem, :], wf, rem, one32, share, eps, 0)
+                tf[4 * q..+rem, :] = teng.mul(lrem[:, nope..], one32) on teng[0]
+                dst[4 * q..+rem, ..nope] = teng.mul(lrem[:, ..nope], one32) on teng[0]
+            }
+            rot_swap_u(tail_y, tf, cos_row, sin_row, swap_m, n_rows, rope, one, one32, 2, 0, 1)
+            for u in 0..4 {
+                dst[u * q..+q, ..nope] = teng.mul(lv[u][:, ..nope], one32) on teng[u]
+            }
+            dst[:, nope..] = teng.mul(tail_y, one32) on teng[2]
+        } else {
+            if n_rows >= 4 && dim >= 512 {
+                let q = n_rows / 2
+                let rem = n_rows - 2 * q
+                buffer lv[2] fp32[q, dim]
+                for u in 0..2 {
+                    norm_part(lv[u], src[u * q..+q, :], wf, q, one32, share, eps, u)
+                }
+                for u in 0..2 {
+                    tf[u * q..+q, :] = teng.mul(lv[u][:, nope..], one32) on teng[u]
+                }
+                if rem > 0 {
+                    buffer lrem fp32[rem, dim]
+                    norm_part(lrem, src[2 * q..+rem, :], wf, rem, one32, share, eps, 2)
+                    tf[2 * q..+rem, :] = teng.mul(lrem[:, nope..], one32) on teng[2]
+                    dst[2 * q..+rem, ..nope] = teng.mul(lrem[:, ..nope], one32) on teng[2]
+                }
+                rot_swap_u(tail_y, tf, cos_row, sin_row, swap_m, n_rows, rope, one, one32, 2, 0, 1)
+                for u in 0..2 {
+                    dst[u * q..+q, ..nope] = teng.mul(lv[u][:, ..nope], one32) on teng[u]
+                }
+                dst[:, nope..] = teng.mul(tail_y, one32) on teng[2]
+            } else {
+                buffer level fp32[n_rows, dim]
+                norm_part(level, src, wf, n_rows, one32, share, eps, 2)
+                tf[:] = teng.mul(level[:, nope..], one32) on teng[2]
+                rot_swap_u(tail_y, tf, cos_row, sin_row, swap_m, n_rows, rope, one, one32, 2, 0, 1)
+                dst[:, ..nope] = teng.mul(level[:, ..nope], one32) on teng[3]
+                dst[:, nope..] = teng.mul(tail_y, one32) on teng[2]
+            }
+        }
     } else {
         if fp32_x == 0 {
             buffer tb bf16[n_rows, rope]
@@ -189,150 +317,575 @@ def tail_into(dst, src, n_rows, cos_row, sin_row, wf, swap_m, copy_nope, one, on
             buffer rot_b fp32[n_rows, 128]
             buffer prod fp32[n_rows, rope]
             tb[:] = teng.mul(src[:, nope..], one32) on teng[0]
-            tail_f[:] = teng.mul(tb, one32) on teng[1]
+            tail_f[:] = teng.mul(tb, one32) on teng[0]
             rot_b[:] = conv.bf16(tb, swap_m, one) on conv[0]
             prod[:] = teng.mul(rot_b[:, ..rope], sin_row) on teng[0]
             tail_f[:] = teng.mul_add(tail_f, cos_row, prod) on teng[0]
             if copy_nope == 1 {
-                dst[:, ..nope] = teng.mul(src[:, ..nope], one32) on teng[0]
+                dst[:, ..nope] = teng.mul(src[:, ..nope], one32) on teng[1]
             }
             dst[:, nope..] = teng.mul(tail_f, one32) on teng[0]
         } else {
             buffer tf fp32[n_rows, rope]
             buffer tail_y fp32[n_rows, rope]
             tf[:] = teng.mul(src[:, nope..], one32) on teng[0]
-            rot_swap(tail_y, tf, cos_row, sin_row, swap_m, n_rows, rope, one, one32)
+            rot_swap_u(tail_y, tf, cos_row, sin_row, swap_m, n_rows, rope, one, one32, 0, 0, 1)
             if copy_nope == 1 {
-                dst[:, ..nope] = teng.mul(src[:, ..nope], one32) on teng[0]
+                dst[:, ..nope] = teng.mul(src[:, ..nope], one32) on teng[1]
             }
             dst[:, nope..] = teng.mul(tail_y, one32) on teng[0]
         }
     }
 }
 
-# Loads, transforms, and stores contiguous rows.
-def apply_tail(in_row0, out_row0, n_rows, cos_row, sin_row, wf, swap_m, one, one32) {
-    if fp32_x == 0 {
-        buffer xb bf16[n_rows, dim]
-        xb[:] = load x[in_row0..+n_rows, :] on sdma[0]
-        if fp32_out == 0 {
-            tail_into(xb, xb, n_rows, cos_row, sin_row, wf, swap_m, norm, one, one32)
-            out[out_row0..+n_rows, :] = store xb[:] on sdma[1]
+# Applies optional norm and RoPE tail across arbitrary rows.
+def tail_into(dst, src, n_rows, cos_row, sin_row, bcast_cs, wf, swap_m, copy_nope, one, one32) {
+    for off in 0..div_ceil(n_rows, 256) {
+        let r0 = off * 256
+        let rn = min(256, n_rows - r0)
+        if bcast_cs == 1 {
+            tail_chunk(dst[r0..+rn, :], src[r0..+rn, :], rn, cos_row, sin_row, 1, wf, swap_m, copy_nope, one, one32)
         } else {
-            buffer yf fp32[n_rows, dim]
-            tail_into(yf, xb, n_rows, cos_row, sin_row, wf, swap_m, 1, one, one32)
-            out[out_row0..+n_rows, :] = store yf[:] on sdma[1]
-        }
-    } else {
-        buffer xf fp32[n_rows, dim]
-        xf[:] = load x[in_row0..+n_rows, :] on sdma[0]
-        if fp32_out == 1 {
-            tail_into(xf, xf, n_rows, cos_row, sin_row, wf, swap_m, norm, one, one32)
-            out[out_row0..+n_rows, :] = store xf[:] on sdma[1]
-        } else {
-            buffer yb bf16[n_rows, dim]
-            tail_into(yb, xf, n_rows, cos_row, sin_row, wf, swap_m, 1, one, one32)
-            out[out_row0..+n_rows, :] = store yb[:] on sdma[1]
+            tail_chunk(dst[r0..+rn, :], src[r0..+rn, :], rn, cos_row[r0..+rn, :], sin_row[r0..+rn, :], 0, wf, swap_m, copy_nope, one, one32)
         }
     }
 }
 
-# Loads and expands contiguous cos/sin rows.
-def load_cs_contig(cos_v, sin_v, r0, r_n, dup_m, one, one32, z0) {
+# Loads and expands contiguous cos/sin rows for one block.
+def load_cs_block(cos_v, sin_v, moves, at, r_start, r_n, dup_m, one, one32, z0) {
     if fp32_c == 1 {
         buffer c_raw fp32[r_n, half]
-        c_raw[:] = load cos_in[cos_off + r0..+r_n, :] on sdma[0]
-        expand_cs(cos_v, c_raw, dup_m, r_n, 1, 0, one, one32, z0)
+        if moves == 0 {
+            c_raw[:] = load cos_in[cos_off + at..+r_n, :] on sdma[0]
+        } else {
+            let ch = fp32[r_n, half] at cos_in[cos_off + r_start.., :] + at[2]
+            c_raw[:] = load ch on sdma[0]
+        }
+        if fp32_s == 1 {
+            buffer s_raw fp32[r_n, half]
+            if moves == 0 {
+                s_raw[:] = load sin_in[cos_off + at..+r_n, :] on sdma[1]
+            } else {
+                let sh = fp32[r_n, half] at sin_in[cos_off + r_start.., :] + at[3]
+                s_raw[:] = load sh on sdma[1]
+            }
+            expand_cs_pair(cos_v, sin_v, c_raw, s_raw, dup_m, r_n, one, one32, z0)
+        } else {
+            buffer s_raw bf16[r_n, half]
+            if moves == 0 {
+                s_raw[:] = load sin_in[cos_off + at..+r_n, :] on sdma[1]
+            } else {
+                let sh = bf16[r_n, half] at sin_in[cos_off + r_start.., :] + at[3]
+                s_raw[:] = load sh on sdma[1]
+            }
+            expand_cs_pair(cos_v, sin_v, c_raw, s_raw, dup_m, r_n, one, one32, z0)
+        }
     } else {
         buffer c_raw bf16[r_n, half]
-        c_raw[:] = load cos_in[cos_off + r0..+r_n, :] on sdma[0]
-        expand_cs(cos_v, c_raw, dup_m, r_n, 0, 0, one, one32, z0)
+        if moves == 0 {
+            c_raw[:] = load cos_in[cos_off + at..+r_n, :] on sdma[0]
+        } else {
+            let ch = bf16[r_n, half] at cos_in[cos_off + r_start.., :] + at[2]
+            c_raw[:] = load ch on sdma[0]
+        }
+        if fp32_s == 1 {
+            buffer s_raw fp32[r_n, half]
+            if moves == 0 {
+                s_raw[:] = load sin_in[cos_off + at..+r_n, :] on sdma[1]
+            } else {
+                let sh = fp32[r_n, half] at sin_in[cos_off + r_start.., :] + at[3]
+                s_raw[:] = load sh on sdma[1]
+            }
+            expand_cs_pair(cos_v, sin_v, c_raw, s_raw, dup_m, r_n, one, one32, z0)
+        } else {
+            buffer s_raw bf16[r_n, half]
+            if moves == 0 {
+                s_raw[:] = load sin_in[cos_off + at..+r_n, :] on sdma[1]
+            } else {
+                let sh = bf16[r_n, half] at sin_in[cos_off + r_start.., :] + at[3]
+                s_raw[:] = load sh on sdma[1]
+            }
+            expand_cs_pair(cos_v, sin_v, c_raw, s_raw, dup_m, r_n, one, one32, z0)
+        }
     }
-    if fp32_s == 1 {
-        buffer s_raw fp32[r_n, half]
-        s_raw[:] = load sin_in[cos_off + r0..+r_n, :] on sdma[1]
-        expand_cs(sin_v, s_raw, dup_m, r_n, 1, inv, one, one32, z0)
+}
+
+# Loads, transforms, and stores contiguous single-head rows.
+def apply_tail_block(moves, at, r_start, n_rows, cos_row, sin_row, wf, swap_m, one, one32) {
+    if fp32_x == 0 {
+        buffer xb bf16[n_rows, dim]
+        if moves == 0 {
+            xb[:] = load x[at..+n_rows, :] on sdma[0]
+        } else {
+            let here = bf16[n_rows, dim] at x[r_start.., :] + at[0]
+            xb[:] = load here on sdma[0]
+        }
+        if fp32_out == 0 {
+            tail_into(xb, xb, n_rows, cos_row, sin_row, 0, wf, swap_m, norm, one, one32)
+            if moves == 0 {
+                out[at..+n_rows, :] = store xb on sdma[1]
+            } else {
+                let dst = bf16[n_rows, dim] at out[r_start.., :] + at[1]
+                dst[:] = store xb on sdma[1]
+            }
+        } else {
+            buffer yf fp32[n_rows, dim]
+            tail_into(yf, xb, n_rows, cos_row, sin_row, 0, wf, swap_m, 1, one, one32)
+            if moves == 0 {
+                out[at..+n_rows, :] = store yf on sdma[1]
+            } else {
+                let dst = fp32[n_rows, dim] at out[r_start.., :] + at[1]
+                dst[:] = store yf on sdma[1]
+            }
+        }
     } else {
-        buffer s_raw bf16[r_n, half]
-        s_raw[:] = load sin_in[cos_off + r0..+r_n, :] on sdma[1]
-        expand_cs(sin_v, s_raw, dup_m, r_n, 0, inv, one, one32, z0)
+        buffer xf fp32[n_rows, dim]
+        if moves == 0 {
+            xf[:] = load x[at..+n_rows, :] on sdma[0]
+        } else {
+            let here = fp32[n_rows, dim] at x[r_start.., :] + at[0]
+            xf[:] = load here on sdma[0]
+        }
+        if fp32_out == 1 {
+            tail_into(xf, xf, n_rows, cos_row, sin_row, 0, wf, swap_m, norm, one, one32)
+            if moves == 0 {
+                out[at..+n_rows, :] = store xf on sdma[1]
+            } else {
+                let dst = fp32[n_rows, dim] at out[r_start.., :] + at[1]
+                dst[:] = store xf on sdma[1]
+            }
+        } else {
+            buffer yb bf16[n_rows, dim]
+            tail_into(yb, xf, n_rows, cos_row, sin_row, 0, wf, swap_m, 1, one, one32)
+            if moves == 0 {
+                out[at..+n_rows, :] = store yb on sdma[1]
+            } else {
+                let dst = bf16[n_rows, dim] at out[r_start.., :] + at[1]
+                dst[:] = store yb on sdma[1]
+            }
+        }
     }
 }
 
 # Transforms batched multi-head rows.
 def tail_batch(dst_flat, src_flat, n_batch, h_n, cos_v, sin_v, wf, swap_m, copy_nope, one, one32) {
-    if h_n == 1 || n_batch == 1 {
-        tail_into(dst_flat, src_flat, n_batch * h_n, cos_v, sin_v, wf, swap_m, copy_nope, one, one32)
+    if h_n == 1 {
+        tail_into(dst_flat, src_flat, n_batch, cos_v, sin_v, 0, wf, swap_m, copy_nope, one, one32)
     } else {
-        buffer cos_h fp32[n_batch, h_n, rope]
-        buffer sin_h fp32[n_batch, h_n, rope]
-        for hi in 0..h_n {
-            cos_h[:, hi, :] = teng.mul(cos_v, one32) on teng[hi % 4]
-            sin_h[:, hi, :] = teng.mul(sin_v, one32) on teng[hi % 4]
+        if n_batch == 1 {
+            tail_into(dst_flat, src_flat, h_n, cos_v, sin_v, 1, wf, swap_m, copy_nope, one, one32)
+        } else {
+            buffer cos_h fp32[n_batch, h_n, rope]
+            buffer sin_h fp32[n_batch, h_n, rope]
+            for hi in 0..h_n {
+                cos_h[:, hi, :] = teng.mul(cos_v, one32) on teng[hi % 4]
+                sin_h[:, hi, :] = teng.mul(sin_v, one32) on teng[hi % 4]
+            }
+            tail_into(dst_flat, src_flat, n_batch * h_n, fp32[n_batch * h_n, rope] of cos_h, fp32[n_batch * h_n, rope] of sin_h, 0, wf, swap_m, copy_nope, one, one32)
         }
-        tail_into(dst_flat, src_flat, n_batch * h_n, fp32[n_batch * h_n, rope] of cos_h, fp32[n_batch * h_n, rope] of sin_h, wf, swap_m, copy_nope, one, one32)
     }
 }
 
 # Loads, transforms, and stores a head tile.
-def apply_tile(r0, r_n, g, h0, h_n, cos_v, sin_v, wf, swap_m, one, one32) {
+def apply_tile_block(moves, at, r_start, r_n, g, h0, h_n, cos_v, sin_v, wf, swap_m, one, one32) {
     let n_rows = r_n * h_n
     let flat_ok = (out_groups == 1 && h_n == heads)
     let gh0 = h0 - g * h_per_g
     if fp32_x == 0 {
         buffer xb bf16[r_n, h_n, dim]
         let xbf = bf16[n_rows, dim] of xb
-        if flat_ok == 1 {
-            xbf[:] = load x[r0 * heads..+n_rows, :] on sdma[0]
+        if moves == 0 {
+            if flat_ok == 1 {
+                xbf[:] = load x[at * heads..+n_rows, :] on sdma[0]
+            } else {
+                let x3 = bf16[batch, heads, dim] of x
+                xb[:] = load x3[at..+r_n, h0..+h_n, :] on sdma[0]
+            }
         } else {
-            let x3 = bf16[batch, heads, dim] of x
-            xb[:] = load x3[r0..+r_n, h0..+h_n, :] on sdma[0]
+            if flat_ok == 1 {
+                let here = bf16[n_rows, dim] at x[r_start * heads.., :] + at[0]
+                xbf[:] = load here on sdma[0]
+            } else {
+                let here = bf16[r_n, heads, dim] at x[r_start * heads.., :] + at[0]
+                xb[:] = load here[:, h0..+h_n, :] on sdma[0]
+            }
         }
         if fp32_out == 0 {
             tail_batch(xbf, xbf, r_n, h_n, cos_v, sin_v, wf, swap_m, norm, one, one32)
-            if flat_ok == 1 {
-                out[r0 * heads..+n_rows, :] = store xbf on sdma[1]
+            if moves == 0 {
+                if flat_ok == 1 {
+                    out[at * heads..+n_rows, :] = store xbf on sdma[1]
+                } else {
+                    let out4 = bf16[out_groups, batch, h_per_g, dim] of out
+                    out4[g, at..+r_n, gh0..+h_n, :] = store xb on sdma[1]
+                }
             } else {
-                let out4 = bf16[out_groups, batch, h_per_g, dim] of out
-                out4[g, r0..+r_n, gh0..+h_n, :] = store xb on sdma[1]
+                if flat_ok == 1 {
+                    let dst = bf16[n_rows, dim] at out[r_start * heads.., :] + at[1]
+                    dst[:] = store xbf on sdma[1]
+                } else {
+                    let dst = bf16[r_n, h_per_g, dim] at out[g * batch * h_per_g + r_start * h_per_g.., :] + at[1]
+                    dst[:, gh0..+h_n, :] = store xb on sdma[1]
+                }
             }
         } else {
             buffer yf fp32[r_n, h_n, dim]
             let yff = fp32[n_rows, dim] of yf
             tail_batch(yff, xbf, r_n, h_n, cos_v, sin_v, wf, swap_m, 1, one, one32)
-            if flat_ok == 1 {
-                out[r0 * heads..+n_rows, :] = store yff on sdma[1]
+            if moves == 0 {
+                if flat_ok == 1 {
+                    out[at * heads..+n_rows, :] = store yff on sdma[1]
+                } else {
+                    let out4 = fp32[out_groups, batch, h_per_g, dim] of out
+                    out4[g, at..+r_n, gh0..+h_n, :] = store yf on sdma[1]
+                }
             } else {
-                let out4 = fp32[out_groups, batch, h_per_g, dim] of out
-                out4[g, r0..+r_n, gh0..+h_n, :] = store yf on sdma[1]
+                if flat_ok == 1 {
+                    let dst = fp32[n_rows, dim] at out[r_start * heads.., :] + at[1]
+                    dst[:] = store yff on sdma[1]
+                } else {
+                    let dst = fp32[r_n, h_per_g, dim] at out[g * batch * h_per_g + r_start * h_per_g.., :] + at[1]
+                    dst[:, gh0..+h_n, :] = store yf on sdma[1]
+                }
             }
         }
     } else {
         buffer xf fp32[r_n, h_n, dim]
         let xff = fp32[n_rows, dim] of xf
-        if flat_ok == 1 {
-            xff[:] = load x[r0 * heads..+n_rows, :] on sdma[0]
+        if moves == 0 {
+            if flat_ok == 1 {
+                xff[:] = load x[at * heads..+n_rows, :] on sdma[0]
+            } else {
+                let x3 = fp32[batch, heads, dim] of x
+                xf[:] = load x3[at..+r_n, h0..+h_n, :] on sdma[0]
+            }
         } else {
-            let x3 = fp32[batch, heads, dim] of x
-            xf[:] = load x3[r0..+r_n, h0..+h_n, :] on sdma[0]
+            if flat_ok == 1 {
+                let here = fp32[n_rows, dim] at x[r_start * heads.., :] + at[0]
+                xff[:] = load here on sdma[0]
+            } else {
+                let here = fp32[r_n, heads, dim] at x[r_start * heads.., :] + at[0]
+                xf[:] = load here[:, h0..+h_n, :] on sdma[0]
+            }
         }
         if fp32_out == 1 {
             tail_batch(xff, xff, r_n, h_n, cos_v, sin_v, wf, swap_m, norm, one, one32)
-            if flat_ok == 1 {
-                out[r0 * heads..+n_rows, :] = store xff on sdma[1]
+            if moves == 0 {
+                if flat_ok == 1 {
+                    out[at * heads..+n_rows, :] = store xff on sdma[1]
+                } else {
+                    let out4 = fp32[out_groups, batch, h_per_g, dim] of out
+                    out4[g, at..+r_n, gh0..+h_n, :] = store xf on sdma[1]
+                }
             } else {
-                let out4 = fp32[out_groups, batch, h_per_g, dim] of out
-                out4[g, r0..+r_n, gh0..+h_n, :] = store xf on sdma[1]
+                if flat_ok == 1 {
+                    let dst = fp32[n_rows, dim] at out[r_start * heads.., :] + at[1]
+                    dst[:] = store xff on sdma[1]
+                } else {
+                    let dst = fp32[r_n, h_per_g, dim] at out[g * batch * h_per_g + r_start * h_per_g.., :] + at[1]
+                    dst[:, gh0..+h_n, :] = store xf on sdma[1]
+                }
             }
         } else {
             buffer yb bf16[r_n, h_n, dim]
             let ybf = bf16[n_rows, dim] of yb
             tail_batch(ybf, xff, r_n, h_n, cos_v, sin_v, wf, swap_m, 1, one, one32)
+            if moves == 0 {
+                if flat_ok == 1 {
+                    out[at * heads..+n_rows, :] = store ybf on sdma[1]
+                } else {
+                    let out4 = bf16[out_groups, batch, h_per_g, dim] of out
+                    out4[g, at..+r_n, gh0..+h_n, :] = store yb on sdma[1]
+                }
+            } else {
+                if flat_ok == 1 {
+                    let dst = bf16[n_rows, dim] at out[r_start * heads.., :] + at[1]
+                    dst[:] = store ybf on sdma[1]
+                } else {
+                    let dst = bf16[r_n, h_per_g, dim] at out[g * batch * h_per_g + r_start * h_per_g.., :] + at[1]
+                    dst[:, gh0..+h_n, :] = store yb on sdma[1]
+                }
+            }
+        }
+    }
+}
+
+# Loads one part of a 4-way pipelined sub-block.
+def load_pipe_part(xb, moves, at, r_start, m_tot, r_off, sr, h0, h_n, u) {
+    let ro0 = u * (sr / 4)
+    let rcnt = sr / 4
+    let flat_ok = (out_groups == 1 && h_n == heads)
+    if fp32_x == 0 {
+        if moves == 0 {
             if flat_ok == 1 {
-                out[r0 * heads..+n_rows, :] = store ybf on sdma[1]
+                let xbf = bf16[rcnt * h_n, dim] of xb
+                xbf[:] = load x[(at + r_off + ro0) * heads..+rcnt * h_n, :] on sdma[u % 2]
+            } else {
+                let x3 = bf16[batch, heads, dim] of x
+                xb[:] = load x3[at + r_off + ro0..+rcnt, h0..+h_n, :] on sdma[u % 2]
+            }
+        } else {
+            if flat_ok == 1 {
+                let here = bf16[m_tot * heads, dim] at x[r_start * heads.., :] + at[0]
+                let xbf = bf16[rcnt * h_n, dim] of xb
+                xbf[:] = load here[(r_off + ro0) * heads..+rcnt * h_n, :] on sdma[u % 2]
+            } else {
+                let here = bf16[m_tot, heads, dim] at x[r_start * heads.., :] + at[0]
+                xb[:] = load here[r_off + ro0..+rcnt, h0..+h_n, :] on sdma[u % 2]
+            }
+        }
+    } else {
+        if moves == 0 {
+            if flat_ok == 1 {
+                let xff = fp32[rcnt * h_n, dim] of xb
+                xff[:] = load x[(at + r_off + ro0) * heads..+rcnt * h_n, :] on sdma[u % 2]
+            } else {
+                let x3 = fp32[batch, heads, dim] of x
+                xb[:] = load x3[at + r_off + ro0..+rcnt, h0..+h_n, :] on sdma[u % 2]
+            }
+        } else {
+            if flat_ok == 1 {
+                let here = fp32[m_tot * heads, dim] at x[r_start * heads.., :] + at[0]
+                let xff = fp32[rcnt * h_n, dim] of xb
+                xff[:] = load here[(r_off + ro0) * heads..+rcnt * h_n, :] on sdma[u % 2]
+            } else {
+                let here = fp32[m_tot, heads, dim] at x[r_start * heads.., :] + at[0]
+                xb[:] = load here[r_off + ro0..+rcnt, h0..+h_n, :] on sdma[u % 2]
+            }
+        }
+    }
+}
+
+# Stores one part of a 4-way pipelined sub-block.
+def store_pipe_part(xb, moves, at, r_start, m_tot, r_off, sr, g, h0, h_n, u) {
+    let ro0 = u * (sr / 4)
+    let rcnt = sr / 4
+    let flat_ok = (out_groups == 1 && h_n == heads)
+    let gh0 = h0 - g * h_per_g
+    if fp32_out == 0 {
+        if moves == 0 {
+            if flat_ok == 1 {
+                let xbf = bf16[rcnt * h_n, dim] of xb
+                out[(at + r_off + ro0) * heads..+rcnt * h_n, :] = store xbf on sdma[(u + 1) % 2]
             } else {
                 let out4 = bf16[out_groups, batch, h_per_g, dim] of out
-                out4[g, r0..+r_n, gh0..+h_n, :] = store yb on sdma[1]
+                out4[g, at + r_off + ro0..+rcnt, gh0..+h_n, :] = store xb on sdma[(u + 1) % 2]
+            }
+        } else {
+            if flat_ok == 1 {
+                let here = bf16[m_tot * heads, dim] at out[r_start * heads.., :] + at[1]
+                let xbf = bf16[rcnt * h_n, dim] of xb
+                here[(r_off + ro0) * heads..+rcnt * h_n, :] = store xbf on sdma[(u + 1) % 2]
+            } else {
+                let here = bf16[m_tot, h_per_g, dim] at out[g * batch * h_per_g + r_start * h_per_g.., :] + at[1]
+                here[r_off + ro0..+rcnt, gh0..+h_n, :] = store xb on sdma[(u + 1) % 2]
+            }
+        }
+    } else {
+        if moves == 0 {
+            if flat_ok == 1 {
+                let xff = fp32[rcnt * h_n, dim] of xb
+                out[(at + r_off + ro0) * heads..+rcnt * h_n, :] = store xff on sdma[(u + 1) % 2]
+            } else {
+                let out4 = fp32[out_groups, batch, h_per_g, dim] of out
+                out4[g, at + r_off + ro0..+rcnt, gh0..+h_n, :] = store xb on sdma[(u + 1) % 2]
+            }
+        } else {
+            if flat_ok == 1 {
+                let here = fp32[m_tot * heads, dim] at out[r_start * heads.., :] + at[1]
+                let xff = fp32[rcnt * h_n, dim] of xb
+                here[(r_off + ro0) * heads..+rcnt * h_n, :] = store xff on sdma[(u + 1) % 2]
+            } else {
+                let here = fp32[m_tot, h_per_g, dim] at out[g * batch * h_per_g + r_start * h_per_g.., :] + at[1]
+                here[r_off + ro0..+rcnt, gh0..+h_n, :] = store xb on sdma[(u + 1) % 2]
+            }
+        }
+    }
+}
+
+# Rotates one part of a 4-way pipelined sub-block in place.
+def rot_pipe_bf16(xb, tb, tf, rb, pr, cos_u, sin_u, swap_m, u_rows, u, one, one32) {
+    let xbf = bf16[u_rows, dim] of xb
+    tb[:] = teng.mul(xbf[:, nope..], one32) on teng[u]
+    tf[:] = teng.mul(tb, one32) on teng[u]
+    rb[:] = conv.bf16(tb, swap_m, one) on conv[u]
+    pr[:] = teng.mul(rb[:, ..rope], sin_u) on teng[u]
+    tf[:] = teng.mul_add(tf, cos_u, pr) on teng[u]
+    xbf[:, nope..] = teng.mul(tf, one32) on teng[u]
+}
+
+# Runs 4-part double-buffered SDMA/TENG/CONV pipeline on a block.
+def fast_pipe_block(moves, at, r_start, h_start, h_n, m_tot, m_fast, sr, cos_v, sin_v, swap_m, one, one32) {
+    let subs = m_fast / sr
+    let u_r = sr / 4
+    let u_rows = u_r * h_n
+    let g_cnt = out_groups * (1 - split_heads) + split_heads
+    let g0 = split_heads * (h_start / h_per_g)
+    let total_steps = subs * g_cnt
+    buffer cos_h fp32[m_fast, h_n, rope]
+    buffer sin_h fp32[m_fast, h_n, rope]
+    for hi in 0..h_n {
+        cos_h[:, hi, :] = teng.mul(cos_v, one32) on teng[hi % 4]
+        sin_h[:, hi, :] = teng.mul(sin_v, one32) on teng[hi % 4]
+    }
+    let cos_flat = fp32[m_fast * h_n, rope] of cos_h
+    let sin_flat = fp32[m_fast * h_n, rope] of sin_h
+    if fp32_x == 0 {
+        buffer xb0[4] bf16[u_r, h_n, dim]
+        buffer xb1[4] bf16[u_r, h_n, dim]
+        buffer tb[4] bf16[u_rows, rope]
+        buffer tf[4] fp32[u_rows, rope]
+        buffer rb[4] fp32[u_rows, 128]
+        buffer pr[4] fp32[u_rows, rope]
+        let h_init = h_start * split_heads + g0 * h_per_g * (1 - split_heads)
+        for u in 0..4 {
+            load_pipe_part(xb0[u], moves, at, r_start, m_tot, 0, sr, h_init, h_n, u)
+        }
+        for step in 0..total_steps {
+            let s = step / g_cnt
+            let g = g0 + step % g_cnt
+            let r_off = s * sr
+            let h0 = h_start * split_heads + g * h_per_g * (1 - split_heads)
+            if step % 2 == 0 {
+                if step + 1 < total_steps {
+                    let ns = (step + 1) / g_cnt
+                    let ng = g0 + (step + 1) % g_cnt
+                    let nh0 = h_start * split_heads + ng * h_per_g * (1 - split_heads)
+                    for u in 0..4 {
+                        load_pipe_part(xb1[u], moves, at, r_start, m_tot, ns * sr, sr, nh0, h_n, u)
+                    }
+                }
+                for u in 0..4 {
+                    let ro0 = u * u_r
+                    let c_u = cos_flat[(r_off + ro0) * h_n..+u_rows, :]
+                    let s_u = sin_flat[(r_off + ro0) * h_n..+u_rows, :]
+                    rot_pipe_bf16(xb0[u], tb[u], tf[u], rb[u], pr[u], c_u, s_u, swap_m, u_rows, u, one, one32)
+                    store_pipe_part(xb0[u], moves, at, r_start, m_tot, r_off, sr, g, h0, h_n, u)
+                }
+            } else {
+                if step + 1 < total_steps {
+                    let ns = (step + 1) / g_cnt
+                    let ng = g0 + (step + 1) % g_cnt
+                    let nh0 = h_start * split_heads + ng * h_per_g * (1 - split_heads)
+                    for u in 0..4 {
+                        load_pipe_part(xb0[u], moves, at, r_start, m_tot, ns * sr, sr, nh0, h_n, u)
+                    }
+                }
+                for u in 0..4 {
+                    let ro0 = u * u_r
+                    let c_u = cos_flat[(r_off + ro0) * h_n..+u_rows, :]
+                    let s_u = sin_flat[(r_off + ro0) * h_n..+u_rows, :]
+                    rot_pipe_bf16(xb1[u], tb[u], tf[u], rb[u], pr[u], c_u, s_u, swap_m, u_rows, u, one, one32)
+                    store_pipe_part(xb1[u], moves, at, r_start, m_tot, r_off, sr, g, h0, h_n, u)
+                }
+            }
+        }
+    } else {
+        buffer xb0[4] fp32[u_r, h_n, dim]
+        buffer xb1[4] fp32[u_r, h_n, dim]
+        let h_init = h_start * split_heads + g0 * h_per_g * (1 - split_heads)
+        for u in 0..4 {
+            load_pipe_part(xb0[u], moves, at, r_start, m_tot, 0, sr, h_init, h_n, u)
+        }
+        for step in 0..total_steps {
+            let s = step / g_cnt
+            let g = g0 + step % g_cnt
+            let r_off = s * sr
+            let h0 = h_start * split_heads + g * h_per_g * (1 - split_heads)
+            if step % 2 == 0 {
+                if step + 1 < total_steps {
+                    let ns = (step + 1) / g_cnt
+                    let ng = g0 + (step + 1) % g_cnt
+                    let nh0 = h_start * split_heads + ng * h_per_g * (1 - split_heads)
+                    for u in 0..4 {
+                        load_pipe_part(xb1[u], moves, at, r_start, m_tot, ns * sr, sr, nh0, h_n, u)
+                    }
+                }
+                for u in 0..4 {
+                    let ro0 = u * u_r
+                    let c_u = cos_flat[(r_off + ro0) * h_n..+u_rows, :]
+                    let s_u = sin_flat[(r_off + ro0) * h_n..+u_rows, :]
+                    let xff = fp32[u_rows, dim] of xb0[u]
+                    buffer tf fp32[u_rows, rope]
+                    buffer ty fp32[u_rows, rope]
+                    tf[:] = teng.mul(xff[:, nope..], one32) on teng[u]
+                    rot_swap_u(ty, tf, c_u, s_u, swap_m, u_rows, rope, one, one32, u, (u % 2) * 2, (u % 2) * 2 + 1)
+                    xff[:, nope..] = teng.mul(ty, one32) on teng[u]
+                    store_pipe_part(xb0[u], moves, at, r_start, m_tot, r_off, sr, g, h0, h_n, u)
+                }
+            } else {
+                if step + 1 < total_steps {
+                    let ns = (step + 1) / g_cnt
+                    let ng = g0 + (step + 1) % g_cnt
+                    let nh0 = h_start * split_heads + ng * h_per_g * (1 - split_heads)
+                    for u in 0..4 {
+                        load_pipe_part(xb0[u], moves, at, r_start, m_tot, ns * sr, sr, nh0, h_n, u)
+                    }
+                }
+                for u in 0..4 {
+                    let ro0 = u * u_r
+                    let c_u = cos_flat[(r_off + ro0) * h_n..+u_rows, :]
+                    let s_u = sin_flat[(r_off + ro0) * h_n..+u_rows, :]
+                    let xff = fp32[u_rows, dim] of xb1[u]
+                    buffer tf fp32[u_rows, rope]
+                    buffer ty fp32[u_rows, rope]
+                    tf[:] = teng.mul(xff[:, nope..], one32) on teng[u]
+                    rot_swap_u(ty, tf, c_u, s_u, swap_m, u_rows, rope, one, one32, u, (u % 2) * 2, (u % 2) * 2 + 1)
+                    xff[:, nope..] = teng.mul(ty, one32) on teng[u]
+                    store_pipe_part(xb1[u], moves, at, r_start, m_tot, r_off, sr, g, h0, h_n, u)
+                }
+            }
+        }
+    }
+}
+
+# Executes one row block for non-append modes.
+def run_block(moves, at, r_start, h_start, h_own, m_tot, dup_m, swap_m, wf) {
+    one = load one_scale
+    one32 = load unity32
+    z0 = load zero32
+    buffer cos_v fp32[m_tot, rope]
+    buffer sin_v fp32[m_tot, rope]
+    load_cs_block(cos_v, sin_v, moves, at, r_start, m_tot, dup_m, one, one32, z0)
+    if heads == 1 {
+        apply_tail_block(moves, at, r_start, m_tot, cos_v, sin_v, wf, swap_m, one, one32)
+    } else {
+        let h_n = min(h_own, h_per_g)
+        let uniform_g = (split_heads == 0) || (h_start % h_per_g == 0 && h_own <= h_per_g)
+        let g_cnt = out_groups * (1 - split_heads) + split_heads
+        let sr_lim = (1024 - 512 * fp32_x) / h_n
+        let sr_cap = (sr_lim / 4) * 4
+        let step_lim = ((m_tot / (1 + (g_cnt == 1))) / 4) * 4
+        let sr = (min(sub_r, min(step_lim, sr_cap)) / 4) * 4
+        let m_fast = (sr >= 4) * ((m_tot / max(4, sr)) * sr)
+        let m_rem = m_tot - m_fast
+        let use_fast = (fast_pipe == 1) && (norm == 0) && (fp32_x == fp32_out) && (uniform_g == 1) && (head_tile == h_n) && (sr >= 4) && ((m_fast / max(4, sr)) * g_cnt >= 2) && (moves == 0 || m_rem == 0)
+        if use_fast == 1 {
+            fast_pipe_block(moves, at, r_start, h_start, h_n, m_tot, m_fast, sr, cos_v[..m_fast, :], sin_v[..m_fast, :], swap_m, one, one32)
+            if m_rem > 0 {
+                for g in 0..out_groups {
+                    let g_lo = max(h_start, g * h_per_g)
+                    let g_hi = min(h_start + h_own, (g + 1) * h_per_g)
+                    if g_hi > g_lo {
+                        for hb in 0..div_ceil(g_hi - g_lo, head_tile) {
+                            let h0 = g_lo + hb * head_tile
+                            let h_c = min(head_tile, g_hi - h0)
+                            apply_tile_block(0, at + m_fast, r_start, m_rem, g, h0, h_c, cos_v[m_fast.., :], sin_v[m_fast.., :], wf, swap_m, one, one32)
+                        }
+                    }
+                }
+            }
+        } else {
+            for g in 0..out_groups {
+                let g_lo = max(h_start, g * h_per_g)
+                let g_hi = min(h_start + h_own, (g + 1) * h_per_g)
+                if g_hi > g_lo {
+                    for hb in 0..div_ceil(g_hi - g_lo, head_tile) {
+                        let h0 = g_lo + hb * head_tile
+                        let h_c = min(head_tile, g_hi - h0)
+                        apply_tile_block(moves, at, r_start, m_tot, g, h0, h_c, cos_v, sin_v, wf, swap_m, one, one32)
+                    }
+                }
             }
         }
     }
@@ -346,10 +899,12 @@ def load_wf(wf, one32, z0) {
         } else {
             buffer wb bf16[1, dim]
             wb[:] = load weight on sdma[1]
-            wf[:] = teng.mul(wb, one32) on teng[0]
+            wf[:] = teng.mul(wb, one32) on teng[3]
         }
     } else {
-        wf[:] = teng.min(z0, z0) on teng[0]
+        if norm == 1 {
+            wf[:] = teng.min(z0, z0) on teng[3]
+        }
     }
 }
 
@@ -357,17 +912,17 @@ def load_wf(wf, one32, z0) {
 def compute_one(dst_w, first, all, dup_m, swap_m, wf, one, one32, z0) {
     buffer cos_v fp32[1, rope]
     buffer sin_v fp32[1, rope]
-    load_cs_contig(cos_v, sin_v, first, 1, dup_m, one, one32, z0)
     if fp32_x == 1 {
         buffer x1 fp32[1, width]
         x1[:] = load x[first..+1, :] on sdma[0]
+        load_cs_block(cos_v, sin_v, 0, first, 0, 1, dup_m, one, one32, z0)
         let x1h = fp32[heads, dim] of x1
         if fp32_out == 1 {
             if use_at == 1 {
-                tail_into(fp32[heads, dim] of dst_w, x1h, heads, cos_v, sin_v, wf, swap_m, 1, one, one32)
+                tail_into(fp32[heads, dim] of dst_w, x1h, heads, cos_v, sin_v, 1, wf, swap_m, 1, one, one32)
             } else {
                 buffer y1 fp32[heads, dim]
-                tail_into(y1, x1h, heads, cos_v, sin_v, wf, swap_m, 1, one, one32)
+                tail_into(y1, x1h, heads, cos_v, sin_v, 1, wf, swap_m, 1, one, one32)
                 let y1w = fp32[1, width] of y1
                 for r in 0..all {
                     dst_w[r..+1, :] = teng.mul(y1w, one32) on teng[r % 4]
@@ -375,10 +930,10 @@ def compute_one(dst_w, first, all, dup_m, swap_m, wf, one, one32, z0) {
             }
         } else {
             if use_at == 1 {
-                tail_into(bf16[heads, dim] of dst_w, x1h, heads, cos_v, sin_v, wf, swap_m, 1, one, one32)
+                tail_into(bf16[heads, dim] of dst_w, x1h, heads, cos_v, sin_v, 1, wf, swap_m, 1, one, one32)
             } else {
                 buffer y1 bf16[heads, dim]
-                tail_into(y1, x1h, heads, cos_v, sin_v, wf, swap_m, 1, one, one32)
+                tail_into(y1, x1h, heads, cos_v, sin_v, 1, wf, swap_m, 1, one, one32)
                 let y1w = bf16[1, width] of y1
                 for r in 0..all {
                     dst_w[r..+1, :] = teng.mul(y1w, one32) on teng[r % 4]
@@ -388,13 +943,14 @@ def compute_one(dst_w, first, all, dup_m, swap_m, wf, one, one32, z0) {
     } else {
         buffer x1 bf16[1, width]
         x1[:] = load x[first..+1, :] on sdma[0]
+        load_cs_block(cos_v, sin_v, 0, first, 0, 1, dup_m, one, one32, z0)
         let x1h = bf16[heads, dim] of x1
         if fp32_out == 1 {
             if use_at == 1 {
-                tail_into(fp32[heads, dim] of dst_w, x1h, heads, cos_v, sin_v, wf, swap_m, 1, one, one32)
+                tail_into(fp32[heads, dim] of dst_w, x1h, heads, cos_v, sin_v, 1, wf, swap_m, 1, one, one32)
             } else {
                 buffer y1 fp32[heads, dim]
-                tail_into(y1, x1h, heads, cos_v, sin_v, wf, swap_m, 1, one, one32)
+                tail_into(y1, x1h, heads, cos_v, sin_v, 1, wf, swap_m, 1, one, one32)
                 let y1w = fp32[1, width] of y1
                 for r in 0..all {
                     dst_w[r..+1, :] = teng.mul(y1w, one32) on teng[r % 4]
@@ -402,10 +958,10 @@ def compute_one(dst_w, first, all, dup_m, swap_m, wf, one, one32, z0) {
             }
         } else {
             if use_at == 1 {
-                tail_into(bf16[heads, dim] of dst_w, x1h, heads, cos_v, sin_v, wf, swap_m, 1, one, one32)
+                tail_into(bf16[heads, dim] of dst_w, x1h, heads, cos_v, sin_v, 1, wf, swap_m, 1, one, one32)
             } else {
                 buffer y1 bf16[heads, dim]
-                tail_into(y1, x1h, heads, cos_v, sin_v, wf, swap_m, 1, one, one32)
+                tail_into(y1, x1h, heads, cos_v, sin_v, 1, wf, swap_m, 1, one, one32)
                 let y1w = bf16[1, width] of y1
                 for r in 0..all {
                     dst_w[r..+1, :] = teng.mul(y1w, one32) on teng[r % 4]
@@ -415,104 +971,190 @@ def compute_one(dst_w, first, all, dup_m, swap_m, wf, one, one32, z0) {
     }
 }
 
-# Computes appended rows with contiguous or gathered loads.
-def compute_append(dst_w, first, count, all, src_list, gather) {
+# Loads gathered cos/sin rows for append.
+def load_cs_append(cos_v, sin_v, first, count, all, src_list, dup_m, one, one32, z0) {
+    let cos_blk = cos_in[cos_off + first..+count, :]
+    let sin_blk = sin_in[cos_off + first..+count, :]
+    if fp32_c == 1 {
+        buffer c_raw fp32[all, half]
+        c_raw[:] = load cos_blk[src_list, :] on sdma[0]
+        if fp32_s == 1 {
+            buffer s_raw fp32[all, half]
+            s_raw[:] = load sin_blk[src_list, :] on sdma[1]
+            expand_cs_pair(cos_v, sin_v, c_raw[..count, :], s_raw[..count, :], dup_m, count, one, one32, z0)
+        } else {
+            buffer s_raw bf16[all, half]
+            s_raw[:] = load sin_blk[src_list, :] on sdma[1]
+            expand_cs_pair(cos_v, sin_v, c_raw[..count, :], s_raw[..count, :], dup_m, count, one, one32, z0)
+        }
+    } else {
+        buffer c_raw bf16[all, half]
+        c_raw[:] = load cos_blk[src_list, :] on sdma[0]
+        if fp32_s == 1 {
+            buffer s_raw fp32[all, half]
+            s_raw[:] = load sin_blk[src_list, :] on sdma[1]
+            expand_cs_pair(cos_v, sin_v, c_raw[..count, :], s_raw[..count, :], dup_m, count, one, one32, z0)
+        } else {
+            buffer s_raw bf16[all, half]
+            s_raw[:] = load sin_blk[src_list, :] on sdma[1]
+            expand_cs_pair(cos_v, sin_v, c_raw[..count, :], s_raw[..count, :], dup_m, count, one, one32, z0)
+        }
+    }
+}
+
+# Rotates one 4-way append slice in place on dedicated units.
+def rot_append_u(xg_u, cos_u, sin_u, swap_m, q, one, one32, u) {
+    let n_part = q * heads
+    if heads == 1 {
+        for off in 0..div_ceil(q, 256) {
+            let r0 = off * 256
+            let rn = min(256, q - r0)
+            if fp32_x == 0 {
+                buffer tb bf16[rn, rope]
+                buffer tf fp32[rn, rope]
+                buffer rb fp32[rn, 128]
+                buffer pr fp32[rn, rope]
+                tb[:] = teng.mul(xg_u[r0..+rn, nope..], one32) on teng[u]
+                tf[:] = teng.mul(tb, one32) on teng[u]
+                rb[:] = conv.bf16(tb, swap_m, one) on conv[u]
+                pr[:] = teng.mul(rb[:, ..rope], sin_u[r0..+rn, :]) on teng[u]
+                tf[:] = teng.mul_add(tf, cos_u[r0..+rn, :], pr) on teng[u]
+                xg_u[r0..+rn, nope..] = teng.mul(tf, one32) on teng[u]
+            } else {
+                buffer tf fp32[rn, rope]
+                buffer ty fp32[rn, rope]
+                tf[:] = teng.mul(xg_u[r0..+rn, nope..], one32) on teng[u]
+                rot_swap_u(ty, tf, cos_u[r0..+rn, :], sin_u[r0..+rn, :], swap_m, rn, rope, one, one32, u, (u % 2) * 2, (u % 2) * 2 + 1)
+                xg_u[r0..+rn, nope..] = teng.mul(ty, one32) on teng[u]
+            }
+        }
+    } else {
+        buffer cos_h fp32[q, heads, rope]
+        buffer sin_h fp32[q, heads, rope]
+        for hi in 0..heads {
+            cos_h[:, hi, :] = teng.mul(cos_u, one32) on teng[u]
+            sin_h[:, hi, :] = teng.mul(sin_u, one32) on teng[u]
+        }
+        let cf = fp32[n_part, rope] of cos_h
+        let sf = fp32[n_part, rope] of sin_h
+        for off in 0..div_ceil(n_part, 256) {
+            let r0 = off * 256
+            let rn = min(256, n_part - r0)
+            if fp32_x == 0 {
+                let xbf = bf16[n_part, dim] of xg_u
+                buffer tb bf16[rn, rope]
+                buffer tf fp32[rn, rope]
+                buffer rb fp32[rn, 128]
+                buffer pr fp32[rn, rope]
+                tb[:] = teng.mul(xbf[r0..+rn, nope..], one32) on teng[u]
+                tf[:] = teng.mul(tb, one32) on teng[u]
+                rb[:] = conv.bf16(tb, swap_m, one) on conv[u]
+                pr[:] = teng.mul(rb[:, ..rope], sf[r0..+rn, :]) on teng[u]
+                tf[:] = teng.mul_add(tf, cf[r0..+rn, :], pr) on teng[u]
+                xbf[r0..+rn, nope..] = teng.mul(tf, one32) on teng[u]
+            } else {
+                let xff = fp32[n_part, dim] of xg_u
+                buffer tf fp32[rn, rope]
+                buffer ty fp32[rn, rope]
+                tf[:] = teng.mul(xff[r0..+rn, nope..], one32) on teng[u]
+                rot_swap_u(ty, tf, cf[r0..+rn, :], sf[r0..+rn, :], swap_m, rn, rope, one, one32, u, (u % 2) * 2, (u % 2) * 2 + 1)
+                xff[r0..+rn, nope..] = teng.mul(ty, one32) on teng[u]
+            }
+        }
+    }
+}
+
+# Computes appended rows gathered by valid source indices.
+def compute_append(dst_w, first, count, all, src_list, dup_m, swap_m, wf) {
     one = load one_scale
     one32 = load unity32
     z0 = load zero32
-    dw = load dup_words
-    let dup_m = bf16[128, half] of dw
-    sw = load swap_words
-    let swap_m = bf16[128, rope] of sw
-
-    buffer wf fp32[1, dim]
-    load_wf(wf, one32, z0)
-
     if count == 1 {
         compute_one(dst_w, first, all, dup_m, swap_m, wf, one, one32, z0)
     } else {
-        let cos_blk = cos_in[cos_off + first..+count, :]
-        let sin_blk = sin_in[cos_off + first..+count, :]
         let x_blk = x[first..+count, :]
-        buffer cos_v fp32[all, rope]
-        buffer sin_v fp32[all, rope]
-        if fp32_c == 1 {
-            buffer c_raw fp32[all, half]
-            if gather == 1 {
-                c_raw[:] = load cos_blk[src_list, :] on sdma[0]
+        buffer cos_v fp32[count, rope]
+        buffer sin_v fp32[count, rope]
+        load_cs_append(cos_v, sin_v, first, count, all, src_list, dup_m, one, one32, z0)
+        if norm == 0 && fp32_x == fp32_out && count >= 32 && count % 32 == 0 {
+            let q = count / 4
+            if fp32_x == 1 {
+                buffer xg[4] fp32[q, width]
+                for u in 0..4 {
+                    let r0 = u * q
+                    xg[u][:] = load x_blk[src_list[r0..+q], :] on sdma[u % 2]
+                    rot_append_u(xg[u], cos_v[r0..+q, :], sin_v[r0..+q, :], swap_m, q, one, one32, u)
+                }
+                for u in 0..4 {
+                    dst_w[u * q..+q, :] = teng.mul(xg[u], one32) on teng[u]
+                }
             } else {
-                c_raw[..count, :] = load cos_blk on sdma[0]
-                for i in count..all {
-                    c_raw[i..+1, :] = load cos_in[cos_off + first + count - 1..+1, :] on sdma[0]
+                buffer xg[4] bf16[q, width]
+                for u in 0..4 {
+                    let r0 = u * q
+                    xg[u][:] = load x_blk[src_list[r0..+q], :] on sdma[u % 2]
+                    rot_append_u(xg[u], cos_v[r0..+q, :], sin_v[r0..+q, :], swap_m, q, one, one32, u)
+                }
+                for u in 0..4 {
+                    dst_w[u * q..+q, :] = teng.mul(xg[u], one32) on teng[u]
                 }
             }
-            expand_cs(cos_v, c_raw, dup_m, all, 1, 0, one, one32, z0)
         } else {
-            buffer c_raw bf16[all, half]
-            if gather == 1 {
-                c_raw[:] = load cos_blk[src_list, :] on sdma[0]
+            if norm == 1 && heads == 1 && count >= 32 && count % 32 == 0 && count <= 256 {
+                let q = count / 4
+                share = load mean
+                eps = load epsilon
+                buffer lv[4] fp32[q, dim]
+                buffer tf fp32[count, rope]
+                buffer tail_y fp32[count, rope]
+                if fp32_x == 1 {
+                    buffer xg[4] fp32[q, dim]
+                    for u in 0..4 {
+                        let r0 = u * q
+                        xg[u][:] = load x_blk[src_list[r0..+q], :] on sdma[u % 2]
+                        norm_part(lv[u], xg[u], wf, q, one32, share, eps, u)
+                    }
+                } else {
+                    buffer xg[4] bf16[q, dim]
+                    for u in 0..4 {
+                        let r0 = u * q
+                        xg[u][:] = load x_blk[src_list[r0..+q], :] on sdma[u % 2]
+                        norm_part(lv[u], xg[u], wf, q, one32, share, eps, u)
+                    }
+                }
+                for u in 0..4 {
+                    tf[u * q..+q, :] = teng.mul(lv[u][:, nope..], one32) on teng[u]
+                }
+                rot_swap_u(tail_y, tf, cos_v, sin_v, swap_m, count, rope, one, one32, 2, 0, 1)
+                for u in 0..4 {
+                    dst_w[u * q..+q, ..nope] = teng.mul(lv[u][:, ..nope], one32) on teng[u]
+                }
+                dst_w[..count, nope..] = teng.mul(tail_y, one32) on teng[2]
             } else {
-                c_raw[..count, :] = load cos_blk on sdma[0]
-                for i in count..all {
-                    c_raw[i..+1, :] = load cos_in[cos_off + first + count - 1..+1, :] on sdma[0]
+                if fp32_x == 1 {
+                    buffer xg fp32[all, width]
+                    xg[:] = load x_blk[src_list, :] on sdma[0]
+                    let xgf = fp32[count * heads, dim] of xg[..count, :]
+                    if fp32_out == 1 {
+                        tail_batch(fp32[count * heads, dim] of dst_w[..count, :], xgf, count, heads, cos_v, sin_v, wf, swap_m, 1, one, one32)
+                    } else {
+                        tail_batch(bf16[count * heads, dim] of dst_w[..count, :], xgf, count, heads, cos_v, sin_v, wf, swap_m, 1, one, one32)
+                    }
+                } else {
+                    buffer xg bf16[all, width]
+                    xg[:] = load x_blk[src_list, :] on sdma[0]
+                    let xgf = bf16[count * heads, dim] of xg[..count, :]
+                    if fp32_out == 1 {
+                        tail_batch(fp32[count * heads, dim] of dst_w[..count, :], xgf, count, heads, cos_v, sin_v, wf, swap_m, 1, one, one32)
+                    } else {
+                        tail_batch(bf16[count * heads, dim] of dst_w[..count, :], xgf, count, heads, cos_v, sin_v, wf, swap_m, 1, one, one32)
+                    }
                 }
             }
-            expand_cs(cos_v, c_raw, dup_m, all, 0, 0, one, one32, z0)
         }
-        if fp32_s == 1 {
-            buffer s_raw fp32[all, half]
-            if gather == 1 {
-                s_raw[:] = load sin_blk[src_list, :] on sdma[1]
-            } else {
-                s_raw[..count, :] = load sin_blk on sdma[1]
-                for i in count..all {
-                    s_raw[i..+1, :] = load sin_in[cos_off + first + count - 1..+1, :] on sdma[1]
-                }
-            }
-            expand_cs(sin_v, s_raw, dup_m, all, 1, inv, one, one32, z0)
-        } else {
-            buffer s_raw bf16[all, half]
-            if gather == 1 {
-                s_raw[:] = load sin_blk[src_list, :] on sdma[1]
-            } else {
-                s_raw[..count, :] = load sin_blk on sdma[1]
-                for i in count..all {
-                    s_raw[i..+1, :] = load sin_in[cos_off + first + count - 1..+1, :] on sdma[1]
-                }
-            }
-            expand_cs(sin_v, s_raw, dup_m, all, 0, inv, one, one32, z0)
-        }
-        if fp32_x == 1 {
-            buffer xg fp32[all, width]
-            if gather == 1 {
-                xg[:] = load x_blk[src_list, :] on sdma[0]
-            } else {
-                xg[..count, :] = load x_blk on sdma[0]
-                for i in count..all {
-                    xg[i..+1, :] = load x[first + count - 1..+1, :] on sdma[0]
-                }
-            }
-            let xgf = fp32[all * heads, dim] of xg
-            if fp32_out == 1 {
-                tail_batch(fp32[all * heads, dim] of dst_w, xgf, all, heads, cos_v, sin_v, wf, swap_m, 1, one, one32)
-            } else {
-                tail_batch(bf16[all * heads, dim] of dst_w, xgf, all, heads, cos_v, sin_v, wf, swap_m, 1, one, one32)
-            }
-        } else {
-            buffer xg bf16[all, width]
-            if gather == 1 {
-                xg[:] = load x_blk[src_list, :] on sdma[0]
-            } else {
-                xg[..count, :] = load x_blk on sdma[0]
-                for i in count..all {
-                    xg[i..+1, :] = load x[first + count - 1..+1, :] on sdma[0]
-                }
-            }
-            let xgf = bf16[all * heads, dim] of xg
-            if fp32_out == 1 {
-                tail_batch(fp32[all * heads, dim] of dst_w, xgf, all, heads, cos_v, sin_v, wf, swap_m, 1, one, one32)
-            } else {
-                tail_batch(bf16[all * heads, dim] of dst_w, xgf, all, heads, cos_v, sin_v, wf, swap_m, 1, one, one32)
+        if count < all {
+            for r in count..all {
+                dst_w[r..+1, :] = teng.mul(dst_w[count - 1..count, :], one32) on teng[r % 4]
             }
         }
     }
@@ -562,77 +1204,74 @@ def target_rows(number, valid_b, slot_v, pos_v, all_n, one32, z0, stride, slim, 
     number[:] = teng.mul_add(safe_slot, stride, row_pos) on teng[0]
 }
 
-# Builds valid flags, target list, and source indices.
-def plan_append(any_v, all_v, mix_v, list, src_list, first, count, all) {
+# Builds valid flags, target list, and gather source indices.
+def plan_append(any_v, list, src_list, first, count, all) {
+    one32 = load unity32
+    z0 = load zero32
     buffer ids s32[2, all]
+    if count < all {
+        let idf = fp32[2, all] of ids
+        idf[:] = teng.min(z0, z0) on teng[0]
+    }
     ids[0, ..count] = load slot[first..+count] on sdma[0]
     ids[1, ..count] = load position[first..+count] on sdma[1]
-    for i in count..all {
-        ids[0, i..+1] = load slot[first + count - 1..+1] on sdma[0]
-        ids[1, i..+1] = load position[first + count - 1..+1] on sdma[1]
-    }
     buffer vals fp32[2 * all, 1]
     to_values_u32(vals, ids, 2 * all)
     let slot_v = vals[..all, :]
     let pos_v = vals[all.., :]
 
-    one32 = load unity32
-    z0 = load zero32
     m_one = load minus_one
     stride = load slot_rows
     slim = load slots_lim
     ls = load last_slot
 
-    buffer valid_b fp32[all, 1]
     buffer number fp32[all, 1]
+    buffer valid_b fp32[all, 1]
+    buffer inv_v fp32[all, 1]
     target_rows(number, valid_b, slot_v, pos_v, all, one32, z0, stride, slim, ls)
-    buffer inv_raw fp32[all, 1]
-    inv_raw[:] = teng.sub(one32, valid_b) on teng[0]
     if count < all {
         valid_b[count..all, :] = teng.min(z0, z0) on teng[0]
-        inv_raw[count..all, :] = teng.min(z0, z0) on teng[0]
     }
-    buffer inv_v fp32[all, 1]
     inv_v[:] = teng.sub(one32, valid_b) on teng[0]
 
     if count == 1 {
         any_v[:] = teng.add(valid_b[..1, :], z0) on teng[0]
-        all_v[:] = teng.add(valid_b[..1, :], z0) on teng[0]
-        mix_v[:] = teng.min(z0, z0) on teng[0]
         if use_at == 1 {
             rbytes = load row_bytes_f
             buffer off_f fp32[all, 1]
             off_f[:] = teng.mul(number, rbytes) on teng[0]
             to_s32_wide(list, off_f, all)
         } else {
-            to_s32(list, number, all)
+            buffer num_all fp32[all, 1]
+            num_all[:] = teng.mul(number[..1, :], one32) on teng[0]
+            to_s32(list, num_all, all)
         }
     } else {
         ri = load ramp_init
         s8 = load step_8
         buffer ramp fp32[1, all]
         ramp[:, ..8] = teng.mul(fp32[1, 8] of ri, one32) on teng[0]
-        for j in 1..all / 8 {
+        let base_n = min(all, 64)
+        for j in 1..base_n / 8 {
             ramp[:, 8 * j..+8] = teng.add(ramp[:, 8 * j - 8..+8], s8) on teng[0]
+        }
+        if all > 64 {
+            s64 = load step_64
+            for k in 1..all / 64 {
+                ramp[:, 64 * k..+64] = teng.add(ramp[:, 64 * k - 64..+64], s64) on teng[0]
+            }
+            for j in (all / 64) * 8..all / 8 {
+                ramp[:, 8 * j..+8] = teng.add(ramp[:, 8 * j - 8..+8], s8) on teng[0]
+            }
         }
         buffer score fp32[all, 1]
         score[:] = teng.mul(valid_b, fp32[all, 1] of ramp[0, ..all]) on teng[0]
         buffer sc2 fp32[2, all]
         sc2[0, :] = teng.mul(fp32[1, all] of score, one32) on teng[0]
-        sc2[1, :] = teng.mul(fp32[1, all] of inv_raw, one32) on teng[0]
+        sc2[1, :] = teng.mul(fp32[1, all] of score, one32) on teng[0]
         buffer best2 fp32[2, 1]
         best2[:] = teng.row_max(sc2) on teng[0]
         any_v[:] = teng.add(best2[..1, :], z0) on teng[0]
-        buffer any_f fp32[1, 1]
-        any_f[:] = teng.min(best2[..1, :], one32) on teng[0]
-        buffer has_bad fp32[1, 1]
-        has_bad[:] = teng.add(best2[1.., :], z0) on teng[0]
-        buffer no_bad fp32[1, 1]
-        no_bad[:] = teng.sub(one32, has_bad) on teng[0]
-        all_v[:] = teng.mul(any_f, no_bad) on teng[0]
-        all_v[:] = teng.add(all_v, z0) on teng[0]
-        mix_v[:] = teng.mul(any_f, has_bad) on teng[0]
-        mix_v[:] = teng.add(mix_v, z0) on teng[0]
 
         buffer diff fp32[all, 1]
         buffer is_last fp32[all, 1]
@@ -652,15 +1291,14 @@ def plan_append(any_v, all_v, mix_v, list, src_list, first, count, all) {
         number[:] = teng.mul_add(ln2[..1, :], inv_v, number) on teng[0]
         to_s32(list, number, all)
 
-        buffer r_idx fp32[all, 1]
-        r_idx[:] = teng.add(fp32[all, 1] of ramp[0, ..all], m_one) on teng[0]
         buffer last_i fp32[1, 1]
-        last_i[:] = teng.add(best2[..1, :], m_one) on teng[0]
-        last_i[:] = teng.max(last_i, z0) on teng[0]
-        buffer src_f fp32[all, 1]
-        src_f[:] = teng.mul(r_idx, valid_b) on teng[0]
-        src_f[:] = teng.mul_add(last_i, inv_v, src_f) on teng[0]
-        to_s32(src_list, src_f, all)
+        buffer idx_f fp32[all, 1]
+        last_i[:] = teng.add(best2[..1, :], m_one) on teng[1]
+        last_i[:] = teng.max(last_i, z0) on teng[1]
+        idx_f[:] = teng.add(fp32[all, 1] of ramp[0, ..all], m_one) on teng[1]
+        idx_f[:] = teng.mul(idx_f, valid_b) on teng[1]
+        idx_f[:] = teng.mul_add(last_i, inv_v, idx_f) on teng[1]
+        to_s32(src_list, idx_f, all)
     }
 }
 
@@ -672,63 +1310,93 @@ def append_block(b_start, b_len) {
         let count = b_start + (core + 1) * b_len / b_cores - first
         let all = div_ceil(count, 8) * 8
         let out_r = 1 * (count == 1 && use_at == 1) + all * (1 - (count == 1 && use_at == 1))
-        segment {
-            keep buffer any_v fp32[1, 1]
-            keep buffer all_v fp32[1, 1]
-            keep buffer mix_v fp32[1, 1]
-            keep buffer list s32[all]
-            keep buffer src_list s32[all]
-            if core > 0 {
+        if count == 1 {
+            segment {
+                keep buffer any_v fp32[1, 1]
+                keep buffer list s32[all]
                 if fp32_out == 1 {
-                    keep buffer yg fp32[out_r, width]
+                    keep buffer y0 fp32[out_r, width]
                 } else {
-                    keep buffer yg bf16[out_r, width]
+                    keep buffer y0 bf16[out_r, width]
                 }
+                buffer src_list s32[all]
+                buffer dup_m bf16[128, half]
+                buffer swap_m bf16[128, rope]
+                buffer wf fp32[1, dim]
+                one = load one_scale
+                one32 = load unity32
+                z0 = load zero32
+                build_tables(dup_m, swap_m, one32, z0)
+                load_wf(wf, one32, z0)
+                plan_append(any_v, list, src_list, first, 1, all)
+                compute_one(y0, first, all, dup_m, swap_m, wf, one, one32, z0)
             }
-            plan_append(any_v, all_v, mix_v, list, src_list, first, count, all)
-        }
-        when s32[1] of all_v {
-            segment {
-                if core == 0 {
-                    if fp32_out == 1 {
-                        buffer y0 fp32[out_r, width]
-                        compute_append(y0, first, count, all, src_list, 0)
-                        store_append(y0, count, list)
-                    } else {
-                        buffer y0 bf16[out_r, width]
-                        compute_append(y0, first, count, all, src_list, 0)
-                        store_append(y0, count, list)
-                    }
-                } else {
-                    compute_append(yg, first, count, all, src_list, 0)
-                }
-            }
-        }
-        when s32[1] of mix_v {
-            segment {
-                if core == 0 {
-                    if fp32_out == 1 {
-                        buffer y0 fp32[out_r, width]
-                        compute_append(y0, first, count, all, src_list, 1)
-                        store_append(y0, count, list)
-                    } else {
-                        buffer y0 bf16[out_r, width]
-                        compute_append(y0, first, count, all, src_list, 1)
-                        store_append(y0, count, list)
-                    }
-                } else {
-                    compute_append(yg, first, count, all, src_list, 1)
-                }
-            }
-        }
-        for turn in 1..b_cores {
-            segment {
-                exchange
-            }
-            if core == turn {
+            if core == 0 {
                 when s32[1] of any_v {
                     segment {
-                        store_append(yg, count, list)
+                        store_append(y0, 1, list)
+                    }
+                }
+            }
+            for turn in 1..b_cores {
+                segment {
+                    exchange
+                }
+                if core == turn {
+                    when s32[1] of any_v {
+                        segment {
+                            store_append(y0, 1, list)
+                        }
+                    }
+                }
+            }
+        } else {
+            segment {
+                keep buffer any_v fp32[1, 1]
+                keep buffer list s32[all]
+                keep buffer src_list s32[all]
+                keep buffer dup_m bf16[128, half]
+                keep buffer swap_m bf16[128, rope]
+                keep buffer wf fp32[1, dim]
+                if core > 0 {
+                    if fp32_out == 1 {
+                        keep buffer yg fp32[out_r, width]
+                    } else {
+                        keep buffer yg bf16[out_r, width]
+                    }
+                }
+                one32 = load unity32
+                z0 = load zero32
+                build_tables(dup_m, swap_m, one32, z0)
+                load_wf(wf, one32, z0)
+                plan_append(any_v, list, src_list, first, count, all)
+            }
+            when s32[1] of any_v {
+                segment {
+                    if core == 0 {
+                        if fp32_out == 1 {
+                            buffer y0 fp32[out_r, width]
+                            compute_append(y0, first, count, all, src_list, dup_m, swap_m, wf)
+                            store_append(y0, count, list)
+                        } else {
+                            buffer y0 bf16[out_r, width]
+                            compute_append(y0, first, count, all, src_list, dup_m, swap_m, wf)
+                            store_append(y0, count, list)
+                        }
+                    } else {
+                        compute_append(yg, first, count, all, src_list, dup_m, swap_m, wf)
+                    }
+                }
+            }
+            for turn in 1..b_cores {
+                segment {
+                    exchange
+                }
+                if core == turn {
+                    when s32[1] of any_v {
+                        segment {
+                            store_append(yg, count, list)
+                        }
                     }
                 }
             }
@@ -750,43 +1418,49 @@ if append == 0 {
     } else {
         let r_start = (1 - split_heads) * (core * batch / active_cores)
         let r_own = split_heads * batch + (1 - split_heads) * ((core + 1) * batch / active_cores - r_start)
+        let least_rows = split_heads * batch + (1 - split_heads) * (batch / active_cores)
         let h_start = split_heads * (core * heads / active_cores)
         let h_own = (1 - split_heads) * heads + split_heads * ((core + 1) * heads / active_cores - h_start)
         assert r_own > 0 && h_own > 0, "each active core must own work"
 
-        for rb in 0..div_ceil(r_own, row_tile) {
-            let r0 = r_start + rb * row_tile
-            let r_n = min(row_tile, r_start + r_own - r0)
+        let full = r_own / row_tile
+        let rem = r_own - full * row_tile
+        if use_loop == 1 {
+            let steps = s32[full + 1, 8] of step_words[..(full + 1) * 8]
             segment {
-                one = load one_scale
+                keep buffer at s32[8]
+                keep buffer dup_m bf16[128, half]
+                keep buffer swap_m bf16[128, rope]
+                keep buffer wf fp32[1, dim]
+                at[:] = load steps[0, :] on sdma[0]
                 one32 = load unity32
                 z0 = load zero32
-                dw = load dup_words
-                let dup_m = bf16[128, half] of dw
-                sw = load swap_words
-                let swap_m = bf16[128, rope] of sw
-
-                buffer wf fp32[1, dim]
+                build_tables(dup_m, swap_m, one32, z0)
                 load_wf(wf, one32, z0)
-
-                buffer cos_v fp32[r_n, rope]
-                buffer sin_v fp32[r_n, rope]
-                load_cs_contig(cos_v, sin_v, r0, r_n, dup_m, one, one32, z0)
-
-                if heads == 1 {
-                    apply_tail(r0, r0, r_n, cos_v, sin_v, wf, swap_m, one, one32)
-                } else {
-                    for g in 0..out_groups {
-                        let g_lo = max(h_start, g * h_per_g)
-                        let g_hi = min(h_start + h_own, (g + 1) * h_per_g)
-                        if g_hi > g_lo {
-                            for hb in 0..div_ceil(g_hi - g_lo, head_tile) {
-                                let h0 = g_lo + hb * head_tile
-                                let h_n = min(head_tile, g_hi - h0)
-                                apply_tile(r0, r_n, g, h0, h_n, cos_v, sin_v, wf, swap_m, one, one32)
-                            }
-                        }
-                    }
+            }
+            segment until at[6 + full - least_rows / row_tile] {
+                run_block(1, at, r_start, h_start, h_own, row_tile, dup_m, swap_m, wf)
+                let next = s32[8] at steps + at[5]
+                at[:] = load next on sdma[0]
+            }
+            if rem > 0 {
+                segment {
+                    run_block(0, r_start + full * row_tile, r_start, h_start, h_own, rem, dup_m, swap_m, wf)
+                }
+            }
+        } else {
+            for rb in 0..div_ceil(r_own, row_tile) {
+                let r0 = r_start + rb * row_tile
+                let r_n = min(row_tile, r_start + r_own - r0)
+                segment {
+                    one32 = load unity32
+                    z0 = load zero32
+                    buffer dup_m bf16[128, half]
+                    buffer swap_m bf16[128, rope]
+                    buffer wf fp32[1, dim]
+                    build_tables(dup_m, swap_m, one32, z0)
+                    load_wf(wf, one32, z0)
+                    run_block(0, r0, r_start, h_start, h_own, r_n, dup_m, swap_m, wf)
                 }
             }
         }

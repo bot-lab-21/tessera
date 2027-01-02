@@ -1,8 +1,10 @@
 //! Fused partial-RoPE tail with optional norm, permute, and append.
 
 use crate::BEAT_BYTES;
-use crate::rope_util::{ROPE_COMMON_AXK, core_split, dup_words, exact_offset, swap_words};
-use tessera_ax8860_axk::{AxKernel, Axk, Const, IDS_AXK, INT_MATH_AXK, LACKS, fp32_flag};
+use crate::rope_util::{core_split, dup16_words, exact_offset, swap16_words};
+use tessera_ax8860_axk::{
+    AxKernel, Axk, Const, INT_MATH_AXK, KeptKernel, KeptOut, LACKS, fp32_flag,
+};
 use tessera_composites::rope_tail::{RopeTailMatch, match_rope_tail};
 use tessera_graph::{Op, Stage, View};
 use tessera_lower::form::{Load as Stored, plain};
@@ -10,15 +12,18 @@ use tessera_lower::{Draft, T, Term, Tree, plan_target};
 
 const STEP: usize = 16;
 const MAX_KEPT_ROWS: usize = 1 << 23;
+const STEP_WORDS: usize = 8;
 
 tessera_lower::knob_table! {
     kernel "ax8860_rope_tail" as RopeTailTune;
     core_work = 4, knob 1..=1024;
-    append_core_rows = 16, knob 1..=1024;
+    append_core_rows = 2, knob 1..=1024;
     core_elems = 1, knob 1..=1_048_576;
     max_cores = 4, knob 1..=4;
-    row_tile = 64, knob 1..=256;
-    head_tile = 16, knob 1..=64;
+    row_tile = 128, knob 1..=1024;
+    sub_rows = 64, knob 1..=256;
+    append_row_tile = 1024, knob 1..=4096;
+    head_tile = 64, knob 1..=128;
 }
 
 #[derive(Clone, Copy)]
@@ -35,6 +40,15 @@ struct AppendSpec {
     slots_n: usize,
     context: usize,
     ring: bool,
+}
+
+#[derive(Clone, Copy)]
+struct DraftMode {
+    split_heads: Option<bool>,
+    single_core: bool,
+    fast_pipe: bool,
+    head_cap: Option<usize>,
+    row_cap: Option<usize>,
 }
 
 /// Unshared RMS norm feeding a partial-RoPE tail input.
@@ -73,13 +87,11 @@ fn match_tail_norm(tree: &Tree, m: &RopeTailMatch, dim: usize) -> Option<NormSpe
     Some(NormSpec { src, weight, eps })
 }
 
-static KERNEL: Axk = Axk::including(
+static KERNEL: Axk = Axk::including(include_str!("rope_tail.axk"), &[("int_math.axk", "")]);
+
+static APPEND_KERNEL: Axk = Axk::including(
     include_str!("rope_tail.axk"),
-    &[
-        ("ids.axk", IDS_AXK),
-        ("int_math.axk", INT_MATH_AXK),
-        ("rope_common.axk", ROPE_COMMON_AXK),
-    ],
+    &[("int_math.axk", INT_MATH_AXK)],
 );
 
 fn kernel_name(norm: bool, permute: bool, append: bool) -> &'static str {
@@ -94,6 +106,26 @@ fn kernel_name(norm: bool, permute: bool, append: bool) -> &'static str {
     }
 }
 
+/// Step table for looped row blocks: offsets, next, end flags.
+fn loop_steps(rows: usize, cores: usize, row_tile: usize, strides: [usize; 4]) -> Option<Vec<i32>> {
+    let least = rows / cores / row_tile;
+    let most = rows.div_ceil(cores) / row_tile;
+    let mut words = Vec::with_capacity((most + 1) * STEP_WORDS);
+    for pass in 0..=most {
+        let mut line = [0usize; STEP_WORDS];
+        for (word, stride) in line.iter_mut().zip(strides) {
+            *word = pass.checked_mul(row_tile)?.checked_mul(stride)?;
+        }
+        line[5] = (pass + 1) * size_of::<[i32; STEP_WORDS]>();
+        line[6] = usize::from(pass >= least);
+        line[7] = usize::from(pass > least);
+        for word in line {
+            words.push(u32::try_from(word).ok()? as i32);
+        }
+    }
+    Some(words)
+}
+
 fn build_draft(
     tree: &Tree,
     at: T,
@@ -101,6 +133,7 @@ fn build_draft(
     norm: Option<NormSpec>,
     app: Option<AppendSpec>,
     out_groups: usize,
+    mode: DraftMode,
 ) -> Option<Draft> {
     let (batch, heads, nope, half) = (m.rows.most(), m.heads, m.nope, m.half);
     let rope = 2 * half;
@@ -139,8 +172,8 @@ fn build_draft(
     let mut from = vec![x_src, m.cos, m.sin];
     let mut reads: Vec<&'static dyn Stored> = vec![xf, cf, sf];
     let mut consts = vec![
-        ("dup_words", Const::Words(dup_words(half))),
-        ("swap_words", Const::Words(swap_words(rope, rope, false))),
+        ("dup16", Const::Words(dup16_words())),
+        ("swap16", Const::Words(swap16_words())),
     ];
     let (slots_n, context, ring, use_at) = if let Some(a) = app {
         from.push(a.slots);
@@ -171,7 +204,11 @@ fn build_draft(
 
     let out_len = batch.checked_mul(heads)?.checked_mul(dim)?;
     let tune = RopeTailTune::at(&tree.knobs, plan_target(tree, batch));
-    let max_cores = tune.max_cores();
+    let max_cores = if mode.single_core {
+        1
+    } else {
+        tune.max_cores()
+    };
     let (split_heads, active_cores, n_cores, r_own, h_own) = if app.is_some() {
         let (ac, nc) = if out_len < tune.core_elems() {
             (1, 1)
@@ -180,9 +217,10 @@ fn build_draft(
         };
         (false, ac, nc, batch.div_ceil(ac), heads)
     } else {
-        let sh = heads > 1
+        let default_sh = heads > 1
             && (batch < max_cores
                 || (!batch.is_multiple_of(max_cores) && heads.is_multiple_of(max_cores)));
+        let sh = mode.split_heads.unwrap_or(default_sh);
         let work = if sh { heads } else { batch };
         let (ac, nc) = if out_len < tune.core_elems() {
             (1, 1)
@@ -222,19 +260,89 @@ fn build_draft(
         ("ring", usize::from(ring)),
         ("use_at", usize::from(use_at)),
         ("split_heads", usize::from(split_heads)),
+        ("fast_pipe", usize::from(mode.fast_pipe)),
+        ("sub_r", tune.sub_rows()),
     ];
 
-    let max_rt = r_own.min(tune.row_tile()).max(1);
+    let max_rt = if app.is_some() {
+        r_own.min(tune.append_row_tile()).max(1)
+    } else {
+        r_own
+            .min(tune.row_tile())
+            .min(mode.row_cap.unwrap_or(usize::MAX))
+            .max(1)
+    };
+    let h_per_g = heads / out_groups;
     let mut ht = if app.is_some() {
         1
     } else {
-        h_own.min(heads / out_groups).min(tune.head_tile()).max(1)
+        h_own
+            .min(h_per_g)
+            .min(tune.head_tile())
+            .min(mode.head_cap.unwrap_or(usize::MAX))
+            .max(1)
     };
-    let text = loop {
-        let mut params = base.to_vec();
-        params.push(("head_tile", ht));
-        if let Some((text, _)) = KERNEL.largest_with(tree, &params, &consts, "row_tile", max_rt) {
-            break text;
+    let g_cnt = if split_heads { 1 } else { out_groups };
+    let pipe_align = if g_cnt == 1 { 8 } else { 4 };
+    let row_cores = if split_heads { 1 } else { active_cores };
+    let least_rows = if split_heads {
+        batch
+    } else {
+        batch / active_cores
+    };
+    let fits_u32 = xf.bytes(out_len) <= u32::MAX as usize
+        && of.bytes(out_len) <= u32::MAX as usize
+        && cf.bytes((m.cos_off + batch) * half) <= u32::MAX as usize
+        && sf.bytes((m.cos_off + batch) * half) <= u32::MAX as usize;
+    let x_row_b = xf.bytes(heads * dim);
+    let out_row_b = of.bytes(h_per_g * dim);
+    let loop_strides = [
+        x_row_b,
+        if out_groups == 1 {
+            of.bytes(heads * dim)
+        } else {
+            out_row_b
+        },
+        cf.bytes(half),
+        sf.bytes(half),
+    ];
+    let kernel_src = if app.is_some() {
+        &APPEND_KERNEL
+    } else {
+        &KERNEL
+    };
+    let (text, passes) = loop {
+        let mut rt = max_rt;
+        let found = loop {
+            let least_full = least_rows / rt;
+            let most_full = r_own / rt;
+            let use_loop = app.is_none() && fits_u32 && least_full >= 2;
+            let mut c = consts.clone();
+            let mut looped_ok = false;
+            if use_loop && let Some(words) = loop_steps(batch, row_cores, rt, loop_strides) {
+                c.push(("step_words", Const::Words(words)));
+                looped_ok = true;
+            }
+            let mut params = base.to_vec();
+            params.extend([
+                ("head_tile", ht),
+                ("row_tile", rt),
+                ("use_loop", usize::from(looped_ok)),
+            ]);
+            if let Some(text) = kernel_src.exact_with(tree, &params, &c) {
+                break Some((text, if looped_ok { most_full } else { 1 }));
+            }
+            if rt == 1 {
+                break None;
+            }
+            let mut next_rt = rt / 2;
+            if mode.fast_pipe && next_rt >= pipe_align {
+                next_rt = (next_rt / pipe_align) * pipe_align;
+            }
+            rt = next_rt.max(1);
+        };
+        if let Some(built) = found {
+            break built;
         }
         if ht == 1 {
             return None;
@@ -257,7 +365,14 @@ fn build_draft(
         reads,
         writes: vec![of],
     };
-    Some(Draft::new(kernel, from, out_len))
+    let kept = KeptKernel {
+        base: kernel,
+        kept_out: KeptOut::None,
+        skip_tail: 0,
+        passes: passes.into(),
+        commit_text: None,
+    };
+    Some(Draft::new(kept, from, out_len))
 }
 
 fn propose_tail(
@@ -268,13 +383,98 @@ fn propose_tail(
     out_groups: usize,
 ) -> Option<Vec<Draft>> {
     let dim = m.nope + 2 * m.half;
-    let mut drafts = vec![build_draft(tree, at, &m, None, app, out_groups)?];
-    if let Some(norm) = match_tail_norm(tree, &m, dim)
-        && let Some(d) = build_draft(tree, at, &m, Some(norm), app, out_groups)
-    {
-        drafts.push(d.choice(1));
+    let batch = m.rows.most();
+    let tune = RopeTailTune::at(&tree.knobs, plan_target(tree, batch));
+    let max_cores = tune.max_cores();
+    let try_both_sh = app.is_none()
+        && m.heads > 1
+        && batch >= max_cores
+        && !batch.is_multiple_of(max_cores)
+        && m.heads.is_multiple_of(max_cores);
+    let try_single_app = app.is_some() && max_cores > 1 && (2..=16).contains(&batch);
+    let can_pipe =
+        app.is_none() && m.heads > 1 && tree.node(m.x_t).form == tree.node(at).form && batch >= 4;
+    let mut drafts = Vec::new();
+    let mut push = |norm: Option<NormSpec>, mode: DraftMode| {
+        if let Some(d) = build_draft(tree, at, &m, norm, app, out_groups, mode) {
+            let idx = drafts.len();
+            drafts.push(d.choice(idx));
+        }
+    };
+    let try_ht16 = app.is_none() && m.heads > 16 && (m.heads / out_groups) > 16;
+    let r_est = batch.div_ceil(max_cores);
+    let try_pipe_rt = app.is_none() && m.heads > 16 && r_est > 16;
+    let norms: [Option<NormSpec>; 2] = [None, match_tail_norm(tree, &m, dim)];
+    for (ni, norm) in norms.into_iter().enumerate() {
+        if ni == 1 && norm.is_none() {
+            continue;
+        }
+        let pipes: &[bool] = if can_pipe && norm.is_none() {
+            &[false, true]
+        } else {
+            &[false]
+        };
+        for &fast_pipe in pipes {
+            let sh_list: &[Option<bool>] = if try_both_sh {
+                &[Some(false), Some(true)]
+            } else {
+                &[None]
+            };
+            for &split_heads in sh_list {
+                push(
+                    norm,
+                    DraftMode {
+                        split_heads,
+                        single_core: false,
+                        fast_pipe,
+                        head_cap: None,
+                        row_cap: None,
+                    },
+                );
+                if !fast_pipe && try_ht16 {
+                    push(
+                        norm,
+                        DraftMode {
+                            split_heads,
+                            single_core: false,
+                            fast_pipe: false,
+                            head_cap: Some(16),
+                            row_cap: None,
+                        },
+                    );
+                }
+                if fast_pipe && try_pipe_rt {
+                    for cap in [32, 64] {
+                        if r_est > cap {
+                            push(
+                                norm,
+                                DraftMode {
+                                    split_heads,
+                                    single_core: false,
+                                    fast_pipe: true,
+                                    head_cap: None,
+                                    row_cap: Some(cap),
+                                },
+                            );
+                        }
+                    }
+                }
+                if !try_both_sh && try_single_app {
+                    push(
+                        norm,
+                        DraftMode {
+                            split_heads: None,
+                            single_core: true,
+                            fast_pipe,
+                            head_cap: None,
+                            row_cap: None,
+                        },
+                    );
+                }
+            }
+        }
     }
-    Some(drafts)
+    (!drafts.is_empty()).then_some(drafts)
 }
 
 fn propose_append(tree: &Tree, at: T, index: u32) -> Option<Vec<Draft>> {
@@ -368,6 +568,9 @@ fn propose_permute(tree: &Tree, at: T, order: &[u32]) -> Option<Vec<Draft>> {
 }
 
 fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
+    if tree.lanes != 16 {
+        return None;
+    }
     let node = tree.node(at);
     if let Term::Op(Op::Append(index)) = node.term {
         return propose_append(tree, at, index);
