@@ -91,7 +91,7 @@ impl Visits {
     fn scratch(&self, site: &Experts, share: usize, cores: usize) -> usize {
         let sorted = (self.slots + share) * 8;
         let picked = site.gates.map_or(0, |_| self.slots * site.outputs);
-        cores * (sorted + 17 * self.lines) + picked
+        sorted + cores * 18 * self.lines + picked
     }
 
     /// The tables of the kernel.
