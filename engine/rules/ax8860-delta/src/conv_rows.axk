@@ -1,4 +1,4 @@
-# Causal Conv1D with kept state. Rows find history by index.
+# Causal Conv1D with kept state using `Place::From` and `segment until`.
 kernel conv_rows
 
 param n_cores = 1 in [1, 4]
@@ -12,9 +12,11 @@ param fp32_x = 1 in [0, 1]
 param fp32_w = 1 in [0, 1]
 param fp32_out = 1 in [0, 1]
 param copy_state = 0 in [0, 1]
+param teng_units = 4 in 1..=4
+param loop_gen = 0 in [0, 1]
 param tile_c = 64
-# Groups of 8 rows in one segment.
-param row_groups = 2
+param row_tile = 64
+param row_groups = 8
 
 cores n_cores
 
@@ -23,15 +25,13 @@ let groups = div_ceil(width, 16)
 let c_begin = core * groups / cores * 16
 let c_end = min(width, (core + 1) * groups / cores * 16)
 let c_own = max(0, c_end - c_begin)
-# Each item writes the new state of one slot.
-let by_slot = slots < batch
-let items = min(slots, batch)
 let all = div_ceil(batch, 8) * 8
-let v_all = div_ceil(items, 8) * 8
-let row_tile = 8 * row_groups
-let nums = div_ceil(max(max(all, slots), hist + 1), 128) * 128
+let nums = div_ceil(max(all, 128), 128) * 128
+let chunk_t = min(row_tile, batch)
+let passes = batch / chunk_t
+let rem = batch % chunk_t
 
-assert width * (2 + 2 * fp32_x * fp32_out) % 32 == 0, "a selected row needs full beats"
+assert loop_gen == 1 || batch == 1 || width * (2 + 2 * fp32_x * fp32_out) % 32 == 0, "a selected row needs full beats"
 assert taps >= 2, "conv needs at least two taps"
 assert dilation >= 1, "dilation must be positive"
 assert c_own > 0, "each core must own channels"
@@ -67,6 +67,10 @@ output state_out fp32[slots * hist, width]
 include "ids.axk"
 include "int_math.axk"
 include "conv_taps.axk"
+include "scan_loop.axk"
+include "conv_multi.axk"
+include "constants"
+let st_tbl = s32[slots, 8] of slot_offs
 const unity32 = teng.fp32(1.0)
 const zero32 = teng.fp32(0.0)
 const next_128 = teng.fp32(128.0)
@@ -74,19 +78,12 @@ const slots_f = teng.fp32(1.0 * slots)
 const batch_f = teng.fp32(1.0 * batch)
 const dilation_f = teng.fp32(1.0 * dilation)
 const hist_f = teng.fp32(1.0 * hist)
+const max_pos_f = teng.fp32(8388608.0)
 
 def clear(to, value, u) {
     to[:] = teng.min(value, value) on teng[u]
 }
 
-# to = -1 where a == b, else 0
-def same(to, a, b, one, zero, u) {
-    to[:] = teng.sub(a, b) on teng[u]
-    to[:] = teng.mul_sub(to, to, one) on teng[u]
-    to[:] = teng.min(to, zero) on teng[u]
-}
-
-# to = the largest value of a row, never -0
 def top_of(to, row, one, zero, u) {
     buffer two fp32[2, all]
     for i in 0..2 {
@@ -96,249 +93,155 @@ def top_of(to, row, one, zero, u) {
     to[:] = teng.add(to, zero) on teng[u]
 }
 
-# to = flag ? yes : no
-def choose(to, flag, yes, no, m, n, one, u) {
-    buffer other fp32[m, n]
-    other[:] = teng.sub(one, flag) on teng[u]
-    other[:] = teng.mul(other, no) on teng[u]
-    to[:] = teng.mul_add(flag, yes, other) on teng[u]
-}
-
-# Finds the inputs that are `lags` steps before the ranks.
-# at_x, at_s: rows of x and of the state.
-# in_x, in_s: 1 for the source in use.
-def find(at_x, at_s, in_x, in_s, mine, rank, start, own, slot_of, ranks, lags, m, n, one, zero, low, v) {
-    steps = load hist_f
-    buffer at fp32[m, n]
-    buffer found fp32[m * n, 1]
-    buffer old fp32[m, n]
-    buffer row_x fp32[m, n]
-    buffer row_s fp32[m, n]
-    at[:] = teng.sub(rank, lags) on teng[v]
-    for k in 0..m {
-        for g in 0..n / 8 {
-            let u = (k + g) % 4
-            let rows = k * n + 8 * g..+8
-            buffer hit fp32[8, all]
-            same(hit, ranks, (fp32[m * n, 1] of at)[rows, :], one, zero, u)
-            hit[:] = teng.mul(hit, mine[g]) on teng[u]
-            found[rows, :] = teng.row_max(hit) on teng[u]
-        }
-    }
-    # Rows before the sequence starts are not sources.
-    let key = fp32[m, n] of found
-    in_x[:] = teng.sub(key, start) on teng[v]
-    in_x[:] = teng.add(in_x, one) on teng[v]
-    in_x[:] = teng.min(in_x, key) on teng[v]
-    in_x[:] = teng.max(in_x, zero) on teng[v]
-    in_x[:] = teng.min(in_x, one) on teng[v]
-    row_x[:] = teng.add(key, low) on teng[v]
-    choose(row_x, in_x, row_x, own, m, n, one, v)
-    to_s32(s32[m * n] of at_x, fp32[m * n, 1] of row_x, m * n)
-    old[:] = teng.add(key, start) on teng[v + 1]
-    old[:] = teng.min(old, one) on teng[v + 1]
-    in_s[:] = teng.sub(one, old) on teng[v + 1]
-    row_s[:] = teng.min(at, zero) on teng[v + 1]
-    row_s[:] = teng.add(row_s, steps) on teng[v + 1]
-    row_s[:] = teng.add(row_s, low) on teng[v + 1]
-    row_s[:] = teng.max(row_s, zero) on teng[v + 1]
-    row_s[:] = teng.mul_add(slot_of, steps, row_s) on teng[v + 1]
-    to_s32(s32[m * n] of at_s, fp32[m * n, 1] of row_s, m * n)
-}
-
-# Loads `n` selected rows, a multiple of 8.
-def load_x(to, rows, first, n, c0, c_len, c_pad, one) {
+def load_x_at_striped(dst, x_off, count, c0, c_len, c_pad, parts, pg, one) {
     if fp32_x == 1 {
-        for g in 0..n / 8 {
-            to[8 * g..+8, ..c_len] = load x[rows[first + 8 * g..+8], c0..+c_len] on sdma[g % 2]
-        }
+        let xp = fp32[count, width] at x + x_off
+        dst[:, ..c_len] = load xp[:, c0..+c_len] on sdma[0]
     } else {
-        buffer narrow bf16[n, c_pad]
-        for g in 0..n / 8 {
-            narrow[8 * g..+8, ..c_len] = load x[rows[first + 8 * g..+8], c0..+c_len] on sdma[g % 2]
+        let xp = bf16[count, width] at x + x_off
+        buffer narrow bf16[count, c_pad]
+        narrow[:, ..c_len] = load xp[:, c0..+c_len] on sdma[0]
+        for p in 0..parts {
+            let lo = p * pg * 16
+            let hi = min(c_pad, (p + 1) * pg * 16)
+            if hi > lo {
+                dst[:, lo..hi] = teng.mul(narrow[:, lo..hi], one) on teng[p]
+            }
         }
-        to[:] = teng.mul(narrow, one) on teng[0]
     }
 }
 
-def load_s(to, rows, first, n, c0, c_len) {
-    for g in 0..n / 8 {
-        to[8 * g..+8, ..c_len] = load state_out[rows[first + 8 * g..+8], c0..+c_len] on sdma[g % 2]
-    }
-}
-
-# Sources are rows of one sequence: a zero mask is safe.
-def load_masked(to, from_x, rows, mask, first, n, c0, c_len, c_pad, one, u) {
-    if from_x == 1 {
-        load_x(to, rows, first, n, c0, c_len, c_pad, one)
-    } else {
-        load_s(to, rows, first, n, c0, c_len)
-    }
-    to[:] = teng.mul(to, mask[first..+n, :]) on teng[u]
-}
-
-def load_rows(xs, first, count, c0, c_len, c_pad, one) {
+def load_x_direct_striped(dst, first, count, c0, c_len, c_pad, parts, pg, one) {
     if fp32_x == 1 {
-        xs[:, ..c_len] = load x[first..+count, c0..+c_len] on sdma[0]
+        dst[:, ..c_len] = load x[first..+count, c0..+c_len] on sdma[0]
     } else {
         buffer narrow bf16[count, c_pad]
         narrow[:, ..c_len] = load x[first..+count, c0..+c_len] on sdma[0]
-        xs[:] = teng.mul(narrow, one) on teng[0]
+        for p in 0..parts {
+            let lo = p * pg * 16
+            let hi = min(c_pad, (p + 1) * pg * 16)
+            if hi > lo {
+                dst[:, lo..hi] = teng.mul(narrow[:, lo..hi], one) on teng[p]
+            }
+        }
     }
 }
 
-def store_rows(ys, first, count, c0, c_len, c_pad, one) {
+def store_y_at_striped(src, o_off, count, c0, c_len, c_pad, parts, pg, one, sd_u) {
     if fp32_out == 1 {
-        out[first..+count, c0..+c_len] = store ys[:, ..c_len] on sdma[1]
+        let op = fp32[count, width] at out + o_off
+        op[:, c0..+c_len] = store src[:, ..c_len] on sdma[sd_u]
+    } else {
+        let op = bf16[count, width] at out + o_off
+        buffer narrow bf16[count, c_pad]
+        for p in 0..parts {
+            let lo = p * pg * 16
+            let hi = min(c_pad, (p + 1) * pg * 16)
+            if hi > lo {
+                narrow[:, lo..hi] = teng.mul(src[:, lo..hi], one) on teng[p]
+            }
+        }
+        op[:, c0..+c_len] = store narrow[:, ..c_len] on sdma[sd_u]
+    }
+}
+
+def store_y_direct_striped(src, first, count, c0, c_len, c_pad, parts, pg, one, sd_u) {
+    if fp32_out == 1 {
+        out[first..+count, c0..+c_len] = store src[:, ..c_len] on sdma[sd_u]
     } else {
         buffer narrow bf16[count, c_pad]
-        narrow[:] = teng.mul(ys, one) on teng[2]
-        out[first..+count, c0..+c_len] = store narrow[:, ..c_len] on sdma[1]
+        for p in 0..parts {
+            let lo = p * pg * 16
+            let hi = min(c_pad, (p + 1) * pg * 16)
+            if hi > lo {
+                narrow[:, lo..hi] = teng.mul(src[:, lo..hi], one) on teng[p]
+            }
+        }
+        out[first..+count, c0..+c_len] = store narrow[:, ..c_len] on sdma[sd_u]
     }
 }
 
-# Loads the taps, then ys = xs * the last tap.
-def first_tap(ys, wt, xs, first, count, c0, c_len, c_pad, one) {
-    if dynamic == 0 {
-        load_taps_static(wt[0], c0, c_len, c_pad, one)
-        ys[:] = teng.mul(xs, wt[0][taps - 1..+1, :]) on teng[1]
-    } else {
-        for r in 0..count {
-            load_taps_dyn(wt[r], first + r, c0, c_len, c_pad, one, r % 4)
-            ys[r..+1, :] = teng.mul(xs[r..+1, :], wt[r][taps - 1..+1, :]) on teng[r % 4]
+def copy_striped(dst, src, c_pad, parts, pg, one) {
+    for p in 0..parts {
+        let lo = p * pg * 16
+        let hi = min(c_pad, (p + 1) * pg * 16)
+        if hi > lo {
+            dst[:, lo..hi] = teng.mul(src[:, lo..hi], one) on teng[p]
         }
     }
 }
 
-# Adds the inputs of `j` steps before.
-def add_tap(ys, past, wt, j, count) {
-    if dynamic == 0 {
-        ys[:] = teng.mul_add(past[..count, :], wt[0][taps - 1 - j..+1, :], ys) on teng[1]
+def load_x_at(dst, x_off, count, c0, c_len, c_pad, one) {
+    if fp32_x == 1 {
+        let xp = fp32[count, width] at x + x_off
+        dst[:, ..c_len] = load xp[:, c0..+c_len] on sdma[0]
     } else {
-        for r in 0..count {
-            ys[r..+1, :] = teng.mul_add(past[r..+1, :], wt[r][taps - 1 - j..+1, :], ys[r..+1, :]) on teng[r % 4]
+        let xp = bf16[count, width] at x + x_off
+        buffer narrow bf16[count, c_pad]
+        narrow[:, ..c_len] = load xp[:, c0..+c_len] on sdma[0]
+        dst[:] = teng.mul(narrow, one) on teng[0]
+    }
+}
+
+def load_x_direct(dst, first, count, c0, c_len, c_pad, one) {
+    if fp32_x == 1 {
+        dst[:, ..c_len] = load x[first..+count, c0..+c_len] on sdma[0]
+    } else {
+        buffer narrow bf16[count, c_pad]
+        narrow[:, ..c_len] = load x[first..+count, c0..+c_len] on sdma[0]
+        dst[:] = teng.mul(narrow, one) on teng[0]
+    }
+}
+
+def load_out_at(dst, o_off, c0, c_len, c_pad, one) {
+    if fp32_out == 1 {
+        let op = fp32[1, width] at out + o_off
+        dst[:, ..c_len] = load op[:, c0..+c_len] on sdma[1]
+    } else {
+        let op = bf16[1, width] at out + o_off
+        buffer narrow bf16[1, c_pad]
+        narrow[:, ..c_len] = load op[:, c0..+c_len] on sdma[1]
+        dst[:] = teng.mul(narrow, one) on teng[1]
+    }
+}
+
+def store_y_at(src, o_off, count, c0, c_len, c_pad, one, sd_u) {
+    if fp32_out == 1 {
+        let op = fp32[count, width] at out + o_off
+        op[:, c0..+c_len] = store src[:, ..c_len] on sdma[sd_u]
+    } else {
+        let op = bf16[count, width] at out + o_off
+        buffer narrow bf16[count, c_pad]
+        narrow[:] = teng.mul(src, one) on teng[0]
+        op[:, c0..+c_len] = store narrow[:, ..c_len] on sdma[sd_u]
+    }
+}
+
+def store_y_direct(src, first, count, c0, c_len, c_pad, one, sd_u) {
+    if fp32_out == 1 {
+        out[first..+count, c0..+c_len] = store src[:, ..c_len] on sdma[sd_u]
+    } else {
+        buffer narrow bf16[count, c_pad]
+        narrow[:] = teng.mul(src, one) on teng[0]
+        out[first..+count, c0..+c_len] = store narrow[:, ..c_len] on sdma[sd_u]
+    }
+}
+
+def conv_stripes(ys, all_x, wt, count, c_pad, parts, pg) {
+    for p in 0..parts {
+        let lo = p * pg * 16
+        let hi = min(c_pad, (p + 1) * pg * 16)
+        if hi > lo {
+            ys[:, lo..hi] = teng.mul(all_x[hist..+count, lo..hi], wt[taps - 1..+1, lo..hi]) on teng[p]
+            for j in 1..taps {
+                ys[:, lo..hi] = teng.mul_add(
+                    all_x[hist - j * dilation..+count, lo..hi],
+                    wt[taps - 1 - j..+1, lo..hi],
+                    ys[:, lo..hi]
+                ) on teng[p]
+            }
         }
     }
-}
-
-# Adds the taps of one source to `ys`.
-def add_taps(ys, from_x, rows, mask, wt, first, count, c0, c_len, c_pad) {
-    one = load unity32
-    let padded = div_ceil(count, 8) * 8
-    for j in 1..taps {
-        buffer past fp32[padded, c_pad]
-        load_masked(past, from_x, rows, mask, j * all + first, padded, c0, c_len, c_pad, one, j % 4)
-        add_tap(ys, past, wt, j, count)
-    }
-}
-
-# Adds one source to rows of the new state.
-def add_next(next, from_x, rows, mask, from_lag, to_lag, c0, c_len, c_pad) {
-    one = load unity32
-    for k in from_lag..to_lag {
-        buffer part fp32[v_all, c_pad]
-        load_masked(part, from_x, rows, mask, k * v_all, v_all, c0, c_len, c_pad, one, k % 4)
-        next[k][:] = teng.add(next[k], part) on teng[k % 4]
-    }
-}
-
-# to = 1 if a source is in use, never -0
-def any_of(to, flags, n, one, zero, u) {
-    buffer two fp32[2, n]
-    for i in 0..2 {
-        two[i..+1, :] = teng.mul(fp32[1, n] of flags, one) on teng[u]
-    }
-    to[:] = teng.row_max(two) on teng[u]
-    to[:] = teng.add(to, zero) on teng[u]
-}
-
-segment {
-    one = load unity32
-    zero = load zero32
-    low = load minus_one
-    more = load next_128
-    last_slot = load slots_f
-    last_row = load batch_f
-    keep buffer row_of fp32[all, 1]
-    keep buffer num fp32[nums, 1]
-    keep buffer slot_of fp32[all, 1]
-    keep buffer top fp32[2, 1]
-    keep buffer pos fp32[all, 1]
-    keep buffer valid fp32[all, 1]
-    keep buffer weight fp32[all, 1]
-    keep buffer before fp32[all, 1]
-    keep buffer general fp32[2, 1]
-    keep buffer direct fp32[2, 1]
-    keep buffer direct_s s32[hist * all]
-    let num_row = fp32[1, nums] of num
-    buffer steps bf16[1, 128]
-    count_steps(steps)
-    num_row[:, ..128] = teng.add(steps, low) on teng[0]
-    for j in 1..nums / 128 {
-        num_row[:, 128 * j..+128] = teng.add(num_row[:, 128 * j - 128..+128], more) on teng[0]
-    }
-    buffer ids s32[2, all]
-    ids[0, ..batch] = load slot[..batch]
-    ids[1, ..batch] = load position[..batch]
-    for r in batch..all {
-        ids[0, r..+1] = load slot[..1]
-        ids[1, r..+1] = load position[..1]
-    }
-    buffer values fp32[2 * all, 1]
-    to_values_u32(values, ids, 2 * all)
-    let given = values[..all, :]
-    pos[:] = teng.mul(values[all..+all, :], one) on teng[1]
-
-    buffer in_batch fp32[all, 1]
-    valid[:] = teng.sub(last_slot, given) on teng[0]
-    in_batch[:] = teng.sub(last_row, num[..all, :]) on teng[0]
-    in_batch[:] = teng.max(in_batch, zero) on teng[0]
-    in_batch[:] = teng.min(in_batch, one) on teng[0]
-    valid[:] = teng.min(valid, in_batch) on teng[0]
-    valid[:] = teng.max(valid, zero) on teng[0]
-    valid[:] = teng.min(valid, one) on teng[0]
-    # An invalid row uses the last slot without changes.
-    buffer next_slot fp32[all, 1]
-    next_slot[:] = teng.add(given, one) on teng[0]
-    next_slot[:] = teng.mul(next_slot, valid) on teng[0]
-    top_of(top, fp32[1, all] of next_slot, one, zero, 0)
-    top[:] = teng.add(top, low) on teng[0]
-    top[:] = teng.max(top, zero) on teng[0]
-    choose(slot_of, valid, given, top[..1, :], all, 1, one, 0)
-    weight[:] = teng.add(num[..all, :], one) on teng[1]
-    weight[:] = teng.mul(weight, valid) on teng[1]
-
-    row_of[:] = teng.add(last_row, low) on teng[0]
-    row_of[:] = teng.min(num[..all, :], row_of) on teng[0]
-
-    for g in 0..all / 8 {
-        let u = g % 4
-        let rows = 8 * g..+8
-        buffer hit fp32[8, all]
-        buffer past fp32[8, all]
-        same(hit, fp32[1, all] of slot_of, slot_of[rows, :], one, zero, u)
-        past[:] = teng.sub(num[rows, :], num_row[:, ..all]) on teng[u]
-        past[:] = teng.max(past, zero) on teng[u]
-        past[:] = teng.min(past, one) on teng[u]
-        past[:] = teng.mul(past, fp32[1, all] of weight) on teng[u]
-        hit[:] = teng.mul(hit, past) on teng[u]
-        before[rows, :] = teng.row_min(hit) on teng[u]
-    }
-    # Direct: each row continues a different sequence.
-    buffer other fp32[all, 1]
-    buffer first fp32[all, 1]
-    other[:] = teng.sub(one, valid) on teng[1]
-    first[:] = teng.sub(one, pos) on teng[1]
-    other[:] = teng.max(other, first) on teng[1]
-    first[:] = teng.sub(zero, before) on teng[1]
-    other[:] = teng.max(other, first) on teng[1]
-    other[:] = teng.min(other, in_batch) on teng[1]
-    top_of(general, fp32[1, all] of other, one, zero, 1)
-    direct[:] = teng.sub(one, general) on teng[1]
-    steps_f = load hist_f
-    buffer lines fp32[hist, all]
-    lines[:] = teng.mul_add(fp32[1, all] of given, steps_f, num[..hist, :]) on teng[2]
-    to_s32(direct_s, fp32[hist * all, 1] of lines, hist * all)
 }
 
 if copy_state == 1 {
@@ -356,328 +259,403 @@ if copy_state == 1 {
     }
 }
 
-when s32[1] of direct[..1, :] {
-    for c_blk in 0..div_ceil(c_own, tile_c) {
-        let c0 = c_begin + c_blk * tile_c
-        let c_len = min(tile_c, c_end - c0)
-        let c_pad = div_ceil(c_len, 16) * 16
-        for pass in 0..div_ceil(batch, row_tile) {
-            let first = pass * row_tile
-            let count = min(row_tile, batch - first)
-            let padded = div_ceil(count, 8) * 8
-            segment {
-                one = load unity32
-                keep buffer xs fp32[padded, c_pad]
-                keep buffer st[hist] fp32[padded, c_pad]
-                buffer wt[1 + dynamic * (count - 1)] fp32[taps, c_pad]
-                buffer ys fp32[count, c_pad]
-                load_rows(xs[..count, :], first, count, c0, c_len, c_pad, one)
-                if padded > count {
-                    # Padding rows have the slot of row 0.
-                    buffer row0 fp32[1, c_pad]
-                    load_rows(row0, 0, 1, c0, c_len, c_pad, one)
-                    xs[count..padded, :] = teng.mul(row0, one) on teng[0]
-                }
-                for i in 0..hist {
-                    for g in 0..padded / 8 {
-                        st[i][8 * g..+8, ..c_len] = load state_in[direct_s[i * all + first + 8 * g..+8], c0..+c_len] on sdma[(i + g) % 2]
-                    }
-                }
-                first_tap(ys, wt, xs[..count, :], first, count, c0, c_len, c_pad, one)
-                for j in 1..taps {
-                    add_tap(ys, st[hist - j * dilation], wt, j, count)
-                }
-                store_rows(ys, first, count, c0, c_len, c_pad, one)
-            }
-            segment {
-                for i in 0..hist {
-                    for g in 0..padded / 8 {
-                        if i + 1 < hist {
-                            state_out[direct_s[i * all + first + 8 * g..+8], c0..+c_len] = store st[i + 1][8 * g..+8, ..c_len] on sdma[(i + g) % 2]
-                        } else {
-                            state_out[direct_s[i * all + first + 8 * g..+8], c0..+c_len] = store xs[8 * g..+8, ..c_len] on sdma[(i + g) % 2]
-                        }
-                    }
-                }
-            }
-        }
-    }
-}
-
-when s32[1] of general[..1, :] {
+if batch == 1 {
     segment {
         one = load unity32
         zero = load zero32
-        low = load minus_one
-        # Sources of the taps, then of the new state.
-        keep buffer out_x s32[taps, all]
-        keep buffer out_s s32[taps, all]
-        keep buffer out_in_x fp32[taps * all, 1]
-        keep buffer out_in_s fp32[taps * all, 1]
-        keep buffer new_x s32[hist, v_all]
-        keep buffer new_s s32[hist, v_all]
-        keep buffer new_in_x fp32[hist * v_all, 1]
-        keep buffer new_in_s fp32[hist * v_all, 1]
-        keep buffer new_to s32[hist * v_all]
-        keep buffer any_fresh fp32[2, 1]
-        keep buffer taps_x fp32[2, 1]
-        keep buffer taps_s fp32[2, 1]
-        keep buffer last_x fp32[2, 1]
-        keep buffer last_s fp32[2, 1]
-        keep buffer old_x fp32[2, 1]
-        keep buffer old_s fp32[2, 1]
-        keep buffer clear_to s32[hist * v_all]
-        let num_row = fp32[1, nums] of num
-
-        # A row advances unless it repeats the position before it.
-        keep buffer adv fp32[all, 1]
-        keep buffer starts fp32[all, 1]
-        keep buffer repeats fp32[2, 1]
-        buffer equal fp32[all, 1]
-        for g in 0..all / 8 {
-            let u = g % 4
-            let rows = 8 * g..+8
-            buffer hit fp32[8, all]
-            buffer at fp32[8, all]
-            same(hit, fp32[1, all] of slot_of, slot_of[rows, :], one, zero, u)
-            same(at, fp32[1, all] of pos, pos[rows, :], one, zero, u)
-            hit[:] = teng.mul(hit, at) on teng[u]
-            at[:] = teng.sub(num[rows, :], num_row[:, ..all]) on teng[u]
-            at[:] = teng.max(at, zero) on teng[u]
-            at[:] = teng.min(at, one) on teng[u]
-            at[:] = teng.mul(at, fp32[1, all] of weight) on teng[u]
-            hit[:] = teng.mul(hit, at) on teng[u]
-            equal[rows, :] = teng.row_max(hit) on teng[u]
-        }
-        buffer is_same fp32[all, 1]
-        is_same[:] = teng.add(before, equal) on teng[0]
-        is_same[:] = teng.add(is_same, one) on teng[0]
-        is_same[:] = teng.max(is_same, zero) on teng[0]
-        equal[:] = teng.min(equal, one) on teng[0]
-        is_same[:] = teng.mul(is_same, equal) on teng[0]
-        buffer again fp32[all, 1]
-        again[:] = teng.mul(is_same, valid) on teng[0]
-        top_of(repeats, fp32[1, all] of again, one, zero, 0)
-        adv[:] = teng.sub(valid, again) on teng[0]
-        starts[:] = teng.sub(one, pos) on teng[1]
-        starts[:] = teng.max(starts, zero) on teng[1]
-        starts[:] = teng.mul(starts, adv) on teng[1]
-
-        let adv_row = fp32[1, all] of adv
-        let starts_row = fp32[1, all] of starts
-
-        # The rank counts the steps of a slot.
-        buffer rank fp32[all, 1]
-        buffer start fp32[all, 1]
-        buffer key fp32[all, 1]
-        buffer mine[all / 8] fp32[8, all]
-        key[:] = teng.add(num[..all, :], one) on teng[0]
-        for g in 0..all / 8 {
-            let u = g % 4
-            let rows = 8 * g..+8
-            buffer hit fp32[8, all]
-            buffer upto fp32[8, all]
-            same(mine[g], fp32[1, all] of slot_of, slot_of[rows, :], one, zero, u)
-            mine[g][:] = teng.mul(mine[g], adv_row) on teng[u]
-            upto[:] = teng.sub(key[rows, :], num_row[:, ..all]) on teng[u]
-            upto[:] = teng.max(upto, zero) on teng[u]
-            upto[:] = teng.min(upto, one) on teng[u]
-            hit[:] = teng.mul(mine[g], upto) on teng[u]
-            rank[rows, :] = teng.sum(hit) on teng[u]
-            hit[:] = teng.mul(hit, starts_row) on teng[u]
-            hit[:] = teng.mul(hit, fp32[1, all] of key) on teng[u]
-            start[rows, :] = teng.row_min(hit) on teng[u]
-            # mine * ranks is the key of a source.
-            mine[g][:] = teng.mul(mine[g], fp32[1, all] of key) on teng[u]
-        }
-        rank[:] = teng.sub(zero, rank) on teng[0]
-        start[:] = teng.sub(zero, start) on teng[0]
-        spread = load dilation_f
-        buffer lags fp32[taps, 1]
-        lags[:] = teng.mul(num[..taps, :], spread) on teng[0]
-        find(
-            out_x, out_s, fp32[taps, all] of out_in_x, fp32[taps, all] of out_in_s, mine,
-            fp32[1, all] of rank, fp32[1, all] of start, fp32[1, all] of row_of, fp32[1, all] of slot_of,
-            fp32[1, all] of rank, lags, taps, all, one, zero, low, 0
-        )
-
-        buffer item_slot fp32[v_all, 1]
-        buffer own fp32[v_all, 1]
-        buffer full fp32[v_all, 1]
-        buffer v_start fp32[v_all, 1]
-        buffer fresh fp32[v_all, 1]
-        buffer v_mine[v_all / 8] fp32[8, all]
-        if by_slot {
-            buffer used fp32[v_all, 1]
-            for g in 0..v_all / 8 {
-                let u = g % 4
-                buffer hit fp32[8, all]
-                same(hit, fp32[1, all] of slot_of, num[8 * g..+8, :], one, zero, u)
-                hit[:] = teng.mul(hit, adv_row) on teng[u]
-                used[8 * g..+8, :] = teng.row_min(hit) on teng[u]
-            }
-            used[:] = teng.sub(zero, used) on teng[0]
-            choose(item_slot, used, num[..v_all, :], top[..1, :], v_all, 1, one, 0)
-        } else {
-            item_slot[:] = teng.mul(slot_of, one) on teng[0]
-        }
-        buffer firsts fp32[1, all]
-        same(firsts, fp32[1, all] of rank, one, one, zero, 1)
-        firsts[:] = teng.mul(firsts, starts_row) on teng[1]
-        for g in 0..v_all / 8 {
-            let u = g % 4
-            let rows = 8 * g..+8
-            buffer hit fp32[8, all]
-            same(v_mine[g], fp32[1, all] of slot_of, item_slot[rows, :], one, zero, u)
-            v_mine[g][:] = teng.mul(v_mine[g], adv_row) on teng[u]
-            full[rows, :] = teng.sum(v_mine[g]) on teng[u]
-            hit[:] = teng.mul(v_mine[g], firsts) on teng[u]
-            fresh[rows, :] = teng.row_max(hit) on teng[u]
-            v_mine[g][:] = teng.mul(v_mine[g], fp32[1, all] of key) on teng[u]
-            own[rows, :] = teng.row_min(v_mine[g]) on teng[u]
-            hit[:] = teng.mul(v_mine[g], starts_row) on teng[u]
-            v_start[rows, :] = teng.row_min(hit) on teng[u]
-        }
-        full[:] = teng.sub(zero, full) on teng[0]
-        v_start[:] = teng.sub(zero, v_start) on teng[0]
-        own[:] = teng.sub(low, own) on teng[0]
-        own[:] = teng.max(own, zero) on teng[0]
-        # Other items clear the same rows again.
-        buffer f_slot fp32[v_all, 1]
-        buffer f_top fp32[2, 1]
-        buffer f_row fp32[all, 1]
-        clear(f_row, zero, 1)
-        f_row[..v_all, :] = teng.mul(fresh, one) on teng[1]
-        top_of(any_fresh, fp32[1, all] of f_row, one, zero, 1)
-        f_slot[:] = teng.add(item_slot, one) on teng[1]
-        f_row[..v_all, :] = teng.mul(f_slot, fresh) on teng[1]
-        top_of(f_top, fp32[1, all] of f_row, one, zero, 1)
-        f_top[:] = teng.add(f_top, low) on teng[1]
-        f_top[:] = teng.max(f_top, zero) on teng[1]
-        choose(f_slot, fresh, item_slot, f_top[..1, :], v_all, 1, one, 1)
-        # Lag k is state row hist - 1 - k.
-        find(
-            new_x, new_s, fp32[hist, v_all] of new_in_x, fp32[hist, v_all] of new_in_s, v_mine,
-            fp32[1, v_all] of full, fp32[1, v_all] of v_start, fp32[1, v_all] of own, fp32[1, v_all] of item_slot,
-            fp32[1, all] of rank, num[..hist, :], hist, v_all, one, zero, low, 2
-        )
-        let n_taps = (taps - 1) * all
-        any_of(taps_x, out_in_x[all..+n_taps, :], n_taps, one, zero, 0)
-        any_of(taps_s, out_in_s[all..+n_taps, :], n_taps, one, zero, 0)
-        any_of(last_x, new_in_x[..v_all, :], v_all, one, zero, 1)
-        any_of(last_s, new_in_s[..v_all, :], v_all, one, zero, 1)
-        if hist > 1 {
-            let n_old = (hist - 1) * v_all
-            any_of(old_x, new_in_x[v_all..+n_old, :], n_old, one, zero, 1)
-            any_of(old_s, new_in_s[v_all..+n_old, :], n_old, one, zero, 1)
-        }
-        stride = load hist_f
-        buffer back fp32[hist, 1]
-        buffer to fp32[hist, v_all]
-        buffer clears fp32[hist, v_all]
-        back[:] = teng.sub(stride, num[..hist, :]) on teng[2]
-        back[:] = teng.add(back, low) on teng[2]
-        to[:] = teng.mul_add(fp32[1, v_all] of item_slot, stride, back) on teng[2]
-        to_s32(new_to, fp32[hist * v_all, 1] of to, hist * v_all)
-        clears[:] = teng.mul_add(fp32[1, v_all] of f_slot, stride, back) on teng[3]
-        to_s32(clear_to, fp32[hist * v_all, 1] of clears, hist * v_all)
+        last_slot = load slots_f
+        keep buffer valid_f fp32[1, 8]
+        keep buffer has_hist fp32[1, 8]
+        keep buffer no_hist fp32[1, 8]
+        keep buffer st_off s32[8, 8]
+        buffer ids s32[2, 8]
+        let ids_f = fp32[2, 8] of ids
+        clear(ids_f, zero, 0)
+        ids[0, ..1] = load slot[..1] on sdma[0]
+        ids[1, ..1] = load position[..1] on sdma[1]
+        buffer vals fp32[16, 1]
+        to_values_u32(vals, ids, 16)
+        valid_f[:] = teng.sub(last_slot, vals[..1, :]) on teng[0]
+        valid_f[:] = teng.max(valid_f, zero) on teng[0]
+        valid_f[:] = teng.min(valid_f, one) on teng[0]
+        valid_f[:] = teng.add(valid_f, zero) on teng[0]
+        has_hist[:] = teng.max(vals[8..+1, :], zero) on teng[0]
+        has_hist[:] = teng.min(has_hist, one) on teng[0]
+        has_hist[:] = teng.mul(has_hist, valid_f) on teng[0]
+        has_hist[:] = teng.add(has_hist, zero) on teng[0]
+        no_hist[:] = teng.sub(one, has_hist) on teng[0]
+        no_hist[:] = teng.add(no_hist, zero) on teng[0]
+        buffer s_ok fp32[8, 1]
+        s_ok[:] = teng.mul(vals[..1, :], valid_f[:, ..1]) on teng[0]
+        buffer raw_s s32[8]
+        to_s32(raw_s, s_ok, 8)
+        st_off[:] = load st_tbl[raw_s, :] on sdma[0]
     }
-
     for c_blk in 0..div_ceil(c_own, tile_c) {
         let c0 = c_begin + c_blk * tile_c
         let c_len = min(tile_c, c_end - c0)
         let c_pad = div_ceil(c_len, 16) * 16
-        when s32[1] of any_fresh[..1, :] {
-            segment {
-                zero = load zero32
-                buffer none fp32[8, c_pad]
-                clear(none, zero, 0)
-                for k in 0..hist {
-                    for g in 0..v_all / 8 {
-                        state_out[clear_to[k * v_all + 8 * g..+8], c0..+c_len] = store none[:, ..c_len] on sdma[g % 2]
-                    }
-                }
-            }
-        }
-        for pass in 0..div_ceil(batch, row_tile) {
-            let first = pass * row_tile
-            let count = min(row_tile, batch - first)
+        let parts = min(teng_units, max(1, c_pad / 16))
+        let pg = div_ceil(c_pad / 16, parts)
+        when s32[1] of has_hist[0, ..1] {
             segment {
                 one = load unity32
-                keep buffer ys fp32[count, c_pad]
-                keep buffer wt[1 + dynamic * (count - 1)] fp32[taps, c_pad]
-                buffer xs fp32[count, c_pad]
-                load_rows(xs, first, count, c0, c_len, c_pad, one)
-                first_tap(ys, wt, xs, first, count, c0, c_len, c_pad, one)
-            }
-            when s32[1] of taps_s[..1, :] {
-                segment {
-                    add_taps(ys, 0, s32[taps * all] of out_s, out_in_s, wt, first, count, c0, c_len, c_pad)
+                buffer xs fp32[1, c_pad]
+                buffer ys fp32[1, c_pad]
+                buffer st fp32[hist, c_pad]
+                buffer wt fp32[taps, c_pad]
+                let s_in = fp32[hist, width] at state_in + st_off[0, ..1]
+                let s_out = fp32[hist, width] at state_out + st_off[0, ..1]
+                load_x_direct_striped(xs, 0, 1, c0, c_len, c_pad, parts, pg, one)
+                if dynamic == 0 {
+                    load_taps_static(wt, c0, c_len, c_pad, one)
+                } else {
+                    load_taps_dyn(wt, 0, c0, c_len, c_pad, one, 0)
                 }
-            }
-            when s32[1] of taps_x[..1, :] {
-                segment {
-                    add_taps(ys, 1, s32[taps * all] of out_x, out_in_x, wt, first, count, c0, c_len, c_pad)
-                }
-            }
-            segment {
-                one = load unity32
-                store_rows(ys, first, count, c0, c_len, c_pad, one)
-            }
-        }
-        # A repeated position copies the output before it.
-        when s32[1] of repeats[..1, :] {
-            for pass in 0..div_ceil(batch, 8) {
-                let m = min(8, batch - 8 * pass)
-                segment {
-                    if fp32_out == 1 {
-                        buffer ys fp32[8, c_pad]
-                        ys[:, ..c_len] = load out[out_x[0][8 * pass..+8], c0..+c_len] on sdma[0]
-                        out[8 * pass..+m, c0..+c_len] = store ys[..m, ..c_len] on sdma[1]
-                    } else {
-                        buffer ys bf16[8, c_pad]
-                        ys[:, ..c_len] = load out[out_x[0][8 * pass..+8], c0..+c_len] on sdma[0]
-                        out[8 * pass..+m, c0..+c_len] = store ys[..m, ..c_len] on sdma[1]
+                st[:, ..c_len] = load s_in[:, c0..+c_len] on sdma[0]
+                for p in 0..parts {
+                    let lo = p * pg * 16
+                    let hi = min(c_pad, (p + 1) * pg * 16)
+                    if hi > lo {
+                        ys[:, lo..hi] = teng.mul(xs[:, lo..hi], wt[taps - 1..+1, lo..hi]) on teng[p]
+                        for j in 1..taps {
+                            ys[:, lo..hi] = teng.mul_add(
+                                st[hist - j * dilation..+1, lo..hi],
+                                wt[taps - 1 - j..+1, lo..hi],
+                                ys[:, lo..hi]
+                            ) on teng[p]
+                        }
                     }
                 }
+                store_y_direct_striped(ys, 0, 1, c0, c_len, c_pad, parts, pg, one, 0)
+                if hist > 1 {
+                    s_out[..hist - 1, c0..+c_len] = store st[1..hist, ..c_len] on sdma[1]
+                }
+                s_out[hist - 1..+1, c0..+c_len] = store xs[:, ..c_len] on sdma[1]
             }
         }
-        # Load all old state before the first store.
+        when s32[1] of no_hist[0, ..1] {
+            segment {
+                one = load unity32
+                keep buffer xs0 fp32[1, c_pad]
+                buffer ys fp32[1, c_pad]
+                buffer wt fp32[taps, c_pad]
+                load_x_direct(xs0, 0, 1, c0, c_len, c_pad, one)
+                if dynamic == 0 {
+                    load_taps_static(wt, c0, c_len, c_pad, one)
+                } else {
+                    load_taps_dyn(wt, 0, c0, c_len, c_pad, one, 0)
+                }
+                for p in 0..parts {
+                    let lo = p * pg * 16
+                    let hi = min(c_pad, (p + 1) * pg * 16)
+                    if hi > lo {
+                        ys[:, lo..hi] = teng.mul(xs0[:, lo..hi], wt[taps - 1..+1, lo..hi]) on teng[p]
+                    }
+                }
+                store_y_direct(ys, 0, 1, c0, c_len, c_pad, one, 0)
+            }
+            when s32[1] of valid_f[0, ..1] {
+                segment {
+                    zero = load zero32
+                    let s_out = fp32[hist, width] at state_out + st_off[0, ..1]
+                    if hist > 1 {
+                        buffer zst fp32[hist - 1, c_pad]
+                        clear(zst, zero, 0)
+                        s_out[..hist - 1, c0..+c_len] = store zst[:, ..c_len] on sdma[1]
+                    }
+                    s_out[hist - 1..+1, c0..+c_len] = store xs0[:, ..c_len] on sdma[1]
+                }
+            }
+        }
+    }
+} else {
+    if dynamic == 0 {
+        let steps_f = s32[passes + 1, 16] of fast_steps
         segment {
+            one = load unity32
             zero = load zero32
-            keep buffer next[hist] fp32[v_all, c_pad]
-            for k in 0..hist {
-                clear(next[k], zero, k % 4)
+            low = load minus_one
+            more = load next_128
+            last_slot = load slots_f
+            last_row = load batch_f
+            keep buffer use_seq fp32[1, 8]
+            keep buffer not_seq fp32[1, 8]
+            keep buffer seq_cont fp32[1, 8]
+            keep buffer seq_off s32[8, 8]
+            buffer num fp32[nums, 1]
+            let num_row = fp32[1, nums] of num
+            buffer steps bf16[1, 128]
+            count_steps(steps)
+            num_row[:, ..128] = teng.add(steps, low) on teng[0]
+            for j in 1..nums / 128 {
+                num_row[:, 128 * j..+128] = teng.add(num_row[:, 128 * j - 128..+128], more) on teng[0]
             }
-        }
-        let list_x = s32[hist * v_all] of new_x
-        let list_s = s32[hist * v_all] of new_s
-        when s32[1] of last_s[..1, :] {
-            segment {
-                add_next(next, 0, list_s, new_in_s, 0, 1, c0, c_len, c_pad)
+            buffer ids s32[2, all]
+            ids[0, ..batch] = load slot[..batch] on sdma[0]
+            ids[1, ..batch] = load position[..batch] on sdma[1]
+            for r in batch..all {
+                ids[0, r..+1] = load slot[..1] on sdma[0]
+                ids[1, r..+1] = load position[..1] on sdma[1]
             }
+            buffer values fp32[2 * all, 1]
+            to_values_u32(values, ids, 2 * all)
+            let given = values[..all, :]
+            let pos = values[all..+all, :]
+            buffer in_batch fp32[all, 1]
+            buffer valid fp32[all, 1]
+            in_batch[:] = teng.sub(last_row, num[..all, :]) on teng[0]
+            in_batch[:] = teng.max(in_batch, zero) on teng[0]
+            in_batch[:] = teng.min(in_batch, one) on teng[0]
+            valid[:] = teng.sub(last_slot, given) on teng[0]
+            valid[:] = teng.min(valid, in_batch) on teng[0]
+            valid[:] = teng.max(valid, zero) on teng[0]
+            valid[:] = teng.min(valid, one) on teng[0]
+            max_p = load max_pos_f
+            buffer s_diff fp32[all, 1]
+            buffer p_exp fp32[all, 1]
+            buffer p_diff fp32[all, 1]
+            buffer bad fp32[all, 1]
+            buffer any_bad fp32[2, 1]
+            s_diff[:] = teng.sub(given, given[..1, :]) on teng[1]
+            s_diff[:] = teng.mul(s_diff, s_diff) on teng[1]
+            p_exp[:] = teng.add(pos[..1, :], num[..all, :]) on teng[1]
+            p_diff[:] = teng.sub(pos, p_exp) on teng[1]
+            p_diff[:] = teng.mul(p_diff, p_diff) on teng[1]
+            bad[:] = teng.sub(one, valid) on teng[1]
+            bad[:] = teng.max(bad, s_diff) on teng[1]
+            bad[:] = teng.max(bad, p_diff) on teng[1]
+            bad[:] = teng.min(bad, in_batch) on teng[1]
+            top_of(any_bad, fp32[1, all] of bad, one, zero, 1)
+            buffer p0_ok fp32[1, 8]
+            buffer p0_nz fp32[1, 8]
+            p0_ok[:] = teng.sub(max_p, pos[..1, :]) on teng[1]
+            p0_ok[:] = teng.max(p0_ok, zero) on teng[1]
+            p0_ok[:] = teng.min(p0_ok, one) on teng[1]
+            use_seq[:] = teng.sub(one, any_bad[..1, :]) on teng[1]
+            use_seq[:] = teng.mul(use_seq, p0_ok) on teng[1]
+            use_seq[:] = teng.add(use_seq, zero) on teng[1]
+            p0_nz[:] = teng.max(pos[..1, :], zero) on teng[1]
+            p0_nz[:] = teng.min(p0_nz, one) on teng[1]
+            seq_cont[:] = teng.mul(use_seq, p0_nz) on teng[1]
+            seq_cont[:] = teng.add(seq_cont, zero) on teng[1]
+            not_seq[:] = teng.sub(one, use_seq) on teng[1]
+            not_seq[:] = teng.add(not_seq, zero) on teng[1]
+            buffer s_ok fp32[8, 1]
+            s_ok[:] = teng.mul(given[..1, :], valid[..1, :]) on teng[1]
+            buffer raw_s s32[8]
+            to_s32(raw_s, s_ok, 8)
+            seq_off[:] = load st_tbl[raw_s, :] on sdma[0]
         }
-        when s32[1] of last_x[..1, :] {
-            segment {
-                add_next(next, 1, list_x, new_in_x, 0, 1, c0, c_len, c_pad)
-            }
-        }
-        if hist > 1 {
-            when s32[1] of old_s[..1, :] {
+        when s32[1] of use_seq[0, ..1] {
+            for c_blk in 0..div_ceil(c_own, tile_c) {
+                let c0 = c_begin + c_blk * tile_c
+                let c_len = min(tile_c, c_end - c0)
+                let c_pad = div_ceil(c_len, 16) * 16
+                let parts = min(teng_units, max(1, c_pad / 16))
+                let pg = div_ceil(c_pad / 16, parts)
                 segment {
-                    add_next(next, 0, list_s, new_in_s, 1, hist, c0, c_len, c_pad)
+                    keep buffer win fp32[hist, c_pad]
+                    keep buffer wt fp32[taps, c_pad]
+                    keep buffer pass s32[16]
+                    one = load unity32
+                    zero = load zero32
+                    clear(win, zero, 0)
+                    load_taps_static(wt, c0, c_len, c_pad, one)
+                    pass[:] = load steps_f[0, :] on sdma[0]
+                }
+                when s32[1] of seq_cont[0, ..1] {
+                    segment {
+                        let s_in = fp32[hist, width] at state_in + seq_off[0, ..1]
+                        win[:, ..c_len] = load s_in[:, c0..+c_len] on sdma[0]
+                    }
+                }
+                segment until pass[15] {
+                    one = load unity32
+                    buffer all_x fp32[hist + chunk_t, c_pad]
+                    buffer ys fp32[chunk_t, c_pad]
+                    copy_striped(all_x[..hist, :], win, c_pad, parts, pg, one)
+                    load_x_at_striped(all_x[hist..+chunk_t, :], pass[0], chunk_t, c0, c_len, c_pad, parts, pg, one)
+                    conv_stripes(ys, all_x, wt, chunk_t, c_pad, parts, pg)
+                    store_y_at_striped(ys, pass[2], chunk_t, c0, c_len, c_pad, parts, pg, one, 1)
+                    copy_striped(win, all_x[chunk_t..+hist, :], c_pad, parts, pg, one)
+                    let next = s32[16] at steps_f + pass[7]
+                    pass[:] = load next on sdma[0]
+                }
+                if rem > 0 {
+                    segment {
+                        one = load unity32
+                        buffer all_x fp32[hist + rem, c_pad]
+                        buffer ys fp32[rem, c_pad]
+                        copy_striped(all_x[..hist, :], win, c_pad, parts, pg, one)
+                        load_x_direct_striped(all_x[hist..+rem, :], passes * chunk_t, rem, c0, c_len, c_pad, parts, pg, one)
+                        conv_stripes(ys, all_x, wt, rem, c_pad, parts, pg)
+                        store_y_direct_striped(ys, passes * chunk_t, rem, c0, c_len, c_pad, parts, pg, one, 1)
+                        copy_striped(win, all_x[rem..+hist, :], c_pad, parts, pg, one)
+                    }
+                }
+                segment {
+                    let s_out = fp32[hist, width] at state_out + seq_off[0, ..1]
+                    s_out[:, c0..+c_len] = store win[:, ..c_len] on sdma[1]
                 }
             }
-            when s32[1] of old_x[..1, :] {
-                segment {
-                    add_next(next, 1, list_x, new_in_x, 1, hist, c0, c_len, c_pad)
+        }
+        when s32[1] of not_seq[0, ..1] {
+            if loop_gen == 0 {
+                conv_multi_body()
+            } else {
+                let steps_g = s32[batch + 1, 16] of gen_steps
+                let snum_tbl = fp32[slots, 8] of slot_nums
+                let out_tbl = s32[batch, 8] of out_offs
+                let boff_tbl = u8[512] of bit_off_tbl
+                for c_blk in 0..div_ceil(c_own, tile_c) {
+                    let c0 = c_begin + c_blk * tile_c
+                    let c_len = min(tile_c, c_end - c0)
+                    let c_pad = div_ceil(c_len, 16) * 16
+                    let parts = min(teng_units, max(1, c_pad / 16))
+                    let pg = div_ceil(c_pad / 16, parts)
+                    segment {
+                        zero = load zero32
+                        low = load minus_one
+                        keep buffer prev_pos fp32[slots, 8]
+                        keep buffer prev_row fp32[slots, 8]
+                        keep buffer slot_num fp32[slots, 8]
+                        keep buffer pass s32[16]
+                        clear(prev_pos, low, 0)
+                        clear(prev_row, zero, 1)
+                        slot_num[:] = load snum_tbl on sdma[0]
+                        pass[:] = load steps_g[0, :] on sdma[1]
+                    }
+                    segment until pass[15] {
+                        one = load unity32
+                        zero = load zero32
+                        lim_s = load slots_f
+                        buffer b_off u8[512]
+                        b_off[:] = load boff_tbl on sdma[1]
+                        buffer tbl_keep u8[512]
+                        buffer tbl_adv u8[512]
+                        buffer tbl_nadv u8[512]
+                        buffer tbl_prev u8[512]
+                        buffer begins s32[8, 8]
+                        buffer prev_off s32[8, 8]
+                        let sl_p = s32[1] at slot + pass[6]
+                        let ps_p = s32[1] at position + pass[6]
+                        let cur_r = fp32[1, 1] of pass[8..9]
+                        step_row_ctl(
+                            tbl_keep, tbl_adv, tbl_nadv, tbl_prev, begins, prev_off,
+                            prev_pos, prev_row, slot_num, st_tbl, out_tbl,
+                            sl_p, ps_p, cur_r, b_off, lim_s, one, zero
+                        )
+                        buffer x_raw fp32[1, c_pad]
+                        buffer wt fp32[taps, c_pad]
+                        buffer st_old fp32[hist, c_pad]
+                        buffer prev_o fp32[1, c_pad]
+                        let st_src = fp32[hist, width] at state_out + begins[0, ..1]
+                        let st_dst = fp32[hist, width] at state_out + begins[0, ..1]
+                        load_x_at(x_raw, pass[0], 1, c0, c_len, c_pad, one)
+                        load_taps_static(wt, c0, c_len, c_pad, one)
+                        st_old[:, ..c_len] = load st_src[:, c0..+c_len] on sdma[0]
+                        load_out_at(prev_o, prev_off[0, ..1], c0, c_len, c_pad, one)
+
+                        buffer all_x fp32[hist + 1, c_pad]
+                        bit_mask(all_x[..hist, :], st_old, tbl_keep, hist, c_pad, 0)
+                        bit_mask(all_x[hist..+1, :], x_raw, tbl_adv, 1, c_pad, 1)
+                        buffer ys fp32[1, c_pad]
+                        conv_stripes(ys, all_x, wt, 1, c_pad, parts, pg)
+                        buffer ys_m fp32[1, c_pad]
+                        buffer po_m fp32[1, c_pad]
+                        bit_mask(ys_m, ys, tbl_adv, 1, c_pad, 0)
+                        bit_mask(po_m, prev_o, tbl_prev, 1, c_pad, 1)
+                        ys_m[:] = teng.add(ys_m, po_m) on teng[0]
+                        buffer st_new fp32[hist, c_pad]
+                        buffer st_keep fp32[hist, c_pad]
+                        bit_mask(st_new, all_x[1..+hist, :], tbl_adv, hist, c_pad, 0)
+                        bit_mask(st_keep, st_old, tbl_nadv, hist, c_pad, 1)
+                        st_new[:] = teng.add(st_new, st_keep) on teng[0]
+                        store_y_at(ys_m, pass[2], 1, c0, c_len, c_pad, one, 0)
+                        st_dst[:, c0..+c_len] = store st_new[:, ..c_len] on sdma[1]
+                        let next = s32[16] at steps_g + pass[7]
+                        pass[:] = load next on sdma[0]
+                    }
                 }
             }
         }
-        segment {
-            for k in 0..hist {
-                for g in 0..v_all / 8 {
-                    state_out[new_to[k * v_all + 8 * g..+8], c0..+c_len] = store next[k][8 * g..+8, ..c_len] on sdma[g % 2]
+    } else {
+        if loop_gen == 0 {
+            conv_multi_body()
+        } else {
+            let steps_g = s32[batch + 1, 16] of gen_steps
+            let snum_tbl = fp32[slots, 8] of slot_nums
+            let out_tbl = s32[batch, 8] of out_offs
+            let boff_tbl = u8[512] of bit_off_tbl
+            for c_blk in 0..div_ceil(c_own, tile_c) {
+                let c0 = c_begin + c_blk * tile_c
+                let c_len = min(tile_c, c_end - c0)
+                let c_pad = div_ceil(c_len, 16) * 16
+                let parts = min(teng_units, max(1, c_pad / 16))
+                let pg = div_ceil(c_pad / 16, parts)
+                segment {
+                    zero = load zero32
+                    low = load minus_one
+                    keep buffer prev_pos fp32[slots, 8]
+                    keep buffer prev_row fp32[slots, 8]
+                    keep buffer slot_num fp32[slots, 8]
+                    keep buffer pass s32[16]
+                    clear(prev_pos, low, 0)
+                    clear(prev_row, zero, 1)
+                    slot_num[:] = load snum_tbl on sdma[0]
+                    pass[:] = load steps_g[0, :] on sdma[1]
+                }
+                segment until pass[15] {
+                    one = load unity32
+                    zero = load zero32
+                    lim_s = load slots_f
+                    buffer b_off u8[512]
+                    b_off[:] = load boff_tbl on sdma[1]
+                    buffer tbl_keep u8[512]
+                    buffer tbl_adv u8[512]
+                    buffer tbl_nadv u8[512]
+                    buffer tbl_prev u8[512]
+                    buffer begins s32[8, 8]
+                    buffer prev_off s32[8, 8]
+                    let sl_p = s32[1] at slot + pass[6]
+                    let ps_p = s32[1] at position + pass[6]
+                    let cur_r = fp32[1, 1] of pass[8..9]
+                    step_row_ctl(
+                        tbl_keep, tbl_adv, tbl_nadv, tbl_prev, begins, prev_off,
+                        prev_pos, prev_row, slot_num, st_tbl, out_tbl,
+                        sl_p, ps_p, cur_r, b_off, lim_s, one, zero
+                    )
+                    buffer x_raw fp32[1, c_pad]
+                    buffer wt fp32[taps, c_pad]
+                    buffer st_old fp32[hist, c_pad]
+                    buffer prev_o fp32[1, c_pad]
+                    let st_src = fp32[hist, width] at state_out + begins[0, ..1]
+                    let st_dst = fp32[hist, width] at state_out + begins[0, ..1]
+                    load_x_at(x_raw, pass[0], 1, c0, c_len, c_pad, one)
+                    load_taps_dyn_at(wt, pass[1], c0, c_len, c_pad, one, 0)
+                    st_old[:, ..c_len] = load st_src[:, c0..+c_len] on sdma[0]
+                    load_out_at(prev_o, prev_off[0, ..1], c0, c_len, c_pad, one)
+
+                    buffer all_x fp32[hist + 1, c_pad]
+                    bit_mask(all_x[..hist, :], st_old, tbl_keep, hist, c_pad, 0)
+                    bit_mask(all_x[hist..+1, :], x_raw, tbl_adv, 1, c_pad, 1)
+                    buffer ys fp32[1, c_pad]
+                    conv_stripes(ys, all_x, wt, 1, c_pad, parts, pg)
+                    buffer ys_m fp32[1, c_pad]
+                    buffer po_m fp32[1, c_pad]
+                    bit_mask(ys_m, ys, tbl_adv, 1, c_pad, 0)
+                    bit_mask(po_m, prev_o, tbl_prev, 1, c_pad, 1)
+                    ys_m[:] = teng.add(ys_m, po_m) on teng[0]
+                    buffer st_new fp32[hist, c_pad]
+                    buffer st_keep fp32[hist, c_pad]
+                    bit_mask(st_new, all_x[1..+hist, :], tbl_adv, hist, c_pad, 0)
+                    bit_mask(st_keep, st_old, tbl_nadv, hist, c_pad, 1)
+                    st_new[:] = teng.add(st_new, st_keep) on teng[0]
+                    store_y_at(ys_m, pass[2], 1, c0, c_len, c_pad, one, 0)
+                    st_dst[:, c0..+c_len] = store st_new[:, ..c_len] on sdma[1]
+                    let next = s32[16] at steps_g + pass[7]
+                    pass[:] = load next on sdma[0]
                 }
             }
         }

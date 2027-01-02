@@ -35,3 +35,17 @@ def load_taps_dyn(wt, row, c0, c_len, c_pad, one32, u) {
         spread_taps(wt, block, c_pad, one32, u)
     }
 }
+
+def load_taps_dyn_at(wt, w_off, c0, c_len, c_pad, one32, u) {
+    if fp32_w == 1 {
+        let wp = fp32[1, width, taps] at w + w_off
+        buffer block fp32[c_pad, taps]
+        block[..c_len, :] = load wp[0, c0..+c_len, :] on sdma[1]
+        spread_taps(wt, block, c_pad, one32, u)
+    } else {
+        let wp = bf16[1, width, taps] at w + w_off
+        buffer block bf16[c_pad, taps]
+        block[..c_len, :] = load wp[0, c0..+c_len, :] on sdma[1]
+        spread_taps(wt, block, c_pad, one32, u)
+    }
+}

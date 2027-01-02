@@ -1,0 +1,114 @@
+# Shared per-row ragged control and bitwise masking for `segment until` scans.
+
+# Bitwise select: `tbl` maps each byte to 0 (mask off) or itself (mask on).
+def bit_mask(dst, src, tbl, rows_n, cols_n, u) {
+    let src_u8 = u8[rows_n, cols_n * 4] of src
+    buffer wide fp4[rows_n, cols_n * 16]
+    wide[:] = teng.lookup(tbl, src_u8) on teng[u]
+    let pairs = u8[rows_n, cols_n * 4, 2] of wide
+    let dst_u8 = u8[rows_n, cols_n * 4, 1] of dst
+    dst_u8[:] = dau.pack(pairs[:, :, ..1]) on dau[u]
+}
+
+def sum_slot_rows(buf, n, u) {
+    if n > 1 {
+        let half = n / 2
+        buf[..half, :] = teng.add(buf[..half, :], buf[n - half..n, :]) on teng[u]
+        sum_slot_rows(buf, n - half, u)
+    }
+}
+
+# Updates per-slot tracking and builds 4 byte-mask tables + (begins, prev_off).
+def step_row_ctl(
+    tbl_keep, tbl_adv, tbl_nadv, tbl_prev, begins, prev_off,
+    prev_pos, prev_row, slot_num, st_tbl, out_tbl,
+    sl_p, ps_p, cur_r, b_off, lim_s, one32, zero
+) {
+    magic = load whole
+    buffer ids s32[2, 8]
+    for k in 0..8 {
+        ids[0, k..+1] = load sl_p[:] on sdma[0]
+        ids[1, k..+1] = load ps_p[:] on sdma[1]
+    }
+    buffer at_row fp32[16, 1]
+    to_values_u32(at_row, ids, 16)
+    let s_val = at_row[0..1, :]
+    let p_val = at_row[8..9, :]
+
+    buffer valid fp32[1, 8]
+    valid[:] = teng.sub(lim_s, s_val) on teng[0]
+    valid[:] = teng.max(valid, zero) on teng[0]
+    valid[:] = teng.min(valid, one32) on teng[0]
+
+    buffer one_hot fp32[slots, 8]
+    one_hot[:] = teng.sub(slot_num, s_val) on teng[0]
+    one_hot[:] = teng.mul(one_hot, one_hot) on teng[0]
+    one_hot[:] = teng.sub(one32, one_hot) on teng[0]
+    one_hot[:] = teng.max(one_hot, zero) on teng[0]
+
+    buffer sel_p fp32[slots, 8]
+    sel_p[:] = teng.mul(prev_pos, one_hot) on teng[0]
+    sum_slot_rows(sel_p, slots, 0)
+    buffer sel_r fp32[slots, 8]
+    sel_r[:] = teng.mul(prev_row, one_hot) on teng[1]
+    sum_slot_rows(sel_r, slots, 1)
+
+    buffer same_p fp32[1, 8]
+    eq_flag(same_p, p_val, sel_p[..1, ..1], one32, zero)
+    buffer adv fp32[1, 8]
+    adv[:] = teng.sub(one32, same_p) on teng[0]
+    adv[:] = teng.mul(valid, adv) on teng[0]
+    buffer not_adv fp32[1, 8]
+    not_adv[:] = teng.sub(one32, adv) on teng[0]
+    buffer use_prev fp32[1, 8]
+    use_prev[:] = teng.mul(valid, same_p) on teng[0]
+
+    buffer is_z fp32[1, 8]
+    eq_flag(is_z, p_val, zero, one32, zero)
+    buffer keep_st fp32[1, 8]
+    is_z[:] = teng.mul(is_z, adv) on teng[0]
+    keep_st[:] = teng.sub(one32, is_z) on teng[0]
+
+    buffer upd_s fp32[slots, 8]
+    buffer not_upd fp32[slots, 8]
+    upd_s[:] = teng.mul(one_hot, adv[:, ..1]) on teng[0]
+    not_upd[:] = teng.sub(one32, upd_s) on teng[0]
+    prev_pos[:] = teng.mul(prev_pos, not_upd) on teng[0]
+    prev_pos[:] = teng.mul_add(p_val, upd_s, prev_pos) on teng[0]
+    prev_row[:] = teng.mul(prev_row, not_upd) on teng[1]
+    prev_row[:] = teng.mul_add(cur_r, upd_s, prev_row) on teng[1]
+
+    buffer flags_m fp32[16, 8]
+    flags_m[:] = teng.min(magic, magic) on teng[0]
+    flags_m[0..1, :] = teng.add(keep_st, magic) on teng[0]
+    flags_m[1..2, :] = teng.add(adv, magic) on teng[0]
+    flags_m[2..3, :] = teng.add(not_adv, magic) on teng[0]
+    flags_m[3..4, :] = teng.add(use_prev, magic) on teng[0]
+    let fm_u8 = u8[16, 32] of flags_m
+    buffer f_pairs u8[16, 2]
+    f_pairs[:] = dau.pack(fm_u8[:, ..2]) on dau[0]
+    buffer f_offs_raw fp4[16, 8]
+    f_offs_raw[:] = teng.lookup(b_off, f_pairs) on teng[0]
+    let f_offs = s32[16] of f_offs_raw
+
+    let tk_d = u8[512] at mask_tbl + f_offs[0]
+    let ta_d = u8[512] at mask_tbl + f_offs[1]
+    let tn_d = u8[512] at mask_tbl + f_offs[2]
+    let tp_d = u8[512] at mask_tbl + f_offs[3]
+    tbl_keep[:] = load tk_d on sdma[0]
+    tbl_adv[:] = load ta_d on sdma[1]
+    tbl_nadv[:] = load tn_d on sdma[0]
+    tbl_prev[:] = load tp_d on sdma[1]
+
+    buffer s_clamped fp32[8, 1]
+    s_clamped[:] = teng.mul(s_val, valid[:, ..1]) on teng[0]
+    buffer raw_s s32[8]
+    to_s32(raw_s, s_clamped, 8)
+    begins[:] = load st_tbl[raw_s, :] on sdma[0]
+
+    buffer pr_b fp32[8, 1]
+    pr_b[:] = teng.mul(sel_r[..1, ..1], one32) on teng[0]
+    buffer raw_pr s32[8]
+    to_s32(raw_pr, pr_b, 8)
+    prev_off[:] = load out_tbl[raw_pr, :] on sdma[1]
+}

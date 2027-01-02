@@ -4,13 +4,103 @@ mod conv;
 mod delta;
 mod ssm;
 
-use tessera_ax8860_axk::{AxKernel, KeptKernel, KeptOut, fp32_flag, pick_cores};
+use tessera_ax8860_axk::{AxKernel, Const, KeptKernel, KeptOut, fp32_flag, pick_cores};
 use tessera_lower::form::{F32_FORM, Load as Stored};
 use tessera_lower::{Draft, Keeping, Read, T, Tree};
 
 pub(crate) const BEAT_BYTES: usize = 32;
 pub(crate) const WIDTH_STEP: usize = 16;
 pub(crate) const MAX_SLOTS: usize = 1 << 23;
+pub(crate) const SCAN_LOOP_AXK: &str = include_str!("scan_loop.axk");
+
+pub(crate) fn f32_word(v: f32) -> i32 {
+    v.to_bits().cast_signed()
+}
+
+/// Largest chunk size leaving under 16 tail rows.
+pub(crate) fn pick_chunk(batch: usize, max_chunk: usize) -> Option<usize> {
+    [64usize, 32, 16]
+        .into_iter()
+        .find(|&c| c <= max_chunk && c <= batch && batch % c < 16)
+}
+
+/// 16-word step descriptor table for `segment until` loops.
+pub(crate) fn step_table(
+    seqs: usize,
+    batch: usize,
+    step_rows: usize,
+    strides: [usize; 7],
+) -> Option<Vec<i32>> {
+    let passes = batch / step_rows;
+    let total = seqs.checked_mul(passes + 1)?;
+    let mut out = vec![0i32; total * 16];
+    for s in 0..seqs {
+        for p in 0..passes {
+            let idx = s * (passes + 1) + p;
+            let base = idx * 16;
+            let row = s * batch + p * step_rows;
+            for (k, &st) in strides.iter().enumerate() {
+                out[base + k] = i32::try_from(row.checked_mul(st)?).ok()?;
+            }
+            out[base + 7] = i32::try_from((idx + 1).checked_mul(64)?).ok()?;
+            out[base + 8] = f32_word(row as f32);
+        }
+        out[(s * (passes + 1) + passes) * 16 + 15] = 1;
+    }
+    Some(out)
+}
+
+/// Shared slot, row, and byte-mask tables for `segment until`.
+pub(crate) fn scan_loop_consts(
+    seqs: usize,
+    slot_stride: usize,
+    batch: usize,
+    out_stride: usize,
+    ragged: bool,
+    gen_loop: bool,
+) -> Option<Vec<(&'static str, Const)>> {
+    let mut slot_offs = Vec::with_capacity(seqs * 8);
+    let mut slot_nums = Vec::with_capacity(seqs * 8);
+    if ragged {
+        for s in 0..seqs {
+            let off = s.checked_mul(slot_stride)?;
+            slot_offs.push(i32::try_from(off).ok()?);
+            slot_offs.extend([0; 7]);
+            if gen_loop {
+                slot_nums.extend([f32_word(s as f32); 8]);
+            }
+        }
+    } else {
+        slot_offs.extend([0; 8]);
+    }
+    if slot_nums.is_empty() {
+        slot_nums.extend([0; 8]);
+    }
+    let mut out_offs = Vec::with_capacity(if gen_loop { batch * 8 } else { 8 });
+    if ragged && gen_loop && batch >= 2 {
+        for r in 0..batch {
+            let off = r.checked_mul(out_stride)?;
+            out_offs.push(i32::try_from(off).ok()?);
+            out_offs.extend([0; 7]);
+        }
+    } else {
+        out_offs.extend([0; 8]);
+    }
+    // Offset 0 zeroes bytes. Offset 512 preserves bytes.
+    let mut mask_tbl = vec![0i32; 256];
+    for k in 0..128i32 {
+        mask_tbl[128 + k as usize] = (2 * k) | ((2 * k + 1) << 16);
+    }
+    let mut bit_off_tbl = vec![0i32; 128];
+    bit_off_tbl[0] = 512 << 16;
+    Some(vec![
+        ("slot_offs", Const::Words(slot_offs)),
+        ("slot_nums", Const::Words(slot_nums)),
+        ("out_offs", Const::Words(out_offs)),
+        ("mask_tbl", Const::Words(mask_tbl)),
+        ("bit_off_tbl", Const::Words(bit_off_tbl)),
+    ])
+}
 
 /// Validated I/O forms and state metadata for scan rules.
 pub(crate) struct ScanSetup {
@@ -73,6 +163,41 @@ pub(crate) fn compile_commit<const N: usize>(
     let mut commit_p = base;
     commit_p[copy_idx].1 = 0;
     Some(Some(compile(&commit_p)?))
+}
+
+/// Rejects infeasible tiles at `rt=1`, then halves `row_tile` down.
+pub(crate) fn fit_row_tile<R>(
+    row_tile: usize,
+    batch: usize,
+    mut try_rt: impl FnMut(usize) -> Option<R>,
+) -> Option<R> {
+    let fallback = try_rt(1)?;
+    let mut rt = row_tile.min(batch).max(1);
+    while rt > 1 {
+        if let Some(built) = try_rt(rt) {
+            return Some(built);
+        }
+        rt /= 2;
+    }
+    Some(fallback)
+}
+
+/// Computes per-row tensor strides and state slot size in bytes.
+pub(crate) fn scan_strides(
+    counts: [usize; 6],
+    flags: [usize; 6],
+    slot_elems: [usize; 3],
+) -> Option<([usize; 7], usize)> {
+    let mut strides = [4usize; 7];
+    for i in 0..6 {
+        let elem = if flags[i] == 1 { 4 } else { 2 };
+        strides[i] = counts[i].checked_mul(elem)?;
+    }
+    let slot = slot_elems[0]
+        .checked_mul(slot_elems[1])?
+        .checked_mul(slot_elems[2])?
+        .checked_mul(4)?;
+    Some((strides, slot))
 }
 
 /// Halves tile and segment sizes until `fit` builds.

@@ -1,7 +1,10 @@
-//! Causal depthwise Conv1D lowering rule for AX8860P.
+//! Causal depthwise Conv1D lowering rule for the NPU.
 
-use crate::{BEAT_BYTES, MAX_SLOTS, Stream, WIDTH_STEP, shrink_fit, stream_draft};
-use tessera_ax8860_axk::{Axk, IDS_AXK, INT_MATH_AXK, LACKS, fp32_flag, pick_cores};
+use crate::{
+    BEAT_BYTES, MAX_SLOTS, SCAN_LOOP_AXK, Stream, WIDTH_STEP, fit_row_tile, scan_loop_consts,
+    shrink_fit, step_table, stream_draft,
+};
+use tessera_ax8860_axk::{Axk, Const, IDS_AXK, INT_MATH_AXK, LACKS, fp32_flag, pick_cores};
 use tessera_graph::Op;
 use tessera_lower::{Draft, Keeping, T, Term, Tree, plan_target};
 
@@ -13,37 +16,121 @@ static ROWS: Axk = Axk::including(
         ("ids.axk", IDS_AXK),
         ("int_math.axk", INT_MATH_AXK),
         ("conv_taps.axk", TAPS_AXK),
+        ("scan_loop.axk", SCAN_LOOP_AXK),
+        ("conv_multi.axk", include_str!("conv_multi.axk")),
     ],
 );
 
 tessera_lower::knob_table! {
     kernel "ax8860_conv" as ConvTune;
     tile_c = 2048, knob 16..=4096;
-    row_tile = 256, knob 1..=1024;
+    row_tile = 64, knob 1..=1024;
     row_groups = 8, knob 1..=128;
+    teng_units = 4, knob 1..=4;
     core_groups = 4, knob 1..=1024;
     max_cores = 4, knob 1..=4;
 }
 
-/// One of the two kernels and its knobs.
-struct Build {
-    kernel: &'static Axk,
+struct ConvRagged {
+    seqs: usize,
+    batch: usize,
+    dynamic: bool,
+    beat_ok: bool,
+    slot_stride: usize,
+    strides: [usize; 7],
     tile_c: usize,
-    rows_knob: &'static str,
-    rows: usize,
+    row_tile: usize,
+    row_groups: usize,
 }
 
-fn compile_conv(
+fn ragged_consts(
+    cfg: &ConvRagged,
+    chunk_t: usize,
+    gen_loop: bool,
+) -> Option<Vec<(&'static str, Const)>> {
+    let mut consts = scan_loop_consts(
+        cfg.seqs,
+        cfg.slot_stride,
+        cfg.batch,
+        cfg.strides[2],
+        true,
+        gen_loop,
+    )?;
+    let fast_steps = if cfg.batch > 1 && !cfg.dynamic {
+        step_table(1, cfg.batch, chunk_t, cfg.strides)?
+    } else {
+        vec![0; 16]
+    };
+    let gen_steps = if cfg.batch > 1 && gen_loop {
+        step_table(1, cfg.batch, 1, cfg.strides)?
+    } else {
+        vec![0; 16]
+    };
+    consts.push(("fast_steps", Const::Words(fast_steps)));
+    consts.push(("gen_steps", Const::Words(gen_steps)));
+    Some(consts)
+}
+
+fn compile_ragged_mode(
     tree: &Tree,
     params: &[(&'static str, usize)],
-    build: &Build,
+    cfg: &ConvRagged,
+    gen_loop: bool,
+) -> Option<(&'static str, usize)> {
+    shrink_fit(cfg.tile_c, 1, |c, _| {
+        let mut p = params.to_vec();
+        p.extend([("tile_c", c), ("loop_gen", usize::from(gen_loop))]);
+        if !gen_loop {
+            if cfg.dynamic {
+                p.push(("row_tile", 1));
+                let consts = ragged_consts(cfg, 1, false)?;
+                let (text, _) =
+                    ROWS.largest_with(tree, &p, &consts, "row_groups", cfg.row_groups)?;
+                return Some((text, 1));
+            }
+            return fit_row_tile(cfg.row_tile, cfg.batch, |rt| {
+                let mut pr = p.clone();
+                pr.push(("row_tile", rt));
+                let consts = ragged_consts(cfg, rt, false)?;
+                let (text, _) =
+                    ROWS.largest_with(tree, &pr, &consts, "row_groups", cfg.row_groups)?;
+                Some((text, cfg.batch.div_ceil(rt)))
+            });
+        }
+        p.push(("row_groups", 1));
+        fit_row_tile(cfg.row_tile, cfg.batch, |rt| {
+            let consts = ragged_consts(cfg, rt, true)?;
+            let (text, got) = ROWS.largest_with(tree, &p, &consts, "row_tile", rt)?;
+            (got == rt).then_some((text, cfg.batch.div_ceil(rt)))
+        })
+    })
+}
+
+fn compile_ragged(
+    tree: &Tree,
+    params: &[(&'static str, usize)],
+    cfg: &ConvRagged,
+) -> Option<(&'static str, usize)> {
+    if cfg.batch > 1
+        && cfg.beat_ok
+        && let Some(hit) = compile_ragged_mode(tree, params, cfg, false)
+    {
+        return Some(hit);
+    }
+    compile_ragged_mode(tree, params, cfg, true)
+}
+
+fn compile_whole(
+    tree: &Tree,
+    params: &[(&'static str, usize)],
+    tile_c: usize,
+    row_tile: usize,
 ) -> Option<&'static str> {
-    shrink_fit(build.tile_c, 1, |c, _| {
+    shrink_fit(tile_c, 1, |c, _| {
         let mut p = params.to_vec();
         p.push(("tile_c", c));
-        build
-            .kernel
-            .largest(tree, &p, build.rows_knob, build.rows)
+        WHOLE
+            .largest_with(tree, &p, &[], "row_tile", row_tile)
             .map(|(text, _)| text)
     })
 }
@@ -95,31 +182,13 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         fp32_flag(wn.form)?,
         fp32_flag(node.form)?,
     );
-    let row_bytes = width * if fx * fo == 1 { 4 } else { 2 };
-    if ragged && !row_bytes.is_multiple_of(BEAT_BYTES) {
-        return None;
-    }
     let tune = ConvTune::at(&tree.knobs, plan_target(tree, batch));
     let groups = width.div_ceil(WIDTH_STEP);
     let cores = pick_cores(groups, tune.core_groups(), tune.max_cores());
     let keeping = state_idx.map(|_| tree.keeping());
     let copy_state = usize::from(keeping == Some(Keeping::Peeks));
     let tile_c = tune.tile_c().min(width.next_multiple_of(WIDTH_STEP));
-    let build = if ragged {
-        Build {
-            kernel: &ROWS,
-            tile_c,
-            rows_knob: "row_groups",
-            rows: tune.row_groups().min(batch.div_ceil(8)),
-        }
-    } else {
-        Build {
-            kernel: &WHOLE,
-            tile_c,
-            rows_knob: "row_tile",
-            rows: tune.row_tile().min(batch),
-        }
-    };
+    let row_tile = tune.row_tile().min(batch);
     let base = [
         ("n_cores", cores),
         ("slots", seqs),
@@ -132,13 +201,56 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         ("fp32_w", fw),
         ("fp32_out", fo),
     ];
-    let kept = [&base[..], &[("copy_state", copy_state)]].concat();
-    let text = compile_conv(tree, if ragged { &kept } else { &base }, &build)?;
-    let commit_text = if keeping == Some(Keeping::Peeks) {
-        let commit = [&base[..], &[("copy_state", 0)]].concat();
-        Some(compile_conv(tree, &commit, &build)?)
+    let (text, commit_text, passes) = if ragged {
+        let hist = (taps - 1).checked_mul(dilation)?;
+        let elem = |f: usize| if f == 1 { 4 } else { 2 };
+        let w_stride = if dynamic {
+            width.checked_mul(taps)?.checked_mul(elem(fw))?
+        } else {
+            0
+        };
+        let beat_ok = (width * if fx * fo == 1 { 4 } else { 2 }).is_multiple_of(BEAT_BYTES);
+        let rcfg = ConvRagged {
+            seqs,
+            batch,
+            dynamic,
+            beat_ok,
+            slot_stride: width.checked_mul(hist)?.checked_mul(4)?,
+            strides: [
+                width.checked_mul(elem(fx))?,
+                w_stride,
+                width.checked_mul(elem(fo))?,
+                0,
+                0,
+                0,
+                4,
+            ],
+            tile_c,
+            row_tile,
+            row_groups: tune.row_groups().min(batch.div_ceil(8)),
+        };
+        let kept = [
+            &base[..],
+            &[
+                ("copy_state", copy_state),
+                ("teng_units", tune.teng_units()),
+            ],
+        ]
+        .concat();
+        let (text, passes) = compile_ragged(tree, &kept, &rcfg)?;
+        let commit_text = if keeping == Some(Keeping::Peeks) {
+            let commit = [
+                &base[..],
+                &[("copy_state", 0), ("teng_units", tune.teng_units())],
+            ]
+            .concat();
+            Some(compile_ragged(tree, &commit, &rcfg)?.0)
+        } else {
+            None
+        };
+        (text, commit_text, passes)
     } else {
-        None
+        (compile_whole(tree, &base, tile_c, row_tile)?, None, 1)
     };
 
     let total = if ragged { batch } else { seqs * batch } * width;
@@ -151,7 +263,7 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
             keeping,
             sizes: vec![seqs, batch, width, taps, dilation],
             work: total * taps * 2,
-            passes: 1,
+            passes,
             inputs: vec![x, w],
             state: state_idx.zip(extra),
             out: node.form,
