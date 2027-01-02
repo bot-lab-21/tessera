@@ -1,5 +1,5 @@
 use crate::cost::{CostCtx, PlanCfg, SIM_COST};
-use crate::matmul::{JOB_OUTPUTS, Kind};
+use crate::matmul::{JOB_OUTPUTS, Kind, QUANT_PARTS};
 use npu_tinyc::compile::Source;
 
 const PROGRAMS_START: usize = 0xbc00;
@@ -17,10 +17,10 @@ fn actual_main_ocm(kind: Kind, defs: &[String]) -> usize {
     );
     let words: Vec<String> = kind.scale_table().iter().map(i32::to_string).collect();
     let consts = format!("const scale_table = sdma.words({})\n", words.join(", "));
-    let read = |n: &str| {
-        (n == "constants")
-            .then(|| consts.clone())
-            .ok_or_else(|| n.into())
+    let read = |n: &str| match n {
+        "constants" => Ok(consts.clone()),
+        n if n == QUANT_PARTS.0 => Ok(QUANT_PARTS.1.to_string()),
+        _ => Err(n.into()),
     };
     let src = Source::with_files(&body, &read).expect("kernel parses");
     let fits = |pb: usize| {

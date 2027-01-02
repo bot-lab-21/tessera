@@ -1,0 +1,167 @@
+# Planar matmul with few outputs: 1=mxfp4p, 2=mxfp8p, 3=nvfp4p
+kernel matmul_fold
+
+param n_cores = 4 in [1, 4]
+param batch = 1
+param inputs = 8192
+param outputs = 256
+param stored_outputs = 256
+param format = 3 in 1..=3
+param fp32_inputs = 0 in [0, 1]
+param fp32_results = 0 in [0, 1]
+param rows = 1 in 1..=1024
+# Parts of the inputs. Each uses its own outputs of a product.
+param fold = 2 in [1, 2, 4, 8]
+param pass_in = 1024
+# Products of one core. Each has its own outputs.
+param products = 1
+
+include "constants"
+
+cores n_cores
+
+let group = 32 * (format < 3) + 16 * (format == 3)
+let header = 128 * (format > 1)
+let share = div_ceil(outputs, 16 * cores) * 16
+let first = core * share
+let own = min(share, outputs - first)
+let lanes = 128 / fold
+# Outputs of each product, but not of the last one.
+let step = div_ceil(share, 16 * products) * 16
+let part = inputs / fold
+let passes = div_ceil(part, pass_in)
+let max_pass = min(pass_in, part)
+let min_t = 16 * (format < 3) + 32 * (format == 3)
+let s_cap = max(min_t, max_pass / group)
+# Columns of the scales. The last pass can read more than it has.
+let ls_cap = max(part / group, (passes - 1) * (pass_in / group) + min_t)
+let p_scale_bytes = 128 * (format != 2) + 512 * (format == 2)
+let code_row = inputs / 2 * (format != 2) + inputs * (format == 2)
+let scale_row = inputs / group
+
+assert outputs > share * (cores - 1), "each core must have outputs"
+assert step <= lanes, "a part needs its own outputs"
+assert own > step * (products - 1), "each product must have outputs"
+assert part * fold == inputs && part % 64 == 0, "parts must be equal"
+
+if fp32_inputs == 1 {
+    input a fp32[batch, inputs]
+} else {
+    input a bf16[batch, inputs]
+}
+input w u8[header + stored_outputs * (code_row + scale_row)]
+if fp32_results == 1 {
+    output out fp32[batch, outputs]
+} else {
+    output out bf16[batch, outputs]
+}
+const unity32 = teng.fp32(1.0)
+
+include "quant_parts.axk"
+
+# Loads all inputs of `n` outputs.
+def load_parts(to, scales, codes_at, scales_at, from, n) {
+    # Parts that load together use different DRAM channels.
+    let halves = 1 + (fold == 1)
+    let half = part / halves
+    for f in 0..fold {
+        for h in 0..halves {
+            let unit = (f + h + 1) % 2
+            to[f, ..n, half * h..+half] = load codes_at[from..+n, f, half * h..+half] on sdma[unit]
+            let line = half / group
+            scales[f, ..n, line * h..+line] = load scales_at[from..+n, f, line * h..+line] on sdma[unit]
+        }
+    }
+}
+
+def multiply(x, sums, weights, scales, tbl, one32, turn) {
+    let t_rows = s_cap * (1 + (format < 3))
+    buffer turned[passes] fp8[t_rows, 128]
+    buffer params[passes] u8[512 + p_scale_bytes * (max_pass / group)]
+    let long_cols = 4 * s_cap * (format < 3) + 4 * (format == 3)
+    buffer long[passes] fp4[128, long_cols]
+    let pack_rows = s_cap * (format == 1) + (format != 1)
+    buffer packed[passes] u8[pack_rows, 128, 1]
+    let wide_rows = (max_pass / group) * (format == 2) + (format != 2)
+    buffer wide_s[passes] fp32[wide_rows, 128]
+    for p in 0..passes {
+        let of = pass_in * p
+        let line = min(pass_in, part - of)
+        let s_line = line / group
+        prep_scales(scales, long[p], turned[p], packed[p], wide_s[p], params[p], tbl, one32, of / group, s_line, max(min_t, s_line), (p + turn) % 4)
+        run_conv(sums[p], x[:, of..+line], weights[:, of..+line], params[p][..512 + p_scale_bytes * s_line], sums[p], 0, 1, (p + turn) % 4)
+    }
+}
+
+def finish(to, total, ts, one32) {
+    if format == 3 {
+        to[:] = teng.mul(total, ts[:, ..1]) on teng[0]
+    } else {
+        to[:] = teng.mul(total, one32) on teng[0]
+    }
+}
+
+for block in 0..div_ceil(batch, rows) {
+    let row = block * rows
+    let count = min(rows, batch - row)
+    segment {
+        one32 = load unity32
+        tbl = load scale_table
+        buffer ts fp32[1, 8]
+        if format == 3 {
+            let ts_at = fp32[1, 8] of w[32..+32]
+            ts[:] = load ts_at on sdma[1]
+        }
+        buffer x bf16[count, inputs]
+        if fp32_inputs == 1 {
+            wide = load a[row..+count, :] on sdma[0]
+            for j in 0..div_ceil(inputs, 384) {
+                let of = 384 * j..+min(384, inputs - 384 * j)
+                x[:, of] = teng.mul(wide[:, of], one32) on teng[j % 4]
+            }
+        } else {
+            x[:] = load a[row..+count, :] on sdma[0]
+        }
+        let xs = bf16[count * fold, part] of x
+        let codes_bytes = header..+stored_outputs * code_row
+        let scales_at = u8[stored_outputs, fold, part / group] of w[header + stored_outputs * code_row..+stored_outputs * scale_row]
+        for j in 0..products {
+            let from = first + step * j
+            let n = min(step, own - step * j)
+            buffer sums[passes] fp32[count * fold, 128]
+            buffer scales u8[128, ls_cap]
+            let by_part = u8[fold, lanes, ls_cap] of scales
+            if format == 2 {
+                buffer weights fp8[128, part]
+                load_parts(fp8[fold, lanes, part] of weights, by_part, fp8[stored_outputs, fold, part] of w[codes_bytes], scales_at, from, n)
+                multiply(xs, sums, weights, scales, tbl, one32, j * passes)
+            } else {
+                buffer weights fp4[128, part]
+                load_parts(fp4[fold, lanes, part] of weights, by_part, fp4[stored_outputs, fold, part] of w[codes_bytes], scales_at, from, n)
+                multiply(xs, sums, weights, scales, tbl, one32, j * passes)
+            }
+            for p in 1..passes {
+                sums[0][:] = teng.add(sums[0], sums[p]) on teng[0]
+            }
+            let of_part = fp32[count, fold, 128] of sums[0]
+            buffer total fp32[count, lanes]
+            if fold == 1 {
+                total[:] = teng.mul(of_part[:, 0, :], one32) on teng[0]
+            } else {
+                total[:] = teng.add(of_part[:, 0, ..lanes], of_part[:, 1, lanes..+lanes]) on teng[0]
+            }
+            for f in 2..fold {
+                total[:] = teng.add(total, of_part[:, f, lanes * f..+lanes]) on teng[0]
+            }
+            if fp32_results == 1 {
+                buffer y fp32[count, lanes]
+                finish(y, total, ts, one32)
+                out[row..+count, from..+n] = store y[:, ..n] on sdma[0]
+            } else {
+                buffer y bf16[count, lanes]
+                finish(y, total, ts, one32)
+                out[row..+count, from..+n] = store y[:, ..n] on sdma[0]
+            }
+        }
+    }
+}

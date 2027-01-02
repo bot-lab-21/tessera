@@ -1,0 +1,81 @@
+# One CONV pass of a planar product, and its scales
+def run_conv(dst, xs, wf, prms, part, sub_p, sub_n, unit) {
+    if sub_n == 1 {
+        if format == 1 {
+            dst[:] = conv.mxfp4(xs, wf, prms) on conv[unit]
+        }
+        if format == 2 {
+            dst[:] = conv.fp8_g32_fp32(xs, wf, prms) on conv[unit]
+        }
+        if format == 3 {
+            dst[:] = conv.nvfp4(xs, wf, prms) on conv[unit]
+        }
+    } else {
+        if sub_p == 0 {
+            if format == 1 {
+                part[:] = conv.mxfp4.first(xs, wf, prms) on conv[unit]
+            }
+            if format == 2 {
+                part[:] = conv.fp8_g32_fp32.first(xs, wf, prms) on conv[unit]
+            }
+            if format == 3 {
+                part[:] = conv.nvfp4.first(xs, wf, prms) on conv[unit]
+            }
+        }
+        if sub_p > 0 && sub_p < sub_n - 1 {
+            if format == 1 {
+                part[:] = conv.mxfp4.middle(xs, wf, prms) on conv[unit]
+            }
+            if format == 2 {
+                part[:] = conv.fp8_g32_fp32.middle(xs, wf, prms) on conv[unit]
+            }
+            if format == 3 {
+                part[:] = conv.nvfp4.middle(xs, wf, prms) on conv[unit]
+            }
+        }
+        if sub_p == sub_n - 1 {
+            if format == 1 {
+                dst[:] = conv.mxfp4.last(xs, wf, prms, part) on conv[unit]
+            }
+            if format == 2 {
+                dst[:] = conv.fp8_g32_fp32.last(xs, wf, prms, part) on conv[unit]
+            }
+            if format == 3 {
+                dst[:] = conv.nvfp4.last(xs, wf, prms, part) on conv[unit]
+            }
+        }
+    }
+}
+
+def prep_scales(scales_buf, long_slot, turned_slot, packed_slot, wide_slot, params_slot, tbl, one32, s_local_of, s_line, t_cols, unit) {
+    if format == 1 {
+        long_slot[:, ..4 * t_cols] = teng.lookup(u8[512] of tbl, scales_buf[:, s_local_of..+t_cols]) on teng[unit]
+        let src = fp8[128, 2 * s_cap] of long_slot
+        for c in 0..div_ceil(t_cols, 16) {
+            let col0 = 2 * min(16 * c, t_cols - 16)
+            turned_slot[col0..+32, :] = dau.transpose(src[:, col0..+32]) on dau[unit]
+        }
+        let pairs = u8[s_cap, 128, 2] of turned_slot
+        packed_slot[..s_line, :, :] = dau.pack(pairs[..s_line, :, ..1]) on dau[unit]
+        params_slot[..512 + 128 * s_line] = dau.add_zeros(u8[128 * s_line] of packed_slot[..s_line, :, :]) on dau[unit]
+    }
+    if format == 2 {
+        long_slot[:, ..4 * t_cols] = teng.lookup(u8[512] of tbl, scales_buf[:, s_local_of..+t_cols]) on teng[unit]
+        let src = fp8[128, 2 * s_cap] of long_slot
+        for c in 0..div_ceil(t_cols, 16) {
+            let col0 = 2 * min(16 * c, t_cols - 16)
+            turned_slot[col0..+32, :] = dau.transpose(src[:, col0..+32]) on dau[unit]
+        }
+        let bf = bf16[s_cap, 128] of turned_slot
+        wide_slot[..s_line, :] = teng.mul(bf[..s_line, :], one32) on teng[unit]
+        params_slot[..512 + 512 * s_line] = dau.add_zeros(u8[512 * s_line] of wide_slot[..s_line, :]) on dau[unit]
+    }
+    if format == 3 {
+        let src = fp8[128, ls_cap] of scales_buf
+        for c in 0..div_ceil(t_cols, 32) {
+            let col0 = min(32 * c, t_cols - 32)
+            turned_slot[col0..+32, :] = dau.transpose(src[:, s_local_of + col0..+32]) on dau[unit]
+        }
+        params_slot[..512 + 128 * s_line] = dau.add_zeros(u8[128 * s_line] of turned_slot[..s_line, :]) on dau[unit]
+    }
+}

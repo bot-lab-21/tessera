@@ -10,9 +10,13 @@ use tessera_sites::Matmul;
 const SRC_BF16: &str = include_str!("matmul_bf16.axk");
 const SRC_QUANT: &str = include_str!("matmul_quant.axk");
 const SRC_W4A8: &str = include_str!("matmul_w4a8.axk");
+const SRC_FOLD: &str = include_str!("matmul_fold.axk");
+/// Parts of the planar kernels.
+pub(crate) const QUANT_PARTS: (&str, &str) = ("quant_parts.axk", include_str!("quant_parts.axk"));
 
 static KERNEL_BF16: Axk = Axk::new(SRC_BF16);
-static KERNEL_QUANT: Axk = Axk::new(SRC_QUANT);
+static KERNEL_QUANT: Axk = Axk::including(SRC_QUANT, &[QUANT_PARTS]);
+static KERNEL_FOLD: Axk = Axk::including(SRC_FOLD, &[QUANT_PARTS]);
 static KERNEL_W4A8: Axk = Axk::new(SRC_W4A8);
 
 /// Output alignment in elements.
@@ -25,6 +29,8 @@ const BF16_MAX_PASS: usize = 384;
 const FP8_MAX_PASS: usize = 768;
 /// Largest 4-bit inputs per CONV pass.
 const FP4_MAX_PASS: usize = 1536;
+/// Inputs of a part are multiples of this.
+const FOLD_STEP: usize = 64;
 /// Largest row count in the CONV batch field.
 const MAX_ROWS: usize = 1 << 10;
 /// Number of parallel CONV engines per core.
@@ -78,6 +84,8 @@ tessera_lower::knob_table! {
     k_splits = 4, knob 1..=4;
     // Narrow products: 1 if they divide the outputs equally.
     narrow = 1, knob 0..=1;
+    // Most input parts of one product. 0: no such kernel.
+    folds = 8, knob 0..=8;
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -580,6 +588,53 @@ fn narrow_outputs(batches: usize, n: usize) -> Option<usize> {
     (uneven && outputs < JOB_OUTPUTS && n.div_ceil(outputs) >= 4).then_some(outputs)
 }
 
+/// Kernels with more input parts in one product.
+fn fold_kernels(
+    tree: &Tree,
+    kind: Kind,
+    site: &Site,
+    (fp32_inputs, fp32_results): (bool, bool),
+    tune: &MatmulTune,
+) -> Vec<(&'static str, usize)> {
+    let mut built = Vec::new();
+    let Some(format) = kind.quant_format() else {
+        return built;
+    };
+    let share = |cores: usize| site.n.div_ceil(STEP * cores) * STEP;
+    let cores = if site.n > share(4) * 3 { 4 } else { 1 };
+    let consts = [("scale_table", Const::Words(kind.scale_table()))];
+    for fold in [1, 2, 4, 8] {
+        let part = site.k / fold;
+        let products = (fold * share(cores)).div_ceil(JOB_OUTPUTS);
+        let most = if fold == 1 { CONV_UNITS } else { 1 };
+        let fits = site.batches == 1 && products <= most;
+        if fold > tune.folds() || !fits || !site.k.is_multiple_of(fold * FOLD_STEP) {
+            continue;
+        }
+        // One pass for each CONV unit, if possible.
+        let pass_in = part
+            .div_ceil(CONV_UNITS.div_ceil(products))
+            .next_multiple_of(FOLD_STEP)
+            .clamp(kind.min_pass(), kind.pass_inputs(tune));
+        let params = [
+            ("n_cores", cores),
+            ("batch", site.m),
+            ("inputs", site.k),
+            ("outputs", site.n),
+            ("stored_outputs", site.stored_n),
+            ("format", format),
+            ("fp32_inputs", usize::from(fp32_inputs)),
+            ("fp32_results", usize::from(fp32_results)),
+            ("fold", fold),
+            ("pass_in", pass_in),
+            ("products", products),
+        ];
+        let rows = site.m.min(tune.max_rows()).min(MAX_ROWS / fold);
+        built.extend(KERNEL_FOLD.largest_with(tree, &params, &consts, "rows", rows));
+    }
+    built
+}
+
 fn build_kernels(
     tree: &Tree,
     kind: Kind,
@@ -722,7 +777,9 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let fp32_inputs = !is_bf16(x_form)?;
     let fp32_results = !is_bf16(out_form)?;
     let tune = MatmulTune::at(&tree.knobs, plan_target(tree, site.batches * site.m));
-    let built = build_kernels(tree, kind, &site, (fp32_inputs, fp32_results), &tune);
+    let fp32 = (fp32_inputs, fp32_results);
+    let mut built = build_kernels(tree, kind, &site, fp32, &tune);
+    built.extend(fold_kernels(tree, kind, &site, fp32, &tune));
     if built.is_empty() {
         return None;
     }

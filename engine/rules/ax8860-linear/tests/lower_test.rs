@@ -90,9 +90,17 @@ fn quant_kernels_multiply() {
         for m in [1u64, 9] {
             check(&cg, pins.clone(), m, 1.0, &["ax8860_matmul"; 2], lim);
         }
-        for (k, n) in [(32, 4), (576, 144), (1600, 128), (512, 400)] {
-            let g = dense(64, if f == "mxfp8p" { k } else { 512 }, n, 0);
-            check(&g, pins.clone(), 9, 1.0, &["ax8860_matmul"], lim);
+        let few = [(9, 32, 4), (9, 576, 144), (9, 1600, 128), (9, 512, 400)];
+        for (m, k, n) in few.into_iter().chain([(1, 4096, 200), (3, 4096, 20)]) {
+            let k = if f == "mxfp8p" || k > 1600 { k } else { 512 };
+            check(
+                &dense(64, k, n, 0),
+                pins.clone(),
+                m,
+                1.0,
+                &["ax8860_matmul"],
+                lim,
+            );
         }
     }
     let nv = Pins::all(named("nvfp4p").unwrap()).activations(BF16_FORM);
