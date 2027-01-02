@@ -3,11 +3,14 @@
 use npu_sim::exec::{ADDRESS_UNIT, Chip, Kernel, Memory};
 use npu_tinyc::{asm::write_axmodel, compile::Source as AxSource};
 use std::collections::HashMap;
+use std::ops::Range;
 use tessera_gpukit::{backend::Backend, platform::Asked, platform::Platform};
 use tessera_graph::{DimName, Graph};
 use tessera_interp::{Store, Tensor, run_kept};
-use tessera_lower::form::Load as Stored;
-use tessera_lower::{Arg, Device, Extent, Limits, PEEK, Pins, Plan, Slot, Source, Step, lower};
+use tessera_lower::form::{BF16_FORM, Load as Stored};
+use tessera_lower::{
+    Arg, Device, Extent, Limits, PEEK, Pins, Plan, Share, Slot, Source, Step, lower,
+};
 use tessera_testkit::{Noise, fill_port, weights};
 
 /// The planner's view of one chip.
@@ -49,6 +52,13 @@ fn rounded(t: &Tensor, form: &'static dyn Stored) -> Tensor {
     }
 }
 
+/// The values of `t` that one rank has.
+fn own_values(t: &Tensor, share: Share) -> Range<usize> {
+    assert_eq!(share.axis, 0, "a rank has whole rows");
+    let size = t.len() / share.whole;
+    share.first * size..(share.first + share.count) * size
+}
+
 /// The container of a kernel text.
 pub fn model(text: &str) -> Vec<u8> {
     write_axmodel(&AxSource::parse(text).unwrap().module(&[]).unwrap()).unwrap()
@@ -86,7 +96,12 @@ impl Board {
         }
         let address = |slot: &Slot| at[slot.buffer as usize] + slot.start() as u64;
         for loaded in &plan.weights {
-            let bytes = stored(&weights[loaded.weight as usize], loaded.slot.form);
+            let w = &weights[loaded.weight as usize];
+            let own = loaded.share.map(|share| {
+                let shape = [&[share.count], &w.shape[1..]].concat();
+                w.pick(shape, own_values(w, share))
+            });
+            let bytes = stored(own.as_ref().unwrap_or(w), loaded.slot.form);
             self.memory.write(address(&loaded.slot), &bytes).unwrap();
         }
         for (slot, t) in plan.inputs.iter().zip(inputs) {
@@ -199,6 +214,12 @@ impl<'a> Parity<'a> {
         for loaded in &plan.weights {
             let w = &mut weights[loaded.weight as usize];
             *w = rounded(w, loaded.slot.form);
+            if let Some(share) = loaded.share {
+                let own = own_values(w, share);
+                let mut values = vec![0.0; w.len()];
+                values[own.clone()].copy_from_slice(&w.floats().unwrap()[own]);
+                *w = Tensor::f32(w.shape.clone(), values);
+            }
         }
         let mut given = Vec::new();
         for (slot, t) in plan.inputs.iter().zip(inputs) {
@@ -415,6 +436,14 @@ fn rms_error(got: &[Vec<u8>], plan: &Plan, want: &[Tensor]) -> f64 {
         most = most.max((error / signal).sqrt());
     }
     most
+}
+
+/// Each step of `g` must have an NPU rule.
+pub fn assert_covered(g: &Graph, sizes: &[(DimName, u64)]) {
+    let dev = device(Pins::all(BF16_FORM).activations(BF16_FORM));
+    for step in lower(g, 0, sizes, &dev).unwrap().steps {
+        assert!(step.rule.starts_with("ax8860_"), "{}", step.rule);
+    }
 }
 
 /// Pins for bf16 weights and bf16 rows between steps.

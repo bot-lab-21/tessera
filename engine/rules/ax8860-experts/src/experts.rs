@@ -1,9 +1,11 @@
 //! Picked products of bf16 or planar quantized experts.
 
 use crate::site::{Experts, Set};
-use tessera_ax8860_axk::{AxKernel, Axk, Const, IDS_AXK, INT_MATH_AXK, LACKS, is_bf16};
+use tessera_ax8860_axk::{
+    AxKernel, Axk, Const, IDS_AXK, INT_MATH_AXK, KeptKernel, KeptOut, LACKS, is_bf16,
+};
 use tessera_lower::form::F32_FORM;
-use tessera_lower::{Draft, T, Tree, plan_target};
+use tessera_lower::{Draft, Share, T, Tree, plan_target};
 
 const PRODUCT: (&str, &str) = ("product.axk", include_str!("product.axk"));
 /// Loads an expert for each pick.
@@ -152,25 +154,38 @@ fn first_bytes(site: &Experts, format: usize) -> Option<Vec<i32>> {
     Some(facts)
 }
 
+/// Experts of all ranks.
+fn all_experts(tree: &Tree, site: &Experts) -> usize {
+    let whole = |share: Share| match (share.axis, share.outer_axis) {
+        (0, _) => share.whole,
+        (_, Some([_, _, whole])) => whole,
+        _ => site.count,
+    };
+    tree.share(site.first.w).map_or(site.count, whole)
+}
+
 /// The kernel, its rows and its temporary elements.
 fn visit(
     tree: &Tree,
     site: &Experts,
     params: &[(&'static str, usize)],
+    limits: &[(&'static str, Const)],
     (format, cores): (usize, usize),
-) -> Option<(&'static str, usize, usize)> {
+) -> Option<(&'static str, usize, usize, usize)> {
     // One row of bf16 is faster without the sort.
-    if format == 0 && site.rows == 1 {
+    if format == 0 && site.rows == 1 && site.first.from.is_none() {
         return None;
     }
     let facts = first_bytes(site, format)?;
     let tune = ExpertsTune::at(&tree.knobs, plan_target(tree, site.rows));
+    let all = all_experts(tree, site);
     let mut rows = tune.rows().min(site.rows);
     while rows > 0 {
-        let wanted = tune.share() * (rows * site.picks).div_ceil(site.count);
+        let wanted = tune.share() * (rows * site.picks).div_ceil(all);
         let share = wanted.next_multiple_of(LIST_STEP);
         let part = Visits::new(site, rows, share, cores);
-        let tables = part.tables(facts.clone())?;
+        let mut tables = part.tables(facts.clone())?;
+        tables.extend_from_slice(limits);
         for buffers in (1..=tune.buffers()).rev() {
             for program in [0, tune.program()] {
                 let mut params = params.to_vec();
@@ -181,7 +196,10 @@ fn visit(
                     ("program", program),
                 ]);
                 if let Some(text) = VISITS.exact_with(tree, &params, &tables) {
-                    return Some((text, rows, part.scratch(site, share, cores)));
+                    // Each core visits its part of the experts.
+                    let here = (rows * site.picks * site.count).div_ceil(all);
+                    let visits = here.min(site.count).div_ceil(cores);
+                    return Some((text, rows, visits, part.scratch(site, share, cores)));
                 }
             }
         }
@@ -195,6 +213,7 @@ fn each_pick(
     tree: &Tree,
     site: &Experts,
     params: &[(&'static str, usize)],
+    limits: &[(&'static str, Const)],
 ) -> Option<(&'static str, usize)> {
     let tune = ExpertsTune::at(&tree.knobs, plan_target(tree, site.rows));
     let halves = std::iter::successors(Some(tune.buffers()), |n| (*n > 1).then_some(n / 2));
@@ -205,11 +224,12 @@ fn each_pick(
         let mut one = params.clone();
         one.retain(|(name, _)| *name != "batch");
         one.push(("batch", 1));
-        let small = PICKS.largest(tree, &one, "rows", 1);
-        let built = small.and_then(|_| PICKS.largest(tree, &params, "rows", site.rows));
+        let small = PICKS.largest_with(tree, &one, limits, "rows", 1);
+        let built =
+            small.and_then(|_| PICKS.largest_with(tree, &params, limits, "rows", site.rows));
         built.or_else(|| {
             params.push(("program", tune.program()));
-            PICKS.largest(tree, &params, "rows", 1)
+            PICKS.largest_with(tree, &params, limits, "rows", 1)
         })
     })
 }
@@ -249,6 +269,23 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     if let Some(up) = site.up {
         params.extend([("gated", 1), ("up_rows", up.stride), ("up_at", up.offset)]);
     }
+    let mut limits = Vec::new();
+    if let Some(clamp) = site.clamp {
+        params.push(("clamped", 1));
+        limits.extend([
+            ("gate_top", Const::Value(clamp.gate_top)),
+            ("up_low", Const::Value(clamp.up[0])),
+            ("up_high", Const::Value(clamp.up[1])),
+        ]);
+    }
+    if let Some(from) = site.first.from {
+        params.push(("ranged", 1));
+        limits.extend([
+            ("first_id", Const::Value(from as f32)),
+            ("expert_count", Const::Value(site.count as f32)),
+            ("last_expert", Const::Value((site.count - 1) as f32)),
+        ]);
+    }
     if let Some(down) = site.down {
         params.extend([("inner", site.middle), ("down_rows", down.stride)]);
         params.push(("down_at", down.offset));
@@ -259,11 +296,14 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     }
     let weights: usize = sets.iter().map(|(_, k, n)| k * n).sum();
     let between = site.down.map_or(0, |_| (picked * site.middle).div_ceil(2));
-    let (text, rows, scratch) = match visit(tree, &site, &params, (format, cores)) {
+    let (text, rows, passes, scratch) = match visit(tree, &site, &params, &limits, (format, cores))
+    {
         Some(built) => built,
+        // The other kernel needs all matrices of a set.
+        None if site.first.from.is_some() => return None,
         None => {
-            let (text, rows) = each_pick(tree, &site, &params)?;
-            (text, rows, between)
+            let (text, rows) = each_pick(tree, &site, &params, &limits)?;
+            (text, rows, 1, between)
         }
     };
 
@@ -271,7 +311,7 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     if scratch > 0 {
         writes.push(F32_FORM);
     }
-    let kernel = AxKernel {
+    let base = AxKernel {
         name: "ax8860_experts",
         text,
         sizes: vec![
@@ -285,6 +325,13 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         work: picked * weights,
         reads: reads.iter().map(|&t| tree.node(t).form).collect(),
         writes,
+    };
+    let kernel = KeptKernel {
+        base,
+        kept_out: KeptOut::None,
+        skip_tail: 0,
+        passes,
+        commit_text: None,
     };
     let draft = Draft::new(kernel, reads, tree.elements(at)).scratch(scratch);
     Some(vec![draft])

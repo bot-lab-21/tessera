@@ -99,3 +99,10 @@ def product(to, x, codes, turned, params, width, from, unit, one, one32, one16, 
         }
     }
 }
+
+# bent = silu(g), at most `top`. u stays between `low` and `high`.
+def limit_gate(bent, u, table, g, top, low, high, unit) {
+    u[:] = teng.max(u, low) on teng[unit]
+    u[:] = teng.min(u, high) on teng[unit]
+    bent[:] = teng.silu_min(table, g, top) on teng[unit]
+}

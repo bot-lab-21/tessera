@@ -13,6 +13,8 @@ param outputs = 1024
 # Outputs of the first product. 0 if there is one product.
 param inner = 0
 param gated = 0 in [0, 1]
+# 1: both branches of the gate have limits.
+param clamped = 0 in [0, 1]
 param mixed = 0 in [0, 1]
 # Each pick has its own row of x.
 param own_inputs = 0 in [0, 1]
@@ -98,6 +100,7 @@ if inner > 0 {
     output between bf16[batch * picks, inner]
 }
 
+include "constants"
 const unity32 = teng.fp32(1.0)
 include "product.axk"
 
@@ -255,12 +258,24 @@ def stage(done, x, per, width, start, count, set, stored, at, gate, base, blocks
         } else {
             products(u[turn], xs, set, stored, at + wide * base, order, width, blocks, one, one32, weights, scales, long, turned, params, raw, raw_at, load_at, used, one16, zero, to_bf16, ts_set)
         }
+        if gate && clamped == 1 {
+            top = load gate_top
+            low = load up_low
+            high = load up_high
+            for i in 0..here {
+                let at_row = (p + i) / per - row
+                let lane = wide * i..+wide
+                limit_gate(bent[turn * lanes + i], u[turn][:, at_row, lane], table, v[turn][:, at_row, lane], top, low, high, i % 4)
+            }
+        }
         for i in 0..here {
             let own = u[turn][:, (p + i) / per - row, wide * i..+wide]
             if gate {
                 let unit = i % 4
                 let slot = turn * lanes + i
-                bent[slot][:] = teng.silu(table, v[turn][:, (p + i) / per - row, wide * i..+wide]) on teng[unit]
+                if clamped == 0 {
+                    bent[slot][:] = teng.silu(table, v[turn][:, (p + i) / per - row, wide * i..+wide]) on teng[unit]
+                }
                 if mixes {
                     both[slot][:] = teng.mul(bent[slot], own) on teng[unit]
                     finish(done, sums, both[slot], p + i, g, mixes, one32)

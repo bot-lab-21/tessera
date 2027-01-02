@@ -11,6 +11,34 @@ pub struct Set {
     /// Rows of one matrix, and the first used row.
     pub stride: usize,
     pub offset: usize,
+    /// The first id, if other ranks have more.
+    pub from: Option<usize>,
+}
+
+/// Limits of both branches of a SiLU gate.
+#[derive(Clone, Copy, Debug)]
+pub struct Clamp {
+    /// The most of the SiLU result.
+    pub gate_top: f32,
+    /// The least and the most of the second branch.
+    pub up: [f32; 2],
+}
+
+/// The full range of finite values.
+const OPEN: [f32; 2] = [f32::MIN, f32::MAX];
+
+/// The input of min and max stages, and its limits.
+fn limited(tree: &Tree, mut at: T) -> (T, [f32; 2]) {
+    let [mut low, mut high] = OPEN;
+    loop {
+        let node = tree.node(at);
+        match node.term {
+            Term::Stage(Stage::Min(v)) if v >= low && !tree.root(at) => high = high.min(v),
+            Term::Stage(Stage::Max(v)) if v <= high && !tree.root(at) => low = low.max(v),
+            _ => return (at, [low, high]),
+        }
+        at = node.args[0];
+    }
 }
 
 /// Picked products of rows, with their gate and sum.
@@ -29,6 +57,8 @@ pub struct Experts {
     pub first: Set,
     /// The second branch of a SiLU gate.
     pub up: Option<Set>,
+    /// Limits of both branches of the gate.
+    pub clamp: Option<Clamp>,
     /// The product after the first one.
     pub down: Option<Set>,
     /// The weight of each pick in its row.
@@ -37,7 +67,7 @@ pub struct Experts {
     pub own_inputs: bool,
 }
 
-/// A picked product with the matrices of this rank only.
+/// A picked product with its set and ids.
 fn picked(tree: &Tree, at: T) -> Option<(Matmul, Set, T)> {
     let site: Matmul = tree.site(at)?;
     let pick = site.picked?;
@@ -45,8 +75,9 @@ fn picked(tree: &Tree, at: T) -> Option<(Matmul, Set, T)> {
         w: site.w,
         stride: pick.stride,
         offset: pick.offset,
+        from: pick.first,
     };
-    pick.first.is_none().then_some((site, set, pick.ids))
+    Some((site, set, pick.ids))
 }
 
 impl Experts {
@@ -78,7 +109,7 @@ impl Experts {
             && site.ids == ids
             && last.picked?.repeat == 1
         {
-            let same = last.picked?.count == site.count;
+            let same = last.picked?.count == site.count && set.from == site.first.from;
             return same.then_some(Self {
                 outputs: last.n,
                 down: Some(set),
@@ -112,13 +143,14 @@ impl Experts {
             outputs: site.n,
             first: set,
             up: None,
+            clamp: None,
             down: None,
             gates: None,
             own_inputs: pick.repeat != picks,
         })
     }
 
-    /// `silu(gate) * up`, in both orders.
+    /// `silu(gate) * up`, in both orders, with optional limits.
     fn gated(tree: &Tree, at: T) -> Option<Self> {
         let node = tree.node(at);
         let (Term::Stage(Stage::Mul), &[a, b]) = (&node.term, &node.args[..]) else {
@@ -130,13 +162,23 @@ impl Experts {
             (_, Some(&[gate])) => (gate, a),
             _ => return None,
         };
-        if tree.root(bent) || tree.root(up) {
+        let ((bent, [least, most]), (up, range)) = (limited(tree, bent), limited(tree, up));
+        // SiLU of a value below `most` is at most `silu(most)`.
+        if tree.root(bent) || tree.root(up) || least != f32::MIN || most < 0.0 {
             return None;
         }
+        let clamp = (most != f32::MAX || range != OPEN).then(|| Clamp {
+            gate_top: most / (1.0 + (-most).exp()),
+            up: range,
+        });
         let (gate, up) = (Self::plain(tree, bent)?, Self::plain(tree, up)?);
-        let shape = |s: &Self| (s.x, s.ids, s.count, s.outputs, s.own_inputs);
+        let shape = |s: &Self| {
+            let set = (s.count, s.first.from);
+            (s.x, s.ids, set, s.outputs, s.own_inputs)
+        };
         (shape(&gate) == shape(&up)).then_some(Self {
             up: Some(up.first),
+            clamp,
             ..gate
         })
     }

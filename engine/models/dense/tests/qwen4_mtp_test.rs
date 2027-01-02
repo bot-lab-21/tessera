@@ -1,5 +1,6 @@
 //! Qwen4 native MTP graph, sharding, and equation tests.
 
+use tessera_ax8860_axk::testutil::assert_covered;
 use tessera_graph::DimName::{Context, Rows, Seqs};
 use tessera_graph::{
     EntryKind, Graph, Op, Parts, PathSeg, Placement, Role, Row, Stage, TensorType, verify,
@@ -23,12 +24,8 @@ fn has_field(g: &Graph, name: &str) -> bool {
 }
 
 fn last_width(g: &Graph, ty: &TensorType) -> u64 {
-    ty.shape
-        .0
-        .last()
-        .unwrap()
-        .value(&g.dims, &|_| None)
-        .unwrap()
+    let last = ty.shape.0.last().unwrap();
+    last.value(&g.dims, &|_| None).unwrap()
 }
 
 /// The index of the weight at dotted `path`.
@@ -67,16 +64,24 @@ fn rot_moe_cfg() -> Config {
 }
 
 #[test]
+fn stepper_npu_rules() {
+    let dense = stepper::<DenseMlp>(&Config::dense_tiny());
+    for g in [dense, stepper::<Moe>(&Config::moe_tiny())] {
+        for rows in [1, 5] {
+            assert_covered(&g, &[(Seqs, 2), (Rows, rows), (Context, 16)]);
+        }
+    }
+}
+
+#[test]
 fn tapped_stepper_unembed() {
-    let cases = [(Config::tiny(), true), (Config::dense_tiny(), false)];
-    for (base, is_moe) in cases {
+    let moe: fn(&Config) -> Graph = stepper::<Moe>;
+    for (base, step) in [
+        (Config::tiny(), moe),
+        (Config::dense_tiny(), stepper::<DenseMlp>),
+    ] {
         let mut c = base.clone();
         c.stack.taps = vec![mtp_tap_layer(&c)];
-        let step = if is_moe {
-            stepper::<Moe>
-        } else {
-            stepper::<DenseMlp>
-        };
         let g = step(&c);
         verify(&g).unwrap();
         assert_eq!(taps_width(&g), c.hc_count * c.stack.hidden);

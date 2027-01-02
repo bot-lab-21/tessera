@@ -4588,6 +4588,7 @@ version = "0.1.0"
 dependencies = [
  "serde",
  "serde_json",
+ "tessera-ax8860-axk",
  "tessera-codegen",
  "tessera-cuda-dflash",
  "tessera-gpukit",
@@ -4624,6 +4625,7 @@ dependencies = [
 name = "tessera-models-ds41"
 version = "0.1.0"
 dependencies = [
+ "tessera-ax8860-axk",
  "tessera-graph",
  "tessera-graph-passes",
  "tessera-interp",
