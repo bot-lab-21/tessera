@@ -65,7 +65,7 @@ fn experts_match() {
     let g = limited_moe_layer(&d64, [8, 3, 576, 512], Some(16.0));
     let (split, one) = (with_split_picks(g.clone()), "ax8860_experts:rows=1");
     for f in [m4, nv] {
-        for k in ["ax8860_experts:buffers=1", "ax8860_experts:buffers=2"] {
+        for k in ["ax8860_experts:buffers=1", "ax8860_experts:group=1"] {
             check(&g, f, &r, (false, k), &[1, 5, 33], &[]);
         }
         check(&split, f, &r, (false, one), &[5], &[]);

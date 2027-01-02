@@ -35,39 +35,31 @@ def turn_scales(turned, long, scales, blocks_in, to_bf16, unit) {
 }
 
 # Native NVFP4 product for 128 outputs with on-device f32 tensor scale.
-def native_product(to, x, own, own_scales, turned, params, raw, ts, width, step, count) {
+def native_product(to, x, own, own_scales, turned, params, raw, first, ts, width, step) {
     let n = width / block
     let scale_stride = 128 / block
     let passes = div_ceil(width, native)
-    let unit = step % 4
+    # Equal passes end together on their units.
+    let even = div_ceil(width, 64 * passes) * 64
     let flat = fp8[n, 128] of turned[..128 * n]
     let from = fp8[128, n] of own_scales
     for c in 0..div_ceil(n, bytes_wide) {
         # The last columns can have some scales again.
         let first_of = min(bytes_wide * c, n - bytes_wide)
-        flat[first_of..+bytes_wide, :] = dau.transpose(from[:, first_of..+bytes_wide]) on dau[(unit + c) % 4]
+        flat[first_of..+bytes_wide, :] = dau.transpose(from[:, first_of..+bytes_wide]) on dau[(step + c) % 4]
     }
     let codes = fp4[128, width] of own
-    let unscaled = raw[..count, :]
     for i in 0..passes {
-        let size = min(native, width - native * i)
-        let of = native * i..+size
-        let ps = params[i][..512 + scale_stride * size]
-        ps[:] = dau.add_zeros(u8[scale_stride * size] of turned[scale_stride * native * i..+scale_stride * size]) on dau[(unit + i) % 4]
-        if passes == 1 {
-            unscaled[:] = conv.nvfp4(x[:, of], codes[:, of], ps) on conv[unit]
-        }
-        if passes > 1 && i == 0 {
-            raw[:] = conv.nvfp4.first(x[:, of], codes[:, of], ps) on conv[unit]
-        }
-        if i > 0 && i < passes - 1 {
-            raw[:] = conv.nvfp4.middle(x[:, of], codes[:, of], ps) on conv[unit]
-        }
-        if i > 0 && i == passes - 1 {
-            unscaled[:] = conv.nvfp4.last(x[:, of], codes[:, of], ps, raw) on conv[unit]
-        }
+        let of = even * i..+min(even, width - even * i)
+        let unit = (step * passes + i) % 4
+        let ps = params[first + i][..512 + scale_stride * min(even, width - even * i)]
+        ps[:] = dau.add_zeros(u8[scale_stride * min(even, width - even * i)] of turned[scale_stride * even * i..+scale_stride * min(even, width - even * i)]) on dau[unit]
+        raw[first + i][:] = conv.nvfp4(x[:, of], codes[:, of], ps) on conv[unit]
     }
-    to[:] = teng.mul(unscaled, ts[:, ..1]) on teng[unit]
+    for i in 1..passes {
+        raw[first][:] = teng.add(raw[first], raw[first + i]) on teng[step % 4]
+    }
+    to[:] = teng.mul(raw[first], ts[:, ..1]) on teng[step % 4]
 }
 
 # to[r, o] = w[o, from + c] * x[r, from + c] for 128 outputs of matrices with `width` inputs
@@ -105,4 +97,184 @@ def limit_gate(bent, u, table, g, top, low, high, unit) {
     u[:] = teng.max(u, low) on teng[unit]
     u[:] = teng.min(u, high) on teng[unit]
     bent[:] = teng.silu_min(table, g, top) on teng[unit]
+}
+
+# to[r, o] = w[o] * x[r] for 128 loaded outputs. `step` selects the buffers and the units.
+def outputs_of(to, x, weights, scales, width, step, long, turns, params, raw, one, one32, one16, zero, to_bf16, ts) {
+    let scale_row = width / block * (format > 0) + (format == 0)
+    let own_format = format == 3 && scale_row >= bytes_wide
+    let parts = div_ceil(width, most + (native - most) * own_format)
+    let b = step % ahead
+    let own = u8[128, width * code_bytes / block] of weights
+    let own_scales = u8[128, scale_row] of scales
+    if own_format {
+        native_product(to, x, own, own_scales, turns[b], params, raw, b * parts, ts, width, step)
+    } else {
+        let turned = fp8[2 * scale_row, 128] of turns[b][..256 * scale_row]
+        if format > 0 {
+            turn_scales(turned, fp4[512 * scale_row] of long[b][..256 * scale_row], own_scales, scale_row, to_bf16, step % 4)
+        }
+        for j in 0..parts {
+            let unit = (step * parts + j) % 4
+            if parts == 1 {
+                product(to, x, own, turned, params[b], width, 0, unit, one, one32, one16, zero)
+            } else {
+                product(raw[b * parts + j], x, own, turned, params[b * parts + j], width, most * j, unit, one, one32, one16, zero)
+            }
+        }
+        let sums = raw[b * parts * (parts > 1)]
+        for j in 1..parts {
+            if j < parts - 1 {
+                sums[:] = teng.add(sums, raw[b * parts + j]) on teng[step % 4]
+            } else {
+                to[:] = teng.add(sums, raw[b * parts + j]) on teng[step % 4]
+            }
+        }
+    }
+}
+
+# to[p, :, o..] = v, or to[p / picks, :, o..] = the sum of v times the gates of its row.
+def keep_result(to, v, p, o, count, mixes, g, one32, unit) {
+    if mixes == 0 {
+        to[p][:, o..+count] = teng.mul(v[:, ..count], one32) on teng[unit]
+    } else {
+        let sums = to[p / picks][:, o..+count]
+        if p % picks == 0 {
+            sums[:] = teng.mul(v[:, ..count], g[p]) on teng[unit]
+        } else {
+            sums[:] = teng.mul_add(v[:, ..count], g[p], sums) on teng[unit]
+        }
+    }
+}
+
+# Starts load `l` of the matrices of the visits `facts`, if it exists. A gate has every second load.
+def load_outputs(weights, scales, l, n, facts, set, fact, stored, at, size, width, gate, unit) {
+    let fits = max(1, load_bytes / (128 * width / block * code_bytes))
+    let most_of = 128 * min(min(joined, fits), div_ceil(size, 128))
+    let loads = div_ceil(size, most_of)
+    let p = l / (1 + gate) / loads
+    let o = l / (1 + gate) % loads * most_of
+    let count = min(most_of, size - o)
+    let row = width * code_bytes / block
+    if p < n {
+        if format > 0 {
+            let scale_row = width / block
+            let after = u8[stored, scale_row] at set + facts[p, fact + 1..+1]
+            let own_scales = u8[count, scale_row] of scales[..count * scale_row]
+            own_scales[:] = load after[at + o..+count, :] on sdma[unit]
+        }
+        let codes = u8[stored, row] at set + facts[p, fact..+1]
+        let own = u8[count, row] of weights[..count * row]
+        own[:] = load codes[at + o..+count, :] on sdma[unit]
+    }
+}
+
+# Loads `from..to` of the matrices of `n` visits
+def load_range(weights, scales, from, to, n, facts, set, fact, stored, at, size, width, gate) {
+    for l in from..to {
+        let b = l * (l < early) + (early + (l + ring - early) % ring) * (l >= early)
+        if l % (1 + gate) == 0 {
+            load_outputs(weights[b], scales[b], l, n, facts, set, fact, stored, at, size, width, gate, l % 2)
+        } else {
+            load_outputs(weights[b], scales[b], l, n, facts, up, 2, up_rows, at - first_at + up_at, size, width, gate, l % 2)
+        }
+    }
+}
+
+# to[p] = the products of visit p with the `rows_of` rows x[p / each], for `size` outputs from `at`.
+# The first products have a gate if `gate` is 1. The first `early` loads are in their buffers.
+def stage(to, x, each, n, rows_of, facts, weights, scales, set, fact, stored, at, size, width, gate, one32, mixes, g) {
+    one = load unity
+    table = load silu
+    one16 = load bf16_one
+    zero = load bf16_zero
+    to_bf16 = load e8m0_table
+    buffer ts_set fp32[1, 8]
+    buffer ts_up fp32[1, 8]
+    if format == 3 {
+        let ts_s = fp32[1, 8] of set[32..+32]
+        ts_set[:] = load ts_s on sdma[0]
+        if gate == 1 {
+            let ts_u = fp32[1, 8] of up[32..+32]
+            ts_up[:] = load ts_u on sdma[1]
+        }
+    }
+    buffer top fp32[1]
+    buffer low fp32[1]
+    buffer high fp32[1]
+    if gate == 1 && clamped == 1 {
+        top[:] = load gate_top
+        low[:] = load up_low
+        high[:] = load up_high
+    }
+    let scale_row = width / block * (format > 0) + (format == 0)
+    let row = width * code_bytes / block
+    let passes = div_ceil(width, most * (1 + (format == 3)))
+    let blocks = div_ceil(size, 128)
+    let fits = max(1, load_bytes / (128 * width / block * code_bytes))
+    let most_of = min(min(joined, fits), blocks)
+    let loads = div_ceil(blocks, most_of)
+    buffer turns[ahead] u8[256 * scale_row]
+    buffer long[ahead] u8[256 * scale_row]
+    buffer params[ahead * passes] u8[512 + 512 * min(most / block, scale_row)]
+    buffer raw[ahead * passes] fp32[rows_of, 128]
+    for load_at in 0..n * loads {
+        let p = load_at / loads
+        let own = x[p / each]
+        let first_of = load_at % loads * most_of
+        let l = load_at * (1 + gate)
+        let b = l * (l < early) + (early + (l + ring - early) % ring) * (l >= early)
+        let m = l + 1
+        let up_b = m * (m < early) + (early + (m + ring - early) % ring) * (m >= early)
+        load_range(weights, scales, max(early, l), max(early, l + 1 + gate), n, facts, set, fact, stored, at, size, width, gate)
+        for i in 0..min(most_of, blocks - first_of) {
+            let o = 128 * (first_of + i)
+            let count = min(128, size - o)
+            let step = p * blocks + first_of + i
+            let unit = step % 4
+            let codes = 128 * i * row..+128 * row
+            let scale = 128 * i * scale_row..+128 * scale_row
+            buffer v fp32[rows_of, 128]
+            if gate == 1 {
+                buffer bend bf16[rows_of, 128]
+                buffer bent bf16[rows_of, 128]
+                buffer product fp32[rows_of, 128]
+                outputs_of(bend, own, weights[b][codes], scales[b][scale], width, 2 * step, long, turns, params, raw, one, one32, one16, zero, to_bf16, ts_set)
+                outputs_of(v, own, weights[up_b][codes], scales[up_b][scale], width, 2 * step + 1, long, turns, params, raw, one, one32, one16, zero, to_bf16, ts_up)
+                if clamped == 1 {
+                    limit_gate(bent, v, table, bend, top, low, high, unit)
+                } else {
+                    bent[:] = teng.silu(table, bend) on teng[unit]
+                }
+                if mixes == 0 {
+                    to[p][:, o..+count] = teng.mul(bent[:, ..count], v[:, ..count]) on teng[unit]
+                } else {
+                    product[:] = teng.mul(bent, v) on teng[unit]
+                    keep_result(to, product, p, o, count, mixes, g, one32, unit)
+                }
+            } else {
+                outputs_of(v, own, weights[b][codes], scales[b][scale], width, step, long, turns, params, raw, one, one32, one16, zero, to_bf16, ts_set)
+                keep_result(to, v, p, o, count, mixes, g, one32, unit)
+            }
+        }
+    }
+}
+
+def load_gates(g, at, n, one32) {
+    if fp32_gates == 1 {
+        g[:] = load gates[at..+n]
+    } else {
+        narrow = load gates[at..+n]
+        g[:] = teng.mul(narrow, one32)
+    }
+}
+
+def put(to, v, n, size, one32) {
+    if fp32_results == 1 {
+        to[:] = store v
+    } else {
+        buffer small bf16[n, size]
+        small[:] = teng.mul(v, one32)
+        to[:] = store small
+    }
 }

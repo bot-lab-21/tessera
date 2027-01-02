@@ -1,0 +1,298 @@
+# Row r of the result is the sum of gates[r, i] * v[r, i], and with expert e = ids[r, i]:
+#   v[r, i] = first[e] * x[r], or silu(first[e] * x[r]) * (up[e] * x[r])
+#   v[r, i] = down[e] * v[r, i], if there is a second product
+# A visit applies one expert to all rows. Each core calculates a part of its outputs.
+kernel experts
+
+# 0: each core calculates a part of the outputs of an expert.
+let undivided = 0
+include "sizes.axk"
+include "product.axk"
+# 1: this rank has `expert_count` matrices from `first_id`. Other picks give zeros.
+param ranged = 0 in [0, 1]
+# Visits of one segment.
+param group = 4
+let units = 4
+let most_rows = min(rows, batch)
+# Picks of one part, in full beats.
+let slots = div_ceil(most_rows * picks, 8) * 8
+let visits = min(most_rows * picks, experts)
+let lines = div_ceil((div_ceil(visits, group) + 1) * group, 8) * 8
+# Picks of one comparison. Each unit has one, if there are few picks.
+let band = min(32, div_ceil(slots, 8 * units) * 8)
+# Outputs of one unit.
+let sum_width = div_ceil(last_size, 16 * units) * 16
+assert mixed == 1 && own_inputs == 0, "the picks of a row must have one input and one result"
+
+# Temporary memory: the plan, then `between`.
+let plan_size = cores * lines
+let between_at = 16 * plan_size
+output work fp32[between_at + lines * most_rows * inner / 2]
+# The first bytes of the expert.
+let plan_facts = s32[cores, lines, 8] of work[..8 * plan_size]
+# 1 after the last visit, the visits, and the expert.
+let plan_over = fp32[cores, lines, 8] of work[8 * plan_size..+8 * plan_size]
+# The results of the first products.
+let between = bf16[lines, most_rows, inner] of work[between_at..]
+# line: the numbers from 0 in fp32.
+# steps: for each group of a plan, 32 times its next line, the byte of its next step, and its first byte in `between`.
+include "ids.axk"
+include "int_math.axk"
+const zero32 = teng.fp32(0.0)
+# Larger than each number here.
+const large = teng.fp32(16777216.0)
+
+# Numbers the matrices of this rank from 0. Other picks get the number `experts`.
+def own_numbers(expert, one, zero) {
+    from = load first_id
+    size = load expert_count
+    buffer held fp32[slots, 1]
+    buffer past fp32[slots, 1]
+    expert[:] = teng.sub(expert, from) on teng[0]
+    past[:] = teng.sub(expert, size) on teng[0]
+    held[:] = teng.add(expert, one) on teng[0]
+    held[:] = teng.min(held, one) on teng[0]
+    held[:] = teng.max(held, zero) on teng[0]
+    expert[:] = teng.sub(zero, past) on teng[0]
+    held[:] = teng.min(held, expert) on teng[0]
+    held[:] = teng.max(held, zero) on teng[0]
+    expert[:] = teng.mul_add(past, held, size) on teng[0]
+}
+
+# 1 if an expert is different
+def differs(v, a, b, one, unit) {
+    v[:] = teng.sub(a, b) on teng[unit]
+    v[:] = teng.mul(v, v) on teng[unit]
+    v[:] = teng.min(v, one) on teng[unit]
+}
+
+# Writes the plan of `count` rows from `start`. `expert` and `g` get their picks.
+def find_experts(start, count, expert, g) {
+    one = load unity32
+    zero = load zero32
+    big = load large
+    numbers = load line
+    let along = fp32[max(slots, lines)] of numbers
+    let count_of = fp32[slots, 1] of along[..slots]
+    let across = fp32[1, slots] of along[..slots]
+    let n = count * picks
+    buffer list s32[slots]
+    list[..n] = load ids[start * picks..+n]
+    for i in n..slots {
+        list[i..+1] = load ids[start * picks + n - 1..+1] on sdma[i % 2]
+    }
+    to_values(expert, list, slots)
+    if ranged == 1 {
+        own_numbers(expert, one, zero)
+    }
+    let line_of = fp32[slots] of g
+    load_gates(line_of[..n], start * picks, n, one)
+    buffer d[units] fp32[band, slots]
+    buffer e[units] fp32[band, slots]
+    # starts[p] = 1 if p is the first pick of its expert
+    buffer starts fp32[slots, 1]
+    buffer number fp32[slots, 1]
+    for b in 0..div_ceil(slots, band) {
+        let n = min(band, slots - b * band)
+        let unit = b % units
+        let v = d[unit][..n, :]
+        let w = e[unit][..n, :]
+        differs(v, expert[b * band..+n, :], fp32[1, slots] of expert, one, unit)
+        w[:] = teng.sub(count_of[b * band..+n, :], across) on teng[unit]
+        w[:] = teng.min(w, one) on teng[unit]
+        w[:] = teng.max(w, zero) on teng[unit]
+        v[:] = teng.mul_sub(v, w, w) on teng[unit]
+        for k in 0..n / 8 {
+            starts[b * band + 8 * k..+8, :] = teng.sum(v[8 * k..+8, :]) on teng[unit]
+        }
+    }
+    starts[:] = teng.add(starts, one) on teng[0]
+    starts[:] = teng.max(starts, zero) on teng[0]
+    if ranged == 1 {
+        size = load expert_count
+        number[:] = teng.sub(size, expert) on teng[0]
+        number[:] = teng.min(number, one) on teng[0]
+        starts[:] = teng.mul(starts, number) on teng[0]
+    }
+    # number[p] = the starts up to p
+    for b in 0..div_ceil(slots, band) {
+        let n = min(band, slots - b * band)
+        let unit = b % units
+        let v = d[unit][..n, :]
+        v[:] = teng.sub(count_of[b * band..+n, :], across) on teng[unit]
+        v[:] = teng.add(v, one) on teng[unit]
+        v[:] = teng.min(v, one) on teng[unit]
+        v[:] = teng.max(v, zero) on teng[unit]
+        v[:] = teng.mul(v, fp32[1, slots] of starts) on teng[unit]
+        for k in 0..n / 8 {
+            number[b * band + 8 * k..+8, :] = teng.sum(v[8 * k..+8, :]) on teng[unit]
+        }
+    }
+    buffer over fp32[lines, 8]
+    buffer mine fp32[lines, 1]
+    buffer whose fp32[lines, 1]
+    buffer last fp32[1, 8]
+    last[:, ..1] = teng.mul(number[slots - 1..+1, :], one) on teng[0]
+    let far = fp32[lines, 1] of along[..lines]
+    mine[:] = teng.add(far, one) on teng[0]
+    over[:, ..1] = teng.sub(mine, last[:, ..1]) on teng[1]
+    over[:, ..1] = teng.max(over[:, ..1], zero) on teng[1]
+    over[:, ..1] = teng.min(over[:, ..1], one) on teng[1]
+    over[:, 1..2] = teng.mul(far, zero) on teng[1]
+    over[:, 1..2] = teng.add(over[:, 1..2], last[:, ..1]) on teng[1]
+    mine[:] = teng.min(mine, last[:, ..1]) on teng[0]
+    # Picks that are not the first of their expert get a large number.
+    starts[:] = teng.mul_sub(starts, big, big) on teng[0]
+    number[:] = teng.sub(number, starts) on teng[0]
+    for b in 0..div_ceil(lines, band) {
+        let n = min(band, lines - b * band)
+        let unit = b % units
+        let v = d[unit][..n, :]
+        v[:] = teng.sub(mine[b * band..+n, :], fp32[1, slots] of number) on teng[unit]
+        v[:] = teng.mul(v, v) on teng[unit]
+        v[:] = teng.mul_add(v, big, fp32[1, slots] of expert) on teng[unit]
+        for k in 0..n / 8 {
+            whose[b * band + 8 * k..+8, :] = teng.row_min(v[8 * k..+8, :]) on teng[unit]
+        }
+    }
+    if ranged == 1 {
+        end = load last_expert
+        whose[:] = teng.min(whose, end) on teng[0]
+    }
+    # Visits after the last have no picks.
+    over[:, 2..3] = teng.mul_add(over[:, ..1], big, whose) on teng[0]
+    plan_over[core, :, :] = store over
+    buffer who s32[lines]
+    to_s32(who, whose, lines)
+    buffer facts_of s32[lines, 8]
+    let known = s32[experts, 8] of expert_facts
+    facts_of[:] = load known[who, :] on sdma[1]
+    plan_facts[core, :, :] = store facts_of
+}
+
+# Loads the first group of the plan.
+def first_group(facts, over, pass) {
+    facts[:] = load plan_facts[core, ..group, :] on sdma[0]
+    over[:] = load plan_over[core, ..group, :] on sdma[1]
+    pass[:] = load steps[..8] on sdma[1]
+}
+
+# Adds the last products of one group of visits to `sums`.
+def last_products(sums, x, each, set, fact, stored, at, width, gate, expert, g, facts, over, pass, weights, scales, one32) {
+    next = load (s32[group, 8] at plan_facts[core, :, :] + pass[..1]) on sdma[0]
+    buffer factors[group] fp32[most_rows, 1]
+    buffer same[group] fp32[1, slots]
+    for k in 0..group {
+        # The gate of each row for this expert
+        differs(same[k], fp32[1, slots] of expert, over[k..+1, 2..3], one32, k % units)
+        same[k] = teng.sub(one32, same[k]) on teng[k % units]
+        same[k] = teng.mul(same[k], fp32[1, slots] of g) on teng[k % units]
+        let by_row = fp32[most_rows, picks] of fp32[most_rows * picks] of same[k][:, ..most_rows * picks]
+        factors[k] = teng.mul(by_row[:, ..1], one32) on teng[k % units]
+        for i in 1..picks {
+            factors[k] = teng.add(factors[k], by_row[:, i..+1]) on teng[k % units]
+        }
+    }
+    buffer v[group] fp32[most_rows, last_size]
+    stage(v, x, each, group, most_rows, facts, weights, scales, set, fact, stored, at + last_from, last_size, width, gate, one32, 0, x)
+    load_range(weights, scales, 0, early, group, next, set, fact, stored, at + last_from, last_size, width, gate)
+    for k in 0..group {
+        for u in 0..units {
+            let from = sum_width * u
+            let size = min(sum_width, last_size - from)
+            if from < last_size {
+                sums[u][:, ..size] = teng.mul_add(v[k][:, from..+size], factors[k], sums[u][:, ..size]) on teng[u]
+            }
+        }
+    }
+    facts[:] = load (s32[group, 8] at plan_facts[core, :, :] + pass[..1]) on sdma[0]
+    over[:] = load (fp32[group, 8] at plan_over[core, :, :] + pass[..1]) on sdma[1]
+    pass[:] = load (s32[8] at steps + pass[1..2]) on sdma[1]
+}
+
+# All visits of a part
+def visit_all(sums, xs, expert, g, facts, over, pass, weights, scales) {
+    if inner == 0 {
+        segment until (s32[8 * group] of over)[0] {
+            one32 = load unity32
+            last_products(sums, bf16[1, most_rows, inputs] of xs, group, first, 0, first_rows, first_at, inputs, gated, expert, g, facts, over, pass, weights, scales, one32)
+        }
+    } else {
+        segment until (s32[8 * group] of over)[0] {
+            one32 = load unity32
+            buffer h[group] bf16[most_rows, middle_size]
+            next = load (s32[group, 8] at plan_facts[core, :, :] + pass[..1]) on sdma[0]
+            stage(h, bf16[1, most_rows, inputs] of xs, group, group, most_rows, facts, weights, scales, first, 0, first_rows, first_at + middle_from, middle_size, inputs, gated, one32, 0, h)
+            load_range(weights, scales, 0, early, group, next, first, 0, first_rows, first_at + middle_from, middle_size, inputs, gated)
+            # The step goes to its next line after the store.
+            facts[:] = load (s32[group, 8] at plan_facts[core, :, :] + pass[..1]) on sdma[0]
+            over[:] = load (fp32[group, 8] at plan_over[core, :, :] + pass[..1]) on sdma[1]
+            let here = bf16[group, most_rows, inner] at between + pass[2..3]
+            for k in 0..group {
+                here[k, :, middle_from..+middle_size] = store h[k] on sdma[k % 2]
+            }
+            pass[:] = load (s32[8] at steps + pass[1..2]) on sdma[1]
+        }
+        segment {
+            if cores > 1 {
+                exchange
+            }
+            first_group(facts, over, pass)
+            load_range(weights, scales, 0, early, group, facts, down, 4, down_rows, down_at + last_from, last_size, inner, 0)
+        }
+        segment until (s32[8 * group] of over)[0] {
+            one32 = load unity32
+            h = load (bf16[group, most_rows, inner] at between + pass[2..3])
+            last_products(sums, h, 1, down, 4, down_rows, down_at, inner, 0, expert, g, facts, over, pass, weights, scales, one32)
+        }
+    }
+}
+
+for part in 0..div_ceil(batch, rows) {
+    let start = part * rows
+    let count = min(rows, batch - start)
+    segment {
+        keep buffer expert fp32[slots, 1]
+        keep buffer g fp32[slots, 1]
+        keep buffer xs bf16[most_rows, inputs]
+        keep buffer sums[units] fp32[most_rows, sum_width]
+        one32 = load unity32
+        zero = load zero32
+        for u in 0..units {
+            sums[u] = teng.min(zero, zero)
+        }
+        if fp32_inputs == 1 {
+            wider = load x[start..+count, :]
+            xs[..count, :] = teng.mul(wider, one32)
+        } else {
+            xs[..count, :] = load x[start..+count, :]
+        }
+        if count < most_rows {
+            xs[count.., :] = teng.min(zero, zero)
+        }
+        find_experts(start, count, expert, g)
+    }
+    segment {
+        keep buffer facts s32[group, 8]
+        keep buffer over fp32[group, 8]
+        keep buffer pass s32[8]
+        keep buffer weights[buffers] u8[weight_bytes]
+        keep buffer scales[buffers] u8[scale_bytes]
+        first_group(facts, over, pass)
+        load_range(weights, scales, 0, early, group, facts, first, 0, first_rows, first_at + middle_from, middle_size, inputs, gated)
+    }
+    if ranged == 1 {
+        when (s32[8 * group] of over)[1] {
+            visit_all(sums, xs, expert, g, facts, over, pass, weights, scales)
+        }
+    } else {
+        visit_all(sums, xs, expert, g, facts, over, pass, weights, scales)
+    }
+    segment {
+        one32 = load unity32
+        for u in 0..div_ceil(last_size, sum_width) {
+            let size = min(sum_width, last_size - sum_width * u)
+            put(out[start..+count, last_from + sum_width * u..+size], sums[u][..count, ..size], count, size, one32)
+        }
+    }
+}

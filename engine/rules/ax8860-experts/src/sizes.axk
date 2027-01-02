@@ -1,0 +1,115 @@
+param n_cores = 4 in [1, 4]
+param batch = 1
+param picks = 8
+param experts = 64
+param inputs = 1024
+param outputs = 1024
+# Outputs of the first product. 0 if there is one product.
+param inner = 0
+param gated = 0 in [0, 1]
+# 1: both branches of the gate have limits.
+param clamped = 0 in [0, 1]
+param mixed = 0 in [0, 1]
+# Each pick has its own row of x.
+param own_inputs = 0 in [0, 1]
+# 0: bf16 weights.
+# 1: each matrix has FP4 codes, then an E8M0 scale for 32 inputs.
+# 2: a set has a header, FP8 codes of all matrices, then their E8M0 scales for 32 inputs.
+# 3: a set has a header (with f32 tensor scale at byte 32), FP4 codes, then E4M3 scales for 16 inputs.
+param format = 0 in 0..=3
+# Rows of one stored matrix, and the first row to use.
+param first_rows = 1024
+param first_at = 0
+param up_rows = 1024
+param up_at = 0
+param down_rows = 1024
+param down_at = 0
+param fp32_inputs = 0 in [0, 1]
+param fp32_gates = 1 in [0, 1]
+param fp32_results = 0 in [0, 1]
+# Rows of one part.
+param rows = 1
+# Weight tensors in OCM.
+param buffers = 4
+# Products of 128 outputs with one load.
+param joined = 4
+# Bytes of codes in one load, if it has more than one product.
+param load_bytes = 786432
+# Products that can wait for their weights.
+param ahead = 8
+# Loads before the segment that uses them
+param early = 2
+# OCM bytes for the program of a segment. 0 is the default size.
+param program = 0
+
+if program > 0 {
+    program_bytes program
+}
+cores n_cores
+
+# Inputs of one product.
+let most = 384 * (1 + (format > 0))
+# Inputs of one native FP4 product.
+param native = 1536 in 1024..=1536 step 32
+# Scales of one output that the DAU transposes together, if they are bytes.
+let bytes_wide = 32
+# Inputs with one scale, and scales of one output that the DAU transposes together.
+let block = 32 * (format != 3) + 16 * (format == 3)
+let columns = 16 * (format != 3) + 32 * (format == 3)
+# Codes of `block` inputs in bytes.
+let code_bytes = 64 * (format == 0) + 16 * (format == 1) + 32 * (format == 2) + 8 * (format == 3)
+let header = 128 * (format >= 2)
+let middle_of = inner + outputs * (inner == 0)
+let least = min(inputs, inner + inputs * (inner == 0))
+let per = picks * (own_inputs == 0) + own_inputs
+assert inputs % 16 == 0 && middle_of % 16 == 0 && outputs % 16 == 0, "the sizes must be multiples of 16"
+assert format == 0 || least >= block * columns, "a product with scales needs 512 inputs"
+assert middle_of / 16 >= cores && outputs / 16 >= cores, "each core must have outputs"
+
+let x_rows = batch * picks / per
+if fp32_inputs == 1 {
+    input x fp32[x_rows, inputs]
+} else {
+    input x bf16[x_rows, inputs]
+}
+input ids s32[batch * picks]
+input first u8[header + experts * first_rows * (inputs * code_bytes / block + inputs / block * (format > 0))]
+if gated == 1 {
+    input up u8[header + experts * up_rows * (inputs * code_bytes / block + inputs / block * (format > 0))]
+}
+if inner > 0 {
+    input down u8[header + experts * down_rows * (inner * code_bytes / block + inner / block * (format > 0))]
+}
+if mixed == 1 {
+    if fp32_gates == 1 {
+        input gates fp32[batch * picks]
+    } else {
+        input gates bf16[batch * picks]
+    }
+}
+let out_rows = batch * (1 + (picks - 1) * (mixed == 0))
+if fp32_results == 1 {
+    output out fp32[out_rows, outputs]
+} else {
+    output out bf16[out_rows, outputs]
+}
+# The outputs of this core
+let middle_from = core * (middle_of / 16) / cores * 16
+let middle_size = (core + 1) * (middle_of / 16) / cores * 16 - middle_from
+let last_from = core * (outputs / 16) / cores * 16
+let last_size = (core + 1) * (outputs / 16) / cores * 16 - last_from
+
+# Bytes of one weight tensor and of its scales
+let first_width = middle_size + (middle_of - middle_size) * undivided
+let last_width = (last_size + (outputs - last_size) * undivided) * (inner > 0)
+let first_lines = 128 * min(joined, div_ceil(first_width, 128))
+let last_lines = 128 * min(joined, div_ceil(last_width, 128))
+let weight_bytes = max(first_lines * inputs, last_lines * inner) / block * code_bytes
+let scale_bytes = max(first_lines * inputs, last_lines * inner) / block
+# The loads before a segment have buffers of their own.
+let ring = buffers - early
+assert ring > 0, "other loads need a buffer"
+
+# expert_facts: the first bytes of the codes and the scales of `first`, `up` and `down`.
+include "constants"
+const unity32 = teng.fp32(1.0)
