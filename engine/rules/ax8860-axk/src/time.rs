@@ -28,12 +28,17 @@ fn cycles(text: &'static str, passes: usize) -> f64 {
             ..Costs::MAIX2027
         };
         let report = simulate(&program, &costs).expect("a rule's kernel has a time");
-        report.total - report.launch
+        report.core_cycles
     };
-    let mut cycles = run(passes.min(PASSES));
+    let mut cores = run(passes.min(PASSES));
+    // Extend each core, because the slowest core can change.
     if passes > PASSES {
-        cycles += (cycles - run(PASSES - 1)) * (passes - PASSES) as f64;
+        let rest = (passes - PASSES) as f64;
+        for (core, before) in cores.iter_mut().zip(run(PASSES - 1)) {
+            *core += (*core - before) * rest;
+        }
     }
+    let cycles = cores.into_iter().fold(0.0, f64::max);
     known.insert((text, passes), cycles);
     cycles
 }
