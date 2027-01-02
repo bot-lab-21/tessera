@@ -10,6 +10,10 @@ param tile = 64
 param group = 8 in 1..=8
 # TENG units with temporaries.
 param units = 4 in 1..=4
+# TENG units splitting rows inside a norm group.
+param split_u = 1 in [1, 2, 4]
+# TENG units splitting columns of a single row.
+param split_w = 1 in [1, 2, 4]
 # Groups with inputs in OCM.
 param ahead = 8 in 1..=1024
 # Groups between a job and its store.
@@ -75,6 +79,8 @@ assert rows >= cores * period, "each core must have a period"
 assert period == 1 || (group <= period && period % group == 0), "group must divide period"
 assert norm_group == 1 || (norm == 1 && group == norm_group && period == norm_group), "bad norm group"
 assert norm == 0 || norm == 3 || norm == 4 || width % 16 == 0, "a norm needs full beats"
+assert split_u == 1 || (norm_group > 1 && norm_group % split_u == 0 && units * split_u <= 4), "bad split_u"
+assert split_w == 1 || (split_u == 1 && group == 1 && width % (split_w * 16) == 0 && units * split_w <= 4 && norm <= 2), "bad split_w"
 
 # Rows in OCM start at full beats.
 let pad = div_ceil(width, 16) * 16
@@ -163,9 +169,9 @@ def emit(op, d, a, b, c, exp2, silu, unit) {
 }
 
 # Each call finds one operand. The last one adds the job.
-def step(left, op, d, qa, qb, qc, a, b, c, r, slot, unit, n, exp2, silu) {
+def step(left, op, d, qa, qb, qc, a, b, c, r, slot, unit, exec_u, r_lo, r_n, c_lo, c_w, exp2, silu) {
     if left == 0 {
-        emit(op, d, a, b, c, exp2, silu, unit)
+        emit(op, d, a, b, c, exp2, silu, exec_u)
     } else {
         let shape = shapes / (1 << 4 * min(qa, 14)) % 16
         let kind = shape / 2
@@ -178,31 +184,34 @@ def step(left, op, d, qa, qb, qc, a, b, c, r, slot, unit, n, exp2, silu) {
         let in_temps = own + (qa - inputs) * (is_narrow == 0) + temps * is_narrow
         let last = ahead * inputs + units * (temps + 1)
         let at = is_input * in_ring + (is_input == 0 && is_constant == 0) * in_temps + is_constant * last
-        let m = max(1, n * (is_constant == 0 && (is_input == 0 || kind == 0 || kind == 3 || kind == 4)))
-        let w = max(1, pad * (is_constant == 0 && (is_input == 0 || (kind != 2 && kind != 4))))
-        let from = max(0, qa - 16)
+        let per_row = is_constant == 0 && (is_input == 0 || kind == 0 || kind == 3 || kind == 4)
+        let per_col = is_constant == 0 && (is_input == 0 || (kind != 2 && kind != 4))
+        let r0 = r_lo * per_row
+        let m = max(1, r_n * per_row)
+        let c0 = c_lo * per_col + max(0, qa - 16)
+        let w = max(1, c_w * per_col)
         if is_narrow || is_input * shape % 2 == 1 {
-            step(left - 1, op, d, qb, qc, qa, b, c, (bf16[2 * group, pad] of r[at])[..m, ..w], r, slot, unit, n, exp2, silu)
+            step(left - 1, op, d, qb, qc, qa, b, c, (bf16[2 * group, pad] of r[at])[r0..+m, c0..+w], r, slot, unit, exec_u, r_lo, r_n, c_lo, c_w, exp2, silu)
         } else {
-            step(left - 1, op, d, qb, qc, qa, b, c, r[at][..m, from..+w], r, slot, unit, n, exp2, silu)
+            step(left - 1, op, d, qb, qc, qa, b, c, r[at][r0..+m, c0..+w], r, slot, unit, exec_u, r_lo, r_n, c_lo, c_w, exp2, silu)
         }
     }
 }
 
-def sum_sq(dst, src, n, unit) {
+def sum_sq(dst, src, n, w, unit) {
     if n > 1 {
         dst[:] = teng.sum_squares(src) on teng[unit]
     } else {
         # A sum needs two rows.
         buffer parts fp32[2, 1]
-        parts[:] = teng.sum_squares(fp32[2, pad / 2] of src) on teng[unit]
+        parts[:] = teng.sum_squares(fp32[2, w / 2] of src) on teng[unit]
         dst[:] = teng.add(parts[..1, :], parts[1.., :]) on teng[unit]
     }
 }
 
 # rate = 1 / sqrt(mean(h^2) + eps) for each row
 def rate_of(rate, h, mean, eps, n, unit) {
-    sum_sq(rate, h, n, unit)
+    sum_sq(rate, h, n, pad, unit)
     rate[:] = teng.mul_add(rate, mean, eps) on teng[unit]
     rate[:] = teng.sqrt(rate) on teng[unit]
     rate[:] = teng.reciprocal(rate) on teng[unit]
@@ -220,9 +229,9 @@ def l2_clip(y, p, h, threshold, eps, one, z0, n, unit) {
         if width > full {
             p[:, full..width] = teng.mul(h[:, full..width], one) on teng[unit]
         }
-        sum_sq(rate, p, n, unit)
+        sum_sq(rate, p, n, pad, unit)
     } else {
-        sum_sq(rate, h, n, unit)
+        sum_sq(rate, h, n, pad, unit)
     }
     rate[:] = teng.sqrt(rate) on teng[unit]
     rate[:] = teng.add(rate, eps) on teng[unit]
@@ -282,7 +291,7 @@ def store_group(g, start, count, outs, sums) {
     }
 }
 
-def run_step(i, r, own, out_g, sum_g, slot, unit, n, exp2, silu) {
+def run_step(i, r, own, out_g, sum_g, slot, unit, exec_u, r_lo, r_n, c_lo, c_w, exp2, silu) {
     let k = i / 2
     let word = p0 * (k == 0) + p1 * (k == 1) + p2 * (k == 2) + p3 * (k == 3) + p4 * (k == 4) + p5 * (k == 5) + p6 * (k == 6) + p7 * (k == 7) + p8 * (k == 8) + p9 * (k == 9) + p10 * (k == 10) + p11 * (k == 11)
     let s = word / (1 << 24 * (i % 2))
@@ -292,16 +301,36 @@ def run_step(i, r, own, out_g, sum_g, slot, unit, n, exp2, silu) {
     let qb = s / (1 << 14) % 32
     let qc = s / (1 << 19) % 32
     if q < 12 {
-        step(3, op, r[ahead * inputs + unit * (temps + 1) + q - inputs][..n, :], qa, qb, qc, own, own, own, r, slot, unit, n, exp2, silu)
+        step(3, op, r[ahead * inputs + unit * (temps + 1) + q - inputs][r_lo..+r_n, c_lo..+c_w], qa, qb, qc, own, own, own, r, slot, unit, exec_u, r_lo, r_n, c_lo, c_w, exp2, silu)
     }
     if q == 12 {
-        step(3, op, (bf16[2 * group, pad] of r[ahead * inputs + unit * (temps + 1) + temps])[..n, :], qa, qb, qc, own, own, own, r, slot, unit, n, exp2, silu)
+        step(3, op, (bf16[2 * group, pad] of r[ahead * inputs + unit * (temps + 1) + temps])[r_lo..+r_n, c_lo..+c_w], qa, qb, qc, own, own, own, r, slot, unit, exec_u, r_lo, r_n, c_lo, c_w, exp2, silu)
     }
     if q == 13 {
-        step(3, op, sum_g[..n, :], qa, qb, qc, own, own, own, r, slot, unit, n, exp2, silu)
+        step(3, op, sum_g[r_lo..+r_n, c_lo..+c_w], qa, qb, qc, own, own, own, r, slot, unit, exec_u, r_lo, r_n, c_lo, c_w, exp2, silu)
     }
     if q == 14 {
-        step(3, op, out_g[..n, :], qa, qb, qc, own, own, own, r, slot, unit, n, exp2, silu)
+        step(3, op, out_g[r_lo..+r_n, c_lo..+c_w], qa, qb, qc, own, own, own, r, slot, unit, exec_u, r_lo, r_n, c_lo, c_w, exp2, silu)
+    }
+}
+
+def run_split_step(i, r, own, out_g, sum_g, slot, unit, n, exp2, silu) {
+    if split_u > 1 {
+        let sub_n = n / split_u
+        let u_base = unit * split_u
+        for su in 0..split_u {
+            run_step(i, r, own, out_g, sum_g, slot, unit, u_base + su, su * sub_n, sub_n, 0, pad, exp2, silu)
+        }
+    } else {
+        if split_w > 1 {
+            let cw = pad / split_w
+            let u_base = unit * split_w
+            for sw in 0..split_w {
+                run_step(i, r, own, out_g, sum_g, slot, unit, u_base + sw, 0, n, sw * cw, cw, exp2, silu)
+            }
+        } else {
+            run_step(i, r, own, out_g, sum_g, slot, unit, unit, 0, n, 0, pad, exp2, silu)
+        }
     }
 }
 
@@ -312,28 +341,69 @@ def apply_norm(dst, h, own, p, r, exp2, values, one, z0, n, unit) {
         if norm == 4 {
             l2_clip(dst, p, h, values[14..+1, :], values[15..+1, :], one, z0, n, unit)
         } else {
-            buffer rate fp32[n, 1]
             if norm_group > 1 {
-                sum_sq(rate, h, n, unit)
-                buffer tot fp32[1, 1]
-                tot[:] = teng.add(rate[0..+1, :], rate[1..+1, :]) on teng[unit]
-                for j in 2..norm_group {
-                    tot[:] = teng.add(tot, rate[j..+1, :]) on teng[unit]
+                buffer rate fp32[n, 1]
+                let sub_n = n / split_u
+                let u_base = unit * split_u
+                for su in 0..split_u {
+                    let r_lo = su * sub_n
+                    sum_sq(rate[r_lo..+sub_n, :], h[r_lo..+sub_n, :], sub_n, pad, u_base + su)
                 }
-                tot[:] = teng.mul_add(tot, values[14..+1, :], values[15..+1, :]) on teng[unit]
-                tot[:] = teng.sqrt(tot) on teng[unit]
-                tot[:] = teng.reciprocal(tot) on teng[unit]
-                dst[:] = teng.mul(h, tot) on teng[unit]
+                buffer tot fp32[1, 1]
+                tot[:] = teng.add(rate[0..+1, :], rate[1..+1, :]) on teng[u_base]
+                for j in 2..norm_group {
+                    tot[:] = teng.add(tot, rate[j..+1, :]) on teng[u_base]
+                }
+                tot[:] = teng.mul_add(tot, values[14..+1, :], values[15..+1, :]) on teng[u_base]
+                tot[:] = teng.sqrt(tot) on teng[u_base]
+                tot[:] = teng.reciprocal(tot) on teng[u_base]
+                for su in 0..split_u {
+                    let r_lo = su * sub_n
+                    dst[r_lo..+sub_n, :] = teng.mul(h[r_lo..+sub_n, :], tot) on teng[u_base + su]
+                }
             } else {
-                rate_of(rate, h, values[14..+1, :], values[15..+1, :], n, unit)
-                if norm == 1 {
-                    dst[:] = teng.mul(h, rate) on teng[unit]
+                if split_w > 1 {
+                    let cw = pad / split_w
+                    let u_base = unit * split_w
+                    buffer psum fp32[split_w, 1]
+                    for sw in 0..split_w {
+                        sum_sq(psum[sw..+1, :], h[:, sw * cw..+cw], 1, cw, u_base + sw)
+                    }
+                    buffer tot fp32[1, 1]
+                    tot[:] = teng.add(psum[0..+1, :], psum[1..+1, :]) on teng[u_base]
+                    if split_w == 4 {
+                        buffer tot2 fp32[1, 1]
+                        tot2[:] = teng.add(psum[2..+1, :], psum[3..+1, :]) on teng[u_base + 2]
+                        tot[:] = teng.add(tot, tot2) on teng[u_base]
+                    }
+                    tot[:] = teng.mul_add(tot, values[14..+1, :], values[15..+1, :]) on teng[u_base]
+                    tot[:] = teng.sqrt(tot) on teng[u_base]
+                    tot[:] = teng.reciprocal(tot) on teng[u_base]
+                    for sw in 0..split_w {
+                        let c_lo = sw * cw
+                        if norm == 1 {
+                            dst[:, c_lo..+cw] = teng.mul(h[:, c_lo..+cw], tot) on teng[u_base + sw]
+                        } else {
+                            own[..n, c_lo..+cw] = teng.mul(h[:, c_lo..+cw], tot) on teng[u_base + sw]
+                            if shapes / (1 << 4 * (inputs - 1)) % 2 == 1 {
+                                dst[:, c_lo..+cw] = teng.mul(own[..n, c_lo..+cw], (bf16[2 * group, pad] of r[inputs - 1])[..1, c_lo..+cw]) on teng[u_base + sw]
+                            } else {
+                                dst[:, c_lo..+cw] = teng.mul(own[..n, c_lo..+cw], r[inputs - 1][..1, c_lo..+cw]) on teng[u_base + sw]
+                            }
+                        }
+                    }
                 } else {
-                    own[..n, :] = teng.mul(h, rate) on teng[unit]
-                    if shapes / (1 << 4 * (inputs - 1)) % 2 == 1 {
-                        dst[:] = teng.mul(own[..n, :], (bf16[2 * group, pad] of r[inputs - 1])[..1, :]) on teng[unit]
+                    buffer rate fp32[n, 1]
+                    rate_of(rate, h, values[14..+1, :], values[15..+1, :], n, unit)
+                    if norm == 1 {
+                        dst[:] = teng.mul(h, rate) on teng[unit]
                     } else {
-                        dst[:] = teng.mul(own[..n, :], r[inputs - 1][..1, :]) on teng[unit]
+                        own[..n, :] = teng.mul(h, rate) on teng[unit]
+                        if shapes / (1 << 4 * (inputs - 1)) % 2 == 1 {
+                            dst[:] = teng.mul(own[..n, :], (bf16[2 * group, pad] of r[inputs - 1])[..1, :]) on teng[unit]
+                        } else {
+                            dst[:] = teng.mul(own[..n, :], r[inputs - 1][..1, :]) on teng[unit]
+                        }
                     }
                 }
             }
@@ -375,7 +445,7 @@ def run_groups(start, count, r, outs, sums, exp2, silu, one, z0) {
         }
         let own = r[ahead * inputs + unit * (temps + 1)]
         for i in 0..steps {
-            run_step(i, r, own, outs[g], sums[g], slot, unit, n, exp2, silu)
+            run_split_step(i, r, own, outs[g], sums[g], slot, unit, n, exp2, silu)
         }
         if norm > 0 {
             let is_input = summed < inputs
@@ -388,7 +458,7 @@ def run_groups(start, count, r, outs, sums, exp2, silu, one, z0) {
             }
         }
         for i in steps..steps + post_steps {
-            run_step(i, r, own, outs[g], sums[g], slot, unit, n, exp2, silu)
+            run_split_step(i, r, own, outs[g], sums[g], slot, unit, n, exp2, silu)
         }
         if g >= lag {
             store_group(g - lag, start, count, outs, sums)

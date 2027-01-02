@@ -40,6 +40,12 @@ tessera_lower::knob_table! {
     fuse_expand = 1, knob 0..=1;
     // Enables secondary unary branch fusion.
     fuse_branch = 1, knob 0..=1;
+    // Splits idle vector units across rows or columns.
+    split_units = 1, knob 0..=1;
+    // Minimum width to split a single row across vector units.
+    split_w_min = 3072, knob 64..=1_048_576;
+    // Minimum group elements to split across vector units.
+    split_group_min = 3072, knob 64..=1_048_576;
 }
 
 /// How an operand repeats. The kernel uses these numbers.
@@ -206,7 +212,34 @@ impl Site<'_, '_> {
         let (mut ahead, mut units) = (tune.ahead(), UNITS);
         let fixed = params.len();
         let text = loop {
-            params.extend([("group", group), ("ahead", ahead), ("units", units)]);
+            let groups = own.div_ceil(group);
+            let (use_units, split_u, split_w) = if tune.split_units() > 0 && groups < units {
+                let free = 1usize << (units / groups).ilog2();
+                if norm_group > 1
+                    && norm_group.is_multiple_of(free)
+                    && norm_group * width >= tune.split_group_min()
+                {
+                    (groups, free, 1)
+                } else if norm_group == 1
+                    && group == 1
+                    && matches!(self.norm, None | Some(Norm::Rms { .. }))
+                    && width.is_multiple_of(free * NORM_STEP)
+                    && width >= tune.split_w_min()
+                {
+                    (groups, 1, free)
+                } else {
+                    (units, 1, 1)
+                }
+            } else {
+                (units, 1, 1)
+            };
+            params.extend([
+                ("group", group),
+                ("ahead", ahead),
+                ("units", use_units),
+                ("split_u", split_u),
+                ("split_w", split_w),
+            ]);
             if let Some((text, _)) = KERNEL.largest(self.tree, &params, "tile", most) {
                 break text;
             }

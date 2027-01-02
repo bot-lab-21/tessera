@@ -96,7 +96,8 @@ fn norms_fuse_post() {
     let (ma, u, v) = two(&[(Hidden, 64)], &[Rows, Hidden]);
     let w = Norm::declare(&ma, &mut Vec::new(), &[Hidden.into()]);
     let out = v.add(&u.rms_norm(&w, 1e-6));
-    check(&ma.finish([(Logits, &out)]), &[], &[1, 5], &np);
+    let kw = ["ax8860_rows:split_w_min=64"];
+    check(&ma.finish([(Logits, &out)]), &kw, &[1, 2, 5], &np);
     let g_sm = binary(64, Logits, |u, v| u.mul(v).softmax().shift(0.5));
     check(&g_sm, &[], &[1, 5], &np);
     let g_ord = binary(64, Logits, |u, v| v.add(&u.rms(1e-6)).act(Tanh));
@@ -143,7 +144,11 @@ fn norms_fuse_post() {
     let (kc, kp) = (["ax8860_rows:core_cycles=0"], ["ax8860_rows:fuse_post=0"]);
     check(&g_hc, &kc, &[1, 5, 8], &np);
     check(&g_hc, &kp, &[1, 5], &["ax8860_rms_norm", "ax8860_map"]);
-    check(&hc(false), &kc, &[1, 5, 8], &rn);
+    let kg = [
+        "ax8860_rows:core_cycles=0",
+        "ax8860_rows:split_group_min=64",
+    ];
+    check(&hc(false), &kg, &[1, 5, 8], &rn);
     let ms = model(&[(Hidden, 64)]);
     let f2 = floats([Rows, Hidden]);
     let [sa, sb, sc] = ms.entry(EntryKind::Forward, [f2.clone(), f2, floats([Rows])]);
