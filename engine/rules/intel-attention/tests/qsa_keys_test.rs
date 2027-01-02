@@ -148,6 +148,11 @@ fn runs_bf16_pinned() {
 }
 
 #[test]
+fn row_overflow_host() {
+    harness::row_overflow_host().unwrap();
+}
+
+#[test]
 fn keys_parity_whole() {
     if testing::intel_requested() {
         testing::require_gpu();

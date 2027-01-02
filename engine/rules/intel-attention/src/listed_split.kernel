@@ -25,6 +25,27 @@ static inline ushort ils_bf(float x) {
     return (ushort)((b + 0x7fffu + ((b >> 16u) & 1u)) >> 16u);
 }
 
+// exp(a - b), with equal infinite maxima weighing one.
+static inline float ils_exp_delta(float a, float b) {
+    if (a == INFINITY && b == INFINITY) {
+        return 1.0f;
+    }
+    return exp(a - b);
+}
+
+// Mixes v into acc, dropping non-finite terms of zero weight.
+static inline float ils_mix(float w, float v, float acc, float old_s) {
+    if (old_s == 0.0f) {
+        if (w == 0.0f) {
+            return 0.0f;
+        }
+        // Finite prior matches fma(w, v, acc * 0.0f) bit for bit.
+        return isfinite(acc) ? fma(w, v, acc * 0.0f) : (w * v);
+    }
+    float prior = acc * old_s;
+    return (w == 0.0f) ? prior : fma(w, v, prior);
+}
+
 #ifdef ILS_BUILD_SPLIT
 
 #define ILS_THREADS (ILS_WARPS * ILS_LANES)
@@ -132,17 +153,18 @@ kernel void ILS_ENTRY(
         uint j = (from_list != 0u) ? ids[row_ids_base + (ulong)p] : p;
         if (j >= from && j < to) {
 #if ILS_PAGED
-            uint ent = page_table[(ulong)slot * (ulong)kept_param + (ulong)(j >> page_shift)];
-            uint krow = ((ent & 0x3fffffffu) << page_shift) | (j & page_mask);
+            uint ent =
+                page_table[(ulong)slot * (ulong)kept_param + ((ulong)j >> page_shift)];
+            ulong krow = ((ulong)(ent & 0x3fffffffu) << page_shift) | (ulong)(j & page_mask);
             uint tier = ent >> 30u;
             global const uint *k_src = (tier != 0u) ? k_host : k;
             global const uint *v_src = (tier != 0u) ? v_host : v;
 #else
-            uint krow = slot * kept_param + j;
+            ulong krow = (ulong)slot * (ulong)kept_param + (ulong)j;
             global const uint *k_src = k;
             global const uint *v_src = v;
 #endif
-            ulong k_at_u = ((ulong)krow * (ulong)kv_heads + (ulong)kv_head) * ILS_UINTS;
+            ulong k_at_u = (krow * (ulong)kv_heads + (ulong)kv_head) * ILS_UINTS;
             uint8 kv = intel_sub_group_block_read8(k_src + k_at_u);
             uint8 vv = intel_sub_group_block_read8(v_src + k_at_u);
             uint kw[8] = {
@@ -169,8 +191,8 @@ kernel void ILS_ENTRY(
             bool dropped = (as_uint(score) == 0xff800000u);
             bool seen = ((as_uint(total) & 0x7fffffffu) != 0u);
             float next = seen ? fmax(peak, score) : score;
-            float prev = seen ? (total * exp(peak - next)) : 0.0f;
-            float wt = exp(score - (dropped ? 0.0f : next));
+            float prev = seen ? (total * ils_exp_delta(peak, next)) : 0.0f;
+            float wt = ils_exp_delta(score, dropped ? 0.0f : next);
             float sum_l = prev + wt;
             bool live = ((as_uint(sum_l) & 0x7fffffffu) != 0u);
             float old_s = live ? (prev / sum_l) : 1.0f;
@@ -181,9 +203,9 @@ kernel void ILS_ENTRY(
             // Quarter-scaled running mean prevents overflow.
             #pragma unroll
             for (uint c = 0u; c < 8u; c++) {
-                acc[c * 2u] = fma(new_s, ils_bf_lo(vw[c]) * 0.25f, acc[c * 2u] * old_s);
+                acc[c * 2u] = ils_mix(new_s, ils_bf_lo(vw[c]) * 0.25f, acc[c * 2u], old_s);
                 acc[c * 2u + 1u] =
-                    fma(new_s, ils_bf_hi(vw[c]) * 0.25f, acc[c * 2u + 1u] * old_s);
+                    ils_mix(new_s, ils_bf_hi(vw[c]) * 0.25f, acc[c * 2u + 1u], old_s);
             }
         }
     }
@@ -228,7 +250,7 @@ kernel void ILS_ENTRY(
     for (uint w = 0u; w < ILS_WARPS; w++) {
         float lw = l_s[w];
         if ((as_uint(lw) & 0x7fffffffu) != 0u) {
-            denom += lw * exp(m_s[w] - best);
+            denom += lw * ils_exp_delta(m_s[w], best);
         }
     }
 
@@ -245,7 +267,7 @@ kernel void ILS_ENTRY(
     for (uint w = 0u; w < ILS_WARPS; w++) {
         float lw = l_s[w];
         bool live = ((as_uint(lw) & 0x7fffffffu) != 0u);
-        float share = live ? exp(m_s[w] - best) : 1.0f;
+        float share = live ? ils_exp_delta(m_s[w], best) : 1.0f;
         weight[w] = (lw * share) * inv;
     }
 
@@ -253,7 +275,7 @@ kernel void ILS_ENTRY(
         float sum = 0.0f;
         #pragma unroll
         for (uint w = 0u; w < ILS_WARPS; w++) {
-            sum = fma(o_s[w * ILS_WIDTH + d], weight[w], sum);
+            sum = ils_mix(weight[w], o_s[w * ILS_WIDTH + d], sum, 1.0f);
         }
         parts[part_base + 2ul + (ulong)d] = sum;
     }
@@ -308,14 +330,14 @@ kernel void ILM_ENTRY(
         }
         float denom = 0.0f;
         if (sink_mode != 0u && as_uint(sink_v) != 0xff800000u) {
-            denom = exp(sink_v - best);
+            denom = ils_exp_delta(sink_v, best);
         }
         for (uint s = 0u; s < splits; s++) {
             ulong p = at + (ulong)s * ILS_STRIDE;
             float pm = parts[p];
             float pl = parts[p + 1ul];
             if ((as_uint(pl) & 0x7fffffffu) != 0u) {
-                denom += pl * exp(pm - best);
+                denom += pl * ils_exp_delta(pm, best);
             }
         }
         float inv;
@@ -331,7 +353,7 @@ kernel void ILM_ENTRY(
             float pm = parts[p];
             float pl = parts[p + 1ul];
             bool live = ((as_uint(pl) & 0x7fffffffu) != 0u);
-            float share = live ? exp(pm - best) : 1.0f;
+            float share = live ? ils_exp_delta(pm, best) : 1.0f;
             w_s[s] = (pl * share) * inv;
         }
     }
@@ -339,7 +361,7 @@ kernel void ILM_ENTRY(
 
     float sum = 0.0f;
     for (uint s = 0u; s < splits; s++) {
-        sum = fma(parts[at + (ulong)s * ILS_STRIDE + 2ul + (ulong)tid], w_s[s], sum);
+        sum = ils_mix(w_s[s], parts[at + (ulong)s * ILS_STRIDE + 2ul + (ulong)tid], sum, 1.0f);
     }
     float r = sum * 4.0f;
     bool finite = ((as_uint(sum) & 0x7f800000u) != 0x7f800000u);

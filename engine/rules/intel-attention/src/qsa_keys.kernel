@@ -61,17 +61,23 @@ static inline ulong qk_row(
     global const uint *table,
     uint slot,
     uint pos) {
+    ulong base = (ulong)slot * (ulong)param;
     if (mode == 1u) {
-        uint page = table[slot * param + (pos >> shift)] & 0x3FFFFFFFu;
-        return (ulong)((page << shift) | (pos & mask));
+        ulong page = (ulong)(table[base + ((ulong)pos >> shift)] & 0x3FFFFFFFu);
+        return (page << shift) | (ulong)(pos & mask);
     }
     if (mode == 2u) {
-        return (ulong)(slot * param + (pos % param));
+        return base + (ulong)(pos % param);
     }
     if (mode == 3u) {
-        return (ulong)(pos * param + slot);
+        return (ulong)pos * (ulong)param + (ulong)slot;
     }
-    return (ulong)(slot * param + pos);
+    return base + (ulong)pos;
+}
+
+// Row of the M-RoPE coordinate table for one slot position.
+static inline ulong qk_mrow(uint slot, uint stride, uint start) {
+    return (ulong)slot * (ulong)stride + (ulong)start;
 }
 
 typedef struct qk_acc {
@@ -256,7 +262,7 @@ static inline void qk_emit(
     }
     uint pairs = rotary >> 1u;
     if (((flags >> 4u) & 1u) != 0u && tid < 3u && tid < axes) {
-        ulong mrow = (mrope_stride == 0u) ? rows[0] : (ulong)(slot * mrope_stride + start);
+        ulong mrow = (mrope_stride == 0u) ? rows[0] : qk_mrow(slot, mrope_stride, start);
         mr[tid] = mrope_buf[mrow * axes + tid];
     }
     barrier(CLK_LOCAL_MEM_FENCE);

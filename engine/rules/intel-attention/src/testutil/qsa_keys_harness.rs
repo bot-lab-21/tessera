@@ -394,15 +394,16 @@ mod qk_model {
     }
 
     pub(super) fn qk_row(c: &Cfg, table: &[u32], slot: u32, pos: u32) -> usize {
+        let base = u64::from(slot) * u64::from(c.param);
         match c.mode {
             1 => {
-                let page = table[slot as usize * c.param as usize + (pos >> c.shift) as usize]
-                    & 0x3FFF_FFFF;
-                ((page << c.shift) | (pos & c.mask)) as usize
+                let at = base + (u64::from(pos) >> c.shift);
+                let page = u64::from(table[at as usize] & 0x3FFF_FFFF);
+                ((page << c.shift) | u64::from(pos & c.mask)) as usize
             }
-            2 => (slot * c.param + pos % c.param) as usize,
-            3 => (pos * c.param + slot) as usize,
-            _ => (slot * c.param + pos) as usize,
+            2 => (base + u64::from(pos % c.param)) as usize,
+            3 => (u64::from(pos) * u64::from(c.param) + u64::from(slot)) as usize,
+            _ => (base + u64::from(pos)) as usize,
         }
     }
 
@@ -481,7 +482,7 @@ mod qk_model {
             let mrow = if m.stride == 0 {
                 hoisted.unwrap_or_else(|| qk_row(c, b.table, b.slot, b.start))
             } else {
-                (b.slot * m.stride + b.start) as usize
+                b.slot as usize * m.stride as usize + b.start as usize
             };
             for (t, v) in mr.iter_mut().enumerate().take(m.axes.min(3) as usize) {
                 *v = b.mrope[mrow * m.axes as usize + t];
@@ -689,15 +690,18 @@ fn check_case(tag: &str, cse: &Case) {
         mrope: cse.mrope,
     };
     let table_len = if cse.mode == 1 {
-        cse.slot as usize * cse.param as usize
-            + ((cse.start + cse.compress) >> cse.shift) as usize
-            + 1
+        (u64::from(cse.slot) * u64::from(cse.param)
+            + ((u64::from(cse.start) + u64::from(cse.compress)) >> cse.shift)
+            + 1) as usize
     } else {
         0
     };
     // A permuted page table exercises the hoisted rows.
     let table: Vec<u32> = (0..table_len)
-        .map(|i| ((i as u32 * 7 + 3) % 16) | (((i as u32) << cse.shift) & 0x3FFF_F000))
+        .map(|i| {
+            let i = i as u64;
+            (((i * 7 + 3) % 16) | ((i << cse.shift) & 0x3FFF_F000)) as u32
+        })
         .collect();
     let rows_needed = (0..cse.compress)
         .map(|o| qk_model::qk_row(&c, &table, cse.slot, cse.start + o))
@@ -709,7 +713,7 @@ fn check_case(tag: &str, cse: &Case) {
         if m.stride == 0 {
             rows_needed
         } else {
-            (cse.slot * m.stride + cse.start) as usize
+            cse.slot as usize * m.stride as usize + cse.start as usize
         }
     });
     let mrope: Vec<u32> = (0..=(mrow * 3 + 2))
@@ -858,6 +862,52 @@ pub fn table_port_bits() {
         c.start = 0;
         c.seed = 71;
     });
+    page_shift_32();
+}
+
+/// 32-bit page shifts widen to 64 bits.
+fn page_shift_32() {
+    let c = qk_model::Cfg {
+        mode: 1,
+        param: 1,
+        shift: 32,
+        mask: 0xFFFF_FFFF,
+        dim: 128,
+        compress: 4,
+        rotary: 64,
+        theta: 1e4,
+        eps: 1e-6,
+        mrope: None,
+    };
+    let page = 0x3FFF_FFFFu64;
+    assert_eq!(
+        qk_model::qk_row(&c, &[0x3FFF_FFFF], 0, 0x35),
+        (page << 32 | 0x35) as usize,
+        "page shift 32"
+    );
+    assert_eq!(
+        qk_model::qk_row(&c, &[0x3FFF_FFFF], 0, 0xFFFF_FFFF),
+        (page << 32 | 0xFFFF_FFFF) as usize,
+        "page shift 32 at the mask edge"
+    );
+    // A zero page keeps the block small.
+    let cse = Case {
+        dim: 128,
+        compress: 4,
+        rotary: 64,
+        mode: 1,
+        param: 1,
+        shift: 32,
+        mask: 0xFFFF_FFFF,
+        slot: 11,
+        start: 0x35,
+        inc: false,
+        mrope: None,
+        eps: 1e-6,
+        seed: 73,
+        style: 0,
+    };
+    check_case("page-shift-32", &cse);
 }
 
 pub(super) fn sample(g: &Graph, sizes: &[(DimName, u64)], seed: u64) -> (Vec<Tensor>, Vec<Tensor>) {

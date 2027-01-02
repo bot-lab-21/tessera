@@ -1,7 +1,8 @@
 //! Intel Xe2 SIMD16 split-K listed attention rule tests.
 
 use tessera_intel_attention::testutil::{
-    ListedCase, ListedStats, ListedVariant, listed_compile_gate, listed_plan_gate, run_listed,
+    ListedCase, ListedStats, ListedVariant, listed_compile_gate, listed_helper_edges,
+    listed_plan_gate, run_listed,
 };
 
 const PAGED_F32_W8: ListedVariant = ListedVariant {
@@ -118,6 +119,42 @@ fn host_parity_bf16() {
         &run_listed(&DENSE_BF16_W8, &dense, None).unwrap(),
         1e-3,
         "dense_bf16_w8",
+    );
+}
+
+#[test]
+fn host_helper_edges() {
+    listed_helper_edges().unwrap();
+}
+
+#[test]
+fn host_row_overflow() {
+    let cases = [
+        mk(2, 1, 1, 4, 4, 2, 2, 4, false, false, 0, 4, 0x501),
+        mk(2, 1, 1, 4, 4, 2, 2, 4, false, false, 0, 6, 0x502),
+    ];
+    verify(
+        &run_listed(&PAGED_F32_W8, &cases, None).unwrap(),
+        1e-4,
+        "row_overflow_paged",
+    );
+    verify(
+        &run_listed(&DENSE_BF16_W8, &cases, None).unwrap(),
+        1e-3,
+        "row_overflow_dense",
+    );
+}
+
+#[test]
+fn host_infinite_scores() {
+    let cases = [
+        mk(4, 6, 2, 512, 512, 2, 8, 64, true, true, 1, 5, 0x601),
+        mk(4, 6, 2, 512, 256, 2, 8, 64, true, true, 0, 5, 0x602),
+    ];
+    verify(
+        &run_listed(&PAGED_F32_W8, &cases, None).unwrap(),
+        1e-4,
+        "inf_scores_f32",
     );
 }
 

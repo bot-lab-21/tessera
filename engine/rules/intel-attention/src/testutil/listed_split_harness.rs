@@ -42,6 +42,7 @@ pub struct ListedStats {
 
 const SHIM_C: &str = r#"
 #include <float.h>
+#include <sys/mman.h>
 
 typedef uint8_t uchar;
 typedef uint16_t ushort;
@@ -90,6 +91,31 @@ static struct {
     uint kept_param, page_shift, page_mask;
 } g;
 
+static double ref_exp_delta(double a, double b) {
+    if (isinf(a) && a > 0.0 && isinf(b) && b > 0.0) return 1.0;
+    return exp(a - b);
+}
+
+static void *alloc_kv(size_t bytes, int sparse) {
+    if (sparse) {
+        void *p = mmap(NULL, bytes, PROT_READ | PROT_WRITE,
+                       MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+        if (p == MAP_FAILED) exit(5);
+        return p;
+    }
+    void *p = calloc(bytes > 0 ? bytes : 1u, 1u);
+    if (!p) exit(6);
+    return p;
+}
+
+static void release_kv(void *p, size_t bytes, int sparse) {
+    if (sparse) {
+        munmap(p, bytes);
+    } else {
+        free(p);
+    }
+}
+
 static void call_split(void) {
     ILS_ENTRY(
         g.q, g.k, g.v, g.ids, g.slots, g.positions,
@@ -124,14 +150,14 @@ static float from_bf16(ushort h) {
 }
 
 static float ref_kv(const ushort *dev, const ushort *host, uint slot, uint j, uint kvh, uint d) {
-    uint krow;
+    ulong krow;
     uint tier = 0u;
 #if ILS_PAGED
-    uint ent = g.table[(size_t)slot * g.kept_param + (j >> g.page_shift)];
-    krow = ((ent & 0x3fffffffu) << g.page_shift) | (j & g.page_mask);
+    uint ent = g.table[(size_t)slot * g.kept_param + ((ulong)j >> g.page_shift)];
+    krow = ((ulong)(ent & 0x3fffffffu) << g.page_shift) | ((ulong)j & g.page_mask);
     tier = ent >> 30u;
 #else
-    krow = slot * g.kept_param + j;
+    krow = (ulong)slot * (ulong)g.kept_param + (ulong)j;
 #endif
     const ushort *src = (tier != 0u) ? host : dev;
     return from_bf16(src[((size_t)krow * g.kv_heads + kvh) * 256u + d]);
@@ -149,17 +175,36 @@ static void run_case(
     uint page_shift = 0u;
     while ((1u << page_shift) < page) page_shift++;
     uint page_mask = page - 1u;
+    uint kept_param = ILS_PAGED ? pages_per_slot : keys;
+    // Edge modes 4 and 6 address rows past UINT_MAX via sparse mmap.
+    int sparse = (edge_mode == 4u || edge_mode == 6u);
+    size_t kv_rows;
+    if (edge_mode == 4u) {
+        // 32-bit page shifts stay defined once indices widen.
+        page_shift = 32u;
+        page_mask = 0xffffffffu;
+        kept_param = ILS_PAGED ? pages_per_slot : 0xffffffffu;
+        kv_rows = ((size_t)1u << 32) + 8u;
+    } else if (edge_mode == 6u) {
+        // A valid page shift still reaches rows past UINT_MAX.
+        page_shift = 20u;
+        page_mask = 0xfffffu;
+        kept_param = ILS_PAGED ? pages_per_slot : keys;
+        kv_rows = ((size_t)(0x1000u + seqs) << 20) + 8u;
+    } else {
+        kv_rows = (size_t)phys_rows;
+    }
 
     uint max_rows = (rows < 8u && edge_mode == 0u && ragged) ? 8u : rows;
     size_t q_elems = (size_t)max_rows * heads * 256u;
-    size_t kv_elems = (size_t)phys_rows * kv_heads * 256u;
+    size_t kv_elems = kv_rows * kv_heads * 256u;
     size_t id_elems = (size_t)max_rows * picks;
 
     ushort *q_bf = (ushort *)calloc(q_elems, sizeof(ushort));
-    ushort *k_bf = (ushort *)calloc(kv_elems, sizeof(ushort));
-    ushort *v_bf = (ushort *)calloc(kv_elems, sizeof(ushort));
-    ushort *kh_bf = (ushort *)calloc(kv_elems, sizeof(ushort));
-    ushort *vh_bf = (ushort *)calloc(kv_elems, sizeof(ushort));
+    ushort *k_bf = (ushort *)alloc_kv(kv_elems * sizeof(ushort), sparse);
+    ushort *v_bf = (ushort *)alloc_kv(kv_elems * sizeof(ushort), sparse);
+    ushort *kh_bf = sparse ? k_bf : (ushort *)alloc_kv(kv_elems * sizeof(ushort), 0);
+    ushort *vh_bf = sparse ? v_bf : (ushort *)alloc_kv(kv_elems * sizeof(ushort), 0);
     uint *ids = (uint *)calloc(id_elems > 0 ? id_elems : 1u, sizeof(uint));
     uint *slots = (uint *)calloc(max_rows, sizeof(uint));
     uint *pos = (uint *)calloc(max_rows, sizeof(uint));
@@ -167,14 +212,16 @@ static void run_case(
     float *sinks = (float *)calloc((size_t)max_rows * heads, sizeof(float));
 
     for (size_t i = 0; i < q_elems; i++) q_bf[i] = to_bf16(rand_unit());
-    for (size_t i = 0; i < kv_elems; i++) {
+    for (size_t i = 0; i < kv_elems && !sparse; i++) {
         k_bf[i] = to_bf16(rand_unit());
         v_bf[i] = to_bf16(rand_unit());
         kh_bf[i] = to_bf16(rand_unit());
         vh_bf[i] = to_bf16(rand_unit());
     }
     for (size_t i = 0; i < (size_t)max_rows * heads; i++) {
-        sinks[i] = (i % 7u == 0u) ? -INFINITY : (rand_unit() * 2.0f);
+        sinks[i] = (edge_mode == 5u)
+            ? INFINITY
+            : ((i % 7u == 0u) ? -INFINITY : (rand_unit() * 2.0f));
     }
 
     // Build shuffled page table with some host-tiered entries.
@@ -187,10 +234,36 @@ static void run_case(
         perm[j] = tmp;
     }
     for (uint i = 0; i < total_pages; i++) {
-        uint tier = (ILS_PAGED && (i % 5u == 2u)) ? (1u << 30u) : 0u;
+        uint tier = (ILS_PAGED && !sparse && (i % 5u == 2u)) ? (1u << 30u) : 0u;
         table[i] = perm[i] | tier;
     }
+    if (edge_mode == 6u && ILS_PAGED) {
+        // Pages start at 0x1000 so every row exceeds UINT_MAX.
+        for (uint s = 0; s < seqs; s++) {
+            uint tier = (s % 2u != 0u) ? (1u << 30u) : 0u;
+            table[(size_t)s * pages_per_slot] = (0x1000u + s) | tier;
+        }
+    }
     free(perm);
+
+    if (sparse) {
+        for (uint s = 0; s < seqs; s++) {
+            for (uint j = 0; j < keys; j++) {
+                ulong krow;
+#if ILS_PAGED
+                uint ent = table[(size_t)s * pages_per_slot + ((ulong)j >> page_shift)];
+                krow = ((ulong)(ent & 0x3fffffffu) << page_shift) | ((ulong)j & page_mask);
+#else
+                krow = (ulong)s * (ulong)kept_param + (ulong)j;
+#endif
+                size_t at = (size_t)krow * kv_heads * 256u;
+                for (uint d = 0; d < kv_heads * 256u; d++) {
+                    k_bf[at + d] = to_bf16(rand_unit());
+                    v_bf[at + d] = to_bf16(rand_unit());
+                }
+            }
+        }
+    }
 
     for (uint r = 0; r < max_rows; r++) {
         slots[r] = r % seqs;
@@ -223,6 +296,15 @@ static void run_case(
         for (size_t i = 0; i < kv_elems; i++) {
             k_bf[i] = to_bf16(-1.0f);
             kh_bf[i] = to_bf16(-1.0f);
+        }
+    }
+    // Edge mode 5: force +inf scores via positive K and large scale.
+    if (edge_mode == 5u) {
+        scale = 1.0e38f;
+        for (size_t i = 0; i < q_elems; i++) q_bf[i] = to_bf16(1.0f);
+        for (size_t i = 0; i < kv_elems; i++) {
+            k_bf[i] = to_bf16(1.0f);
+            kh_bf[i] = to_bf16(1.0f);
         }
     }
 
@@ -270,7 +352,7 @@ static void run_case(
         g.before = keys;
         g.after = 0u;
         g.sink_mode = sink_mode;
-        g.kept_param = ILS_PAGED ? pages_per_slot : keys;
+        g.kept_param = kept_param;
         g.page_shift = page_shift;
         g.page_mask = page_mask;
 
@@ -340,11 +422,11 @@ static void run_case(
                 }
                 double denom = 0.0;
                 if (sink_mode != 0u && as_uint(sink_v) != 0xff800000u) {
-                    denom = exp((double)sink_v - (double)best);
+                    denom = ref_exp_delta((double)sink_v, (double)best);
                 }
                 for (uint i = 0; i < n_valid; i++) {
                     if (as_uint(scores[i]) != 0xff800000u) {
-                        denom += exp((double)scores[i] - (double)best);
+                        denom += ref_exp_delta((double)scores[i], (double)best);
                     }
                 }
                 double acc_ref[256];
@@ -352,7 +434,7 @@ static void run_case(
                 if (any_hit && denom > 0.0) {
                     for (uint i = 0; i < n_valid; i++) {
                         if (as_uint(scores[i]) != 0xff800000u) {
-                            double w = exp((double)scores[i] - (double)best) / denom;
+                            double w = ref_exp_delta((double)scores[i], (double)best) / denom;
                             for (uint d = 0; d < 256u; d++) {
                                 acc_ref[d] += w * (double)ref_kv(v_bf, vh_bf, slot, js[i], kvh, d);
                             }
@@ -387,7 +469,13 @@ static void run_case(
 
     printf("RESULT %.9e %llu %llu %llu\n", max_abs, rowinv_diff, nan_mismatch, checked);
     free(row0_snap);
-    free(q_bf); free(k_bf); free(v_bf); free(kh_bf); free(vh_bf);
+    free(q_bf);
+    release_kv(k_bf, kv_elems * sizeof(ushort), sparse);
+    release_kv(v_bf, kv_elems * sizeof(ushort), sparse);
+    if (!sparse) {
+        free(kh_bf);
+        free(vh_bf);
+    }
     free(ids); free(slots); free(pos); free(table); free(sinks);
 }
 
@@ -533,4 +621,110 @@ pub fn run_listed(
         ));
     }
     Ok(stats)
+}
+
+const HELPER_C: &str = r#"#include <float.h>
+#include <math.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+typedef uint16_t ushort;
+typedef uint32_t uint;
+
+static inline uint as_uint(float f) { uint u; memcpy(&u, &f, 4); return u; }
+static inline float as_float(uint u) { float f; memcpy(&f, &u, 4); return f; }
+#define fma(a, b, c) fmaf((a), (b), (c))
+#define exp(x) expf(x)
+#define global
+#define local
+#define kernel
+
+#include "kernel.cl"
+
+static int bits_eq(float a, float b) { return as_uint(a) == as_uint(b); }
+
+int main(void) {
+    // Equal infinite maxima weigh one where difference is NaN.
+    if (!bits_eq(ils_exp_delta(INFINITY, INFINITY), 1.0f)) return 1;
+    if (!isnan(expf(INFINITY - INFINITY))) return 2;
+    for (uint i = 0u; i < 4096u; i++) {
+        float a = (float)(int)(i * 37u % 509u) - 254.0f;
+        float b = (float)(int)(i * 91u % 509u) - 254.0f;
+        if (!bits_eq(ils_exp_delta(a, b), expf(a - b))) return 3;
+    }
+    // A zero old weight drops a non-finite accumulator.
+    if (!bits_eq(ils_mix(1.0f, 2.0f, INFINITY, 0.0f), 2.0f)) return 4;
+    if (!bits_eq(ils_mix(1.0f, 2.0f, NAN, 0.0f), 2.0f)) return 5;
+    if (!bits_eq(ils_mix(0.0f, INFINITY, NAN, 0.0f), 0.0f)) return 6;
+    // A zero new weight keeps the scaled prior without v.
+    if (!bits_eq(ils_mix(0.0f, INFINITY, 4.0f, 0.5f), 2.0f)) return 7;
+    if (!bits_eq(ils_mix(0.0f, NAN, 4.0f, 0.5f), 2.0f)) return 8;
+    if (!isnan(fmaf(0.0f, INFINITY, 2.0f))) return 9;
+    for (uint i = 0u; i < 4096u; i++) {
+        float w = (float)(i % 17u) * 0.0625f + 0.0078125f;
+        float v = (float)(int)(i * 53u % 251u) - 125.0f;
+        float acc = (float)(int)(i * 29u % 199u) - 99.0f;
+        float old_s = (float)(i % 13u) * 0.0625f + 0.03125f;
+        if (!bits_eq(ils_mix(w, v, acc, old_s), fmaf(w, v, acc * old_s))) return 10;
+    }
+    // A zero old weight matches fma(w, v, acc * 0.0f).
+    for (uint i = 0u; i < 4096u; i++) {
+        float w = (float)(i % 17u) * 0.0625f + 0.0078125f;
+        float v = (i % 3u == 0u) ? -0.0f : ((float)(int)(i * 53u % 251u) - 125.0f);
+        float acc = ((i % 4u) == 0u)
+            ? -4.0f
+            : (((i % 4u) == 1u) ? 4.0f : ((float)(int)(i * 29u % 199u) - 99.0f));
+        if (!bits_eq(ils_mix(w, v, acc, 0.0f), fmaf(w, v, acc * 0.0f))) return 11;
+    }
+    // A zero old weight still drops a non-finite accumulator.
+    if (!bits_eq(ils_mix(1.0f, -0.0f, INFINITY, 0.0f), -0.0f)) return 12;
+    if (!bits_eq(ils_mix(0.5f, 2.0f, NAN, 0.0f), 1.0f)) return 13;
+    if (isnan(ils_mix(1.0f, 2.0f, INFINITY, 0.0f))) return 14;
+    if (isnan(ils_mix(1.0f, 2.0f, NAN, 0.0f))) return 15;
+    // Zero old and new weights clear a finite accumulator.
+    if (!bits_eq(ils_mix(0.0f, 1.0f, -4.0f, 0.0f), 0.0f)) return 16;
+    printf("OK\n");
+    return 0;
+}
+"#;
+
+/// Host-checks `ils_exp_delta` and `ils_mix` on their edge cases.
+pub fn listed_helper_edges() -> Result<(), String> {
+    let cc = cc_path().ok_or("no C compiler available")?;
+    let dir = Path::new("/tmp").join(format!("tessera-ils-helpers-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    std::fs::write(
+        dir.join("kernel.cl"),
+        include_str!("../listed_split.kernel"),
+    )
+    .map_err(|e| e.to_string())?;
+    let driver = dir.join("helpers.c");
+    std::fs::write(&driver, HELPER_C).map_err(|e| e.to_string())?;
+    let bin = dir.join("run");
+    let build = Command::new(cc)
+        .args(["-O2", "-Wno-unknown-pragmas", "-I"])
+        .arg(&dir)
+        .arg(&driver)
+        .args(["-lm", "-o"])
+        .arg(&bin)
+        .output()
+        .map_err(|e| e.to_string())?;
+    if !build.status.success() {
+        return Err(format!(
+            "cc failed:\n{}",
+            String::from_utf8_lossy(&build.stderr)
+        ));
+    }
+    let out = Command::new(&bin).output().map_err(|e| e.to_string())?;
+    let _ = std::fs::remove_dir_all(&dir);
+    if !out.status.success() {
+        return Err(format!(
+            "helper edges failed:\n{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        ));
+    }
+    Ok(())
 }
