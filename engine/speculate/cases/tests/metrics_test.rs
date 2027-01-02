@@ -223,3 +223,19 @@ fn dflash_overlap_metrics() {
     drop(parked);
     assert_eq!((RUNNING.get(), WAITING.get()), (0, 0));
 }
+
+/// A step time feeds its total and its histogram.
+#[test]
+fn step_times_observed() {
+    let _lock = metrics_lock();
+    use tessera_engine::SpecStats;
+    use tessera_engine_settings::spec_time::{DRAFT_SECONDS, VERIFY_SECONDS};
+    let seen = || [&DRAFT_SECONDS, &VERIFY_SECONDS].map(|h| (h.count(), h.sum()));
+    let [draft, verify] = seen();
+    SpecStats::record_draft_ms(3.0);
+    SpecStats::record_draft_ms(f64::NAN);
+    SpecStats::record_verify_ms(60.0);
+    let [d, v] = seen();
+    assert_eq!((d.0 - draft.0, d.1 - draft.1), (1, 3_000));
+    assert_eq!((v.0 - verify.0, v.1 - verify.1), (1, 60_000));
+}
