@@ -183,6 +183,37 @@ fn few_row_kernels_multiply() {
 }
 
 #[test]
+fn tile_kernels_multiply() {
+    let dense = chain(&[Dim::bounded(Rows, 16)], 640, 192, 1);
+    let batched = matmul_graph(&[3, 0, 640], &[3, 144, 640], Some(&[3, 144, 640]));
+    // The last tiles overlap, and the cores repeat their program.
+    let uneven = "rows=5 outputs=80 pass_in=256";
+    let joined = "rows=6 outputs=144 pass_in=256 joined=2 row_parts=3 x_units=1 out_ring=1";
+    let single = "rows=3 outputs=640 buffers=2 row_parts=2 product_shift=3 least_together=0";
+    for form in ["bf16", "mxfp4p", "mxfp8p", "nvfp4p"] {
+        let pins = Pins::all(named(form).unwrap()).activations(BF16_FORM);
+        for (g, steps, kv) in [
+            (&dense, 2, uneven),
+            (&dense, 2, single),
+            (&batched, 1, joined),
+        ] {
+            if form == "mxfp4p" && steps == 1 {
+                continue;
+            }
+            let mut p = Parity::new(g, pins.clone());
+            p.device.knobs.parse("ax8860_matmul:tiles=2").unwrap();
+            for k in format!("{kv} least_rows=4 tries=1").split_whitespace() {
+                let knob = format!("maix2027_matmul_tiles:{k}");
+                p.device.knobs.parse(&knob).unwrap();
+            }
+            let x = p.inputs(&[(Rows, 12)]);
+            let rules = ["ax8860_matmul"; 2];
+            assert!(p.step(&[(Rows, 12)], &x, &rules[..steps]) < 5e-3);
+        }
+    }
+}
+
+#[test]
 fn quantized_beats_bf16() {
     let auto = "ax8860_matmul:split_rows=0";
     for m in [1u64, 64] {
@@ -192,7 +223,8 @@ fn quantized_beats_bf16() {
         }
     }
     let fast = sim_cycles("nvfp4p", 512, 5120, 576, auto);
-    assert!(fast * 1.5 < sim_cycles("nvfp4p", 512, 5120, 576, "ax8860_matmul:split_rows=1"));
+    let slow = sim_cycles("nvfp4p", 512, 5120, 576, "ax8860_matmul:tiles=0");
+    assert!(fast * 1.1 < slow, "{fast} {slow}");
 }
 
 #[test]

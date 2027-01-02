@@ -173,11 +173,13 @@ impl StepPlan {
         if passes >= MIN_LOOP_PASSES { passes } else { 1 }
     }
 
+    /// Passes of each core.
+    fn core_passes(&self) -> Vec<usize> {
+        self.cores.iter().map(|c| self.looped(c.blocks)).collect()
+    }
+
     fn passes(&self) -> usize {
-        self.cores
-            .iter()
-            .map(|c| self.looped(c.blocks))
-            .fold(1, usize::max)
+        self.core_passes().into_iter().fold(1, usize::max)
     }
 
     fn fits(&self, all_ocm: bool, n_cores: usize) -> bool {
@@ -439,7 +441,8 @@ fn build_step_plan(s: Shape, c: TileCfg, tune: &GemmTune) -> StepPlan {
 
 struct Built {
     text: &'static str,
-    passes: usize,
+    /// Passes of each core.
+    passes: Vec<usize>,
     tm: usize,
     tn: usize,
     tk: usize,
@@ -613,7 +616,7 @@ fn compile_variant(
                             if let Some(text) = KERNEL.exact_with(tree, &params, &c) {
                                 return Some(Built {
                                     text,
-                                    passes: plan.passes(),
+                                    passes: plan.core_passes(),
                                     tm,
                                     tn,
                                     tk: tile_k,
@@ -796,7 +799,7 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
             allow_loop: true,
         };
         if let Some(built) = compile_with_fallback(tree, s, v, &tune) {
-            let looped = built.passes > 1;
+            let looped = built.passes.iter().any(|&p| p > 1);
             let idx = drafts.len();
             let d = make_draft(tree, at, x, w, built, s, out_len);
             drafts.push(if idx == 0 { d } else { d.choice(idx) });

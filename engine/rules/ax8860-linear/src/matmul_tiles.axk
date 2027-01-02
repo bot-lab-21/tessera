@@ -1,0 +1,324 @@
+# out[b, r, o] = sum over i of a[b, r, i] * w[b, o, i]
+# 0=bf16, 1=mxfp4p, 2=mxfp8p, 3=nvfp4p
+kernel matmul_tiles
+
+param n_cores = 4 in [1, 4]
+param batches = 1
+param batch = 1
+param inputs = 4096
+param outputs = 4096
+param stored_outputs = 4096
+param format = 2 in 0..=3
+param fp32_inputs = 0 in [0, 1]
+param fp32_results = 0 in [0, 1]
+# Rows of one tile.
+param rows = 512 in 1..=1024
+# Outputs of one tile. Their sums stay in OCM.
+param tile_outputs = 1024
+# Inputs of one CONV pass.
+param pass_in = 768
+# Passes with one weight load.
+param joined = 1
+# Weight loads in OCM.
+param buffers = 8
+# Weight loads that start before their products.
+param ahead = 6
+# Passes of inputs in OCM.
+param x_buffers = 2
+# Output tiles in OCM.
+param out_ring = 4
+# Products that divide the rows of one weight load.
+param row_parts = 1 in 1..=4
+# Products of BF16 weights in OCM before their sum.
+param pieces = 4
+# SDMA units that load the rows of one pass.
+param x_units = 2 in [1, 2]
+# 1: each core starts at other inputs.
+param turned_cores = 0 in [0, 1]
+# Products between the first products of two cores.
+param product_shift = 0
+# 1: all cores start together.
+param together = 0 in [0, 1]
+# Tiles of one core.
+param passes = 1
+
+include "constants"
+
+cores n_cores
+
+let quant = format != 0
+let group = 32 * (format == 1 || format == 2) + 16 * (format == 3) + inputs * (format == 0)
+# Bytes of 16 weights.
+let code_16 = 32 * (format == 0) + 16 * (format == 2) + 8 * (format == 1 || format == 3)
+let code_row = inputs / 16 * code_16
+let scale_row = inputs / group * quant
+let header = 128 * (format > 1)
+let parts = div_ceil(inputs, pass_in)
+let loads = div_ceil(parts, joined)
+let products = div_ceil(tile_outputs, 128)
+let groups = loads * products
+let load_in = min(pass_in * joined, inputs)
+let min_t = 16 * (format != 3) + 32 * (format == 3)
+let s_cap = max(min_t, pass_in / group)
+let ls_cap = max(load_in / group, (min(parts, joined) - 1) * (pass_in / group) + min_t)
+let p_scale_bytes = 128 * (format != 2) + 512 * (format == 2)
+let x_slots = min(loads * joined, x_buffers)
+let slots = min(products, out_ring)
+# First load, and the turn of the short load.
+let first_load = core * loads / cores * turned_cores
+let short_turn = (loads - 1 - first_load + loads) % loads
+let short = loads * joined - parts
+let row_tiles = div_ceil(batch, rows)
+let out_tiles = div_ceil(outputs, tile_outputs)
+let tiles = batches * row_tiles * out_tiles
+
+assert pass_in <= inputs && joined <= parts && x_buffers >= joined, "the inputs of one load must fit"
+assert ahead < buffers, "the loads ahead need buffers"
+assert row_parts <= rows, "each product needs a row"
+assert format != 1 || batches == 1, "mxfp4p has one matrix"
+assert tiles >= cores && passes == div_ceil(tiles, cores), "passes must cover all tiles"
+assert (outputs - tile_outputs) % 16 == 0 || out_tiles == 1, "a tile must start at a full beat"
+
+if fp32_inputs == 1 {
+    input a fp32[batches * batch, inputs]
+} else {
+    input a bf16[batches * batch, inputs]
+}
+input w u8[header + batches * stored_outputs * (code_row + scale_row)]
+if fp32_results == 1 {
+    output out fp32[batches * batch, outputs]
+} else {
+    output out bf16[batches * batch, outputs]
+}
+
+const unity = conv.scale(1.0)
+const unity32 = teng.fp32(1.0)
+
+include "quant_parts.axk"
+
+# One pass of a product with group scales.
+def quant_pass(to, xs, weights, prms, part, j, n, turn, unit) {
+    if format == 2 {
+        let wf = fp8[128, load_in] of weights
+        run_conv(to, xs, wf[:, pass_in * j..+n], prms, part, turn, parts, unit)
+    } else {
+        let wf = fp4[128, load_in] of weights
+        run_conv(to, xs, wf[:, pass_in * j..+n], prms, part, turn, parts, unit)
+    }
+}
+
+# Loads the inputs of pass `p` at turn `q`.
+def load_inputs(a_at, x, wide, one32, p, q) {
+    let n = min(pass_in, inputs - pass_in * p)
+    let to = x[q % x_slots]
+    let units = min(x_units, rows)
+    for s in 0..units {
+        let first = s * rows / units
+        let count = (s + 1) * rows / units - first
+        if fp32_inputs == 1 {
+            wide[q % 2][first..+count, ..n] = load a_at[first..+count, pass_in * p..+n] on sdma[(q + s) % 2]
+        } else {
+            to[first..+count, ..n] = load a_at[first..+count, pass_in * p..+n] on sdma[(q + s) % 2]
+        }
+    }
+    if fp32_inputs == 1 {
+        to[:, ..n] = teng.mul(wide[q % 2][:, ..n], one32) on teng[q % 4]
+    }
+}
+
+# Stores the results of product `i`.
+def store_results(to, result, raw, scale, i) {
+    let row = 128 * ((i + core * product_shift) % products)
+    let width = min(128, tile_outputs - row)
+    if format == 3 {
+        result[:] = teng.mul(raw, scale[:, ..1]) on teng[i % 4]
+    }
+    to[:, row..+width] = store result[:, ..width] on sdma[i % 2]
+}
+
+# One pass of a product with BF16 weights.
+def bf16_pass(result, total, xs, wf, one, piece, turn, unit) {
+    if parts == 1 {
+        result[:] = conv.bf16(xs, wf, one) on conv[unit]
+    } else {
+        if turn == 0 {
+            total[:] = conv.bf16(xs, wf, one) on conv[unit]
+        } else {
+            piece[:] = conv.bf16(xs, wf, one) on conv[unit]
+            if turn == parts - 1 {
+                result[:] = teng.add(total, piece) on teng[unit]
+            } else {
+                total[:] = teng.add(total, piece) on teng[unit]
+            }
+        }
+    }
+}
+
+def run_tile(a_at, codes_at, scales_at, out_at) {
+    one = load unity
+    one32 = load unity32
+    tbl = load scale_table
+    buffer ts_line fp32[1, 8]
+    if format == 3 {
+        let ts_dram = fp32[1, 8] of w[32..+32]
+        ts_line[:] = load ts_dram on sdma[0]
+    }
+    buffer x[x_slots] bf16[rows, pass_in]
+    let wide_in = fp32_inputs == 1
+    buffer wide[1 + wide_in] fp32[rows * wide_in + (wide_in == 0), pass_in * wide_in + 8 * (wide_in == 0)]
+    buffer weights[buffers] u8[128, load_in / 16 * code_16]
+    buffer results[slots] u8[rows, 256 * (1 + fp32_results)]
+    # One load needs few sums.
+    let held = products * (loads > 1) + slots * (loads == 1)
+    let part_rows = div_ceil(rows, row_parts)
+    let added = quant == 0 && parts > 1
+    buffer total[held * row_parts * added + (added == 0)] fp32[part_rows * added + (added == 0), 128]
+    buffer piece[pieces * added + (added == 0)] fp32[part_rows * added + (added == 0), 128]
+    let chained = quant && parts > 1
+    buffer partial[held * row_parts * chained + (chained == 0)] fp32[div_ceil(part_rows, 8) * 8 * chained + (chained == 0), 128]
+    buffer raw[slots * (format == 3) + (format != 3)] fp32[rows * (format == 3) + (format != 3), 128]
+    let preps = buffers * quant + (quant == 0)
+    buffer scales[preps] u8[128, ls_cap]
+    buffer long[preps] fp4[128, 4 * s_cap * (format != 3) + 4 * (format == 3)]
+    buffer turned[preps] fp8[s_cap * (1 + (format != 3)), 128]
+    buffer packed[preps] u8[s_cap * (format == 1) + (format != 1), 128, 1]
+    buffer wide_s[preps] fp32[pass_in / group * (format == 2) + (format != 2), 128]
+    buffer params[preps] u8[512 + p_scale_bytes * (pass_in / group)]
+    for step in 0..groups + ahead {
+        for q in 0..loads * joined {
+            # A pass replaces another one after its last product.
+            let swap = ((q - x_slots) / joined + 1) * products + ahead
+            let p = (q / joined + first_load) % loads * joined + q % joined
+            if p < parts && step == swap * (q >= x_slots) + min(4, ahead) * (q > 0 && q < x_slots) {
+                load_inputs(a_at, x, wide, one32, p, q)
+            }
+        }
+        if step < groups {
+            let of = load_in * ((step / products + first_load) % loads)
+            let line = min(load_in, inputs - of)
+            let row = 128 * ((step + core * product_shift) % products)
+            let width = min(128, tile_outputs - row)
+            let to = weights[step % buffers]
+            to[..width, ..line / 16 * code_16] = load codes_at[row..+width, of / 16 * code_16..+line / 16 * code_16] on sdma[step % 2]
+            if quant {
+                scales[step % buffers][..width, ..line / group] = load scales_at[row..+width, of / group..+line / group] on sdma[step % 2]
+            }
+        }
+        if step >= ahead {
+            let g = step - ahead
+            let l = g / products
+            let i = g % products
+            let buf = g % buffers
+            let os = i % slots
+            let from = (l + first_load) % loads * joined
+            for j in 0..min(joined, parts - from) {
+                let p = from + j
+                let q = l * joined + j
+                let n = min(pass_in, inputs - pass_in * p)
+                # Passes of the same product before this one.
+                let turn = q - short * (short_turn < l)
+                let s_line = n / group
+                if quant {
+                    prep_scales(scales[buf], long[buf], turned[buf], packed[buf], wide_s[buf], params[buf], tbl, one32, pass_in / group * j, s_line, max(min_t, s_line), g % 4)
+                }
+                for r in 0..row_parts {
+                    let first = r * rows / row_parts
+                    let here = first..+(r + 1) * rows / row_parts - first
+                    let count = (r + 1) * rows / row_parts - first
+                    let xs = x[q % x_slots][here, ..n]
+                    let hold = i % held * row_parts + r
+                    if quant {
+                        let unit = (g * row_parts + r) % 4
+                        let prms = params[buf][..512 + p_scale_bytes * s_line]
+                        let part = partial[hold * chained][..div_ceil(count, 8) * 8 * chained + (chained == 0), :]
+                        if format == 3 {
+                            quant_pass(raw[os][here, :], xs, weights[buf], prms, part, j, n, turn, unit)
+                        } else {
+                            if fp32_results == 1 {
+                                let to = fp32[rows, 128] of results[os]
+                                quant_pass(to[here, :], xs, weights[buf], prms, part, j, n, turn, unit)
+                            } else {
+                                let to = bf16[rows, 128] of results[os]
+                                quant_pass(to[here, :], xs, weights[buf], prms, part, j, n, turn, unit)
+                            }
+                        }
+                    } else {
+                        let job = (g * joined + j) * row_parts + r
+                        let wf = bf16[128, load_in] of weights[buf]
+                        let total_at = total[hold * added][..count * added + (added == 0), :]
+                        let piece_at = piece[job % pieces * added][..count * added + (added == 0), :]
+                        if fp32_results == 1 {
+                            let to = fp32[rows, 128] of results[os]
+                            bf16_pass(to[here, :], total_at, xs, wf[:, pass_in * j..+n], one, piece_at, turn, job % 4)
+                        } else {
+                            let to = bf16[rows, 128] of results[os]
+                            bf16_pass(to[here, :], total_at, xs, wf[:, pass_in * j..+n], one, piece_at, turn, job % 4)
+                        }
+                    }
+                }
+            }
+            if l == loads - 1 {
+                let raw_at = raw[os * (format == 3)]
+                if fp32_results == 1 {
+                    store_results(out_at, fp32[rows, 128] of results[os], raw_at, ts_line, i)
+                } else {
+                    store_results(out_at, bf16[rows, 128] of results[os], raw_at, ts_line, i)
+                }
+            }
+        }
+    }
+}
+
+# Tile `core`, without a loop.
+def run_one() {
+    let first = core / (row_tiles * out_tiles) * batch + min(core / out_tiles % row_tiles * rows, batch - rows)
+    let from = core / (row_tiles * out_tiles) * stored_outputs + min(core % out_tiles * tile_outputs, outputs - tile_outputs)
+    let to = min(core % out_tiles * tile_outputs, outputs - tile_outputs)
+    let codes = u8[tile_outputs, code_row] of w[header + from * code_row..+tile_outputs * code_row]
+    let codes_end = header + batches * stored_outputs * code_row
+    if quant {
+        let scales = u8[tile_outputs, scale_row] of w[codes_end + from * scale_row..+tile_outputs * scale_row]
+        run_tile(a[first..+rows, :], codes, scales, out[first..+rows, to..+tile_outputs])
+    } else {
+        run_tile(a[first..+rows, :], codes, codes, out[first..+rows, to..+tile_outputs])
+    }
+}
+
+if together == 1 {
+    segment {
+        exchange
+    }
+}
+if passes == 1 {
+    segment {
+        run_one()
+    }
+} else {
+    # Words: inputs, codes, scales, outputs, next line, end.
+    let steps = s32[cores * (passes + 1), 8] of tile_steps
+    segment {
+        keep buffer pass s32[8]
+        pass[:] = load steps[core * (passes + 1), :] on sdma[0]
+    }
+    segment until pass[7] {
+        let codes = u8[tile_outputs, code_row] at w + pass[1]
+        let scales = u8[tile_outputs, scale_row * quant + (quant == 0)] at w + pass[2]
+        if fp32_inputs == 1 {
+            let rows_at = fp32[rows, inputs] at a + pass[0]
+            if fp32_results == 1 {
+                run_tile(rows_at, codes, scales, fp32[rows, outputs] at out + pass[3])
+            } else {
+                run_tile(rows_at, codes, scales, bf16[rows, outputs] at out + pass[3])
+            }
+        } else {
+            let rows_at = bf16[rows, inputs] at a + pass[0]
+            if fp32_results == 1 {
+                run_tile(rows_at, codes, scales, fp32[rows, outputs] at out + pass[3])
+            } else {
+                run_tile(rows_at, codes, scales, bf16[rows, outputs] at out + pass[3])
+            }
+        }
+        let next = s32[8] at steps + pass[4]
+        pass[:] = load next on sdma[0]
+    }
+}

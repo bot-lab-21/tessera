@@ -1,7 +1,7 @@
 //! AX8860P matmul lowering rule for BF16 and planar quantized weights.
 
 use crate::cost::{CostCtx, PlanCfg, SIM_COST, SimCost};
-use crate::folds;
+use crate::{folds, tiles};
 use tessera_ax8860_axk::{AxKernel, Axk, Const, LACKS, is_bf16};
 use tessera_graph::{Op, View};
 use tessera_lower::form::Load as Stored;
@@ -79,6 +79,10 @@ tessera_lower::knob_table! {
     dual_x = 1, knob 0..=1;
     // Maximum parallel K-pass splits for quantized kernels.
     k_splits = 4, knob 1..=4;
+    // Row tiles: 0 never, 1 if faster, 2 always.
+    tiles = 1, knob 0..=2;
+    // Percent of the tile time that other scores can have.
+    tiles_sim_pct = 170, knob 100..=300;
     // Narrow products: 1 if they divide the outputs equally.
     narrow = 1, knob 0..=1;
     // Few-row kernels: 0 never, 1 if faster, 2 always.
@@ -147,7 +151,7 @@ impl Kind {
         }
     }
 
-    fn input_step(self) -> usize {
+    pub(crate) fn input_step(self) -> usize {
         match self {
             Self::Bf16 => STEP,
             Self::Mxfp8p => 32,
@@ -748,6 +752,12 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let fp32 = (fp32_inputs, fp32_results);
     let total_m = site.batches * site.m;
     let work = total_m * site.n;
+    let forms = ([x_form, site.w_form], out_form);
+    let tiled = if tune.tiles() == 0 {
+        None
+    } else {
+        tiles::best(tree, kind, &site, fp32, kind.pass_inputs(&tune), forms)
+    };
     let kernel = |text, rows| AxKernel {
         name: kind.name(),
         text,
@@ -760,39 +770,46 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         let load = kernel(text, rows).load(total_m);
         load.map_or(f64::INFINITY, |l| l.trip.float)
     };
-    let limits = folds::Limits {
-        pass_in: kind.pass_inputs(&tune),
-        rows: tune.max_rows(),
-    };
-    let few = if tune.folds() > 0 {
-        folds::best(tree, kind, &site, fp32, &limits, &time)
-    } else {
-        None
-    };
-    // The fastest kernel bounds the score of the others.
-    let mut limit = f64::INFINITY;
+    let fastest = tiled.as_ref().map_or(f64::INFINITY, |t| t.0);
     let mut built = Vec::new();
-    if let Some((cycles, text, rows)) = few {
-        let unsure = site.m > tune.sure_rows() || folds::uneven_channels(kind, site.k);
-        let percent = if unsure {
-            tune.unsure_sim_pct()
-        } else {
-            tune.folds_sim_pct()
+    if tiled.is_none() || tune.tiles() != 2 {
+        let limits = folds::Limits {
+            pass_in: kind.pass_inputs(&tune),
+            rows: tune.max_rows(),
+            cycles: fastest,
         };
-        limit = cycles * percent as f64 / 100.0;
-        built.push((text, rows));
+        let few = if tune.folds() > 0 {
+            folds::best(tree, kind, &site, fp32, &limits, &time)
+        } else {
+            None
+        };
+        // The fastest kernels bound the score of the others.
+        let mut limit = fastest * tune.tiles_sim_pct() as f64 / 100.0;
+        if let Some((cycles, text, rows)) = few {
+            let unsure = site.m > tune.sure_rows() || folds::uneven_channels(kind, site.k);
+            let percent = if unsure {
+                tune.unsure_sim_pct()
+            } else {
+                tune.folds_sim_pct()
+            };
+            limit = limit.min(cycles * percent as f64 / 100.0);
+            built.push((text, rows));
+        }
+        if built.is_empty() || tune.folds() != 2 {
+            built.extend(build_kernels(tree, kind, &site, fp32, &tune, limit));
+        }
     }
-    if built.is_empty() || tune.folds() != 2 {
-        built.extend(build_kernels(tree, kind, &site, fp32, &tune, limit));
-    }
-    let compare = built.len() > 1;
+    let compare = built.len() > 1 || tiled.is_some();
     let make = |(text, rows)| {
         let cycles = if compare { time(text, rows) } else { 0.0 };
         let draft = Draft::new(kernel(text, rows), [site.x, site.w], work);
         (cycles, draft)
     };
-    let drafts = built.into_iter().map(make);
-    let best = drafts.min_by(|a, b| a.0.total_cmp(&b.0))?;
+    let mut drafts: Vec<(f64, Draft)> = built.into_iter().map(make).collect();
+    if let Some((cycles, kernel)) = tiled {
+        drafts.push((cycles, Draft::new(kernel, [site.x, site.w], work)));
+    }
+    let best = drafts.into_iter().min_by(|a, b| a.0.total_cmp(&b.0))?;
     Some(vec![best.1])
 }
 

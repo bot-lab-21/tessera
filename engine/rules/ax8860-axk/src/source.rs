@@ -1,6 +1,6 @@
 //! Kernel files, compiled once for each set of parameters.
 
-use crate::kernel::LANES;
+use crate::{kernel::LANES, time};
 use npu_tinyc::compile::{Source, flatten};
 use std::collections::BTreeMap;
 use std::sync::Mutex;
@@ -89,8 +89,11 @@ impl Axk {
         let text = flatten(self.text, &read, &defines).expect("the kernel file parses");
         let source = Source::parse(&text).expect("the kernel file parses");
         // Too large for OCM is an error here.
-        let fits = source.module(&[]).is_ok();
-        let text = fits.then(|| &*Box::leak(text.into_boxed_str()));
+        let text = source.module(&[]).ok().map(|module| {
+            let text: &'static str = Box::leak(text.into_boxed_str());
+            time::keep(text, module);
+            text
+        });
         built.insert(key, text);
         text
     }

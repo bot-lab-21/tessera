@@ -1,7 +1,9 @@
 //! Kernel times from the device model.
 
 use npu_sim::timing::{Costs, simulate};
-use npu_tinyc::{asm::write_axmodel, compile::Source};
+use npu_tinyc::asm::{Module, write_axmodel};
+use npu_tinyc::compile::Source;
+use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 use tessera_lower::{Load, Ops};
@@ -11,6 +13,24 @@ type Cycles = Arc<Vec<Vec<f64>>>;
 
 /// Cycles by kernel text.
 static CYCLES: Mutex<BTreeMap<&'static str, Cycles>> = Mutex::new(BTreeMap::new());
+
+thread_local! {
+    /// The last kernel that this thread compiled.
+    static LAST: Cell<Option<(&'static str, Module)>> = const { Cell::new(None) };
+}
+
+/// Keeps `module` until the next kernel, to find its time.
+pub(crate) fn keep(text: &'static str, module: Module) {
+    LAST.set(Some((text, module)));
+}
+
+/// The module of `text`, from `LAST` if possible.
+fn module(text: &'static str) -> Result<Module, String> {
+    match LAST.take() {
+        Some((last, module)) if last == text => Ok(module),
+        _ => Source::parse(text)?.module(&[]),
+    }
+}
 
 /// Passes to simulate before each pass adds the same time.
 const PASSES: usize = 3;
@@ -50,8 +70,7 @@ fn core_cycles(text: &'static str, most: usize) -> Cycles {
         }
         cycles.clone_from(before);
     }
-    let program = Source::parse(text)
-        .and_then(|source| source.module(&[]))
+    let program = module(text)
         .and_then(|module| write_axmodel(&module))
         .expect("a rule's kernel compiles");
     for passes in cycles.len() + 1..=most {

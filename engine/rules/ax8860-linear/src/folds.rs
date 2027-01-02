@@ -3,14 +3,13 @@
 use crate::cost::{DRAM_PERIOD, OCM_MAIN};
 use crate::fold_time::Outline;
 use crate::matmul::{JOB_OUTPUTS, Kind, MAX_ROWS, QUANT_PARTS, STEP, Site};
+use crate::tiles::CODE_BYTES;
 use tessera_ax8860_axk::{Axk, Const};
 use tessera_lower::{Tree, plan_target};
 
 const SRC_FOLD: &str = include_str!("matmul_fold.axk");
 static KERNEL: Axk = Axk::including(SRC_FOLD, &[QUANT_PARTS]);
 
-/// OCM bytes for the microcode of one segment.
-const CODE_BYTES: usize = 0x65c00 - 0x800;
 /// Parts and passes have multiples of these inputs.
 const INPUT_STEP: usize = 64;
 
@@ -40,6 +39,8 @@ tessera_lower::knob_table! {
     near_pct = 103, knob 100..=1000;
     // The same if lines use the channels unequally.
     uneven_near_pct = 110, knob 100..=1000;
+    // Percent of the limit that a predicted time can have.
+    margin_pct = 115, knob 100..=1000;
     // Input parts of the last product.
     fold, knob 1..=8, unset;
     // Short passes at the end. Needs `tail_in`.
@@ -63,6 +64,8 @@ struct Plan {
 pub(crate) struct Limits {
     pub pass_in: usize,
     pub rows: usize,
+    /// Cycles of the best other kernel.
+    pub cycles: f64,
 }
 
 struct Search<'a> {
@@ -276,7 +279,8 @@ pub(crate) fn best(
     } else {
         (search.tune.tries(), search.tune.near_pct())
     };
-    let most = plans.first()?.0 * percent as f64 / 100.0;
+    let near = plans.first()?.0 * percent as f64 / 100.0;
+    let most = near.min(limits.cycles * search.tune.margin_pct() as f64 / 100.0);
     let mut best: Option<(f64, &'static str, usize)> = None;
     let mut sizes = Vec::new();
     for (predicted, plan) in &plans {

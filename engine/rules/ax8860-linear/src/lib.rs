@@ -10,4 +10,5 @@ pub mod monokernel;
 #[cfg(test)]
 mod ocm_test;
 pub mod pack;
+mod tiles;
 pub mod tiling;

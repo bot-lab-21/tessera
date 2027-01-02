@@ -510,14 +510,15 @@ impl CostCtx {
         let code_row = self.code_row();
         let act_elem = if self.kind == Kind::W4a8p { 1 } else { 2 };
         let out_beats_row = if self.fp32_results { 16.0 } else { 8.0 };
-        let weight_loads = self.m.div_ceil(rows);
         let turns = self.products.div_ceil(each);
         let beat = BEAT_BYTES as f64;
         let unit = self.sim.unit_latency;
         let mut prod_cycles = 0.0;
         let mut teng_red = 0.0;
-        for block in 0..weight_loads {
-            let r = rows.min(self.m - block * rows) as f64;
+        // Full row tiles have equal times.
+        let rest = self.m % rows;
+        for (tiles, r) in [(self.m / rows, rows), (rest.min(1), rest)] {
+            let (tiles, r) = (tiles as f64, r as f64);
             for p in 0..parts {
                 let pe = pass_in.min(self.k - p * pass_in);
                 let w_beats = (JOB_OUTPUTS * pe * code_row / self.k) as f64 / beat;
@@ -536,10 +537,11 @@ impl CostCtx {
                     Kind::Nvfp4p => 2.0 * unit + (JOB_OUTPUTS * (pe / 16) * 2) as f64 / beat,
                     Kind::W4a8p => 2.0 * unit + (JOB_OUTPUTS * (pe / 128) * 2) as f64 / beat,
                 };
-                prod_cycles += w_beats + in_beats.max(out_beats) + self.sim.conv_latency + prep;
+                let pass = w_beats + in_beats.max(out_beats) + self.sim.conv_latency + prep;
+                prod_cycles += tiles * pass;
             }
             if k_splits > 1 {
-                teng_red += (k_splits - 1) as f64 * (r * 16.0 + unit);
+                teng_red += tiles * (k_splits - 1) as f64 * (r * 16.0 + unit);
             }
         }
         let x_batches = turns * self.max_b_cnt(each);
