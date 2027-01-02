@@ -1,0 +1,215 @@
+# Batched query scoring when all rows in a pass share one key slot.
+
+# Scales batched head weights into fp32 `w_u`.
+def scale_w_batch(w_u, w_in, one32, w_sc, u) {
+    if round_w == 1 {
+        buffer w_q bf16[row_batch, ih, 1]
+        w_q[:] = teng.mul(w_in, w_sc) on teng[u]
+        w_u[:] = teng.mul(w_q, one32) on teng[u]
+    } else {
+        w_u[:] = teng.mul(w_in, w_sc) on teng[u]
+    }
+}
+
+# Loads `row_batch` queries and head weights of unit `u`.
+def load_query_batch(q_u, w_u, q_long_u, pass, ri0, one32, w_sc, u) {
+    let qb3 = bf16[row_batch, ih, id] of q_u
+    if fp32_q == 1 {
+        let q_p = fp32[rows_per_pass, ih, id] at q + pass[0]
+        q_long_u[:] = load q_p[ri0..+row_batch, :, :] on sdma[u % 2]
+        qb3[:] = teng.mul(q_long_u, one32) on teng[u]
+    } else {
+        let q_p = bf16[rows_per_pass, ih, id] at q + pass[0]
+        qb3[:] = load q_p[ri0..+row_batch, :, :] on sdma[u % 2]
+    }
+    if fp32_w == 1 {
+        let w_p = fp32[rows_per_pass, ih] at w + pass[1]
+        buffer w_f fp32[row_batch, ih, 1]
+        let line = fp32[row_batch, ih] of w_f
+        line[:] = load w_p[ri0..+row_batch, :] on sdma[(u + 1) % 2]
+        scale_w_batch(w_u, w_f, one32, w_sc, u)
+    } else {
+        let w_p = bf16[rows_per_pass, ih] at w + pass[1]
+        buffer w_b bf16[row_batch, ih, 1]
+        let line = bf16[row_batch, ih] of w_b
+        line[:] = load w_p[ri0..+row_batch, :] on sdma[(u + 1) % 2]
+        scale_w_batch(w_u, w_b, one32, w_sc, u)
+    }
+}
+
+# Batched query-key products for `row_batch` rows on unit `u`.
+def products_batch(to, q_u, keys, one, u) {
+    let qm = row_batch * ih
+    for rc in 0..div_ceil(qm, 1024) {
+        let rs = rc * 1024..min(rc * 1024 + 1024, qm)
+        let rlen = min(1024, qm - rc * 1024)
+        for part in 0..q_parts {
+            let some = most_inputs * part..min(most_inputs * part + most_inputs, id)
+            if part == 0 {
+                to[rs, :] = conv.bf16(q_u[rs, some], keys[:, some], one) on conv[u]
+            } else {
+                buffer more fp32[rlen, 128]
+                more[:] = conv.bf16(q_u[rs, some], keys[:, some], one) on conv[u]
+                to[rs, :] = teng.add(to[rs, :], more) on teng[u]
+            }
+        }
+    }
+}
+
+def fold_sum_batch(buf, n, u) {
+    if n > 1 {
+        let half = n / 2
+        buf[:, ..half, :] = teng.add(buf[:, ..half, :], buf[:, n - half..n, :]) on teng[u]
+        fold_sum_batch(buf, n - half, u)
+    }
+}
+
+# Weighted ReLU reduction across heads for `row_batch` rows.
+def weigh_batch(sums_u, raw_u, w_u, zero, u) {
+    let n = min(ih, 8)
+    raw_u[:] = teng.max(raw_u, zero) on teng[u]
+    sums_u[:] = teng.mul(raw_u[:, ..n, :], w_u[:, ..n, :]) on teng[u]
+    for gh in 1..div_ceil(ih, 8) {
+        let here = gh * 8..min(gh * 8 + 8, ih)
+        let cnt = min(8, ih - gh * 8)
+        sums_u[:, ..cnt, :] = teng.mul_add(raw_u[:, here, :], w_u[:, here, :], sums_u[:, ..cnt, :]) on teng[u]
+    }
+    fold_sum_batch(sums_u, n, u)
+}
+
+# Scores `group_rows` rows against shared key tiles.
+def score_shared_k(
+    scores, klens, marks, klen_h, safe, in_tiles, in_rows, mores,
+    k_begins, pos_vals, row_ok, out_p, pass, facts, from_key, from_block,
+    ramp, none, r0, first_k, one, one32, w_sc, zero, half, m_one,
+    s_cap, s_floor, wide, rf, rm1, inv_r, sh_r, base_w
+) {
+    buffer q_b[teng_units] bf16[row_batch * ih, id]
+    buffer q_long_b[teng_units] fp32[fp32_q * (row_batch - 1) + 1, fp32_q * (ih - 1) + 1, id]
+    buffer w_b[teng_units] fp32[row_batch, ih, 1]
+    buffer ks_s[2] bf16[128, id]
+    buffer longs_s[2] fp32[1 + fp32_k * 127, id]
+    buffer raw_s[2 * teng_units] fp32[row_batch * ih, 128]
+    buffer sums_s[teng_units] fp32[row_batch, min(ih, 8), 128]
+    buffer sc_s[teng_units] fp32[row_batch, 128]
+    buffer room_s[teng_units] fp32[row_batch, 128]
+    buffer news_s[teng_units] fp32[row_batch, 128]
+    buffer klen_h_b[teng_units] fp32[row_batch, 1]
+    for u in 0..teng_units {
+        if scored {
+            load_query_batch(q_b[u], w_b[u], q_long_b[u], pass, r0 + u * row_batch, one32, w_sc, u)
+        }
+        for b in 0..row_batch {
+            let ri = r0 + u * row_batch + b
+            buffer p1 fp32[1, 8]
+            buffer klen fp32[1, 8]
+            p1[:] = teng.add(pos_vals[ri..+1, :], one32) on teng[u]
+            div_floor_u(klen, p1[:, ..1], inv_r, sh_r, rf, rm1, base_w, one32, zero, m_one, u)
+            klen[:] = teng.mul(klen, row_ok[ri..+1, :]) on teng[u]
+            klens[u][b..+1, :] = teng.mul(klen, one32) on teng[u]
+            klen_h[u][:] = teng.sub(klen, half) on teng[u]
+            if all_keys == 1 {
+                store_first(out_p[ri, ..topk], klen[:, ..1], one32, topk, take_k, ramp, none, u, u)
+            }
+            if cand_topk > 0 && all_found == 1 && (ways == 1 || core == 0) {
+                bsf = load bs_f
+                store_first(out_p[ri, topk..], klen[:, ..1], bsf, cand_topk, take_b, ramp, none, u, u)
+            }
+            if spans > 1 {
+                klen_h[u][:] = teng.sub(klen_h[u], from_key) on teng[u]
+            }
+            klen_h_b[u][b..+1, :] = teng.mul(klen_h[u][:, ..1], one32) on teng[u]
+        }
+    }
+    if scored {
+        for t in 0..div_ceil(max_cols, 128) {
+            let at = t * 128
+            let kb = t % 2
+            load_keys(ks_s[kb], longs_s[kb], k_begins[0, ..1], at, safe[0], zero, one32, t % 4, t)
+            for u in 0..teng_units {
+                products_batch(raw_s[kb * teng_units + u], q_b[u], ks_s[kb], one, u)
+            }
+            for u in 0..teng_units {
+                let raw3 = fp32[row_batch, ih, 128] of raw_s[kb * teng_units + u]
+                weigh_batch(sums_s[u], raw3, w_b[u], zero, u)
+                sc_s[u][:] = teng.min(sums_s[u][:, 0, :], s_cap) on teng[u]
+                sc_s[u][:] = teng.max(sc_s[u], s_floor) on teng[u]
+                room_s[u][:] = teng.sub(klen_h_b[u], ramp[:, at..+128]) on teng[u]
+                if uneven {
+                    news_s[u][:] = teng.sub(ramp[:, at..+128], facts[9..10, :]) on teng[u]
+                    news_s[u][:] = teng.add(news_s[u], half) on teng[u]
+                    room_s[u][:] = teng.min(room_s[u], news_s[u]) on teng[u]
+                }
+                scores[u][:, first_k + at..+128] = teng.mul_min(room_s[u], wide, sc_s[u]) on teng[u]
+            }
+        }
+    }
+    if masked == 1 {
+        for b in 0..row_batch {
+            for u in 0..teng_units {
+                let ri = r0 + u * row_batch + b
+                mark_blocks(marks[u], in_tiles, in_rows, mores, pass, ri, from_block, ramp, u)
+                hide_blocks(scores[u][b..+1, first_k..+live_blk_cols], marks[u], wide, half, u)
+            }
+        }
+    }
+}
+
+# Cooperative 4-core single-span scoring of one row slice.
+def coop_score_row(r, k_begins, klens_all, ramp) {
+    one = load one_scale
+    one32 = load unity32
+    w_sc = load w_scale
+    zero = load zero32
+    half = load half32
+    ncap = load neg_cap
+    s_cap = load score_cap
+    s_floor = load score_floor
+    wide = load far
+    let c_cols = cols_pad / 4
+    let c_col0 = core * c_cols
+    let c_span = min(c_cols / parts, products * 128)
+    buffer q_r bf16[ih, id]
+    buffer q_f fp32[fp32_q * (ih - 1) + 1, id]
+    buffer w_r fp32[ih, 1]
+    load_qw(q_r, w_r, q_f, q[r, :, :], w[r, :], one32, w_sc, 0)
+    buffer klen_h fp32[1, 8]
+    klen_h[:] = teng.sub(klens_all[r..+1, :], half) on teng[0]
+    buffer raw[parts] fp32[ih, c_span]
+    buffer sums[parts] fp32[min(ih, 8), c_span]
+    buffer room[parts] fp32[1, c_span]
+    buffer ks[2 * parts] bf16[128, id]
+    buffer longs[2 * parts] fp32[1 + fp32_k * 127, id]
+    buffer safe s32[8]
+    buffer scores_c fp32[1, c_cols]
+    let c_live = max(0, min(div_ceil(max_cols, 128) * 128 - c_col0, c_cols))
+    clear_rest(scores_c, ncap, c_live, c_cols, 0)
+    for set in 0..div_ceil(c_cols, parts * c_span) {
+        for t in 0..c_span / 128 {
+            for x in 0..parts {
+                let at = c_col0 + (set * parts + x) * c_span + t * 128
+                if at < max_cols {
+                    let keys = ks[2 * x + t % 2]
+                    load_keys(keys, longs[2 * x + t % 2], k_begins[r, ..1], at, safe, zero, one32, x, t)
+                    products(raw[x][:, t * 128..+128], q_r, keys, one, x)
+                }
+            }
+        }
+        for x in 0..parts {
+            let local = (set * parts + x) * c_span
+            let first = c_col0 + local
+            if first < max_cols {
+                let some = div_ceil(min(c_span, max_cols - first), 128) * 128
+                let cols = first..+some
+                let score = sums[x][..1, ..some]
+                let space = room[x][:, ..some]
+                space[:] = teng.sub(klen_h[:, ..1], ramp[:, cols]) on teng[x]
+                weigh(sums[x][:, ..some], raw[x][:, ..some], w_r, zero, x)
+                score[:] = teng.min(score, s_cap) on teng[x]
+                score[:] = teng.max(score, s_floor) on teng[x]
+                scores_c[:, local..+some] = teng.mul_min(space, wide, score) on teng[x]
+            }
+        }
+    }
+    work[r..+1, c_col0..+c_cols] = store scores_c on sdma[0]
+}

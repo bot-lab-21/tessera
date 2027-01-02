@@ -459,12 +459,7 @@ def add_pieces(to, piece, hot, w, tile, first, is_new, one, x) {
 }
 
 # Stores the ids of the marked columns in rank chunks `[c_start, c_end)`.
-def list_columns_range(to, old, ids, id_tiles, moved, start, offset, scores, scored, flat, tile, wide, u, m, n_cols, n_want, c_start, c_end, is_slice, tri, ramp, none) {
-    one = load one_scale
-    one32 = load unity32
-    zero = load zero32
-    sums = load running
-    next = load next_128
+def list_columns_range_c(to, old, ids, id_tiles, moved, start, offset, scores, scored, flat, tile, wide, u, m, n_cols, n_want, c_start, c_end, is_slice, tri, ramp, none, one, one32, zero, m_one, sums, next, c_base, center, down, up) {
     let tiles = n_cols / 128
     let each = m / 128
     let sets = div_ceil(tiles, 128)
@@ -608,12 +603,27 @@ def list_columns_range(to, old, ids, id_tiles, moved, start, offset, scores, sco
         }
         if scored == 0 || ways == 1 {
             if with_ids || moved {
-                store_valid(to[u * row_batch + b, out_lo..out_lo + full_want], id, valid, n, full_want, none, u * parts)
+                store_valid_c(to[u * row_batch + b, out_lo..out_lo + full_want], id, valid, n, full_want, none, u * parts, u, one32, m_one, c_base, center, down, up)
             } else {
-                store_valid(to[u * row_batch + b, out_lo..out_lo + full_want], place, valid, n, full_want, none, u * parts)
+                store_valid_c(to[u * row_batch + b, out_lo..out_lo + full_want], place, valid, n, full_want, none, u * parts, u, one32, m_one, c_base, center, down, up)
             }
         }
     }
+}
+
+# Stores the ids of the marked columns in rank chunks `[c_start, c_end)`.
+def list_columns_range(to, old, ids, id_tiles, moved, start, offset, scores, scored, flat, tile, wide, u, m, n_cols, n_want, c_start, c_end, is_slice, tri, ramp, none) {
+    one = load one_scale
+    one32 = load unity32
+    zero = load zero32
+    m_one = load minus_one
+    sums = load running
+    next = load next_128
+    c_base = load whole
+    center = load middle
+    down = load down_16
+    up = load up_16
+    list_columns_range_c(to, old, ids, id_tiles, moved, start, offset, scores, scored, flat, tile, wide, u, m, n_cols, n_want, c_start, c_end, is_slice, tri, ramp, none, one, one32, zero, m_one, sums, next, c_base, center, down, up)
 }
 
 # Stores the ids of the marked columns, in order.
@@ -633,28 +643,58 @@ def keep_best(old, ids, scores, valid, n, x) {
     ids_of[:] = teng.mul(ids, one32) on teng[x]
 }
 
-def store_ids(to, values, n_take, n_want, none) {
-    let here = min(n_take, n_want)
-    buffer list s32[n_take]
-    to_s32(list, values, n_take)
-    to[..here] = store list[..here]
-    for c in 0..div_ceil(n_want - here, 128) {
-        let first = here + c * 128
-        to[first..min(first + 128, n_want)] = store none[..min(128, n_want - first)]
+# Converts non-negative fp32 ids below 2^23 to s32 on unit `u`.
+def to_s32_c(list, number, count, u, c_base, center, down, up) {
+    let out16 = bf16[2 * count] of list
+    # Each part of the unit converts its own piece.
+    let piece = div_ceil(count, 8 * parts) * 8
+    for p in 0..div_ceil(count, piece) {
+        let some = p * piece..min(p * piece + piece, count)
+        let n = min(piece, count - p * piece)
+        let x = u + p
+        buffer high fp32[n, 1]
+        buffer low fp32[n, 1]
+        buffer halves fp32[n, 2]
+        high[:] = teng.add(number[some, :], center) on teng[x]
+        halves[:, 1..2] = teng.mul_add(high, down, c_base) on teng[x]
+        high[:] = teng.sub(halves[:, 1..2], c_base) on teng[x]
+        low[:] = teng.mul_add(high, up, number[some, :]) on teng[x]
+        halves[:, ..1] = teng.add(low, c_base) on teng[x]
+        let in16 = bf16[2 * n, 2] of halves
+        out16[p * piece * 2..+2 * n] = dau.pack(in16[:, ..1]) on dau[x]
     }
 }
 
-# Stores valid ids, then the number for no id.
-def store_valid(to, ids, valid, n_take, n_want, none, x) {
-    one32 = load unity32
-    m_one = load minus_one
+def store_ids_c(to, values, n_take, n_want, none, x, su, c_base, center, down, up) {
+    let here = min(n_take, n_want)
+    buffer list s32[n_take]
+    to_s32_c(list, values, n_take, x, c_base, center, down, up)
+    to[..here] = store list[..here] on sdma[su % 2]
+    for c in 0..div_ceil(n_want - here, 128) {
+        let first = here + c * 128
+        to[first..min(first + 128, n_want)] = store none[..min(128, n_want - first)] on sdma[su % 2]
+    }
+}
+
+def store_valid_c(to, ids, valid, n_take, n_want, none, x, su, one32, m_one, c_base, center, down, up) {
     ids[:] = teng.add(ids, one32) on teng[x]
     ids[:] = teng.mul_add(ids, valid, m_one) on teng[x]
-    store_ids(to, ids, n_take, n_want, none)
+    store_ids_c(to, ids, n_take, n_want, none, x, su, c_base, center, down, up)
+}
+
+# Stores valid ids, then the number for no id.
+def store_valid(to, ids, valid, n_take, n_want, none, x, su) {
+    one32 = load unity32
+    m_one = load minus_one
+    c_base = load whole
+    center = load middle
+    down = load down_16
+    up = load up_16
+    store_valid_c(to, ids, valid, n_take, n_want, none, x, su, one32, m_one, c_base, center, down, up)
 }
 
 # Stores each i with i * step below the count.
-def store_first(to, count, step, n_want, n_take, ramp, none, x) {
+def store_first(to, count, step, n_want, n_take, ramp, none, x, su) {
     one32 = load unity32
     zero = load zero32
     let n = div_ceil(n_take, 8) * 8
@@ -664,7 +704,7 @@ def store_first(to, count, step, n_want, n_take, ramp, none, x) {
     ids[:] = teng.mul(number, step) on teng[x]
     unit_step(valid, count, ids, zero, one32, x)
     ids[:] = teng.mul(number, one32) on teng[x]
-    store_valid(to, ids, valid, n, n_want, none, x)
+    store_valid(to, ids, valid, n, n_want, none, x, su)
 }
 
 # Selects the best columns and stores their ids.
@@ -672,9 +712,19 @@ def store_best(
     to, scores, ids, id_tiles, moved, start, offset, old, scored, flat, mags, pairs, tile, wide, n_cols, n_all, kf, n_want, n_take, tri, ramp, none
 ) {
     select_best(scores, flat, mags, pairs, n_cols, n_all, kf)
+    one = load one_scale
+    one32 = load unity32
+    zero = load zero32
+    m_one = load minus_one
+    sums = load running
+    next = load next_128
+    c_base = load whole
+    center = load middle
+    down = load down_16
+    up = load up_16
     for u in 0..teng_units {
-        list_columns(
-            to, old, ids, id_tiles, moved, start, offset, scores, scored, flat, tile, wide, u, n_cols / parts, n_cols, n_want, n_take, tri, ramp, none
+        list_columns_range_c(
+            to, old, ids, id_tiles, moved, start, offset, scores, scored, flat, tile, wide, u, n_cols / parts, n_cols, n_want, 0, div_ceil(n_take, 128), 0, tri, ramp, none, one, one32, zero, m_one, sums, next, c_base, center, down, up
         )
     }
 }

@@ -598,13 +598,19 @@ fn runs_sparse_index() {
     }
     let (g, _) = graph(&Case::dense(16).dims(2, 24));
     assert!(lower(&g, 0, &[], &device(Pins::default())).is_err());
-    // The 4-core path, and a fold of odd tiles.
-    for (ctx, rows, kind, by) in [(2048, 1, Kind::Negative, 0.3), (4224, 3, Kind::Random, 0.5)] {
-        let coop = Case::ragged(ctx, rows).seqs(2).dims(4, 16).ctopk(16);
+    // Cooperative 4-core, shared-slot batched, and odd-tile fold paths.
+    for (ctx, seqs, rows, kind, by) in [
+        (2048, 2, 1, Kind::Negative, 0.3),
+        (2048, 1, 16, Kind::Negative, 0.3),
+        (4224, 2, 3, Kind::Random, 0.5),
+    ] {
+        let coop = Case::ragged(ctx, rows).seqs(seqs).dims(4, 16).ctopk(16);
         let (mut gc, mut xc, szc) = build(&coop.kind(kind).bf16(true));
-        for x in &mut xc[..3] {
-            let whole = x.floats().unwrap().iter().map(|v| (v * 4.0).round());
-            *x = Tensor::f32(x.shape.clone(), whole.collect());
+        if matches!(kind, Kind::Random) {
+            for x in &mut xc[..3] {
+                let whole = x.floats().unwrap().iter().map(|v| (v * 4.0).round());
+                *x = Tensor::f32(x.shape.clone(), whole.collect());
+            }
         }
         let si = gc.nodes.len() - 1;
         let w_in = gc.nodes[si].args[1];

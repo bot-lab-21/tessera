@@ -13,6 +13,7 @@ const INCLUDES: &[(&str, &str)] = &[
     ("ids.axk", IDS_AXK),
     ("int_math.axk", INT_MATH_AXK),
     ("top_k.axk", include_str!("top_k.axk")),
+    ("sparse_batch.axk", include_str!("sparse_batch.axk")),
 ];
 static KERNEL: Axk = Axk::including(include_str!("sparse_index.axk"), INCLUDES);
 const DIM_STEP: usize = 16;
@@ -42,7 +43,7 @@ tessera_lower::knob_table! {
     // Most keys of a row that one pass scores.
     span_keys = 262144, knob 512..=1048576;
     // Columns of the last sum of a count.
-    fold_least = 4096, knob 128..=16384;
+    fold_least = 512, knob 128..=16384;
     // Minimum rows to split across cores.
     core_rows = 4, knob 1..=1024;
     // Maximum cores for one launch.
@@ -257,6 +258,8 @@ struct Site<'a> {
     w_scale: f32,
     bsearch_radix: usize,
     strides: Strides,
+    /// Whether rows of a slot share key tiles.
+    share_keys: bool,
 }
 
 /// A kernel text, its passes and its temporary elements.
@@ -293,6 +296,7 @@ impl Site<'_> {
             ("span_keys", if spans.count > 1 { spans.keys } else { 0 }),
             ("ways", spans.ways),
             ("coop", usize::from(coop)),
+            ("share_keys", usize::from(self.share_keys)),
             ("teng_units", units),
             ("row_batch", batch),
             ("parts", parts),
@@ -416,6 +420,9 @@ fn lists_all_blocks(tree: &Tree, at: T, cfg: &SparseIndex, max_blks: usize) -> b
 }
 
 fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
+    if tree.lanes != 16 {
+        return None;
+    }
     let node = tree.node(at);
     let Term::Op(Op::SparseIndex(cfg)) = &node.term else {
         return None;
@@ -464,6 +471,7 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     if seqs == 0
         || total_rows == 0
         || ctx < ratio
+        || ctx >= 1 << 23
         || ih == 0
         || id == 0
         || !id.is_multiple_of(DIM_STEP)
@@ -547,7 +555,7 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         ("bsearch_steps", tune.bsearch_steps()),
         ("prog_kb", tune.prog_kb()),
     ];
-    let site = Site {
+    let mut site = Site {
         tree,
         base,
         slots: seqs,
@@ -561,6 +569,7 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         w_scale,
         bsearch_radix: tune.bsearch_radix(),
         strides,
+        share_keys: true,
     };
     let knobs = [tune.teng_units(), tune.row_batch(), tune.groups_per_pass()];
     let whole = Spans {
@@ -628,6 +637,12 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
                 break;
             }
         }
+    }
+
+    // Own keys need less OCM, so more units can fit.
+    if in_one_pass && seqs == 1 && total_rows / active >= 2 {
+        site.share_keys = false;
+        built.push(site.grouped(has_cand, &whole, knobs));
     }
 
     let mut reads = vec![Read::Node(q), Read::Node(w_src), k_read];
