@@ -3,6 +3,7 @@
 use tessera_ax8860_axk::{AxKernel, Axk, Const, LACKS, is_bf16};
 use tessera_graph::Op;
 use tessera_lower::{Draft, T, Term, Tree, plan_target};
+use tessera_sites::Matmul;
 
 static KERNEL: Axk = Axk::new(include_str!("gemm.axk"));
 /// Inner tile alignment in elements.
@@ -50,6 +51,10 @@ fn tail_bounds(width: usize, tile: usize) -> (Vec<i32>, Vec<i32>) {
 fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let node = tree.node(at);
     if node.term != Term::Op(Op::Matmul) {
+        return None;
+    }
+    // Picked expert products use `ax8860_experts`, not general gemm.
+    if tree.site::<Matmul>(at).and_then(|s| s.picked).is_some() {
         return None;
     }
     let (x, w) = (node.args[0], *node.args.get(1)?);

@@ -4,12 +4,9 @@ use npu_tinyc::compile::{Format, MatMul};
 use tessera_ax8860::transcode::sqnr_db;
 use tessera_ax8860_axk::testutil::{Parity, bf16_pins, device};
 use tessera_ax8860_linear::{monokernel::*, pack::*, tiling::*};
-use tessera_graph::{
-    DType, Dim, DimExpr, DimName::Rows, Entry, EntryKind, Graph, Op, Output, PathSeg, Port, Role,
-    Shape, TensorType, View, Weight,
-};
+use tessera_graph::{DimName::Rows, *};
 use tessera_lower::{Pins, form::BF16_FORM, form::named, lower};
-use tessera_testkit::graphs::{chain, dense, push_node};
+use tessera_testkit::graphs::{chain, dense, moe_layer, push_node};
 
 fn check(g: &Graph, pins: Pins, m: u64, scale: f32, rules: &[&str], lim: f64) {
     let mut p = Parity::new(g, pins);
@@ -114,10 +111,6 @@ fn quant_kernels_multiply() {
             check(&rg, pins, 4, 1.0, &["ax8860_matmul"], 2.5e-2);
         }
     }
-}
-
-#[test]
-fn quantized_beats_bf16() {
     for m in [1u64, 64] {
         let bf = sim_cycles("bf16", m, 4096, 4096);
         for f in ["mxfp8p", "mxfp4p", "nvfp4p", "w4a8p"] {
@@ -192,4 +185,9 @@ fn gemm_multiplies_general() {
     }
     bf.outputs = named("f16").unwrap();
     assert!(lower(&graphs[1], 0, &[(Rows, 2)], &device(bf)).is_err());
+    let mut pg = moe_layer(&[Dim::bounded(Rows, 4)], [4, 2, 32, 32]);
+    let pick = |n: &Node| n.op == Op::Matmul && !pg.nodes[n.args[1].0 as usize].args.is_empty();
+    pg.entries[0].outputs[0].node = NodeId(pg.nodes.iter().position(pick).unwrap() as u32);
+    let err = lower(&pg, 0, &[(Rows, 2)], &device(bf16_pins())).unwrap_err();
+    assert!(err.to_string().starts_with("Op(Matmul)"), "{err}");
 }
