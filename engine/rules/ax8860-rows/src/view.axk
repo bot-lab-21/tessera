@@ -1,55 +1,36 @@
-# Tiled multi-buffer view copy: 0 = Slice, 1 = Concat, 2 = Expand, 3 = Permute.
+# Tiled multi-buffer view copy: 0 = Slice, 1 = Concat, 2 = Expand.
 kernel ax_view
 
 param n_cores = 1 in [1, 4]
-param mode = 0 in 0..=3
+param mode = 0 in 0..=2
 # Pure copies use 0 = 2B (bf16) or 2 = 4B (s32). Conversions use 0 = bf16, 1 = fp32.
 param elem_a = 2 in 0..=2
 param elem_b = 2 in 0..=2
 param elem_out = 2 in 0..=2
 param outer = 1
 param d0 = 1
-param d1 = 1
 param inner = 1
 param src_w = 1
 param dst_w = 1
 param start_off = 0
 param tile_r = 64
 param tile_w = 512
-param bufs = 4 in 1..=16
 
 cores n_cores
 
-if mode == 0 {
-    if elem_a == 0 {
-        input x bf16[outer, src_w]
-    }
-    if elem_a == 1 {
-        input x fp32[outer, src_w]
-    }
-    if elem_a == 2 {
-        input x s32[outer, src_w]
-    }
-    if elem_out == 0 {
-        output out bf16[outer, dst_w]
-    }
-    if elem_out == 1 {
-        output out fp32[outer, dst_w]
-    }
-    if elem_out == 2 {
-        output out s32[outer, dst_w]
-    }
+let in_w = src_w * (mode < 2) + inner * (mode == 2)
+let out_w = dst_w * (mode < 2) + inner * d0 * (mode == 2)
+
+if elem_a == 0 {
+    input x bf16[outer, in_w]
+}
+if elem_a == 1 {
+    input x fp32[outer, in_w]
+}
+if elem_a == 2 {
+    input x s32[outer, in_w]
 }
 if mode == 1 {
-    if elem_a == 0 {
-        input a bf16[outer, src_w]
-    }
-    if elem_a == 1 {
-        input a fp32[outer, src_w]
-    }
-    if elem_a == 2 {
-        input a s32[outer, src_w]
-    }
     if elem_b == 0 {
         input b bf16[outer, d0]
     }
@@ -59,221 +40,142 @@ if mode == 1 {
     if elem_b == 2 {
         input b s32[outer, d0]
     }
-    if elem_out == 0 {
-        output out bf16[outer, dst_w]
-    }
-    if elem_out == 1 {
-        output out fp32[outer, dst_w]
-    }
-    if elem_out == 2 {
-        output out s32[outer, dst_w]
-    }
 }
-if mode == 2 {
-    if elem_a == 0 {
-        input x bf16[outer, inner]
-    }
-    if elem_a == 1 {
-        input x fp32[outer, inner]
-    }
-    if elem_a == 2 {
-        input x s32[outer, inner]
-    }
-    if elem_out == 0 {
-        output out bf16[outer, d0, inner]
-    }
-    if elem_out == 1 {
-        output out fp32[outer, d0, inner]
-    }
-    if elem_out == 2 {
-        output out s32[outer, d0, inner]
-    }
+if elem_out == 0 {
+    output out bf16[outer, out_w]
 }
-if mode == 3 {
-    if elem_a == 0 {
-        input x bf16[outer, d0, d1, inner]
-    }
-    if elem_a == 1 {
-        input x fp32[outer, d0, d1, inner]
-    }
-    if elem_a == 2 {
-        input x s32[outer, d0, d1, inner]
-    }
-    if elem_out == 0 {
-        output out bf16[outer, d1, d0, inner]
-    }
-    if elem_out == 1 {
-        output out fp32[outer, d1, d0, inner]
-    }
-    if elem_out == 2 {
-        output out s32[outer, d1, d0, inner]
-    }
+if elem_out == 1 {
+    output out fp32[outer, out_w]
+}
+if elem_out == 2 {
+    output out s32[outer, out_w]
 }
 
+include "constants"
+include "steps.axk"
 const unity32 = teng.fp32(1.0)
 let pure = (elem_a == elem_out) && (mode != 1 || elem_b == elem_out)
-let max_span = dst_w * (mode == 0) + max(src_w, d0) * (mode == 1) + inner * (mode >= 2)
-let pad = div_ceil(min(max_span, tile_w), 16) * 16
-
-def xfer_row(dst_arr, o0, dst_off, src_arr, src_off, r, len, in_kind, k, b_pure, lo, hi, one32) {
-    if pure == 1 {
-        b_pure[k][..r, ..len] = load src_arr[o0..+r, src_off..+len] on sdma[0]
-        dst_arr[o0..+r, dst_off..+len] = store b_pure[k][..r, ..len] on sdma[1]
-    } else {
-        if in_kind == elem_out {
-            if elem_out == 0 {
-                lo[k][..r, ..len] = load src_arr[o0..+r, src_off..+len] on sdma[0]
-                dst_arr[o0..+r, dst_off..+len] = store lo[k][..r, ..len] on sdma[1]
-            } else {
-                hi[k][..r, ..len] = load src_arr[o0..+r, src_off..+len] on sdma[0]
-                dst_arr[o0..+r, dst_off..+len] = store hi[k][..r, ..len] on sdma[1]
-            }
-        } else {
-            if in_kind == 0 {
-                lo[k][..r, ..len] = load src_arr[o0..+r, src_off..+len] on sdma[0]
-                hi[k][..r, :] = teng.mul(lo[k][..r, :], one32) on teng[k % 4]
-                dst_arr[o0..+r, dst_off..+len] = store hi[k][..r, ..len] on sdma[1]
-            } else {
-                hi[k][..r, ..len] = load src_arr[o0..+r, src_off..+len] on sdma[0]
-                lo[k][..r, :] = teng.mul(hi[k][..r, :], one32) on teng[k % 4]
-                dst_arr[o0..+r, dst_off..+len] = store lo[k][..r, ..len] on sdma[1]
-            }
-        }
-    }
-}
-
-def run_seg(s0, n, b_pure, lo, hi, one32) {
-    if mode == 0 {
-        let o_start = core * outer / cores
-        let o_own = (core + 1) * outer / cores - o_start
-        let w_blks = div_ceil(dst_w, tile_w)
-        for k in 0..n {
-            let step = s0 + k
-            let o0 = o_start + (step / w_blks) * tile_r
-            let r = min(tile_r, o_start + o_own - o0)
-            let off = (step % w_blks) * tile_w
-            let len = min(tile_w, dst_w - off)
-            xfer_row(out, o0, off, x, start_off + off, r, len, elem_a, k, b_pure, lo, hi, one32)
-        }
-    }
-    if mode == 1 {
-        let o_start = core * outer / cores
-        let o_own = (core + 1) * outer / cores - o_start
-        let wa = div_ceil(src_w, tile_w)
-        let row_steps = wa + div_ceil(d0, tile_w)
-        for k in 0..n {
-            let step = s0 + k
-            let o0 = o_start + (step / row_steps) * tile_r
-            let r = min(tile_r, o_start + o_own - o0)
-            let sub = step % row_steps
-            if sub < wa {
-                let off = sub * tile_w
-                let len = min(tile_w, src_w - off)
-                xfer_row(out, o0, off, a, off, r, len, elem_a, k, b_pure, lo, hi, one32)
-            } else {
-                let off = (sub - wa) * tile_w
-                let len = min(tile_w, d0 - off)
-                xfer_row(out, o0, src_w + off, b, off, r, len, elem_b, k, b_pure, lo, hi, one32)
-            }
-        }
-    }
-    if mode == 2 {
-        let o_start = core * outer / cores
-        let o_own = (core + 1) * outer / cores - o_start
-        let w_blks = div_ceil(inner, tile_w)
-        for k in 0..n {
-            let step = s0 + k
-            let o0 = o_start + (step / w_blks) * tile_r
-            let r = min(tile_r, o_start + o_own - o0)
-            let off = (step % w_blks) * tile_w
-            let len = min(tile_w, inner - off)
-            if pure == 1 {
-                b_pure[k][..r, ..len] = load x[o0..+r, off..+len] on sdma[0]
-                for rep in 0..d0 {
-                    out[o0..+r, rep, off..+len] = store b_pure[k][..r, ..len] on sdma[1]
-                }
-            } else {
-                if elem_a == 0 {
-                    lo[k][..r, ..len] = load x[o0..+r, off..+len] on sdma[0]
-                    hi[k][..r, :] = teng.mul(lo[k][..r, :], one32) on teng[k % 4]
-                    for rep in 0..d0 {
-                        out[o0..+r, rep, off..+len] = store hi[k][..r, ..len] on sdma[1]
-                    }
-                } else {
-                    hi[k][..r, ..len] = load x[o0..+r, off..+len] on sdma[0]
-                    lo[k][..r, :] = teng.mul(hi[k][..r, :], one32) on teng[k % 4]
-                    for rep in 0..d0 {
-                        out[o0..+r, rep, off..+len] = store lo[k][..r, ..len] on sdma[1]
-                    }
-                }
-            }
-        }
-    }
-    if mode == 3 {
-        let i_blks = div_ceil(d0, tile_r)
-        let w_blks = div_ceil(inner, tile_w)
-        let plane = i_blks * w_blks
-        let o_start = (core * outer / cores) * (outer >= cores)
-        let j_start = (core * d1 / cores) * (outer < cores)
-        let j_own = ((core + 1) * d1 / cores - j_start) * (outer < cores) + d1 * (outer >= cores)
-        for k in 0..n {
-            let step = s0 + k
-            let p = step / plane
-            let rem = step % plane
-            let o = o_start + p / j_own
-            let j = j_start + p % j_own
-            let i0 = (rem / w_blks) * tile_r
-            let r = min(tile_r, d0 - i0)
-            let off = (rem % w_blks) * tile_w
-            let len = min(tile_w, inner - off)
-            if pure == 1 {
-                b_pure[k][..r, ..len] = load x[o, i0..+r, j, off..+len] on sdma[0]
-                out[o, j, i0..+r, off..+len] = store b_pure[k][..r, ..len] on sdma[1]
-            } else {
-                if elem_a == 0 {
-                    lo[k][..r, ..len] = load x[o, i0..+r, j, off..+len] on sdma[0]
-                    hi[k][..r, :] = teng.mul(lo[k][..r, :], one32) on teng[k % 4]
-                    out[o, j, i0..+r, off..+len] = store hi[k][..r, ..len] on sdma[1]
-                } else {
-                    hi[k][..r, ..len] = load x[o, i0..+r, j, off..+len] on sdma[0]
-                    lo[k][..r, :] = teng.mul(hi[k][..r, :], one32) on teng[k % 4]
-                    out[o, j, i0..+r, off..+len] = store lo[k][..r, ..len] on sdma[1]
-                }
-            }
-        }
-    }
-}
-
+# Elements of a row that come from `x`.
+let x_w = dst_w * (mode == 0) + src_w * (mode == 1) + inner * (mode == 2)
+let pad = div_ceil(min(max(x_w, d0 * (mode == 1)), tile_w), 16) * 16
 let o_start = core * outer / cores
 let o_own = (core + 1) * outer / cores - o_start
-let p_o_own = o_own * (outer >= cores) + outer * (outer < cores)
-let p_j_own = ((core + 1) * d1 / cores - core * d1 / cores) * (outer < cores) + d1 * (outer >= cores)
-let t0 = div_ceil(o_own, tile_r) * div_ceil(dst_w, tile_w)
-let t1 = div_ceil(o_own, tile_r) * (div_ceil(src_w, tile_w) + div_ceil(d0, tile_w))
-let t2 = div_ceil(o_own, tile_r) * div_ceil(inner, tile_w)
-let t3 = p_o_own * p_j_own * div_ceil(d0, tile_r) * div_ceil(inner, tile_w)
-let total = t0 * (mode == 0) + t1 * (mode == 1) + t2 * (mode == 2) + t3 * (mode == 3)
+# Steps of `x`, and of all inputs, for one row tile.
+let x_blks = div_ceil(x_w, tile_w)
+let w_blks = x_blks + (mode == 1) * div_ceil(d0, tile_w)
 
-for seg in 0..div_ceil(total, bufs) {
-    let s0 = seg * bufs
-    let n = min(bufs, total - s0)
-    segment {
-        if pure == 1 {
-            buffer lo[1] bf16[1, 16]
-            buffer hi[1] fp32[1, 16]
-            if elem_out == 0 {
-                buffer b_pure[n] bf16[tile_r, pad]
-                run_seg(s0, n, b_pure, lo, hi, hi)
-            } else {
-                buffer b_pure[n] s32[tile_r, pad]
-                run_seg(s0, n, b_pure, lo, hi, hi)
-            }
+# Mode 2 stores `d0` copies.
+def put(os, buf, o0, r, off, len) {
+    for rep in 0..1 + (mode == 2) * (d0 - 1) {
+        os[o0..+r, rep * inner + off..+len] = store buf[..r, ..len] on sdma[1]
+    }
+}
+
+def xfer(os, o0, dst_off, src, src_off, r, len, in_kind, k, same, lo, hi, one32) {
+    let from = src[o0..+r, src_off..+len]
+    if pure == 1 {
+        same[k][..r, ..len] = load from on sdma[0]
+        put(os, same[k], o0, r, dst_off, len)
+    } else {
+        if in_kind == 0 {
+            lo[k][..r, ..len] = load from on sdma[0]
         } else {
-            one32 = load unity32
-            buffer b_pure[1] s32[1, 16]
-            buffer lo[n] bf16[tile_r, pad]
-            buffer hi[n] fp32[tile_r, pad]
-            run_seg(s0, n, b_pure, lo, hi, one32)
+            hi[k][..r, ..len] = load from on sdma[0]
+        }
+        if in_kind == 0 && elem_out == 1 {
+            hi[k][..r, :] = teng.mul(lo[k][..r, :], one32) on teng[k % 4]
+        }
+        if in_kind == 1 && elem_out == 0 {
+            lo[k][..r, :] = teng.mul(hi[k][..r, :], one32) on teng[k % 4]
+        }
+        if elem_out == 0 {
+            put(os, lo[k], o0, r, dst_off, len)
+        } else {
+            put(os, hi[k], o0, r, dst_off, len)
         }
     }
 }
+
+def run_tiles(s0, n, xs, bs, os, same, lo, hi, one32) {
+    for k in 0..n {
+        let o0 = o_start + (s0 + k) / w_blks * tile_r
+        let r = min(tile_r, o_start + o_own - o0)
+        let sub = (s0 + k) % w_blks
+        if sub < x_blks {
+            let off = sub * tile_w
+            let len = min(tile_w, x_w - off)
+            xfer(os, o0, off, xs, start_off + off, r, len, elem_a, k, same, lo, hi, one32)
+        } else {
+            let off = (sub - x_blks) * tile_w
+            let len = min(tile_w, d0 - off)
+            xfer(os, o0, src_w + off, bs, off, r, len, elem_b, k, same, lo, hi, one32)
+        }
+    }
+}
+
+def with_bufs(s0, n, xs, bs, os) {
+    if pure == 1 {
+        if elem_out == 0 {
+            buffer same[n] bf16[tile_r, pad]
+            run_tiles(s0, n, xs, bs, os, same, same, same, same)
+        } else {
+            buffer same[n] s32[tile_r, pad]
+            run_tiles(s0, n, xs, bs, os, same, same, same, same)
+        }
+    } else {
+        one32 = load unity32
+        buffer lo[n] bf16[tile_r, pad]
+        buffer hi[n] fp32[tile_r, pad]
+        run_tiles(s0, n, xs, bs, os, lo, lo, hi, one32)
+    }
+}
+
+def run_rest(s0, n) {
+    if mode == 1 {
+        with_bufs(s0, n, x, b, out)
+    } else {
+        with_bufs(s0, n, x, x, out)
+    }
+}
+
+def pass_out(s0, n, pass, xs, bs) {
+    if elem_out == 0 {
+        with_bufs(s0, n, xs, bs, bf16[outer, out_w] at out + pass[1])
+    }
+    if elem_out == 1 {
+        with_bufs(s0, n, xs, bs, fp32[outer, out_w] at out + pass[1])
+    }
+    if elem_out == 2 {
+        with_bufs(s0, n, xs, bs, s32[outer, out_w] at out + pass[1])
+    }
+}
+
+def pass_b(s0, n, pass, xs) {
+    if mode != 1 {
+        pass_out(s0, n, pass, xs, xs)
+    } else {
+        if elem_b == 0 {
+            pass_out(s0, n, pass, xs, bf16[outer, d0] at b + pass[2])
+        }
+        if elem_b == 1 {
+            pass_out(s0, n, pass, xs, fp32[outer, d0] at b + pass[2])
+        }
+        if elem_b == 2 {
+            pass_out(s0, n, pass, xs, s32[outer, d0] at b + pass[2])
+        }
+    }
+}
+
+def run_pass(s0, n, pass) {
+    if elem_a == 0 {
+        pass_b(s0, n, pass, bf16[outer, in_w] at x + pass[0])
+    }
+    if elem_a == 1 {
+        pass_b(s0, n, pass, fp32[outer, in_w] at x + pass[0])
+    }
+    if elem_a == 2 {
+        pass_b(s0, n, pass, s32[outer, in_w] at x + pass[0])
+    }
+}
+
+run_steps(o_own / tile_r, w_blks, div_ceil(o_own, tile_r) * w_blks)

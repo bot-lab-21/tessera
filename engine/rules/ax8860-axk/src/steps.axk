@@ -1,0 +1,32 @@
+# Loops over equal passes, with offsets from `step_tbl`.
+param group = 1
+param bufs = 4 in 1..=64
+# Equal parts of a block.
+param block_parts = 1
+
+# A block has `block_steps`, a pass has `group` parts of blocks.
+def run_steps(blocks, block_steps, total) {
+    let sub = block_steps / block_parts
+    let passes = blocks * block_parts / group
+    # A loop needs the code of 2 segments.
+    let loops = passes > 2
+    let looped = loops * passes * group * sub
+    for part in 0..div_ceil(group * sub, bufs) * loops {
+        let s0 = part * bufs
+        segment {
+            keep buffer pass s32[8]
+            pass[:] = load step_tbl[..8] on sdma[0]
+        }
+        segment until pass[4 + core] {
+            run_pass(s0, min(bufs, group * sub - s0), pass)
+            let next = s32[8] at step_tbl + pass[3]
+            pass[:] = load next on sdma[0]
+        }
+    }
+    for part in 0..div_ceil(total - looped, bufs) {
+        let s0 = looped + part * bufs
+        segment {
+            run_rest(s0, min(bufs, total - s0))
+        }
+    }
+}

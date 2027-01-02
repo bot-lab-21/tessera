@@ -1,12 +1,15 @@
 //! View rules (`Slice`, `Concat`, `Expand`, `Permute`) for AX8860P.
 
+use crate::permute::{Swap, elem_bytes};
 use crate::pick_cores;
-use tessera_ax8860_axk::{AxKernel, Axk, LACKS, is_bf16};
+use tessera_ax8860_axk::{
+    AxKernel, Axk, LACKS, STEPS_AXK, Steps, core_part, is_bf16, largest_tiles,
+};
 use tessera_graph::{Op, View};
 use tessera_lower::form::Load as Stored;
 use tessera_lower::{Draft, T, Term, Tree, plan_target};
 
-static KERNEL: Axk = Axk::new(include_str!("view.axk"));
+static KERNEL: Axk = Axk::including(include_str!("view.axk"), &[("steps.axk", STEPS_AXK)]);
 /// Copy tile alignment in elements.
 const INNER_STEP: usize = 16;
 
@@ -18,6 +21,8 @@ tessera_lower::knob_table! {
     tile_w = 4096, knob 16..=65536;
     // Pipelined OCM buffers overlapping SDMA load and store.
     bufs = 4, knob 1..=16;
+    // Least program bytes of one unit job.
+    job_bytes = 32, knob 1..=4096;
     // Outer units needed to split across 4 cores.
     core_outer = 4, knob 1..=1024;
     // Maximum Neutron cores for one launch.
@@ -32,60 +37,6 @@ fn elem_kind(form: &dyn Stored) -> Option<usize> {
     is_bf16(form).map(|narrow| usize::from(!narrow))
 }
 
-/// Collapses `Permute` into `(outer, d0, d1, inner)` blocks.
-fn perm_blocks(shape: &[usize], order: &[u32]) -> Option<(usize, usize, usize, usize)> {
-    let n = shape.len();
-    if order.len() != n {
-        return None;
-    }
-    let mut seen = vec![false; n];
-    for &ax in order {
-        let slot = seen.get_mut(ax as usize)?;
-        if *slot {
-            return None;
-        }
-        *slot = true;
-    }
-    let mut outer = 1usize;
-    let mut inner = 1usize;
-    let mut first = 0usize;
-    while first < n && order[first] as usize == first {
-        outer *= shape[first];
-        first += 1;
-    }
-    let mut last = n;
-    while last > first && order[last - 1] as usize == last - 1 {
-        last -= 1;
-        inner *= shape[last];
-    }
-    let active: Vec<usize> = order[first..last].iter().map(|&ax| ax as usize).collect();
-    if active.is_empty() {
-        return Some((outer, 1, 1, inner));
-    }
-    // Accept single block swaps `[mid..last, first..mid]`.
-    let mut split = 0usize;
-    while split + 1 < active.len() && active[split + 1] == active[split] + 1 {
-        split += 1;
-    }
-    let mid_len = split + 1;
-    let tail_len = active.len() - mid_len;
-    if tail_len == 0 {
-        return None;
-    }
-    let d1_start = active[0];
-    if d1_start != first + tail_len {
-        return None;
-    }
-    for k in 0..tail_len {
-        if active[mid_len + k] != first + k {
-            return None;
-        }
-    }
-    let d0: usize = shape[first..d1_start].iter().product();
-    let d1: usize = shape[d1_start..last].iter().product();
-    Some((outer, d0, d1, inner))
-}
-
 struct Spec {
     mode: usize,
     name: &'static str,
@@ -93,7 +44,6 @@ struct Spec {
     b_kind: usize,
     outer: usize,
     d0: usize,
-    d1: usize,
     inner: usize,
     src_w: usize,
     dst_w: usize,
@@ -124,7 +74,6 @@ fn describe(tree: &Tree, at: T, view: &View, x: T, a_kind: usize, out_kind: usiz
                 b_kind: a_kind,
                 outer,
                 d0: 1,
-                d1: 1,
                 inner: 1,
                 src_w,
                 dst_w,
@@ -160,7 +109,6 @@ fn describe(tree: &Tree, at: T, view: &View, x: T, a_kind: usize, out_kind: usiz
                 b_kind,
                 outer,
                 d0: right,
-                d1: 1,
                 inner: 1,
                 src_w: left,
                 dst_w: left + right,
@@ -182,7 +130,6 @@ fn describe(tree: &Tree, at: T, view: &View, x: T, a_kind: usize, out_kind: usiz
                 b_kind: a_kind,
                 outer,
                 d0: node.shape[ax],
-                d1: 1,
                 inner,
                 src_w: 1,
                 dst_w: 1,
@@ -190,62 +137,76 @@ fn describe(tree: &Tree, at: T, view: &View, x: T, a_kind: usize, out_kind: usiz
                 work_w: inner,
             })
         }
-        View::Permute(order) => {
-            let (outer, d0, d1, inner) = perm_blocks(&xn.shape, order)?;
-            Some(Spec {
-                mode: 3,
-                name: "ax8860_permute",
-                reads: vec![x],
-                b_kind: a_kind,
-                outer,
-                d0,
-                d1,
-                inner,
-                src_w: 1,
-                dst_w: 1,
-                start_off: 0,
-                work_w: inner,
-            })
-        }
-        View::Reshape(_) => None,
+        View::Permute(_) | View::Reshape(_) => None,
     }
 }
 
-fn compile(
-    tree: &Tree,
-    base: &[(&'static str, usize)],
-    rows_cap: usize,
-    planes: usize,
-    work_w: usize,
-    tune: &ViewTune,
-) -> Option<&'static str> {
-    let mut tile_w = tune.tile_w().min(work_w.next_multiple_of(INNER_STEP));
-    let bufs_want = tune.bufs().max(1);
-    loop {
-        let w_blks = work_w.div_ceil(tile_w);
-        let mut bufs = bufs_want;
-        loop {
-            let max_r = if planes * w_blks < bufs && rows_cap >= bufs {
-                rows_cap.div_ceil(bufs)
+impl Spec {
+    /// The kernel text and its passes.
+    fn compile(&self, tree: &Tree, kinds: [usize; 3]) -> Option<(&'static str, usize)> {
+        let tune = ViewTune::at(&tree.knobs, plan_target(tree, self.outer));
+        let cores = pick_cores(self.outer, tune.core_outer(), tune.max_cores());
+        let base = [
+            ("n_cores", cores),
+            ("mode", self.mode),
+            ("elem_a", kinds[0]),
+            ("elem_b", kinds[1]),
+            ("elem_out", kinds[2]),
+            ("outer", self.outer),
+            ("d0", self.d0),
+            ("inner", self.inner),
+            ("src_w", self.src_w),
+            ("dst_w", self.dst_w),
+            ("start_off", self.start_off),
+        ];
+        // Row elements of `x`, `b` and the output, and stores.
+        let [x_w, b_w, out_w, stores] = match self.mode {
+            0 => [self.dst_w, 0, self.dst_w, 1],
+            1 => [self.src_w, self.d0, self.dst_w, 1],
+            _ => [self.inner, 0, self.inner * self.d0, self.d0],
+        };
+        let steps_of = |width: usize| x_w.div_ceil(width) + b_w.div_ceil(width);
+        let in_w = if self.mode == 2 {
+            self.inner
+        } else {
+            self.src_w
+        };
+        let row = [in_w, out_w, b_w];
+        let bytes = [kinds[0], kinds[2], kinds[1]].map(elem_bytes);
+        let own = self.outer.div_ceil(cores);
+        let width = tune.tile_w().min(self.work_w.next_multiple_of(INNER_STEP));
+        let rows = |width, bufs| {
+            let rows = if steps_of(width) < bufs && own >= bufs {
+                own.div_ceil(bufs)
             } else {
-                rows_cap
-            }
-            .min(tune.tile_r())
-            .max(1);
-            let mut params = base.to_vec();
-            params.extend([("tile_w", tile_w), ("bufs", bufs)]);
-            if let Some((text, _)) = KERNEL.largest(tree, &params, "tile_r", max_r) {
-                return Some(text);
-            }
-            if bufs == 1 {
-                break;
-            }
-            bufs = (bufs / 2).max(1);
-        }
-        if tile_w <= INNER_STEP {
-            return None;
-        }
-        tile_w = (tile_w / 2).next_multiple_of(INNER_STEP);
+                own
+            };
+            rows.min(tune.tile_r())
+        };
+        largest_tiles(
+            tree,
+            [width, INNER_STEP],
+            tune.bufs(),
+            rows,
+            |range, [width, bufs, rows]| {
+                let sub = steps_of(width);
+                let part = |core| core_part(self.outer, cores, core);
+                let steps = Steps {
+                    cores: (0..cores)
+                        .map(|core| (part(core) / rows, part(core).div_ceil(rows) * sub))
+                        .collect(),
+                    sub,
+                    bufs,
+                    parts: 1,
+                    strides: [0, 1, 2].map(|i| rows * row[i] * bytes[i]),
+                    part_strides: [0; 3],
+                    step_bytes: (1 + stores) * tune.job_bytes(),
+                };
+                let mut params = base.to_vec();
+                params.extend([("tile_w", width), ("tile_r", rows)]);
+                steps.build(tree, range, &KERNEL, &params, &[])
+            },
+        )
     }
 }
 
@@ -265,61 +226,38 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     if out_len == 0 || ((a_kind == 2 || out_kind == 2) && a_kind != out_kind) {
         return None;
     }
+    let read_forms = |reads: &[T]| reads.iter().map(|&t| tree.node(t).form).collect();
+    let draft = |name, sizes, reads: Vec<T>, (text, passes)| {
+        let kernel = AxKernel {
+            name,
+            text,
+            sizes,
+            work: out_len,
+            reads: read_forms(&reads),
+            writes: vec![node.form],
+        };
+        vec![Draft::new(kernel.repeats(passes), reads, out_len)]
+    };
+    if let View::Permute(order) = view {
+        let swap = Swap::new(&xn.shape, order, [a_kind, out_kind])?;
+        let sizes = vec![3, swap.outer, swap.d0, swap.d1, swap.inner, 1];
+        let built = swap.compile(tree)?;
+        return Some(draft("ax8860_permute", sizes, vec![x], built));
+    }
     let s = describe(tree, at, view, x, a_kind, out_kind)?;
-    if [s.outer, s.d0, s.d1, s.inner, s.src_w, s.dst_w, s.work_w].contains(&0) {
+    if [s.outer, s.d0, s.inner, s.src_w, s.dst_w, s.work_w].contains(&0) {
         return None;
     }
     // Fold pure 4-byte copies into one s32 path.
     let pure = a_kind == out_kind && (s.mode != 1 || s.b_kind == out_kind);
-    let (ea, eb, eo) = if pure && out_kind == 1 {
-        (2, 2, 2)
+    let kinds = if pure && out_kind == 1 {
+        [2, 2, 2]
     } else {
-        (a_kind, s.b_kind, out_kind)
+        [a_kind, s.b_kind, out_kind]
     };
-
-    let tune = ViewTune::at(&tree.knobs, plan_target(tree, s.outer));
-    let par = if s.mode == 3 && s.outer < 4 {
-        s.d1
-    } else {
-        s.outer
-    };
-    let cores = pick_cores(par, tune.core_outer(), tune.max_cores());
-    let (rows_cap, planes) = if s.mode == 3 {
-        let p = if s.outer >= cores {
-            s.outer.div_ceil(cores) * s.d1
-        } else {
-            s.outer * s.d1.div_ceil(cores)
-        };
-        (s.d0, p)
-    } else {
-        (s.outer.div_ceil(cores), 1)
-    };
-    let base = [
-        ("n_cores", cores),
-        ("mode", s.mode),
-        ("elem_a", ea),
-        ("elem_b", eb),
-        ("elem_out", eo),
-        ("outer", s.outer),
-        ("d0", s.d0),
-        ("d1", s.d1),
-        ("inner", s.inner),
-        ("src_w", s.src_w),
-        ("dst_w", s.dst_w),
-        ("start_off", s.start_off),
-    ];
-    let text = compile(tree, &base, rows_cap, planes, s.work_w, &tune)?;
-
-    let read_forms: Vec<_> = s.reads.iter().map(|&t| tree.node(t).form).collect();
-    let kernel = AxKernel {
-        name: s.name,
-        text,
-        sizes: vec![s.mode, s.outer, s.d0, s.d1, s.inner, s.dst_w],
-        work: out_len,
-        reads: read_forms,
-        writes: vec![node.form],
-    };
-    Some(vec![Draft::new(kernel, s.reads, out_len)])
+    let built = s.compile(tree, kinds)?;
+    let sizes = vec![s.mode, s.outer, s.d0, 1, s.inner, s.dst_w];
+    Some(draft(s.name, sizes, s.reads, built))
 }
 
 tessera_lower::rule!("ax8860_view", propose, lacks = LACKS);

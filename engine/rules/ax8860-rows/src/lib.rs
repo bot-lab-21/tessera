@@ -6,6 +6,7 @@ mod extra_row;
 mod gather;
 mod kept_gather;
 mod log_scale;
+mod permute;
 mod program;
 mod reduce;
 mod rows;

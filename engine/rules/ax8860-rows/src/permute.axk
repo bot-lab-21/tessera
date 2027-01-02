@@ -1,0 +1,313 @@
+# Exchanges two middle axes: 0 = copies rows, 1 = packs columns, 2 = turns tiles.
+kernel ax_permute
+
+param n_cores = 1 in [1, 4]
+param way = 0 in 0..=2
+# 0 = bf16, 1 = fp32, 2 = s32.
+param elem_a = 1 in 0..=2
+param elem_out = 1 in 0..=2
+param outer = 1
+param d0 = 1
+param d1 = 1
+param inner = 1
+# Axis of the rows: 0 = d0, 1 = d1.
+param rows_d1 = 0 in [0, 1]
+# Axis that the cores divide: 0 = outer, 1 = planes, 2 = rows.
+param split = 0 in 0..=2
+# Axis of the passes: 0 = rows, 1 = outer.
+param loop_outer = 0 in [0, 1]
+param tile_o = 1
+param tile_p = 1
+param tile_r = 64
+param tile_w = 512
+# Least rows of one core.
+param row_step = 1
+param turns = 3 in [2, 3]
+
+cores n_cores
+
+if elem_a == 0 {
+    input x bf16[outer, d0, d1, inner]
+}
+if elem_a == 1 {
+    input x fp32[outer, d0, d1, inner]
+}
+if elem_a == 2 {
+    input x s32[outer, d0, d1, inner]
+}
+if elem_out == 0 {
+    output out bf16[outer, d1, d0, inner]
+}
+if elem_out == 1 {
+    output out fp32[outer, d1, d0, inner]
+}
+if elem_out == 2 {
+    output out s32[outer, d1, d0, inner]
+}
+
+include "constants"
+include "steps.axk"
+const unity32 = teng.fp32(1.0)
+
+let n_p = d0 * (rows_d1 == 1) + d1 * (rows_d1 == 0)
+let n_r = d0 * (rows_d1 == 0) + d1 * (rows_d1 == 1)
+let o_start = (split == 0) * (core * outer / cores)
+let o_end = (split == 0) * ((core + 1) * outer / cores) + (split != 0) * outer
+let p_start = (split == 1) * (core * n_p / cores)
+let p_end = (split == 1) * ((core + 1) * n_p / cores) + (split != 1) * n_p
+let r_units = div_ceil(n_r, row_step)
+let r_start = (split == 2) * (core * r_units / cores * row_step)
+let r_end = (split == 2) * min(n_r, (core + 1) * r_units / cores * row_step) + (split != 2) * n_r
+let o_blks = div_ceil(o_end - o_start, tile_o)
+let p_blks = div_ceil(p_end - p_start, tile_p)
+let r_blks = div_ceil(r_end - r_start, tile_r)
+let w_blks = div_ceil(inner, tile_w)
+let sub = loop_outer * p_blks * r_blks * w_blks + (1 - loop_outer) * o_blks * p_blks * w_blks
+let blocks = loop_outer * ((o_end - o_start) / tile_o) + (1 - loop_outer) * ((r_end - r_start) / tile_r)
+# A turn moves 2 index bits of 512 elements.
+let run = 16 * (turns == 2) + 64 * (turns == 3)
+let skip = max(1, 512 / (tile_p * run))
+# Shapes of a tile, and of its packed parts.
+let b0 = (way == 0) + tile_o * (way == 1) + div_ceil(tile_r, skip * run) * (way == 2)
+let b1 = tile_r * (way < 2) + skip * (way == 2)
+let b2 = (way == 0) + d1 * (way == 1) + tile_p * (way == 2)
+let b3 = div_ceil(min(inner, tile_w), 16) * 16 * (way == 0) + inner * (way == 1) + run * (way == 2)
+let parts = 1 * (way == 0) + d1 * (way == 1) + skip * (way == 2)
+let c1 = tile_r * (way < 2) + run * (way == 2)
+let c2 = inner * (way < 2) + tile_p * (way == 2)
+
+def copy_rows(src, dst, xs, os, k, o, p, r0, r, off, len, one) {
+    let from = src[k][0, ..r, 0, ..len]
+    let to = dst[k][0, ..r, 0, ..len]
+    if rows_d1 == 0 {
+        from[:] = load xs[o, r0..+r, p, off..+len] on sdma[0]
+    } else {
+        from[:] = load xs[o, p, r0..+r, off..+len] on sdma[0]
+    }
+    if elem_a != elem_out {
+        dst[k][0, ..r, 0, :] = teng.mul(src[k][0, ..r, 0, :], one) on teng[k % 4]
+    }
+    if rows_d1 == 0 {
+        os[o, p, r0..+r, off..+len] = store to on sdma[1]
+    } else {
+        os[o, r0..+r, p, off..+len] = store to on sdma[1]
+    }
+}
+
+def pack_columns(src, dst, cols, xs, os, k, o0, o, r0, r, one) {
+    src[k][..o, ..r] = load xs[o0..+o, r0..+r] on sdma[0]
+    if elem_a != elem_out {
+        dst[k][..o, ..r] = teng.mul(src[k][..o, ..r], one) on teng[k % 4]
+    }
+    for j in 0..d1 {
+        let col = cols[k * d1 + j][..o, ..r, :]
+        col[:] = dau.pack(dst[k][..o, ..r, j, :]) on dau[(k + j) % 4]
+        os[o0..+o, j, r0..+r, :] = store col on sdma[1]
+    }
+}
+
+def turn_all(to, from, k, ys) {
+    for y in 0..ys {
+        let turned = fp32[4, 128] of to[k][y..+1]
+        turned[:] = dau.transpose(fp32[128, 4] of from[k][y..+1]) on dau[(k + y) % 4]
+    }
+}
+
+# `tiles` has the full tiles of the output.
+def store_part(part, tiles, os, s, o, p0, p, r0, r, full) {
+    let at = (full * skip + s) * run
+    if full > 0 {
+        tiles[:, s, :, p0..+p] = store part[..full, :, ..p] on sdma[1]
+    }
+    if at < r {
+        let len = min(run, r - at)
+        os[o, r0 + at..+len, p0..+p, 0] = store part[full, ..len, ..p] on sdma[1]
+    }
+}
+
+def store_tile(res, cols, tiles, os, k, o, p0, p, r0, r, ys, full) {
+    for s in 0..skip {
+        if skip > 1 {
+            let part = cols[k * skip + s][..ys]
+            part[:] = dau.pack(res[:, :, s, :]) on dau[(k + s) % 4]
+            store_part(part, tiles, os, s, o, p0, p, r0, r, full)
+        } else {
+            store_part(res[:, :, s, :], tiles, os, s, o, p0, p, r0, r, full)
+        }
+    }
+}
+
+def end_tile(done, dst, cols, os, k, o, p0, p, r0, r, one) {
+    let full = r / (skip * run)
+    let ys = div_ceil(r, skip * run)
+    let whole = os[o, r0..+max(1, full) * min(r, skip * run), :, 0]
+    if elem_out == 0 {
+        dst[k][..ys] = teng.mul(done[k][..ys], one) on teng[(k + 1) % 4]
+        let res = bf16[ys, run, skip, tile_p] of dst[k][..ys]
+        if full > 0 {
+            store_tile(res, cols, bf16[full, skip, run, d0] of whole, os, k, o, p0, p, r0, r, ys, full)
+        } else {
+            store_tile(res, cols, os, os, k, o, p0, p, r0, r, ys, full)
+        }
+    } else {
+        let res = fp32[ys, run, skip, tile_p] of done[k][..ys]
+        if full > 0 {
+            store_tile(res, cols, fp32[full, skip, run, d0] of whole, os, k, o, p0, p, r0, r, ys, full)
+        } else {
+            store_tile(res, cols, os, os, k, o, p0, p, r0, r, ys, full)
+        }
+    }
+}
+
+def turn_tile(src, wide, spare, dst, cols, xs, os, k, o, p0, p, r0, r, one) {
+    let tile = skip * run
+    let full = r / tile
+    let ys = div_ceil(r, tile)
+    for i in 0..p {
+        let line = xs[o, p0 + i, r0..+r, 0]
+        if full > 0 {
+            if elem_a == 0 {
+                src[k][..full, :, i, :] = load bf16[full, skip, run] of line[..full * tile] on sdma[0]
+            } else {
+                src[k][..full, :, i, :] = load fp32[full, skip, run] of line[..full * tile] on sdma[0]
+            }
+        }
+        for at in full * skip..div_ceil(r, run) {
+            let len = min(run, r - at * run)
+            src[k][full, at % skip, i, ..len] = load line[at * run..+len] on sdma[0]
+        }
+    }
+    if elem_a == 0 {
+        wide[k][..ys] = teng.mul(src[k][..ys], one) on teng[k % 4]
+    }
+    turn_all(spare, wide, k, ys)
+    turn_all(wide, spare, k, ys)
+    if turns == 3 {
+        turn_all(spare, wide, k, ys)
+    }
+    if turns == 3 {
+        end_tile(spare, dst, cols, os, k, o, p0, p, r0, r, one)
+    } else {
+        end_tile(wide, dst, cols, os, k, o, p0, p, r0, r, one)
+    }
+}
+
+def run_tiles(s0, n, xs, os, src, wide, spare, dst, cols, one) {
+    for k in 0..n {
+        let block = (s0 + k) / sub
+        let w = (s0 + k) % sub % w_blks
+        let rest = (s0 + k) % sub / w_blks
+        let ob = loop_outer * block + (1 - loop_outer) * (rest / p_blks)
+        let pb = loop_outer * (rest / r_blks) + (1 - loop_outer) * (rest % p_blks)
+        let rb = loop_outer * (rest % r_blks) + (1 - loop_outer) * block
+        let o0 = o_start + ob * tile_o
+        let p0 = p_start + pb * tile_p
+        let r0 = r_start + rb * tile_r
+        let o = min(tile_o, o_end - o0)
+        let p = min(tile_p, p_end - p0)
+        let r = min(tile_r, r_end - r0)
+        if way == 0 {
+            let off = w * tile_w
+            copy_rows(src, dst, xs, os, k, o0, p0, r0, r, off, min(tile_w, inner - off), one)
+        }
+        if way == 1 {
+            pack_columns(src, dst, cols, xs, os, k, o0, o, r0, r, one)
+        }
+        if way == 2 {
+            turn_tile(src, wide, spare, dst, cols, xs, os, k, o0, p0, p, r0, r, one)
+        }
+    }
+}
+
+def with_cols(s0, n, xs, os, src, dst, one) {
+    if way == 0 {
+        run_tiles(s0, n, xs, os, src, src, src, dst, src, one)
+    } else {
+        if elem_out == 0 {
+            buffer cols[n * parts] bf16[b0 * (way == 2) + tile_o * (way == 1), c1, c2]
+            with_turns(s0, n, xs, os, src, dst, cols, one)
+        }
+        if elem_out == 1 {
+            buffer cols[n * parts] fp32[b0 * (way == 2) + tile_o * (way == 1), c1, c2]
+            with_turns(s0, n, xs, os, src, dst, cols, one)
+        }
+        if elem_out == 2 {
+            buffer cols[n * parts] s32[b0 * (way == 2) + tile_o * (way == 1), c1, c2]
+            with_turns(s0, n, xs, os, src, dst, cols, one)
+        }
+    }
+}
+
+def with_turns(s0, n, xs, os, src, dst, cols, one) {
+    if way == 1 {
+        run_tiles(s0, n, xs, os, src, src, src, dst, cols, one)
+    } else {
+        buffer spare[n] fp32[b0, b1, b2, b3]
+        if elem_a == 0 {
+            buffer wide[n] fp32[b0, b1, b2, b3]
+            run_tiles(s0, n, xs, os, src, wide, spare, dst, cols, one)
+        } else {
+            run_tiles(s0, n, xs, os, src, src, spare, dst, cols, one)
+        }
+    }
+}
+
+def with_dst(s0, n, xs, os, src) {
+    if elem_a == elem_out && (way < 2 || elem_a == 1) {
+        with_cols(s0, n, xs, os, src, src, src)
+    } else {
+        one = load unity32
+        if elem_out == 0 {
+            buffer dst[n] bf16[b0, b1, b2, b3]
+            with_cols(s0, n, xs, os, src, dst, one)
+        } else {
+            buffer dst[n] fp32[b0, b1, b2, b3]
+            with_cols(s0, n, xs, os, src, dst, one)
+        }
+    }
+}
+
+def with_src(s0, n, xs, os) {
+    if elem_a == 0 {
+        buffer src[n] bf16[b0, b1, b2, b3]
+        with_dst(s0, n, xs, os, src)
+    }
+    if elem_a == 1 {
+        buffer src[n] fp32[b0, b1, b2, b3]
+        with_dst(s0, n, xs, os, src)
+    }
+    if elem_a == 2 {
+        buffer src[n] s32[b0, b1, b2, b3]
+        with_dst(s0, n, xs, os, src)
+    }
+}
+
+def run_rest(s0, n) {
+    with_src(s0, n, x, out)
+}
+
+def pass_out(s0, n, pass, xs) {
+    if elem_out == 0 {
+        with_src(s0, n, xs, bf16[outer, d1, d0, inner] at out + pass[1])
+    }
+    if elem_out == 1 {
+        with_src(s0, n, xs, fp32[outer, d1, d0, inner] at out + pass[1])
+    }
+    if elem_out == 2 {
+        with_src(s0, n, xs, s32[outer, d1, d0, inner] at out + pass[1])
+    }
+}
+
+def run_pass(s0, n, pass) {
+    if elem_a == 0 {
+        pass_out(s0, n, pass, bf16[outer, d0, d1, inner] at x + pass[0])
+    }
+    if elem_a == 1 {
+        pass_out(s0, n, pass, fp32[outer, d0, d1, inner] at x + pass[0])
+    }
+    if elem_a == 2 {
+        pass_out(s0, n, pass, s32[outer, d0, d1, inner] at x + pass[0])
+    }
+}
+
+run_steps(blocks, sub, o_blks * p_blks * r_blks * w_blks)

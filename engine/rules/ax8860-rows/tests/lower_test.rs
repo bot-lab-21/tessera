@@ -288,7 +288,7 @@ fn softmax_weighs_rows() {
 }
 
 fn model(dims: &[(DimName, u64)]) -> Model {
-    let mut v = vec![Dim::bounded(Rows, 68)];
+    let mut v = vec![Dim::bounded(Rows, 512)];
     v.extend(dims.iter().map(|&(d, n)| Dim::fixed(d, n)));
     Model::new(v)
 }
@@ -336,7 +336,9 @@ fn copies_views() {
     for u in [false, true] {
         let role = [Role::Logits, Role::Tokens][u as usize];
         let dt = [DType::F32, DType::U32][u as usize];
-        let rv = |g: Graph, rs: &[&str]| check(&g, &["ax8860_view:tile_w=16"], &[1, 5], rs);
+        let ks = ["tile_w=16", "tile_r=2", "bufs=1"].map(|k| format!("ax8860_view:{k}"));
+        let ks = [&*ks[0], &*ks[1], &*ks[2]];
+        let rv = |g: Graph, rs: &[&str]| check(&g, &ks, &[1, 5, 29], rs);
         let pt = |s: &[DimName]| Port {
             role,
             ty: TensorType::new(s.iter().map(|&d| DimExpr::Dim(d)).collect::<Vec<_>>(), dt),
@@ -358,13 +360,29 @@ fn copies_views() {
             rv(m.finish([(role, &a.concat(&b))]), &v1);
             let bad = one(d3, a3, |x| x.permute(&[2, 1, 0]));
             assert!(lower(&bad, 0, &[(Rows, 2)], &device(Pins::default())).is_err());
-            let dr = &[(Heads, 3), (Hidden, 70)];
-            rv(one(dr, a3, |x| x.slice(2, Rows, 2u64)), &v1);
+            let wide = &[(Heads, 3), (Hidden, 514)];
+            rv(one(wide, a3, |x| x.slice(2, Rows, 2u64)), &v1);
         }
         rv(one(de, a3, |x| x.expand(1, 3u64)), &v1);
         // Permute splits d1 below 4, outer at 4+.
         rv(one(d4, a4, |x| x.permute(&[0, 2, 1, 3])), &v1);
     }
+    // Turned tiles, packed columns, then row copies.
+    for (heads, width) in [(4, 130), (3, 1000), (40, 70), (300, 3)] {
+        let m = model(&[(Heads, heads), (Hidden, width)]);
+        let [x] = m.entry(EntryKind::Forward, [floats([Rows, Heads, Hidden])]);
+        let g = m.finish([(Logits, &x.shift(0.5).permute(&[0, 2, 1]))]);
+        let (knobs, rows): (&[_], &[_]) = match heads {
+            3 => (&["ax8860_permute:max_cores=1"], &[1, 5, 17]),
+            4 => (&[], &[36, 512]),
+            _ => (&[], &[1, 5]),
+        };
+        check(&g, knobs, rows, &v2);
+    }
+    let m = model(&[(Heads, 4), (Hidden, 37)]);
+    let [x] = m.entry(EntryKind::Forward, [floats([Rows, Heads, Hidden])]);
+    let g = m.finish([(Logits, &x.shift(0.5).permute(&[1, 0, 2]))]);
+    check(&g, &["ax8860_permute:tile_r=8"], &[5, 17, 36, 512], &v2);
 }
 
 type Mut = (Pins, u64, f64);
