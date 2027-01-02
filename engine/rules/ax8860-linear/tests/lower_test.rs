@@ -83,8 +83,8 @@ fn quant_kernels_multiply() {
         for m in [1u64, 9] {
             check(&cg, pins.clone(), m, 1.0, &["ax8860_matmul"; 2], lim);
         }
-        for n in [4u64, 144] {
-            let g = dense(64, 512, n, 0);
+        for (k, n) in [(32, 4), (576, 144), (1600, 128)] {
+            let g = dense(64, if f == "mxfp8p" { k } else { 512 }, n, 0);
             check(&g, pins.clone(), 9, 1.0, &["ax8860_matmul"], lim);
         }
     }

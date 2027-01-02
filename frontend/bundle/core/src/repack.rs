@@ -447,8 +447,8 @@ fn settle_upgrades(
     loop {
         let rebuilt = crate::names::pins(graph, forms, layers);
         let mut cand = pins.clone();
-        cand.weights = rebuilt.weights;
-        cand.named = rebuilt.named;
+        (cand.weights, cand.named) = (rebuilt.weights, rebuilt.named);
+        stream::apply_share_align(&mut cand, graph, upgrades);
         let Ok(after) = shard_mode(graph, parts, &cand.shares(graph), moe) else {
             revert_all(forms, upgrades);
             return;
@@ -567,8 +567,10 @@ fn repack_matching(
         );
     }
     let rebuilt = crate::names::pins(graph, &forms, layers);
-    pins.weights = rebuilt.weights;
-    pins.named = rebuilt.named;
+    (pins.weights, pins.named) = (rebuilt.weights, rebuilt.named);
+    if parts.ranks() > 1 {
+        stream::apply_share_align(&mut pins, graph, &upgrades);
+    }
     if !pins.input_scales.is_empty() {
         for (idx, upgrade) in upgrades.iter().enumerate() {
             if upgrade.is_some() {

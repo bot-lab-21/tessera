@@ -362,6 +362,8 @@ fn ds41_stacked_mx8_lowering() {
                 let mut w = dev.clone(); w.knobs.parse("cuda_mm_mxfp8_prefill:ws_stk_x=1").unwrap();
                 let es = |p: &Plan| [p.steps[0].kernel.source().entry().to_string(), p.steps[1].kernel.source().entry().to_string()];
                 assert_eq!((es(&lo(&g, 256, &w)), es(&lo(&gp, 256, &w))), (["cuda_mxfp8_flat_row_prep".into(), "cuda_mxfp8p_ws128_stk".into()], ["cuda_mxfp8_flat_row_prep".into(), "cuda_mxfp8p_ws128_stk_prep".into()]));
+                let odd = stacked_wo_graph(8, 256, 320, DType::Bf16, None);
+                assert!(!lower(&odd, 0, &[(Rows, 1)], &bf16).is_ok_and(|p| p.steps.iter().any(|s| s.rule == "cuda_stacked_mx8")));
             }
         }
         let mut off = bf16.clone(); off.knobs.parse("cuda_stacked_mx8:prep=0").unwrap();

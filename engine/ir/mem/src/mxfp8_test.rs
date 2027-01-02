@@ -110,4 +110,15 @@ fn planar_matches_mxfp8() {
     }
     assert!(!MXFP8P.fits(data.len(), &planar[..4]));
     assert_eq!(MXFP8P.count(&planar[..HEADER]), None);
+    // Any 32-element multiple packs and shares without 256-element padding.
+    assert_eq!(MXFP8P.block(), 32);
+    let odd: Vec<f32> = (0..576 * 2)
+        .map(|i| ((i * 29 % 701) as f32 - 350.0) * 0.02)
+        .collect();
+    let odd_p = MXFP8P.pack(&odd);
+    assert!(MXFP8P.fits(odd.len(), &odd_p));
+    assert_eq!(
+        MXFP8P.share(&odd_p, [1, 2, 576], [1, 1]),
+        Some(MXFP8P.pack(&odd[576..]))
+    );
 }

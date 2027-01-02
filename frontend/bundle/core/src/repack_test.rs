@@ -211,6 +211,10 @@ fn repacks_head_and_body() {
     let q = [f("layers"), PathSeg::Index(0), f("q")];
     let dn = [f("layers"), PathSeg::Index(0), f("mlp"), f("down")];
     assert_eq!(forms(&planar, [&q, &dn]), ["mxfp8p", "mxfp8"]);
+    let p3 = Parts::even(3);
+    let r3 = repack_weights(toy_sized(32, 1280, 10, 2560), Some("mxfp8p"), None, &p3, ep).unwrap();
+    assert_eq!(forms(&r3, [&q, &dn]), ["mxfp8p", "mxfp8p"]);
+    assert_sharded(&r3, &p3, ep, &[&dn]);
     let o = [f("layers"), PathSeg::Index(0), f("o")];
     for (h, heads, ffn, r, wq, wo, wd) in [
         (320, 4, 640, 1, "mxfp8", "mxfp8", "mxfp8"),

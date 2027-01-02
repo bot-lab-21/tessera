@@ -1,10 +1,33 @@
 //! Weight streams that repack weights to match their pins.
 
-use super::{fixed_shape, repack_weight};
+use super::{Upgrade, fixed_shape, repack_weight};
 use crate::names::Rule;
 use crate::{Failure, Stream, numbered};
 use tessera_checkpoint::Offer;
-use tessera_engine::{Graph, Pins, Weight};
+use tessera_engine::{Graph, PathSeg, Pins, Weight};
+
+fn lcm_usize(mut a: usize, mut b: usize) -> usize {
+    let prod = a * b;
+    while b != 0 {
+        (a, b) = (b, a % b);
+    }
+    prod / a.max(1)
+}
+
+/// Records input-axis alignment for `mxfp8p` upgrades stricter than `block()`.
+pub(super) fn apply_share_align(pins: &mut Pins, graph: &Graph, upgrades: &[Option<Upgrade>]) {
+    for (i, slot) in upgrades.iter().enumerate() {
+        let Some((target, _, _, _)) = *slot else {
+            continue;
+        };
+        if target.form.name() == "mxfp8p" && target.align[1] > target.form.block() {
+            let path = PathSeg::dotted(&graph.weights[i].path);
+            let map = std::sync::Arc::make_mut(&mut pins.share_align);
+            let [out_a, in_a] = map.get(&path).copied().unwrap_or([1, 1]);
+            map.insert(path, [out_a, lcm_usize(in_a.max(1), target.align[1])]);
+        }
+    }
+}
 
 /// Streamed weights from any `Offer`, repacking weights to match `pins`.
 pub struct Streamed {

@@ -330,7 +330,7 @@ impl Form for Planar {
         true
     }
     fn block(&self) -> usize {
-        256
+        32
     }
     fn bytes(&self, elements: usize) -> usize {
         HEADER + elements.div_ceil(32) * 33

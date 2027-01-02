@@ -432,6 +432,9 @@ fn match_smx8<'a>(tree: &'a Tree<'_>, at: T, need_swap: bool) -> Option<(Smx8Mat
         return None;
     }
     let planar = leaf_form == "mxfp8p";
+    if planar && (!k.is_multiple_of(256) || !width.is_multiple_of(256)) {
+        return None;
+    }
     let target = plan_target(tree, rows);
     let tune = Smx8Tune::at(&tree.knobs, target);
     if tune.enabled() == 0 {
