@@ -1,0 +1,316 @@
+# BF16 hyper-projection on conv.bf16 with optional RMS, scale and bias.
+kernel hyper_project_conv
+
+param n_cores = 1 in [1, 4]
+param rows = 1
+param k = 24
+param n = 64
+param rms = 0 in [0, 1]
+param span = 4
+param scales = 0
+param fp32_s = 1 in [0, 1]
+param fp32_b = 1 in [0, 1]
+param fp32_out = 1 in [0, 1]
+# 1: cores share rows. 0: cores share columns.
+param by_rows = 0 in [0, 1]
+# Inputs per conv.bf16 tile.
+param tile_n = 256 in 16..=4096 step 16
+param tile_m = 128 in 1..=256
+# Sub-tiles grouped into one wide load (pack_group=1) or one conv (pack_group>1).
+param conv_subs = 4 in 1..=16
+# 1: wide-load pipelined conv. >1: block-diagonal packed conv.
+param pack_group = 1 in 1..=16
+# Output row stride per packed group.
+param stride_g = 8 in 8..=128 step 8
+# Number of CONV units in flight.
+param slots = 4 in 1..=4
+# Fold width for RMS sum-of-squares accumulation.
+param sq_w = 160 in 16..=65536 step 16
+# Widest row that a sum job reads.
+param sum_n = 160 in 16..=65536
+
+cores n_cores
+assert n % 16 == 0, "conv project requires n multiple of 16"
+
+input x bf16[rows, n]
+input w bf16[k, n]
+if scales > 0 {
+    if fp32_s == 1 {
+        input scale fp32[scales]
+    } else {
+        input scale bf16[scales]
+    }
+    if fp32_b == 1 {
+        input bias fp32[1, k]
+    } else {
+        input bias bf16[1, k]
+    }
+}
+if fp32_out == 1 {
+    output out fp32[rows, k]
+} else {
+    output out bf16[rows, k]
+}
+
+const unity32 = teng.fp32(1.0)
+const zero32 = teng.fp32(0.0)
+const one_scale = conv.scale(1.0)
+include "constants"
+include "common.axk"
+
+let r_start = core * rows / cores * by_rows
+let r_end = (core + 1) * rows / cores * by_rows + rows * (1 - by_rows)
+let least_rows = rows / cores * by_rows + rows * (1 - by_rows)
+let k_start = core * k / cores * (1 - by_rows)
+let own = ((core + 1) * k / cores - core * k / cores) * (1 - by_rows) + k * by_rows
+let own_pad = div_ceil(own, 16) * 16
+
+def load_factors(to, one32) {
+    if fp32_s == 1 {
+        for j in 0..own {
+            to[:, j..+1] = load scale[min((k_start + j) / span, scales - 1)..+1] on sdma[j % 2]
+        }
+    } else {
+        buffer short bf16[1, own_pad]
+        for j in 0..own {
+            short[:, j..+1] = load scale[min((k_start + j) / span, scales - 1)..+1] on sdma[j % 2]
+        }
+        to[:] = teng.mul(short, one32) on teng[0]
+    }
+}
+
+def finish_out(acc0, sq0, one32, moves, at, m, sq_width) {
+    let m_pad = div_ceil(m, 16) * 16
+    buffer factors fp32[1, own_pad]
+    buffer offsets fp32[1, own_pad]
+    if scales > 0 {
+        load_factors(factors, one32)
+        load_small(offsets, bias, k, fp32_b, 0, 0, 0, 1, k_start, own, own_pad, one32)
+    }
+    if rms == 1 {
+        buffer sq fp32[1, m_pad]
+        sum_rows(sq, sq0, 1, m, sq_width, sum_n, 1)
+        divide_by_rms(acc0, sq, m)
+    }
+    if fp32_out == 1 {
+        buffer to fp32[m, own_pad]
+        if scales > 0 {
+            to[:] = teng.mul_add(acc0, factors, offsets) on teng[0]
+        } else {
+            to[:] = teng.mul(acc0, one32) on teng[0]
+        }
+        store_rows(out, to, k, 1, 1, moves, at, m, 0, m, k_start, own, 0)
+    } else {
+        buffer to bf16[m, own_pad]
+        if scales > 0 {
+            to[:] = teng.mul_add(acc0, factors, offsets) on teng[0]
+        } else {
+            to[:] = teng.mul(acc0, one32) on teng[0]
+        }
+        store_rows(out, to, k, 0, 1, moves, at, m, 0, m, k_start, own, 0)
+    }
+}
+
+def add_tail(acc0, sq0, one, one32, zero, moves, at, m, base_c, rem_n, had_full, sq_width) {
+    let rem_tiles = div_ceil(rem_n, tile_n)
+    for rt in 0..rem_tiles {
+        let rc0 = base_c + rt * tile_n
+        let rlen = min(tile_n, n - rc0)
+        buffer xsr bf16[m, rlen]
+        buffer wsr bf16[128, rlen]
+        buffer partr fp32[m, 128]
+        if own < 128 {
+            wsr[own..128, :] = teng.min(zero, zero) on teng[0]
+        }
+        load_rows(xsr, x, n, 0, 0, moves, at, m, rc0, rlen, 0)
+        wsr[..own, :] = load w[k_start..+own, rc0..+rlen] on sdma[1]
+        partr[:] = conv.bf16(xsr, wsr, one) on conv[0]
+        if had_full == 0 && rt == 0 {
+            acc0[:] = teng.mul(partr[:, ..own_pad], one32) on teng[0]
+        } else {
+            acc0[:] = teng.add(acc0, partr[:, ..own_pad]) on teng[0]
+        }
+        if rms == 1 {
+            let full_q = rlen / sq_width
+            let rem_q = rlen - full_q * sq_width
+            for q in 0..full_q {
+                let qc0 = q * sq_width
+                if had_full == 0 && rt == 0 && q == 0 {
+                    sq0[:] = teng.mul(xsr[:, qc0..+sq_width], xsr[:, qc0..+sq_width]) on teng[0]
+                } else {
+                    sq0[:] = teng.mul_add(xsr[:, qc0..+sq_width], xsr[:, qc0..+sq_width], sq0) on teng[0]
+                }
+            }
+            if rem_q > 0 {
+                let qc0 = full_q * sq_width
+                if had_full == 0 && rt == 0 && full_q == 0 {
+                    sq0[:] = teng.min(zero, zero) on teng[0]
+                }
+                sq0[:, ..rem_q] = teng.mul_add(xsr[:, qc0..+rem_q], xsr[:, qc0..+rem_q], sq0[:, ..rem_q]) on teng[0]
+            }
+        }
+    }
+}
+
+def block_packed(moves, at, m, one, one32, zero) {
+    let chunk_n = pack_group * tile_n
+    let full_chunks = n / chunk_n
+    let rem_n = n - full_chunks * chunk_n
+    let active_slots = min(slots, max(1, full_chunks))
+    let sq_reps = chunk_n / sq_w
+    buffer acc[active_slots] fp32[m, own_pad]
+    buffer sq_acc[active_slots] fp32[m * rms + (rms == 0), sq_w * rms + 16 * (rms == 0)]
+    if full_chunks > 0 {
+        buffer ws[active_slots] bf16[128, tile_n]
+        buffer part[active_slots] fp32[pack_group * m, 128]
+        buffer xb[active_slots] bf16[m, chunk_n]
+        buffer wb[active_slots] bf16[own, chunk_n]
+        buffer xp[active_slots] bf16[pack_group * m, tile_n]
+        if full_chunks <= active_slots {
+            for call in 0..full_chunks {
+                let ch = (call + core) % full_chunks
+                let c0 = ch * chunk_n
+                load_rows(xb[call], x, n, 0, 0, moves, at, m, c0, chunk_n, call % 2)
+                wb[call][:] = load w[k_start..+own, c0..+chunk_n] on sdma[(call + 1) % 2]
+            }
+        }
+        for call in 0..full_chunks {
+            let sl = call % active_slots
+            if full_chunks > active_slots {
+                let ch = (call + core) % full_chunks
+                let c0 = ch * chunk_n
+                load_rows(xb[sl], x, n, 0, 0, moves, at, m, c0, chunk_n, call % 2)
+                wb[sl][:] = load w[k_start..+own, c0..+chunk_n] on sdma[(call + 1) % 2]
+            }
+            for g in 0..pack_group {
+                ws[sl][g * stride_g..+own, :] = teng.mul(wb[sl][:, g * tile_n..+tile_n], one32) on teng[sl]
+            }
+            if m == 1 {
+                part[sl][:] = conv.bf16(bf16[pack_group, tile_n] of xb[sl], ws[sl], one) on conv[sl]
+            } else {
+                for g in 0..pack_group {
+                    xp[sl][g * m..+m, :] = teng.mul(xb[sl][:, g * tile_n..+tile_n], one32) on teng[sl]
+                }
+                part[sl][:] = conv.bf16(xp[sl], ws[sl], one) on conv[sl]
+            }
+            if rms == 1 {
+                for q in 0..sq_reps {
+                    let qc0 = q * sq_w
+                    if call < active_slots && q == 0 {
+                        sq_acc[sl][:] = teng.mul(xb[sl][:, qc0..+sq_w], xb[sl][:, qc0..+sq_w]) on teng[sl]
+                    } else {
+                        sq_acc[sl][:] = teng.mul_add(xb[sl][:, qc0..+sq_w], xb[sl][:, qc0..+sq_w], sq_acc[sl]) on teng[sl]
+                    }
+                }
+            }
+            for g in 0..pack_group {
+                if call < active_slots && g == 0 {
+                    acc[sl][:, ..stride_g] = teng.mul(part[sl][g * m..+m, g * stride_g..+stride_g], one32) on teng[sl]
+                } else {
+                    acc[sl][:, ..stride_g] = teng.add(acc[sl][:, ..stride_g], part[sl][g * m..+m, g * stride_g..+stride_g]) on teng[sl]
+                }
+            }
+        }
+    }
+    for sl in 1..active_slots {
+        acc[0][:] = teng.add(acc[0], acc[sl]) on teng[0]
+    }
+    if rms == 1 {
+        for sl in 1..active_slots {
+            sq_acc[0][:] = teng.add(sq_acc[0], sq_acc[sl]) on teng[1]
+        }
+    }
+    if rem_n > 0 {
+        add_tail(acc[0], sq_acc[0], one, one32, zero, moves, at, m, full_chunks * chunk_n, rem_n, full_chunks > 0, sq_w)
+    }
+    finish_out(acc[0], sq_acc[0], one32, moves, at, m, sq_w)
+}
+
+def block_wide(moves, at, m, one, one32, zero) {
+    let load_n = tile_n * conv_subs
+    let full_chunks = n / load_n
+    let rem_n = n - full_chunks * load_n
+    let c_slots = min(slots, max(1, full_chunks * conv_subs))
+    let bufs = min(2, max(1, full_chunks))
+    let sq_reps = tile_n / sq_w
+    buffer acc[c_slots] fp32[m, own_pad]
+    buffer sq_acc[c_slots] fp32[m * rms + (rms == 0), sq_w * rms + 16 * (rms == 0)]
+    if full_chunks > 0 {
+        buffer xs[bufs] bf16[m, load_n]
+        buffer wb[bufs] bf16[own, load_n]
+        buffer ws[c_slots] bf16[128, tile_n]
+        buffer part[c_slots] fp32[m, 128]
+        if own < 128 {
+            for sl in 0..c_slots {
+                ws[sl][own..128, :] = teng.min(zero, zero) on teng[sl]
+            }
+        }
+        let c0_init = (core % full_chunks) * load_n
+        load_rows(xs[0], x, n, 0, 0, moves, at, m, c0_init, load_n, 0)
+        wb[0][:] = load w[k_start..+own, c0_init..+load_n] on sdma[1]
+        for ch in 0..full_chunks {
+            let b = ch % bufs
+            if ch + 1 < full_chunks {
+                let nb = (ch + 1) % bufs
+                let nc0 = ((ch + 1 + core) % full_chunks) * load_n
+                load_rows(xs[nb], x, n, 0, 0, moves, at, m, nc0, load_n, (ch + 1) % 2)
+                wb[nb][:] = load w[k_start..+own, nc0..+load_n] on sdma[ch % 2]
+            }
+            for s in 0..conv_subs {
+                let sl = (ch * conv_subs + s) % c_slots
+                let sc0 = s * tile_n
+                ws[sl][..own, :] = teng.mul(wb[b][:, sc0..+tile_n], one32) on teng[sl]
+                part[sl][:] = conv.bf16(xs[b][:, sc0..+tile_n], ws[sl], one) on conv[sl]
+            }
+            if rms == 1 {
+                for s in 0..conv_subs {
+                    let ti = ch * conv_subs + s
+                    let sl = ti % c_slots
+                    let sc0 = s * tile_n
+                    for q in 0..sq_reps {
+                        let qc0 = sc0 + q * sq_w
+                        if ti < c_slots && q == 0 {
+                            sq_acc[sl][:] = teng.mul(xs[b][:, qc0..+sq_w], xs[b][:, qc0..+sq_w]) on teng[sl]
+                        } else {
+                            sq_acc[sl][:] = teng.mul_add(xs[b][:, qc0..+sq_w], xs[b][:, qc0..+sq_w], sq_acc[sl]) on teng[sl]
+                        }
+                    }
+                }
+            }
+            for s in 0..conv_subs {
+                let ti = ch * conv_subs + s
+                let sl = ti % c_slots
+                if ti < c_slots {
+                    acc[sl][:] = teng.mul(part[sl][:, ..own_pad], one32) on teng[sl]
+                } else {
+                    acc[sl][:] = teng.add(acc[sl], part[sl][:, ..own_pad]) on teng[sl]
+                }
+            }
+        }
+    }
+    for sl in 1..c_slots {
+        acc[0][:] = teng.add(acc[0], acc[sl]) on teng[0]
+    }
+    if rms == 1 {
+        for sl in 1..c_slots {
+            sq_acc[0][:] = teng.add(sq_acc[0], sq_acc[sl]) on teng[1]
+        }
+    }
+    if rem_n > 0 {
+        add_tail(acc[0], sq_acc[0], one, one32, zero, moves, at, m, full_chunks * load_n, rem_n, full_chunks > 0, sq_w)
+    }
+    finish_out(acc[0], sq_acc[0], one32, moves, at, m, sq_w)
+}
+
+def block(moves, at, m, tile_unused) {
+    one32 = load unity32
+    zero = load zero32
+    one = load one_scale
+    if pack_group > 1 {
+        block_packed(moves, at, m, one, one32, zero)
+    } else {
+        block_wide(moves, at, m, one, one32, zero)
+    }
+}
+
+all_rows(0)

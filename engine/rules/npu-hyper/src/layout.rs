@@ -2,7 +2,7 @@
 
 use tessera_ax8860_axk::{AxKernel, Axk, Const, KeptKernel, KeptOut};
 use tessera_composites::hyper::{Gates, Squash};
-use tessera_lower::Tree;
+use tessera_lower::{Draft, T, Tree};
 
 /// Cores of the device.
 const CORES: usize = 4;
@@ -80,25 +80,31 @@ pub(crate) fn looped(base: AxKernel, passes: usize) -> KeptKernel {
     }
 }
 
-/// The text with the largest tiles, and its passes.
-pub fn fit(
+/// The text with the largest tiles for one split mode.
+pub(crate) fn fit_mode(
     kernel: &Axk,
     tree: &Tree,
     [rows, n]: [usize; 2],
     (mut params, consts): (Params, Consts),
     limits: &Limits,
-    full_rows: bool,
+    [full_rows, by_columns]: [bool; 2],
     strides: &[usize],
 ) -> Option<(&'static str, usize)> {
     let many = limits.max_cores >= CORES;
-    let by_columns = many && !full_rows && rows < limits.column_rows && n >= CORES * STEP;
+    if by_columns && (!many || full_rows || n < CORES * STEP) {
+        return None;
+    }
     let cores = if by_columns || (many && rows >= CORES) {
         CORES
     } else {
         1
     };
     let (columns, row_cores) = match by_columns {
-        true => (n / cores / STEP * STEP, 1),
+        true => {
+            let up = n.div_ceil(cores).next_multiple_of(STEP);
+            let cap = (n - 1) / (cores - 1) / STEP * STEP;
+            (up.min(cap).max(STEP), 1)
+        }
         false => (n.next_multiple_of(STEP), cores),
     };
     params.extend([
@@ -124,6 +130,29 @@ pub fn fit(
     None
 }
 
+/// The text with the largest tiles, and its passes.
+pub fn fit(
+    kernel: &Axk,
+    tree: &Tree,
+    [rows, n]: [usize; 2],
+    built: (Params, Consts),
+    limits: &Limits,
+    full_rows: bool,
+    strides: &[usize],
+) -> Option<(&'static str, usize)> {
+    let many = limits.max_cores >= CORES;
+    let by_columns = many && !full_rows && rows < limits.column_rows && n >= CORES * STEP;
+    fit_mode(
+        kernel,
+        tree,
+        [rows, n],
+        built,
+        limits,
+        [full_rows, by_columns],
+        strides,
+    )
+}
+
 /// Constants of `mag * sigmoid(rate * x) + shift`.
 pub(crate) fn squash_consts(squash: Squash) -> Consts {
     vec![
@@ -144,4 +173,26 @@ pub(crate) fn gate_params(gates: &Gates) -> (Params, Consts) {
         ("sigmoid", usize::from(gates.squash.is_some())),
     ];
     (params, gates.squash.map(squash_consts).unwrap_or_default())
+}
+
+/// Appends one candidate kernel draft to `drafts`.
+pub(crate) fn push_choice(
+    drafts: &mut Vec<Draft>,
+    tree: &Tree,
+    at: T,
+    reads: &[T],
+    (name, text, passes): (&'static str, &'static str, usize),
+    (sizes, work, out_len): (Vec<usize>, usize, usize),
+) {
+    let kernel = AxKernel {
+        name,
+        text,
+        sizes,
+        work,
+        reads: reads.iter().map(|&t| tree.node(t).form).collect(),
+        writes: vec![tree.node(at).form],
+    };
+    let way = drafts.len();
+    let d = Draft::new(looped(kernel, passes), reads.to_vec(), out_len);
+    drafts.push(if way == 0 { d } else { d.choice(way) });
 }

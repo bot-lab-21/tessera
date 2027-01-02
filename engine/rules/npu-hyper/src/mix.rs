@@ -1,8 +1,8 @@
 //! The mix of the streams before a block.
 
 use crate::FILES;
-use crate::layout::{Consts, Limits, Params, STEP, fit, gate_params, looped, squash_consts};
-use tessera_ax8860_axk::{AxKernel, Axk, Const, LACKS, fp32_flag};
+use crate::layout::{Consts, Limits, Params, STEP, fit, gate_params, push_choice, squash_consts};
+use tessera_ax8860_axk::{Axk, Const, LACKS, fp32_flag};
 use tessera_composites::hyper::{Squash, gates, squashed, strip_broadcast_views};
 use tessera_graph::{Op, Stage};
 use tessera_lower::{Draft, T, Term, Tree, plan_target};
@@ -14,17 +14,23 @@ tessera_lower::knob_table! {
     // Columns of one segment.
     tile_n = 65_536, knob 16..=65_536;
     // Rows of one segment.
-    tile_m = 32, knob 1..=1024;
+    tile_m = 128, knob 1..=1024;
+    // Rows per pipelined sub-block within a segment.
+    sub_m = 32, knob 1..=1024;
+    // Minimum sub-block rows before folding sum-of-squares.
+    sq_fold_m = 8, knob 1..=1024;
+    // Fold width for sum-of-squares accumulation.
+    sq_w = 320, knob 16..=65_536;
     // Fewer rows than this share the columns between cores.
     column_rows = 8, knob 1..=1024;
     // Maximum cores for one launch.
     max_cores = 4, knob 1..=4;
     // TENG units that share the columns of a mix.
-    parts = 2, knob 1..=4;
+    parts = 4, knob 1..=4;
     // TENG units that share the streams in a gated mean.
     wide_parts = 4, knob 1..=4;
     // Widest row that a sum job reads.
-    sum_n = 128, knob 16..=65_536;
+    sum_n = 80, knob 16..=65_536;
 }
 
 /// A sum of `[rows, count, n]` over the streams.
@@ -116,6 +122,9 @@ fn normed(tree: &Tree, at: T) -> Option<(Streams, T, f32)> {
 }
 
 fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
+    if tree.lanes != 16 {
+        return None;
+    }
     let norm = normed(tree, at);
     let (mut m, norm) = match norm {
         Some((streams, gain, eps)) => (streams, Some((gain, eps))),
@@ -128,14 +137,25 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let flag = |t: T| fp32_flag(tree.node(t).form);
     let tune = MixTune::at(&tree.knobs, plan_target(tree, rows));
     let wide = m.params.contains(&("wide", 1));
-    let parts = if wide {
+    let base_parts = if wide {
         tune.wide_parts()
     } else {
-        tune.parts()
+        tune.parts().min((n / STEP).max(1))
     };
+    let mut part_choices = vec![base_parts];
+    if !wide && norm.is_some() && count == 1 {
+        for cap in [2usize, 1] {
+            let p = base_parts.min(cap);
+            if !part_choices.contains(&p) {
+                part_choices.push(p);
+            }
+        }
+    }
     m.params.extend([
         ("count", count),
-        ("parts", parts),
+        ("sub_m", tune.sub_m()),
+        ("sq_fold_m", tune.sq_fold_m()),
+        ("sq_w", tune.sq_w().next_multiple_of(STEP)),
         ("sum_n", tune.sum_n()),
         ("fp32_h", flag(m.hyper)?),
         ("fp32_g", flag(m.gates)?),
@@ -156,7 +176,6 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         column_rows: tune.column_rows(),
         max_cores: tune.max_cores(),
     };
-    let built = (m.params, m.consts);
     let bytes = |t: T, width: usize| tree.node(t).form.bytes(width);
     let strides = [
         bytes(m.hyper, count * n),
@@ -164,24 +183,32 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         bytes(at, n),
     ];
     let full_rows = norm.is_some();
-    let (text, passes) = fit(
-        &KERNEL,
-        tree,
-        [rows, n],
-        built,
-        &limits,
-        full_rows,
-        &strides,
-    )?;
-    let kernel = AxKernel {
-        name: "npu_hc_mix",
-        text,
-        sizes: vec![rows, count, n, usize::from(wide), reads.len()],
-        work: rows * count * n,
-        reads: reads.iter().map(|&t| tree.node(t).form).collect(),
-        writes: vec![tree.node(at).form],
-    };
-    Some(vec![Draft::new(looped(kernel, passes), reads, rows * n)])
+    let mut drafts = Vec::new();
+    for parts in part_choices {
+        let mut params = m.params.clone();
+        params.push(("parts", parts));
+        let Some((text, passes)) = fit(
+            &KERNEL,
+            tree,
+            [rows, n],
+            (params, m.consts.clone()),
+            &limits,
+            full_rows,
+            &strides,
+        ) else {
+            continue;
+        };
+        let sizes = vec![rows, count, n, usize::from(wide), reads.len()];
+        push_choice(
+            &mut drafts,
+            tree,
+            at,
+            &reads,
+            ("npu_hc_mix", text, passes),
+            (sizes, rows * count * n, rows * n),
+        );
+    }
+    (!drafts.is_empty()).then_some(drafts)
 }
 
 tessera_lower::rule!("npu_hc_mix", propose, lacks = LACKS);

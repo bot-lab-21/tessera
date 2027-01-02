@@ -22,8 +22,14 @@ param by_columns = 0 in [0, 1]
 # Columns and rows of one segment.
 param tile_n = 1024 in 16..=65536 step 16
 param tile_m = 4 in 1..=1024
+# Rows per pipelined sub-block within a segment.
+param sub_m = 16 in 1..=1024
+# Minimum sub-block rows before folding sum-of-squares.
+param sq_fold_m = 8 in 1..=1024
+# Fold width for sum-of-squares accumulation.
+param sq_w = 320 in 16..=65536 step 16
 # Widest row that a sum job reads.
-param sum_n = 128 in 16..=65536
+param sum_n = 80 in 16..=65536
 # TENG units that share the columns of a segment.
 param parts = 4 in 1..=4
 
@@ -71,11 +77,42 @@ let least_rows = rows / cores * own_rows + rows * by_columns
 let t_start = core * tiles / cores * by_columns
 let t_end = (core + 1) * tiles / cores * by_columns + tiles * own_rows
 
-# Sums h[t] * gate[t] in columns from..to.
-def add_streams(acc, h, gate, from, to, unit) {
-    acc[:, from..to] = teng.mul(h[0][:, from..to], gate[:, ..1]) on teng[unit]
+# Sums squares along each row using hardware reduce.
+def sum_sq_rows(dst, src, m_sub, width, unit) {
+    let col = fp32[div_ceil(m_sub, 16) * 16, 1] of dst
+    for g in 0..div_ceil(m_sub, 8) {
+        let cnt = min(8, m_sub - g * 8)
+        if cnt > 1 {
+            col[g * 8..+cnt, :] = teng.sum_squares(src[g * 8..+cnt, ..width]) on teng[unit]
+        } else {
+            buffer two fp32[2, 1]
+            two[:] = teng.sum_squares(fp32[2, width / 2] of src[g * 8..+1, ..width]) on teng[unit]
+            col[g * 8..+1, :] = teng.add(two[..1, :], two[1.., :]) on teng[unit]
+        }
+    }
+}
+
+# Sums squares via folded mul_add then row reduce.
+def fold_sq_rows(dst, sq, src, m_sub, width, unit) {
+    let sw = min(sq_w, width)
+    let full = width / sw
+    let rem = width - full * sw
+    sq[:, ..sw] = teng.mul(src[:, ..sw], src[:, ..sw]) on teng[unit]
+    for i in 1..full {
+        sq[:, ..sw] = teng.mul_add(src[:, i * sw..+sw], src[:, i * sw..+sw], sq[:, ..sw]) on teng[unit]
+    }
+    if rem > 0 {
+        sq[:, ..rem] = teng.mul_add(src[:, full * sw..+rem], src[:, full * sw..+rem], sq[:, ..rem]) on teng[unit]
+    }
+    sum_rows(dst, sq, 1, m_sub, sw, sum_n, unit)
+}
+
+# Sums h[t] * gate[t] for one column slice.
+def add_part(dst, h, gate, r0, m_sub, from, end, unit) {
+    let w = end - from
+    dst[:, ..w] = teng.mul(h[0][:, from..end], gate[r0..+m_sub, ..1]) on teng[unit]
     for t in 1..count {
-        acc[:, from..to] = teng.mul_add(h[t][:, from..to], gate[:, t..+1], acc[:, from..to]) on teng[unit]
+        dst[:, ..w] = teng.mul_add(h[t][:, from..end], gate[r0..+m_sub, t..+1], dst[:, ..w]) on teng[unit]
     }
 }
 
@@ -95,55 +132,226 @@ def add_gated(acc, h, g, one32, log_rate, exp2, m, pad) {
     }
 }
 
-# Divides each row by its RMS and applies the gains.
-def normalize(to, acc, k, m) {
-    buffer totals[parts] fp32[1, div_ceil(m, 16) * 16]
-    buffer squares[parts] fp32[m, n]
-    for p in 0..parts {
-        let from = n / 16 * p / parts * 16
-        let end = n / 16 * (p + 1) / parts * 16
-        let here = squares[p][:, ..end - from]
-        here[:] = teng.mul(acc[:, from..end], acc[:, from..end]) on teng[p]
-        sum_rows(totals[p], here, 1, m, end - from, sum_n, p)
-    }
-    join_parts(totals, parts)
-    divide_by_rms(acc, totals[0], m)
-    for r in 0..m {
-        to[r..+1, :] = teng.mul(acc[r..+1, :], k) on teng[r % parts]
+def load_h_sub(h, moves, at, m_tot, r0, m_sub, c0, len) {
+    for t in 0..count {
+        load_sub_rows(h[t], hyper, count * n, fp32_h, 0, moves, at, m_tot, r0, m_sub, t * n + c0, len, t % 2)
     }
 }
 
-def narrow(to, acc, scale, pad) {
+def compute_narrow(acc, sq, to, h, gate, k, one32, moves, at, m_tot, r0, m_sub, c0, len, pad) {
     for p in 0..parts {
         let from = pad / 16 * p / parts * 16
         let end = pad / 16 * (p + 1) / parts * 16
         if end > from {
-            to[:, from..end] = teng.mul(acc[:, from..end], scale) on teng[p]
+            add_part(acc[p], h, gate, r0, m_sub, from, end, p)
+        }
+    }
+    if norm == 1 {
+        buffer totals[parts] fp32[1, div_ceil(m_sub, 16) * 16]
+        for p in 0..parts {
+            let from = n / 16 * p / parts * 16
+            let end = n / 16 * (p + 1) / parts * 16
+            if end > from {
+                if m_sub >= sq_fold_m && (end - from) > sum_n {
+                    fold_sq_rows(totals[p], sq[p], acc[p], m_sub, end - from, p)
+                } else {
+                    sum_sq_rows(totals[p], acc[p], m_sub, end - from, p)
+                }
+            }
+        }
+        join_parts(totals, parts)
+        inv = load inv_width
+        least = load eps
+        totals[0][:] = teng.mul_add(totals[0], inv, least) on teng[0]
+        totals[0][:] = teng.sqrt(totals[0]) on teng[0]
+        totals[0][:] = teng.reciprocal(totals[0]) on teng[0]
+        let inv_r = (fp32[div_ceil(m_sub, 16) * 16, 1] of totals[0])[..m_sub, :]
+        for p in 0..parts {
+            let from = n / 16 * p / parts * 16
+            let end = n / 16 * (p + 1) / parts * 16
+            let w = end - from
+            if w > 0 {
+                acc[p][:, ..w] = teng.mul(acc[p][:, ..w], inv_r) on teng[p]
+                to[p][:, ..w] = teng.mul(acc[p][:, ..w], k[:, from..end]) on teng[p]
+                store_sub_rows(out, to[p], n, fp32_out, 2, moves, at, m_tot, r0, m_sub, c0 + from, w, p % 2)
+            }
+        }
+    } else {
+        for p in 0..parts {
+            let from = pad / 16 * p / parts * 16
+            let end = pad / 16 * (p + 1) / parts * 16
+            let p_len = min(end, len) - min(from, len)
+            if p_len > 0 {
+                if fp32_out == 1 {
+                    store_sub_rows(out, acc[p], n, 1, 2, moves, at, m_tot, r0, m_sub, c0 + from, p_len, p % 2)
+                } else {
+                    to[p][:, ..end - from] = teng.mul(acc[p][:, ..end - from], one32) on teng[p]
+                    store_sub_rows(out, to[p], n, 0, 2, moves, at, m_tot, r0, m_sub, c0 + from, p_len, p % 2)
+                }
+            }
         }
     }
 }
 
-def finish(to, acc, one32, moves, at, m, c0, len, pad) {
-    if norm == 1 {
-        if fp32_k == 1 {
-            buffer k fp32[1, n]
-            k[0, :] = load gain[:] on sdma[1]
-            normalize(to, acc, k, m)
+def pipe_narrow(h0, h1, to0, to1, gate, k, one32, moves, at, m_tot, c0, len, pad, part_w, sw) {
+    let subs = m_tot / sub_m
+    buffer acc0[parts] fp32[sub_m, part_w]
+    buffer acc1[parts] fp32[sub_m, part_w]
+    buffer sq0[parts] fp32[sub_m * norm + (norm == 0), sw * norm + 16 * (norm == 0)]
+    buffer sq1[parts] fp32[sub_m * norm + (norm == 0), sw * norm + 16 * (norm == 0)]
+    load_h_sub(h0, moves, at, m_tot, 0, sub_m, c0, len)
+    for s in 0..subs {
+        let r0 = s * sub_m
+        if s % 2 == 0 {
+            if s + 1 < subs {
+                load_h_sub(h1, moves, at, m_tot, r0 + sub_m, sub_m, c0, len)
+            }
+            compute_narrow(acc0, sq0, to0, h0, gate, k, one32, moves, at, m_tot, r0, sub_m, c0, len, pad)
         } else {
-            buffer k bf16[1, n]
-            k[0, :] = load gain[:] on sdma[1]
-            normalize(to, acc, k, m)
-        }
-    } else {
-        if wide == 1 {
-            by_count = load inv_count
-            narrow(to, acc, by_count, pad)
-        } else {
-            narrow(to, acc, one32, pad)
+            if s + 1 < subs {
+                load_h_sub(h0, moves, at, m_tot, r0 + sub_m, sub_m, c0, len)
+            }
+            compute_narrow(acc1, sq1, to1, h1, gate, k, one32, moves, at, m_tot, r0, sub_m, c0, len, pad)
         }
     }
-    for r in 0..m {
-        store_rows(out, to, n, fp32_out, 2, moves, at, m, r, 1, c0, len, r % 2)
+}
+
+def pipe_with_to(h0, h1, gate, k, one32, moves, at, m_tot, c0, len, pad, part_w, sw) {
+    if fp32_out == 1 {
+        buffer to0[parts] fp32[sub_m, part_w]
+        buffer to1[parts] fp32[sub_m, part_w]
+        pipe_narrow(h0, h1, to0, to1, gate, k, one32, moves, at, m_tot, c0, len, pad, part_w, sw)
+    } else {
+        buffer to0[parts] bf16[sub_m, part_w]
+        buffer to1[parts] bf16[sub_m, part_w]
+        pipe_narrow(h0, h1, to0, to1, gate, k, one32, moves, at, m_tot, c0, len, pad, part_w, sw)
+    }
+}
+
+def single_narrow(h, gate, k, one32, moves, at, m_tot, r0, m_sub, c0, len, pad, part_w, sw) {
+    buffer acc[parts] fp32[m_sub, part_w]
+    buffer sq[parts] fp32[m_sub * norm + (norm == 0), sw * norm + 16 * (norm == 0)]
+    load_h_sub(h, moves, at, m_tot, r0, m_sub, c0, len)
+    if fp32_out == 1 {
+        buffer to[parts] fp32[m_sub, part_w]
+        compute_narrow(acc, sq, to, h, gate, k, one32, moves, at, m_tot, r0, m_sub, c0, len, pad)
+    } else {
+        buffer to[parts] bf16[m_sub, part_w]
+        compute_narrow(acc, sq, to, h, gate, k, one32, moves, at, m_tot, r0, m_sub, c0, len, pad)
+    }
+}
+
+def run_narrow_sub(k, one32, moves, at, m_tot, c0, len, pad) {
+    let part_w = div_ceil(pad / 16, parts) * 16
+    let sw = min(sq_w, part_w)
+    buffer gate fp32[m_tot, g_pad]
+    load_small(gate, gates, g_row, fp32_g, 1, moves, at, m_tot, start, count, g_pad, one32)
+    squash(gate, sigmoid, one32)
+    let subs = div_ceil(m_tot, sub_m)
+    if subs >= 2 && m_tot % sub_m == 0 {
+        if fp32_h == 1 {
+            buffer h0[count] fp32[sub_m, pad]
+            buffer h1[count] fp32[sub_m, pad]
+            pipe_with_to(h0, h1, gate, k, one32, moves, at, m_tot, c0, len, pad, part_w, sw)
+        } else {
+            buffer h0[count] bf16[sub_m, pad]
+            buffer h1[count] bf16[sub_m, pad]
+            pipe_with_to(h0, h1, gate, k, one32, moves, at, m_tot, c0, len, pad, part_w, sw)
+        }
+    } else {
+        for s in 0..subs {
+            let r0 = s * sub_m
+            let m_sub = min(sub_m, m_tot - r0)
+            if fp32_h == 1 {
+                buffer h[count] fp32[m_sub, pad]
+                single_narrow(h, gate, k, one32, moves, at, m_tot, r0, m_sub, c0, len, pad, part_w, sw)
+            } else {
+                buffer h[count] bf16[m_sub, pad]
+                single_narrow(h, gate, k, one32, moves, at, m_tot, r0, m_sub, c0, len, pad, part_w, sw)
+            }
+        }
+    }
+}
+
+def load_hg_sub(h, g, moves, at, m_tot, r0, m_sub, c0, len) {
+    for t in 0..count {
+        load_sub_rows(h[t], hyper, count * n, fp32_h, 0, moves, at, m_tot, r0, m_sub, t * n + c0, len, t % 2)
+        load_sub_rows(g[t], gates, count * n, fp32_g, 1, moves, at, m_tot, r0, m_sub, t * n + c0, len, (t + 1) % 2)
+    }
+}
+
+def compute_wide_part(acc, term, to, h, g, one32, rate, exp2, by_count, moves, at, m_tot, r0, m_sub, c0, len, pad) {
+    for p in 0..parts {
+        let from = pad / 16 * p / parts * 16
+        let end = pad / 16 * (p + 1) / parts * 16
+        let w = end - from
+        let p_len = min(end, len) - min(from, len)
+        if w > 0 {
+            for t in 0..count {
+                term[p][:, ..w] = teng.exp2(exp2, g[t][:, from..end], rate) on teng[p]
+                term[p][:, ..w] = teng.add(term[p][:, ..w], one32) on teng[p]
+                if t == 0 {
+                    acc[p][:, ..w] = teng.div(h[t][:, from..end], term[p][:, ..w]) on teng[p]
+                } else {
+                    term[p][:, ..w] = teng.div(h[t][:, from..end], term[p][:, ..w]) on teng[p]
+                    acc[p][:, ..w] = teng.add(acc[p][:, ..w], term[p][:, ..w]) on teng[p]
+                }
+            }
+            to[p][:, ..w] = teng.mul(acc[p][:, ..w], by_count) on teng[p]
+            if p_len > 0 {
+                store_sub_rows(out, to[p], n, fp32_out, 2, moves, at, m_tot, r0, m_sub, c0 + from, p_len, p % 2)
+            }
+        }
+    }
+}
+
+def pipe_wide(h0, h1, g0, g1, to0, to1, one32, moves, at, m_tot, c0, len, pad, part_w) {
+    let subs = m_tot / sub_m
+    exp2 = load exp2_table
+    rate = load log_rate
+    by_count = load inv_count
+    buffer acc0[parts] fp32[sub_m, part_w]
+    buffer acc1[parts] fp32[sub_m, part_w]
+    buffer term0[parts] fp32[sub_m, part_w]
+    buffer term1[parts] fp32[sub_m, part_w]
+    load_hg_sub(h0, g0, moves, at, m_tot, 0, sub_m, c0, len)
+    for s in 0..subs {
+        let r0 = s * sub_m
+        if s % 2 == 0 {
+            if s + 1 < subs {
+                load_hg_sub(h1, g1, moves, at, m_tot, r0 + sub_m, sub_m, c0, len)
+            }
+            compute_wide_part(acc0, term0, to0, h0, g0, one32, rate, exp2, by_count, moves, at, m_tot, r0, sub_m, c0, len, pad)
+        } else {
+            if s + 1 < subs {
+                load_hg_sub(h0, g0, moves, at, m_tot, r0 + sub_m, sub_m, c0, len)
+            }
+            compute_wide_part(acc1, term1, to1, h1, g1, one32, rate, exp2, by_count, moves, at, m_tot, r0, sub_m, c0, len, pad)
+        }
+    }
+}
+
+def pipe_wide_to(h0, h1, g0, g1, one32, moves, at, m_tot, c0, len, pad, part_w) {
+    if fp32_out == 1 {
+        buffer to0[parts] fp32[sub_m, part_w]
+        buffer to1[parts] fp32[sub_m, part_w]
+        pipe_wide(h0, h1, g0, g1, to0, to1, one32, moves, at, m_tot, c0, len, pad, part_w)
+    } else {
+        buffer to0[parts] bf16[sub_m, part_w]
+        buffer to1[parts] bf16[sub_m, part_w]
+        pipe_wide(h0, h1, g0, g1, to0, to1, one32, moves, at, m_tot, c0, len, pad, part_w)
+    }
+}
+
+def pipe_wide_g(h0, h1, one32, moves, at, m_tot, c0, len, pad, part_w) {
+    if fp32_g == 1 {
+        buffer g0[count] fp32[sub_m, pad]
+        buffer g1[count] fp32[sub_m, pad]
+        pipe_wide_to(h0, h1, g0, g1, one32, moves, at, m_tot, c0, len, pad, part_w)
+    } else {
+        buffer g0[count] bf16[sub_m, pad]
+        buffer g1[count] bf16[sub_m, pad]
+        pipe_wide_to(h0, h1, g0, g1, one32, moves, at, m_tot, c0, len, pad, part_w)
     }
 }
 
@@ -153,32 +361,71 @@ def load_streams(to, from, is_fp32, word, moves, at, m, c0, len) {
     }
 }
 
-def with_wide(acc, h, g, one32, moves, at, m, c0, len, pad) {
+def scale_parts(to, acc, scale, pad) {
+    for p in 0..parts {
+        let from = pad / 16 * p / parts * 16
+        let end = pad / 16 * (p + 1) / parts * 16
+        if end > from {
+            to[:, from..end] = teng.mul(acc[:, from..end], scale) on teng[p]
+        }
+    }
+}
+
+def run_wide_with_g(acc, h, g, one32, moves, at, m, c0, len, pad) {
     load_streams(g, gates, fp32_g, 1, moves, at, m, c0, len)
     exp2 = load exp2_table
     rate = load log_rate
     add_gated(acc, h, g, one32, rate, exp2, m, pad)
-}
-
-def with_streams(acc, h, one32, moves, at, m, c0, len, pad) {
-    load_streams(h, hyper, fp32_h, 0, moves, at, m, c0, len)
-    if wide == 1 {
-        if fp32_g == 1 {
-            buffer g[count] fp32[m, pad]
-            with_wide(acc, h, g, one32, moves, at, m, c0, len, pad)
-        } else {
-            buffer g[count] bf16[m, pad]
-            with_wide(acc, h, g, one32, moves, at, m, c0, len, pad)
+    by_count = load inv_count
+    if fp32_out == 1 {
+        buffer to fp32[m, pad]
+        scale_parts(to, acc, by_count, pad)
+        for r in 0..m {
+            store_rows(out, to, n, 1, 2, moves, at, m, r, 1, c0, len, r % 2)
         }
     } else {
-        buffer gate fp32[m, g_pad]
-        load_small(gate, gates, g_row, fp32_g, 1, moves, at, m, start, count, g_pad, one32)
-        squash(gate, sigmoid, one32)
-        for p in 0..parts {
-            let from = pad / 16 * p / parts * 16
-            let end = pad / 16 * (p + 1) / parts * 16
-            if end > from {
-                add_streams(acc, h, gate, from, end, p)
+        buffer to bf16[m, pad]
+        scale_parts(to, acc, by_count, pad)
+        for r in 0..m {
+            store_rows(out, to, n, 0, 2, moves, at, m, r, 1, c0, len, r % 2)
+        }
+    }
+}
+
+def run_wide(one32, moves, at, m, c0, len, pad) {
+    let subs = div_ceil(m, sub_m)
+    let part_w = div_ceil(pad / 16, parts) * 16
+    if subs >= 2 && m % sub_m == 0 && pad / 16 >= parts {
+        if fp32_h == 1 {
+            buffer h0[count] fp32[sub_m, pad]
+            buffer h1[count] fp32[sub_m, pad]
+            pipe_wide_g(h0, h1, one32, moves, at, m, c0, len, pad, part_w)
+        } else {
+            buffer h0[count] bf16[sub_m, pad]
+            buffer h1[count] bf16[sub_m, pad]
+            pipe_wide_g(h0, h1, one32, moves, at, m, c0, len, pad, part_w)
+        }
+    } else {
+        buffer acc fp32[m, pad]
+        if fp32_h == 1 {
+            buffer h[count] fp32[m, pad]
+            load_streams(h, hyper, 1, 0, moves, at, m, c0, len)
+            if fp32_g == 1 {
+                buffer g[count] fp32[m, pad]
+                run_wide_with_g(acc, h, g, one32, moves, at, m, c0, len, pad)
+            } else {
+                buffer g[count] bf16[m, pad]
+                run_wide_with_g(acc, h, g, one32, moves, at, m, c0, len, pad)
+            }
+        } else {
+            buffer h[count] bf16[m, pad]
+            load_streams(h, hyper, 0, 0, moves, at, m, c0, len)
+            if fp32_g == 1 {
+                buffer g[count] fp32[m, pad]
+                run_wide_with_g(acc, h, g, one32, moves, at, m, c0, len, pad)
+            } else {
+                buffer g[count] bf16[m, pad]
+                run_wide_with_g(acc, h, g, one32, moves, at, m, c0, len, pad)
             }
         }
     }
@@ -189,20 +436,23 @@ def block(moves, at, m, tile) {
     let len = min(tile_n, n - c0)
     let pad = div_ceil(len, 16) * 16
     one32 = load unity32
-    buffer acc fp32[m, pad]
-    if fp32_h == 1 {
-        buffer h[count] fp32[m, pad]
-        with_streams(acc, h, one32, moves, at, m, c0, len, pad)
+    if wide == 1 {
+        run_wide(one32, moves, at, m, c0, len, pad)
     } else {
-        buffer h[count] bf16[m, pad]
-        with_streams(acc, h, one32, moves, at, m, c0, len, pad)
-    }
-    if fp32_out == 1 {
-        buffer to fp32[m, pad]
-        finish(to, acc, one32, moves, at, m, c0, len, pad)
-    } else {
-        buffer to bf16[m, pad]
-        finish(to, acc, one32, moves, at, m, c0, len, pad)
+        if norm == 1 {
+            if fp32_k == 1 {
+                buffer k fp32[1, n]
+                k[0, :] = load gain[:] on sdma[1]
+                run_narrow_sub(k, one32, moves, at, m, c0, len, pad)
+            } else {
+                buffer k bf16[1, n]
+                k[0, :] = load gain[:] on sdma[1]
+                run_narrow_sub(k, one32, moves, at, m, c0, len, pad)
+            }
+        } else {
+            buffer k bf16[1, 16]
+            run_narrow_sub(k, one32, moves, at, m, c0, len, pad)
+        }
     }
 }
 

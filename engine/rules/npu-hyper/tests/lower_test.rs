@@ -8,12 +8,12 @@ use tessera_npu_hyper as _;
 use tessera_trace::{Linear, Model, Norm, Vector};
 
 /// A block with `c` streams. `full` adds optional parts.
-fn block([r, c, d]: [u64; 3], full: bool) -> Graph {
+fn block([r, c, d]: [u64; 3], full: bool, dtype: DType) -> Graph {
     let m = Model::new(vec![]);
     let dims = |s: &[u64]| s.iter().map(|&n| n.into()).collect::<Vec<DimExpr>>();
     let (role, all, k) = (Role::Logits, c * d, 2 * c);
     let sizes = [&[r, c, d][..], &[r, c, c], &[k, all], &[2], &[k], &[d]];
-    let ty = |s| TensorType::new(dims(s), DType::F32);
+    let ty = |s| TensorType::new(dims(s), dtype);
     let ports = sizes.map(|s| Port { role, ty: ty(s) });
     let [h, comb, w, scale, base, gain] = m.entry(EntryKind::Forward, ports);
     let (x, w) = (h.reshape(dims(&[r, all])), Linear::of(w));
@@ -37,7 +37,8 @@ fn block([r, c, d]: [u64; 3], full: bool) -> Graph {
 
 /// Checks both row formats. `bad` values start the first inputs.
 fn check(sizes: [u64; 3], full: bool, bad: &[f32]) {
-    let g = block(sizes, full);
+    let g = block(sizes, full, DType::F32);
+    let narrow = block(sizes, full, DType::Bf16);
     let rules = [
         "npu_hc_project",
         "npu_hc_mix",
@@ -45,8 +46,9 @@ fn check(sizes: [u64; 3], full: bool, bad: &[f32]) {
         "npu_hc_mix",
     ];
     let short = bf16_pins().outputs(named("bf16").unwrap());
-    for (pins, limit) in [(Pins::default(), 5e-6), (short, 1e-2)] {
+    for (planned, pins, limit) in [(&g, Pins::default(), 5e-6), (&narrow, short, 1e-2)] {
         let mut p = Parity::new(&g, pins);
+        p.planned = planned;
         p.device.knobs.parse("npu_hc_project:bf16_m=64").unwrap();
         let mut inputs = p.inputs(&[(Rows, 1)]);
         for (t, &bad) in inputs.iter_mut().zip(bad) {
@@ -70,5 +72,5 @@ fn blocks_match() {
     // A bad row does not change the other rows.
     check([5, 4, 64], true, &[f32::NAN, f32::INFINITY, -0.0]);
     let pins = Pins::default().outputs(named("f16").unwrap());
-    assert!(lower(&block([2, 4, 64], true), 0, &[], &device(pins)).is_err());
+    assert!(lower(&block([2, 4, 64], true, DType::F32), 0, &[], &device(pins)).is_err());
 }

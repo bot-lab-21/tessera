@@ -30,6 +30,36 @@ def store_rows(to, from, row, is_fp32, word, moves, at, m, r, h, c0, len, unit) 
     }
 }
 
+# Loads sub-block rows at offset r0.
+def load_sub_rows(to, from, row, is_fp32, word, moves, at, m_tot, r0, m_sub, c0, len, unit) {
+    if moves == 0 {
+        to[:, ..len] = load from[at + r0..+m_sub, c0..+len] on sdma[unit]
+    } else {
+        if is_fp32 == 1 {
+            let here = fp32[m_tot, row] at from[r_start.., :] + at[word]
+            to[:, ..len] = load here[r0..+m_sub, c0..+len] on sdma[unit]
+        } else {
+            let here = bf16[m_tot, row] at from[r_start.., :] + at[word]
+            to[:, ..len] = load here[r0..+m_sub, c0..+len] on sdma[unit]
+        }
+    }
+}
+
+# Stores sub-block rows from zero-based buffer to offset r0.
+def store_sub_rows(to, from, row, is_fp32, word, moves, at, m_tot, r0, m_sub, c0, len, unit) {
+    if moves == 0 {
+        to[at + r0..+m_sub, c0..+len] = store from[:, ..len] on sdma[unit]
+    } else {
+        if is_fp32 == 1 {
+            let here = fp32[m_tot, row] at to[r_start.., :] + at[word]
+            here[r0..+m_sub, c0..+len] = store from[:, ..len] on sdma[unit]
+        } else {
+            let here = bf16[m_tot, row] at to[r_start.., :] + at[word]
+            here[r0..+m_sub, c0..+len] = store from[:, ..len] on sdma[unit]
+        }
+    }
+}
+
 # Runs `block` on all rows. Equal blocks share one program.
 def all_rows(tile) {
     let all = r_end - r_start

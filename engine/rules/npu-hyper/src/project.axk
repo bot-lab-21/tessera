@@ -17,9 +17,11 @@ param fp32_out = 1 in [0, 1]
 # Elements of one product, and the rows of one segment.
 param tile_n = 1024 in 16..=65536 step 16
 param tile_m = 4 in 1..=1024
+# Product tiles grouped into one wide SDMA load.
+param load_subs = 1 in 1..=8
 # Widest row that a sum job reads.
 param sum_n = 128 in 16..=65536
-# Loaded tiles in OCM.
+# Loaded chunks in OCM.
 param ahead = 4 in 1..=64
 
 cores n_cores
@@ -61,8 +63,11 @@ include "common.axk"
 let r_start = 0
 let r_end = rows
 let least_rows = rows
-let units = min(4, div_ceil(n, tile_n))
+let load_n = tile_n * load_subs
+let full_chunks = n / load_n
+let rem_n = n - full_chunks * load_n
 let tiles = div_ceil(n, tile_n)
+let units = min(4, tiles)
 let k_start = core * k / cores
 let own = (core + 1) * k / cores - k_start
 let own_pad = div_ceil(own, 16) * 16
@@ -93,33 +98,74 @@ def product(to, a, b, tile, len, zero) {
 
 def products(xs, ws, acc, squares, moves, at, m) {
     zero = load zero32
-    for tile in 0..tiles {
-        let c0 = tile * tile_n
-        let len = min(tile_n, n - c0)
-        let slot = tile % ahead
-        let u = tile % units
-        load_rows(xs[slot], x, n, fp32_x, 0, moves, at, m, c0, len, tile % 2)
-        ws[slot][:, ..len] = load w[k_start..+own, c0..+len] on sdma[(tile + 1) % 2]
-        for r in 0..m {
-            product(acc[u][r * own..+own, :], ws[slot], xs[slot][r..+1, :], tile, len, zero)
+    for ci in 0..full_chunks {
+        let ch = (ci + core) % full_chunks
+        let c0 = ch * load_n
+        let slot = ci % ahead
+        load_rows(xs[slot], x, n, fp32_x, 0, moves, at, m, c0, load_n, ci % 2)
+        ws[slot][:] = load w[k_start..+own, c0..+load_n] on sdma[(ci + 1) % 2]
+        for s in 0..load_subs {
+            let ti = ci * load_subs + s
+            let u = ti % units
+            let sc0 = s * tile_n
+            for r in 0..m {
+                product(acc[u][r * own..+own, :], ws[slot][:, sc0..+tile_n], xs[slot][r..+1, sc0..+tile_n], ti, tile_n, zero)
+            }
+            if rms == 1 {
+                product(squares[u], xs[slot][:, sc0..+tile_n], xs[slot][:, sc0..+tile_n], ti, tile_n, zero)
+            }
         }
-        if rms == 1 {
-            product(squares[u], xs[slot], xs[slot], tile, len, zero)
+    }
+    if rem_n > 0 {
+        let c0 = full_chunks * load_n
+        let slot = full_chunks % ahead
+        load_rows(xs[slot], x, n, fp32_x, 0, moves, at, m, c0, rem_n, full_chunks % 2)
+        ws[slot][:, ..rem_n] = load w[k_start..+own, c0..+rem_n] on sdma[(full_chunks + 1) % 2]
+        let rem_subs = div_ceil(rem_n, tile_n)
+        for s in 0..rem_subs {
+            let ti = full_chunks * load_subs + s
+            let u = ti % units
+            let sc0 = s * tile_n
+            let len = min(tile_n, rem_n - sc0)
+            for r in 0..m {
+                product(acc[u][r * own..+own, :], ws[slot][:, sc0..+len], xs[slot][r..+1, sc0..+len], ti, len, zero)
+            }
+            if rms == 1 {
+                product(squares[u], xs[slot][:, sc0..+len], xs[slot][:, sc0..+len], ti, len, zero)
+            }
         }
     }
 }
 
 def with_x(xs, acc, squares, moves, at, m) {
     if fp32_w == 1 {
-        buffer ws[ahead] fp32[own, tile_n]
+        buffer ws[ahead] fp32[own, load_n]
         products(xs, ws, acc, squares, moves, at, m)
     } else {
-        buffer ws[ahead] bf16[own, tile_n]
+        buffer ws[ahead] bf16[own, load_n]
         products(xs, ws, acc, squares, moves, at, m)
     }
 }
 
+def load_factors(to, one32) {
+    if fp32_s == 1 {
+        for j in 0..own {
+            to[:, j..+1] = load scale[min((k_start + j) / span, scales - 1)..+1] on sdma[j % 2]
+        }
+    } else {
+        buffer short bf16[1, own_pad]
+        for j in 0..own {
+            short[:, j..+1] = load scale[min((k_start + j) / span, scales - 1)..+1] on sdma[j % 2]
+        }
+        to[:] = teng.mul(short, one32) on teng[0]
+    }
+}
+
 def results(to, acc, squares, factors, offsets, one32, moves, at, m) {
+    if scales > 0 {
+        load_factors(factors, one32)
+        load_small(offsets, bias, k, fp32_b, 0, 0, 0, 1, k_start, own, own_pad, one32)
+    }
     buffer sums[units] fp32[m, own_pad]
     for u in 0..units {
         sum_rows(sums[u], acc[u], m, own, tile_n, sum_n, u)
@@ -141,35 +187,17 @@ def results(to, acc, squares, factors, offsets, one32, moves, at, m) {
     store_rows(out, to, k, fp32_out, 1, moves, at, m, 0, m, k_start, own, 0)
 }
 
-def load_factors(to, one32) {
-    if fp32_s == 1 {
-        for j in 0..own {
-            to[:, j..+1] = load scale[min((k_start + j) / span, scales - 1)..+1] on sdma[j % 2]
-        }
-    } else {
-        buffer short bf16[1, own_pad]
-        for j in 0..own {
-            short[:, j..+1] = load scale[min((k_start + j) / span, scales - 1)..+1] on sdma[j % 2]
-        }
-        to[:] = teng.mul(short, one32) on teng[0]
-    }
-}
-
 def block(moves, at, m, tile) {
     one32 = load unity32
     buffer acc[units] fp32[m * own, tile_n]
     buffer squares[units] fp32[m * rms + (rms == 0), tile_n * rms + 16 * (rms == 0)]
     buffer factors fp32[1, own_pad]
     buffer offsets fp32[1, own_pad]
-    if scales > 0 {
-        load_factors(factors, one32)
-        load_small(offsets, bias, k, fp32_b, 0, 0, 0, 1, k_start, own, own_pad, one32)
-    }
     if fp32_x == 1 {
-        buffer xs[ahead] fp32[m, tile_n]
+        buffer xs[ahead] fp32[m, load_n]
         with_x(xs, acc, squares, moves, at, m)
     } else {
-        buffer xs[ahead] bf16[m, tile_n]
+        buffer xs[ahead] bf16[m, load_n]
         with_x(xs, acc, squares, moves, at, m)
     }
     if fp32_out == 1 {

@@ -21,6 +21,8 @@ param by_columns = 0 in [0, 1]
 # Columns and rows of one segment.
 param tile_n = 1024 in 16..=65536 step 16
 param tile_m = 4 in 1..=1024
+# Rows per pipelined sub-block within a segment.
+param sub_m = 16 in 1..=1024
 
 cores n_cores
 
@@ -70,53 +72,97 @@ let least_rows = rows / cores * own_rows + rows * by_columns
 let t_start = core * tiles / cores * by_columns
 let t_end = (core + 1) * tiles / cores * by_columns + tiles * own_rows
 
-def store_sum(to, ys, gate, base, moves, at, m, c0, len, i) {
-    to[:] = teng.mul_add(ys, gate[:, i..+1], base) on teng[i % units]
-    store_rows(next, to, count * n, fp32_out, 4, moves, at, m, 0, m, i * n + c0, len, i % 2)
-}
-
-def finish(ys, gate, base, moves, at, m, c0, len, pad) {
-    for i in 0..count {
-        if fp32_out == 1 {
-            buffer to fp32[m, pad]
-            store_sum(to, ys, gate, base[i], moves, at, m, c0, len, i)
-        } else {
-            buffer to bf16[m, pad]
-            store_sum(to, ys, gate, base[i], moves, at, m, c0, len, i)
-        }
-    }
-}
-
-def with_rows(h, ys, gate, one32, moves, at, m, c0, len, pad) {
+def load_data(h, ys, moves, at, m_tot, r0, m_sub, c0, len) {
+    load_sub_rows(ys, y, n, fp32_y, 1, moves, at, m_tot, r0, m_sub, c0, len, 1)
     for t in 0..count {
-        load_rows(h[t], hyper, count * n, fp32_h, 0, moves, at, m, t * n + c0, len, t % 2)
+        load_sub_rows(h[t], hyper, count * n, fp32_h, 0, moves, at, m_tot, r0, m_sub, t * n + c0, len, t % 2)
     }
+}
+
+def compute_slot(acc, to, h, ys, gate, parts, moves, at, m_tot, r0, m_sub, c0, len) {
     if mixed == 1 {
-        buffer parts fp32[m, c_pad]
-        let all = count * count
-        load_small(parts, comb, all, fp32_c, 3, moves, at, m, 0, all, c_pad, one32)
-        buffer acc[count] fp32[m, pad]
         for i in 0..count {
             let u = i % units
-            acc[i][:] = teng.mul(h[0], parts[:, i * count..+1]) on teng[u]
+            acc[i][:] = teng.mul(h[0], parts[r0..+m_sub, i * count..+1]) on teng[u]
             for t in 1..count {
-                acc[i][:] = teng.mul_add(h[t], parts[:, i * count + t..+1], acc[i]) on teng[u]
+                acc[i][:] = teng.mul_add(h[t], parts[r0..+m_sub, i * count + t..+1], acc[i]) on teng[u]
             }
+            to[i][:] = teng.mul_add(ys, gate[r0..+m_sub, i..+1], acc[i]) on teng[u]
+            store_sub_rows(next, to[i], count * n, fp32_out, 4, moves, at, m_tot, r0, m_sub, i * n + c0, len, i % 2)
         }
-        finish(ys, gate, acc, moves, at, m, c0, len, pad)
     } else {
-        finish(ys, gate, h, moves, at, m, c0, len, pad)
+        for i in 0..count {
+            let u = i % units
+            to[i][:] = teng.mul_add(ys, gate[r0..+m_sub, i..+1], h[i]) on teng[u]
+            store_sub_rows(next, to[i], count * n, fp32_out, 4, moves, at, m_tot, r0, m_sub, i * n + c0, len, i % 2)
+        }
     }
 }
 
-def with_y(ys, gate, one32, moves, at, m, c0, len, pad) {
-    load_rows(ys, y, n, fp32_y, 1, moves, at, m, c0, len, 1)
-    if fp32_h == 1 {
-        buffer h[count] fp32[m, pad]
-        with_rows(h, ys, gate, one32, moves, at, m, c0, len, pad)
+def pipe_slots(h0, h1, y0, y1, to0, to1, gate, parts, moves, at, m_tot, c0, len, pad) {
+    let subs = m_tot / sub_m
+    buffer acc0[count] fp32[sub_m * mixed + (mixed == 0), pad * mixed + 16 * (mixed == 0)]
+    buffer acc1[count] fp32[sub_m * mixed + (mixed == 0), pad * mixed + 16 * (mixed == 0)]
+    load_data(h0, y0, moves, at, m_tot, 0, sub_m, c0, len)
+    for s in 0..subs {
+        let r0 = s * sub_m
+        if s % 2 == 0 {
+            if s + 1 < subs {
+                load_data(h1, y1, moves, at, m_tot, r0 + sub_m, sub_m, c0, len)
+            }
+            compute_slot(acc0, to0, h0, y0, gate, parts, moves, at, m_tot, r0, sub_m, c0, len)
+        } else {
+            if s + 1 < subs {
+                load_data(h0, y0, moves, at, m_tot, r0 + sub_m, sub_m, c0, len)
+            }
+            compute_slot(acc1, to1, h1, y1, gate, parts, moves, at, m_tot, r0, sub_m, c0, len)
+        }
+    }
+}
+
+def pipe_with_to(h0, h1, y0, y1, gate, parts, moves, at, m_tot, c0, len, pad) {
+    if fp32_out == 1 {
+        buffer to0[count] fp32[sub_m, pad]
+        buffer to1[count] fp32[sub_m, pad]
+        pipe_slots(h0, h1, y0, y1, to0, to1, gate, parts, moves, at, m_tot, c0, len, pad)
     } else {
-        buffer h[count] bf16[m, pad]
-        with_rows(h, ys, gate, one32, moves, at, m, c0, len, pad)
+        buffer to0[count] bf16[sub_m, pad]
+        buffer to1[count] bf16[sub_m, pad]
+        pipe_slots(h0, h1, y0, y1, to0, to1, gate, parts, moves, at, m_tot, c0, len, pad)
+    }
+}
+
+def pipe_with_h(y0, y1, gate, parts, moves, at, m_tot, c0, len, pad) {
+    if fp32_h == 1 {
+        buffer h0[count] fp32[sub_m, pad]
+        buffer h1[count] fp32[sub_m, pad]
+        pipe_with_to(h0, h1, y0, y1, gate, parts, moves, at, m_tot, c0, len, pad)
+    } else {
+        buffer h0[count] bf16[sub_m, pad]
+        buffer h1[count] bf16[sub_m, pad]
+        pipe_with_to(h0, h1, y0, y1, gate, parts, moves, at, m_tot, c0, len, pad)
+    }
+}
+
+def single_slot(h, ys, gate, parts, moves, at, m_tot, r0, m_sub, c0, len, pad) {
+    buffer acc[count] fp32[m_sub * mixed + (mixed == 0), pad * mixed + 16 * (mixed == 0)]
+    load_data(h, ys, moves, at, m_tot, r0, m_sub, c0, len)
+    if fp32_out == 1 {
+        buffer to[count] fp32[m_sub, pad]
+        compute_slot(acc, to, h, ys, gate, parts, moves, at, m_tot, r0, m_sub, c0, len)
+    } else {
+        buffer to[count] bf16[m_sub, pad]
+        compute_slot(acc, to, h, ys, gate, parts, moves, at, m_tot, r0, m_sub, c0, len)
+    }
+}
+
+def single_with_h(ys, gate, parts, moves, at, m_tot, r0, m_sub, c0, len, pad) {
+    if fp32_h == 1 {
+        buffer h[count] fp32[m_sub, pad]
+        single_slot(h, ys, gate, parts, moves, at, m_tot, r0, m_sub, c0, len, pad)
+    } else {
+        buffer h[count] bf16[m_sub, pad]
+        single_slot(h, ys, gate, parts, moves, at, m_tot, r0, m_sub, c0, len, pad)
     }
 }
 
@@ -126,14 +172,35 @@ def block(moves, at, m, tile) {
     let pad = div_ceil(len, 16) * 16
     one32 = load unity32
     buffer gate fp32[m, g_pad]
+    buffer parts fp32[m * mixed + (mixed == 0), c_pad * mixed + 16 * (mixed == 0)]
     load_small(gate, gates, stride, fp32_g, 2, moves, at, m, start, count, g_pad, one32)
+    if mixed == 1 {
+        load_small(parts, comb, count * count, fp32_c, 3, moves, at, m, 0, count * count, c_pad, one32)
+    }
     squash(gate, sigmoid, one32)
-    if fp32_y == 1 {
-        buffer ys fp32[m, pad]
-        with_y(ys, gate, one32, moves, at, m, c0, len, pad)
+    let subs = div_ceil(m, sub_m)
+    if subs >= 2 && m % sub_m == 0 {
+        if fp32_y == 1 {
+            buffer y0 fp32[sub_m, pad]
+            buffer y1 fp32[sub_m, pad]
+            pipe_with_h(y0, y1, gate, parts, moves, at, m, c0, len, pad)
+        } else {
+            buffer y0 bf16[sub_m, pad]
+            buffer y1 bf16[sub_m, pad]
+            pipe_with_h(y0, y1, gate, parts, moves, at, m, c0, len, pad)
+        }
     } else {
-        buffer ys bf16[m, pad]
-        with_y(ys, gate, one32, moves, at, m, c0, len, pad)
+        for s in 0..subs {
+            let r0 = s * sub_m
+            let m_sub = min(sub_m, m - r0)
+            if fp32_y == 1 {
+                buffer ys fp32[m_sub, pad]
+                single_with_h(ys, gate, parts, moves, at, m, r0, m_sub, c0, len, pad)
+            } else {
+                buffer ys bf16[m_sub, pad]
+                single_with_h(ys, gate, parts, moves, at, m, r0, m_sub, c0, len, pad)
+            }
+        }
     }
 }
 
