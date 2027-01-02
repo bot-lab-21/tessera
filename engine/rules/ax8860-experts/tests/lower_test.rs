@@ -5,6 +5,11 @@ use tessera_lower::{Compute, Pins, form::BF16_FORM, form::named};
 use tessera_testkit::graphs::*;
 use {tessera_ax8860_experts as _, tessera_ax8860_linear as _, tessera_ax8860_rows as _};
 
+const R: [&str; 3] = ["ax8860_matmul", "ax8860_experts", "ax8860_matmul"];
+const E: [&str; 1] = ["ax8860_experts"];
+const NV: (&str, f32) = ("nvfp4p", 0.3318336);
+const M4: (&str, f32) = ("mxfp4p", 1.0);
+
 fn check(g: &Graph, f: (&str, f32), r: &[&str], o: (bool, &str), ms: &[u64], ids: &[u32]) {
     let pins = Pins::all(named(f.0).unwrap()).activations(BF16_FORM);
     let mut p = Parity::new(g, pins.pin("before*", BF16_FORM).pin("after*", BF16_FORM));
@@ -48,40 +53,50 @@ fn picked(kind: PickKind, [experts, k, n, max_rows]: [u64; 4]) -> Graph {
 
 #[test]
 fn experts_match() {
-    let r = ["ax8860_matmul", "ax8860_experts", "ax8860_matmul"];
-    let (e, nv, m4) = (["ax8860_experts"], ("nvfp4p", 0.3318336), ("mxfp4p", 1.0));
     let (bf, d64) = (("bf16", 1.0), [Dim::bounded(Rows, 64)]);
     for (f, sz, k, ms) in [
         (bf, [12, 8, 400, 272], "", &[1, 33][..]),
-        (m4, [9, 1, 576, 512], "", &[1, 33]),
-        (m4, [9, 1, 1024, 1024], "", &[1]),
+        (M4, [9, 1, 576, 512], "", &[1, 33]),
+        (M4, [9, 1, 1024, 1024], "", &[1]),
         (("mxfp8p", 1.0), [9, 2, 768, 512], "", &[1, 33]),
-        (nv, [9, 2, 576, 512], "", &[1, 33]),
+        (NV, [9, 2, 576, 512], "", &[1, 33]),
         (("nvfp4p", 85.2), [9, 2, 2048, 512], "", &[1]),
-        (nv, [9, 2, 576, 512], "ax8860_experts:share=1024", &[1]),
+        (NV, [9, 2, 576, 512], "ax8860_experts:share=1024", &[1]),
     ] {
-        check(&moe_layer(&d64, sz), f, &r, (false, k), ms, &[]);
+        check(&moe_layer(&d64, sz), f, &R, (false, k), ms, &[]);
     }
-    let g = limited_moe_layer(&d64, [8, 3, 576, 512], Some(16.0));
+}
+
+#[test]
+fn experts_limited_match() {
+    let g = limited_moe_layer(&[Dim::bounded(Rows, 64)], [8, 3, 576, 512], Some(16.0));
     let (split, one) = (with_split_picks(g.clone()), "ax8860_experts:rows=1");
-    for f in [m4, nv] {
+    for f in [M4, NV] {
         for k in ["ax8860_experts:buffers=1", "ax8860_experts:group=1"] {
-            check(&g, f, &r, (false, k), &[1, 5, 33], &[]);
+            check(&g, f, &R, (false, k), &[1, 5, 33], &[]);
         }
-        check(&split, f, &r, (false, one), &[5], &[]);
+        check(&split, f, &R, (false, one), &[5], &[]);
     }
+}
+
+#[test]
+fn experts_picked_match() {
     for kind in [PickKind::Plain, PickKind::Mix, PickKind::Gated] {
         let g = picked(kind, [9, 576, 80, 64]);
-        for f in [m4, nv] {
-            check(&g, f, &e, (true, ""), &[1, 33], &[]);
+        for f in [M4, NV] {
+            check(&g, f, &E, (true, ""), &[1, 33], &[]);
         }
     }
+}
+
+#[test]
+fn experts_bitonic_match() {
     // Uneven, reverse, and ranged picks on non-power-of-two slots.
     let base = picked(PickKind::Plain, [128, 576, 64, 32]);
     let (sp, r5) = (with_split_picks(base.clone()), "ax8860_experts:rows=5");
     let run = |g, k, m: u64, h: fn(u32) -> u32| {
         let ids: Vec<u32> = (0..m as u32 * 6).map(h).collect();
-        check(g, m4, &e, (false, k), &[m], &ids);
+        check(g, M4, &E, (false, k), &[m], &ids);
     };
     let c1 = picked(PickKind::Plain, [128, 576, 32, 32]);
     run(&c1, "ax8860_experts:share=1", 19, |_| 3);
