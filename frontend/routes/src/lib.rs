@@ -702,6 +702,12 @@ tessera_engine::metric!(
     1,
     [1, 4, 16, 64, 256, 1_024, 4_096, 16_384, 65_536]
 );
+tessera_engine::metric!(
+    pub(crate) DECODE = "tessera:request_decode_seconds",
+    "Seconds from the first token to the end of one finished generation.",
+    1_000_000,
+    [10_000, 50_000, 100_000, 250_000, 500_000, 1_000_000, 2_500_000, 5_000_000, 10_000_000, 30_000_000, 60_000_000, 300_000_000]
+);
 
 /// Inputs passed to a registered HTTP route handler.
 pub struct RouteCtx<'a> {

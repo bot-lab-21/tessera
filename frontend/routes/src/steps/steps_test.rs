@@ -1,7 +1,7 @@
 use crate::mocks::{MockChat, MockGenerator, json, loaded, on_chat, stream};
 use crate::{
-    API_ERRORS, CACHED_SIZE, FINISHED_ABORTED, FINISHED_LENGTH, FINISHED_STOP, MADE_SIZE, Model,
-    PROMPT_SIZE, Slot, TPOT, TTFT,
+    API_ERRORS, CACHED_SIZE, DECODE, FINISHED_ABORTED, FINISHED_LENGTH, FINISHED_STOP, MADE_SIZE,
+    Model, PROMPT_SIZE, Slot, TPOT, TTFT,
 };
 use serde_json::json;
 use std::sync::{Arc, OnceLock};
@@ -12,6 +12,7 @@ use tessera_tasks::api::{Finish, Generator, Params, Read, Score, Sink};
 fn steps_count_finishes() {
     let ask = |slot: &Slot| json(slot, "/v1/completions", Some(json!({"prompt": "abcd"})));
     let (errors, ttft, tpot) = (API_ERRORS.get(), TTFT.count(), TPOT.count());
+    let decodes = DECODE.count();
     let finishes = || [&FINISHED_STOP, &FINISHED_LENGTH, &FINISHED_ABORTED].map(|c| c.get());
     let before = finishes();
     let sizes = || [&PROMPT_SIZE, &CACHED_SIZE, &MADE_SIZE].map(|h| (h.count(), h.sum()));
@@ -35,6 +36,7 @@ fn steps_count_finishes() {
     assert_eq!(ask(&loaded(&Arc::new(capped), false)).0, 200);
     assert_eq!(ask(&dead_slot(false)).0, 500);
     assert!(TTFT.count() >= ttft + 2 && TPOT.count() >= tpot + 2);
+    assert!(DECODE.count() >= decodes + 2);
     assert!(finishes().iter().zip(before).all(|(now, was)| *now > was));
     let one = loaded(&Arc::new(MockGenerator::saying(&["x"])), false);
     let (_, got) = ask(&one);

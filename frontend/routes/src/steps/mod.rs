@@ -4,8 +4,8 @@
 mod steps_test;
 
 use crate::{
-    CACHED_SIZE, FINISHED_ABORTED, FINISHED_LENGTH, FINISHED_STOP, MADE_SIZE, PROMPT_SIZE, TPOT,
-    TTFT,
+    CACHED_SIZE, DECODE, FINISHED_ABORTED, FINISHED_LENGTH, FINISHED_STOP, MADE_SIZE, PROMPT_SIZE,
+    TPOT, TTFT,
 };
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -125,6 +125,7 @@ impl StepMeter {
                     if self.first.is_some() && *tokens > 1 {
                         let per_tok = decode.as_micros() / ((*tokens - 1) as u128);
                         TPOT.observe(u64::try_from(per_tok).unwrap_or(u64::MAX));
+                        observe_us(&DECODE, decode);
                     }
                     match finish {
                         Finish::Stop => FINISHED_STOP.add(1),
