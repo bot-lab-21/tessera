@@ -11,11 +11,20 @@
 #ifndef MM_BF16_NARROW_BLK
 #define MM_BF16_NARROW_BLK 4
 #endif
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#define MM_BF16_D 8
+#define MM_BF16_SK_D 10
+#define MM_RED_D (MM_RED_THREADS <= 64u ? ((__CUDA_ARCH__ == 800 || __CUDA_ARCH__ >= 890) ? 24 : 16) : 6)
+#else
+#define MM_BF16_D 4
+#define MM_BF16_SK_D 4
+#define MM_RED_D 4
+#endif
 #ifndef MM_BF16_KS2_BLK
-#define MM_BF16_KS2_BLK 4
+#define MM_BF16_KS2_BLK MM_BF16_D
 #endif
 #ifndef MM_BF16_SK_BLK
-#define MM_BF16_SK_BLK 4
+#define MM_BF16_SK_BLK MM_BF16_SK_D
 #endif
 #ifndef MM_MX_R8_BLK
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 750
@@ -57,39 +66,80 @@
 #ifndef MM_MX_R64_DBUF_SK_BLK
 #define MM_MX_R64_DBUF_SK_BLK 1
 #endif
+#ifndef MM_RED_THREADS
+#define MM_RED_THREADS 256u
+#endif
 #ifndef MM_RED_BLK
-#define MM_RED_BLK 4
+#define MM_RED_BLK MM_RED_D
 #endif
 
 #if defined(TESSERA_CUDA)
 
 constexpr u32 MM_BF16_THREADS = 128u;
-constexpr u32 MM_RED_THREADS = 256u;
 constexpr u32 MM_F32_NARROW_THREADS = 256u;
 
-// Streaming BF16 Tensor-Core small-batch matmul.
-extern "C" __global__ __launch_bounds__(MM_BF16_THREADS, MM_BF16_BLK) void tessera_mm_bf16(
-    const mma::x_t* x, const u16* w, const mma::o_t* other, mma::y_t* out, u32 m, u32 n, u32 k, u32 mode) {
-    __shared__ union { fg_bf16_smem<1u> base; fg_bf16_coal_smem coal; } sm;
-    if ((k & 255u) == 0u) fg_bf16_coal16<false>(x, w, other, out, m, n, k, k, k, n, blockIdx.y << 4, mode, 1u, sm.coal);
-    else fg_bf16_mm<1u, false>(x, w, other, out, m, n, k, k, k, n, blockIdx.y << 4, mode, 1u, sm.base);
-}
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+union alignas(16) bf16_sk_smem { u32 sw[3][16][32]; float red[4][16][16]; };
 
-// Split-K BF16 Tensor-Core small-batch matmul, 16x16 per block.
-extern "C" __global__ __launch_bounds__(MM_BF16_THREADS, MM_BF16_KS2_BLK) void tessera_mm_bf16_ks2(
-    const mma::x_t* x, const u16* w, const mma::o_t* other, mma::y_t* out, u32 m, u32 n, u32 k, u32 mode) {
-    __shared__ union { fg_bf16_smem<2u> base; fg_bf16_coal_smem coal; } sm;
-    if ((k & 255u) == 0u) fg_bf16_coal16<false>(x, w, other, out, m, n, k, k, k, n, blockIdx.y << 4, mode, 1u, sm.coal);
-    else fg_bf16_mm<2u, false>(x, w, other, out, m, n, k, k, k, n, blockIdx.y << 4, mode, 1u, sm.base);
-}
+#if __CUDA_ARCH__ >= 900
+static __device__ __forceinline__ void bf16_cp16(void* d, const void* s, u32 sz, u64) { asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" :: "r"(matmul::smem_addr(d)), "l"(s), "r"(sz)); }
+#else
+static __device__ __forceinline__ void bf16_cp16(void* d, const void* s, u32 sz, u64 pol) { asm volatile("cp.async.cg.shared.global.L2::cache_hint [%0], [%1], 16, %2, %3;\n" :: "r"(matmul::smem_addr(d)), "l"(s), "r"(sz), "l"(pol)); }
+#endif
 
-// Cross-CTA split-K BF16 Tensor-Core matmul, 16x16 per block.
-extern "C" __global__ __launch_bounds__(MM_BF16_THREADS, MM_BF16_SK_BLK) void tessera_mm_bf16_sk(
+// Three-stage cp.async and ldmatrix BF16 16x16 matmul.
+template <bool SPLIT>
+static __device__ __forceinline__ void bf16_coal16(
+    const mma::x_t* x, const u16* w, const mma::o_t* other, mma::y_t* out, u32 m, u32 n, u32 k, u32 r0, u32 mode, u32 ks, bf16_sk_smem& sm) {
+    u32 tid = threadIdx.x, warp = tid >> 5u, lane = tid & 31u, g = lane >> 2u, t = lane & 3u, nb = (n + 15u) >> 4u;
+    u32 p = SPLIT ? (blockIdx.x / nb) : 0u, ob = SPLIT ? (blockIdx.x - p * nb) : blockIdx.x, n0 = ob << 4u, steps = k >> 6u;
+    u32 sp = SPLIT ? ((steps + ks - 1u) / ks) : steps, s0 = SPLIT ? (p * sp) : 0u, s1 = SPLIT ? min(steps, s0 + sp) : steps;
+    u32 wr = tid >> 3u, wc = tid & 7u, wsw = matmul::swiz<32u>(wr, wc), lr = ((lane >> 4u) << 3u) | (lane & 7u);
+    u32 lsw = matmul::swiz<32u>(lr, (warp << 1u) | ((lane >> 3u) & 1u)), sz = (n0 + wr < n) ? 16u : 0u;
+    bool ok0 = r0 + g < m, ok1 = r0 + g + 8u < m; u64 pol = matmul::evict_pol(); float acc0[4] = {}, acc1[4] = {};
+    const u16* wp = w + u64(sz ? (n0 + wr) : 0u) * k + (s0 << 6u) + (wc << 3u);
+    const mma::x_t *xp0 = x + u64(ok0 ? (r0 + g) : 0u) * k + (s0 << 6u) + (warp << 4u) + (t << 1u), *xp1 = x + u64(ok1 ? (r0 + g + 8u) : 0u) * k + (s0 << 6u) + (warp << 4u) + (t << 1u);
+    auto issue = [&](u32 st) { bf16_cp16(&sm.sw[st][wr][wsw], wp, sz, pol); wp += 64u; matmul::cp_commit(); };
+    auto step = [&](u32 st, u32 ns, u32 si, bool more) {
+        matmul::cp_wait1(); prim::block_sync(); if (more || si + 2u < s1) issue(ns); else matmul::cp_commit();
+        u32 ah[4] = {}, al[4] = {}, b[4]; if (ok0) fg_bf16_load_row(xp0, ah[0], ah[2], al[0], al[2]); if (ok1) fg_bf16_load_row(xp1, ah[1], ah[3], al[1], al[3]);
+        xp0 += 64u; xp1 += 64u; mma::ldmatrix_x4(b, &sm.sw[st][lr][lsw]); matmul::mma_bf16(acc0, ah, b); matmul::mma_bf16(acc1, ah, b + 2u);
+#if !defined(X_BF16) && !defined(X_F16)
+        matmul::mma_bf16(acc0, al, b); matmul::mma_bf16(acc1, al, b + 2u);
+#endif
+    };
+    u32 s = s0; if (s < s1) issue(0u); else matmul::cp_commit(); if (s + 1u < s1) issue(1u); else matmul::cp_commit();
+#pragma unroll 1
+    for (; s + 4u < s1; s += 3u) { step(0u, 2u, s, true); step(1u, 0u, s + 1u, true); step(2u, 1u, s + 2u, true); }
+#pragma unroll 1
+    for (u32 st = 0u, ns = 2u; s < s1; s++, st = st == 2u ? 0u : st + 1u, ns = ns == 2u ? 0u : ns + 1u) step(st, ns, s, false);
+    matmul::cp_wait0(); TESSERA_PDL_GO(); prim::block_sync(); u32 c0 = t << 1u, tr = tid >> 3u, tc2 = (tid & 7u) << 1u, col = n0 + tc2;
+    *reinterpret_cast<float2*>(&sm.red[warp][g][c0]) = make_float2(acc0[0], acc0[1]); *reinterpret_cast<float2*>(&sm.red[warp][g][c0 + 8u]) = make_float2(acc1[0], acc1[1]);
+    if (r0 + 8u < m) { *reinterpret_cast<float2*>(&sm.red[warp][g + 8u][c0]) = make_float2(acc0[2], acc0[3]); *reinterpret_cast<float2*>(&sm.red[warp][g + 8u][c0 + 8u]) = make_float2(acc1[2], acc1[3]); }
+    prim::block_sync(); if (r0 + tr >= m || col >= n) return;
+    float2 q0 = *reinterpret_cast<const float2*>(&sm.red[0][tr][tc2]), q1 = *reinterpret_cast<const float2*>(&sm.red[1][tr][tc2]), q2 = *reinterpret_cast<const float2*>(&sm.red[2][tr][tc2]), q3 = *reinterpret_cast<const float2*>(&sm.red[3][tr][tc2]);
+    float v0 = ((q0.x + q1.x) + q2.x) + q3.x, v1 = ((q0.y + q1.y) + q2.y) + q3.y; u64 off = u64(SPLIT ? (p * m + r0 + tr) : (r0 + tr)) * n + col; bool p2 = (n & 1u) == 0u && col + 1u < n;
+    if constexpr (SPLIT) {
+        if (p2) mma::store_y2(out + off, v0, v1); else { mma::store_y(out, off, v0); if (col + 1u < n) mma::store_y(out, off + 1u, v1); }
+    } else if (p2) mma::store_y2(out + off, matmul::epilogue(v0, other, off, col, mode), matmul::epilogue(v1, other, off + 1u, col + 1u, mode));
+    else { mma::store_y(out, off, matmul::epilogue(v0, other, off, col, mode)); if (col + 1u < n) mma::store_y(out, off + 1u, matmul::epilogue(v1, other, off + 1u, col + 1u, mode)); }
+}
+#endif
+
+template <u32 KS, bool SPLIT> static __device__ __forceinline__ void bf16_run(
     const mma::x_t* x, const u16* w, const mma::o_t* other, mma::y_t* out, u32 m, u32 n, u32 k, u32 mode, u32 ks) {
-    __shared__ union { fg_bf16_smem<2u> base; fg_bf16_coal_smem coal; } sm;
-    if ((k & 255u) == 0u && ((k >> 8) % ks) == 0u) fg_bf16_coal16<true>(x, w, other, out, m, n, k, k, k, n, blockIdx.y << 4, mode, ks, sm.coal);
-    else fg_bf16_mm<2u, true>(x, w, other, out, m, n, k, k, k, n, blockIdx.y << 4, mode, ks, sm.base);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    if constexpr (KS == 2u) { __shared__ bf16_sk_smem sm; bf16_coal16<SPLIT>(x, w, other, out, m, n, k, blockIdx.y << 4, mode, ks, sm); }
+    else { __shared__ union { fg_bf16_smem<1u> base; bf16_sk_smem coal; } sm; if ((k & 255u) == 0u) bf16_coal16<false>(x, w, other, out, m, n, k, blockIdx.y << 4, mode, 1u, sm.coal); else fg_bf16_mm<1u, false>(x, w, other, out, m, n, k, k, k, n, blockIdx.y << 4, mode, 1u, sm.base); }
+#else
+    __shared__ union { fg_bf16_smem<KS> base; fg_bf16_coal_smem coal; } sm; if ((k & 255u) == 0u && (!SPLIT || ((k >> 8) % ks) == 0u)) fg_bf16_coal16<SPLIT>(x, w, other, out, m, n, k, k, k, n, blockIdx.y << 4, mode, ks, sm.coal); else fg_bf16_mm<KS, SPLIT>(x, w, other, out, m, n, k, k, k, n, blockIdx.y << 4, mode, ks, sm.base);
+#endif
 }
+
+// Streaming, split-K, and cross-CTA split-K BF16 matmuls.
+extern "C" __global__ __launch_bounds__(MM_BF16_THREADS, MM_BF16_BLK) void tessera_mm_bf16(const mma::x_t* x, const u16* w, const mma::o_t* other, mma::y_t* out, u32 m, u32 n, u32 k, u32 mode) { bf16_run<1u, false>(x, w, other, out, m, n, k, mode, 1u); }
+extern "C" __global__ __launch_bounds__(MM_BF16_THREADS, MM_BF16_KS2_BLK) void tessera_mm_bf16_ks2(const mma::x_t* x, const u16* w, const mma::o_t* other, mma::y_t* out, u32 m, u32 n, u32 k, u32 mode) { bf16_run<2u, false>(x, w, other, out, m, n, k, mode, 1u); }
+extern "C" __global__ __launch_bounds__(MM_BF16_THREADS, MM_BF16_SK_BLK) void tessera_mm_bf16_sk(const mma::x_t* x, const u16* w, const mma::o_t* other, mma::y_t* out, u32 m, u32 n, u32 k, u32 mode, u32 ks) { bf16_run<2u, true>(x, w, other, out, m, n, k, mode, ks); }
 
 union alignas(16) fg_mx_smem {
     u32 sw[2][16][72];
@@ -594,6 +644,23 @@ static __device__ __forceinline__ void fg_mxfp8_r64(const mma::x_t* x, const u8*
                                tl.ob, nb, tl.p, ks, mode, is_last);
 }
 
+#ifdef MM_RED_WIDE
+using red_u = u64;
+#else
+using red_u = u32;
+#endif
+static __device__ __forceinline__ float4 red_ld(const float* p, float4) { float4 v; asm volatile("ld.global.cs.v4.f32 {%0,%1,%2,%3}, [%4];" : "=f"(v.x), "=f"(v.y), "=f"(v.z), "=f"(v.w) : "l"(p)); return v; }
+static __device__ __forceinline__ float red_ld(const float* p, float) { float v; asm volatile("ld.global.cs.f32 %0, [%1];" : "=f"(v) : "l"(p)); return v; }
+static __device__ __forceinline__ float4 red_add(float4 a, float4 b) { return make_float4(a.x + b.x, a.y + b.y, a.z + b.z, a.w + b.w); }
+static __device__ __forceinline__ float red_add(float a, float b) { return a + b; }
+template <typename T> static __device__ __forceinline__ T red_sum(const float* bp, u64 st, u32 ks) {
+    T v = {}; u32 p = 0u;
+#pragma unroll 1
+    for (; p + 3u < ks; p += 4u) { const float *p1 = bp + st, *p2 = p1 + st, *p3 = p2 + st; T s0 = red_ld(bp, v), s1 = red_ld(p1, v), s2 = red_ld(p2, v), s3 = red_ld(p3, v); bp = p3 + st; v = red_add(red_add(red_add(red_add(v, s0), s1), s2), s3); }
+    if (p + 1u < ks) { T s0 = red_ld(bp, v), s1 = red_ld(bp + st, v); bp += st << 1u; p += 2u; v = red_add(red_add(v, s0), s1); }
+    return p < ks ? red_add(v, red_ld(bp, v)) : v;
+}
+
 // Sums split-K partials in order and applies matmul epilogue.
 extern "C" __global__ __launch_bounds__(MM_RED_THREADS, MM_RED_BLK) void
 #if defined(MM_ROW_SCALE_ADD)
@@ -601,57 +668,45 @@ tessera_mm_reduce_rsa(
 #else
 tessera_mm_reduce(
 #endif
-    const float* part, const mma::o_t* other, const u8* bias_p, mma::y_t* out, u32 m,
-    u32 n, u32 ks, u32 mode) {
-    u64 idx = u64(blockIdx.x) * 256u + threadIdx.x;
-    u64 mn = u64(m) * n;
-    if (idx >= mn) return;
-    float v = 0.0f;
-    for (u32 p = 0u; p < ks; p++) {
-        v += part[u64(p) * mn + idx];
-    }
+    const float* part, const mma::o_t* other, const u8* bias_p, mma::y_t* out, u32 m, u32 n, u32 ks, u32 mode) {
+    TESSERA_PDL();
+#if defined(MM_RED_VEC4)
+    u64 idx = u64(blockIdx.x) * MM_RED_THREADS + threadIdx.x, mn4 = u64(m) * (n >> 2u); if (idx >= mn4) return;
+    u64 off = idx << 2u; float4 v = red_sum<float4>(part + off, mn4 << 2u, ks);
 #if defined(MM_ROW_SCALE_ADD)
-    mma::store_y(out, idx, v * matmul::load_b1(bias_p, u32(idx / n), epi::bias_bf16(mode)) + mma::load_o(other, idx));
+    float sc = matmul::load_b1(bias_p, u32(red_u(idx) / red_u(n >> 2u)), epi::bias_bf16(mode)), o[4]; mma::load_o4(other + off, o);
+    mma::store_y4(out + off, make_float4(v.x * sc + o[0], v.y * sc + o[1], v.z * sc + o[2], v.w * sc + o[3]));
+#elif defined(MM_RED_PLAIN)
+    (void)other; (void)bias_p; (void)mode; mma::store_y4(out + off, v);
+#elif defined(MM_RED_ADD)
+    (void)bias_p; (void)mode; float o[4]; mma::load_o4(other + off, o);
+    mma::store_y4(out + off, make_float4(v.x + o[0], v.y + o[1], v.z + o[2], v.w + o[3]));
 #else
-    mma::store_y(out, idx, matmul::epilogue(v, other, idx, u32(idx % n), mode, bias_p));
+    u32 code = epi::code(mode), col = (code == EPI_BIAS_ADD || epi::per_col(code)) ? (u32(red_u(idx) % red_u(n >> 2u)) << 2u) : 0u; float vals[4] = {v.x, v.y, v.z, v.w}, o[4] = {};
+    if (code == EPI_BIAS_ADD) { float b[4]; matmul::load_b4(bias_p, col, epi::bias_bf16(mode), b); bool sc = epi::col_scale(mode); for (u32 i = 0u; i < 4u; i++) vals[i] = sc ? (vals[i] * b[i]) : (vals[i] + b[i]); }
+    if (epi::per_out(code)) mma::load_o4(other + off, o); else if (epi::per_col(code)) mma::load_o4(other + col, o);
+    for (u32 i = 0u; i < 4u; i++) vals[i] = epi::apply(vals[i], code, o[i]); mma::store_y4(out + off, make_float4(vals[0], vals[1], vals[2], vals[3]));
+#endif
+#else
+    u64 idx = u64(blockIdx.x) * MM_RED_THREADS + threadIdx.x, mn = u64(m) * n; if (idx >= mn) return;
+    float v = red_sum<float>(part + idx, mn, ks);
+#if defined(MM_ROW_SCALE_ADD)
+    mma::store_y(out, idx, v * matmul::load_b1(bias_p, u32(red_u(idx) / red_u(n)), epi::bias_bf16(mode)) + mma::load_o(other, idx));
+#elif defined(MM_RED_PLAIN)
+    (void)other; (void)bias_p; (void)mode; mma::store_y(out, idx, v);
+#elif defined(MM_RED_ADD)
+    (void)bias_p; (void)mode; mma::store_y(out, idx, v + mma::load_o(other, idx));
+#else
+    u32 code = epi::code(mode), col = (code == EPI_BIAS_ADD || epi::per_col(code)) ? u32(red_u(idx) % red_u(n)) : 0u;
+    mma::store_y(out, idx, matmul::epilogue(v, other, idx, col, mode, bias_p));
+#endif
 #endif
 }
 
-#define FG_MX_R_DEF(NAME, TH, BLK, SMEM, RUN)                                                \
-    extern "C" __global__ __launch_bounds__(TH, BLK) void NAME(                              \
-        const mma::x_t* x, const u8* w, const mma::o_t* other, mma::y_t* out,    \
-        u32 m, u32 n, u32 k, u32 mode) {                                                     \
-        __shared__ SMEM sm;                                                                  \
-        __shared__ u32 is_last;                                                              \
-        RUN(x, w, other, out, nullptr, nullptr, m, n, k, mode, 1u, sm, is_last);             \
-    }
-
-#define FG_MX_FSK_DEF(NAME, TH, BLK, SMEM, RUN)                                              \
-    extern "C" __global__ __launch_bounds__(TH, BLK) void NAME(                              \
-        const mma::x_t* x, const u8* w, const mma::o_t* other, mma::y_t* out,    \
-        u32 m, u32 n, u32 k, u32 mode, u32 ks, float* part, u32* cnt) {                      \
-        __shared__ SMEM sm;                                                                  \
-        __shared__ u32 is_last;                                                              \
-        RUN(x, w, other, out, part, cnt, m, n, k, mode, ks, sm, is_last);                    \
-    }
-
-#define FG_MX_DEF(NAME, TH, BLK, SMEM, RUN)                                                  \
-    extern "C" __global__ __launch_bounds__(TH, BLK) void NAME(                              \
-        const mma::x_t* x, const u8* w, const mma::o_t* other, mma::y_t* out,    \
-        u32 m, u32 n, u32 k, u32 mode) {                                                     \
-        __shared__ SMEM sm;                                                                  \
-        u32 is_last = 0u;                                                                    \
-        RUN(x, w, other, out, nullptr, nullptr, m, n, k, mode, 1u, sm, is_last);             \
-    }
-
-#define FG_MX_SK_DEF(NAME, TH, BLK, SMEM, RUN)                                               \
-    extern "C" __global__ __launch_bounds__(TH, BLK) void NAME(                              \
-        const mma::x_t* x, const u8* w, const mma::o_t* other, mma::y_t* out,    \
-        u32 m, u32 n, u32 k, u32 mode, u32 ks) {                                             \
-        __shared__ SMEM sm;                                                                  \
-        u32 is_last = 0u;                                                                    \
-        RUN(x, w, other, out, nullptr, nullptr, m, n, k, mode, ks, sm, is_last);             \
-    }
+#define FG_MX_R_DEF(NAME, TH, BLK, SMEM, RUN) extern "C" __global__ __launch_bounds__(TH, BLK) void NAME(const mma::x_t* x, const u8* w, const mma::o_t* other, mma::y_t* out, u32 m, u32 n, u32 k, u32 mode) { __shared__ SMEM sm; __shared__ u32 is_last; RUN(x, w, other, out, nullptr, nullptr, m, n, k, mode, 1u, sm, is_last); }
+#define FG_MX_FSK_DEF(NAME, TH, BLK, SMEM, RUN) extern "C" __global__ __launch_bounds__(TH, BLK) void NAME(const mma::x_t* x, const u8* w, const mma::o_t* other, mma::y_t* out, u32 m, u32 n, u32 k, u32 mode, u32 ks, float* part, u32* cnt) { __shared__ SMEM sm; __shared__ u32 is_last; RUN(x, w, other, out, part, cnt, m, n, k, mode, ks, sm, is_last); }
+#define FG_MX_DEF(NAME, TH, BLK, SMEM, RUN) extern "C" __global__ __launch_bounds__(TH, BLK) void NAME(const mma::x_t* x, const u8* w, const mma::o_t* other, mma::y_t* out, u32 m, u32 n, u32 k, u32 mode) { __shared__ SMEM sm; u32 is_last = 0u; RUN(x, w, other, out, nullptr, nullptr, m, n, k, mode, 1u, sm, is_last); }
+#define FG_MX_SK_DEF(NAME, TH, BLK, SMEM, RUN) extern "C" __global__ __launch_bounds__(TH, BLK) void NAME(const mma::x_t* x, const u8* w, const mma::o_t* other, mma::y_t* out, u32 m, u32 n, u32 k, u32 mode, u32 ks) { __shared__ SMEM sm; u32 is_last = 0u; RUN(x, w, other, out, nullptr, nullptr, m, n, k, mode, ks, sm, is_last); }
 
 template <bool SPLIT>
 static __device__ __forceinline__ void fg_mxfp8_r64_dbuf_run(
@@ -667,19 +722,8 @@ static __device__ __forceinline__ void fg_mxfp8_r64_dbuf_run(
 #endif
 }
 
-#define FG_MX_DBUF_DEF(NAME, TH, BLK)                                                        \
-    extern "C" __global__ __launch_bounds__(TH, BLK) void NAME(                              \
-        const mma::x_t* x, const u8* w, const mma::o_t* other, mma::y_t* out,                \
-        u32 m, u32 n, u32 k, u32 mode) {                                                     \
-        fg_mxfp8_r64_dbuf_run<false>(x, w, other, out, m, n, k, mode, 1u);                   \
-    }
-
-#define FG_MX_DBUF_SK_DEF(NAME, TH, BLK)                                                     \
-    extern "C" __global__ __launch_bounds__(TH, BLK) void NAME(                              \
-        const mma::x_t* x, const u8* w, const mma::o_t* other, mma::y_t* out,                \
-        u32 m, u32 n, u32 k, u32 mode, u32 ks) {                                             \
-        fg_mxfp8_r64_dbuf_run<true>(x, w, other, out, m, n, k, mode, ks);                    \
-    }
+#define FG_MX_DBUF_DEF(NAME, TH, BLK) extern "C" __global__ __launch_bounds__(TH, BLK) void NAME(const mma::x_t* x, const u8* w, const mma::o_t* other, mma::y_t* out, u32 m, u32 n, u32 k, u32 mode) { fg_mxfp8_r64_dbuf_run<false>(x, w, other, out, m, n, k, mode, 1u); }
+#define FG_MX_DBUF_SK_DEF(NAME, TH, BLK) extern "C" __global__ __launch_bounds__(TH, BLK) void NAME(const mma::x_t* x, const u8* w, const mma::o_t* other, mma::y_t* out, u32 m, u32 n, u32 k, u32 mode, u32 ks) { fg_mxfp8_r64_dbuf_run<true>(x, w, other, out, m, n, k, mode, ks); }
 
 template <u32 NT, bool SPLIT, bool R64, bool DBUF = false>
 static __device__ __forceinline__ void fg_mxfp8_multi_run(
@@ -739,36 +783,12 @@ static __device__ __forceinline__ void fg_mxfp8_m4(
                                              pk.ob_base, pk.ob_l);
 }
 
-#define FG_MX_M2_DEF(NAME, TH, BLK, RUN)                                                           \
-    extern "C" __global__ __launch_bounds__(TH, BLK) void NAME(                                    \
-        const mma::x_t* x, const u8* w0, const u8* w1, mma::y_t* y0, mma::y_t* y1,                 \
-        u32 m, u32 n0, u32 n1, u32 k) { RUN(x, w0, w1, y0, y1, nullptr, nullptr, m, n0, n1, k, 1u); }
-#define FG_MX_M3_DEF(NAME, TH, BLK, RUN)                                                           \
-    extern "C" __global__ __launch_bounds__(TH, BLK) void NAME(                                    \
-        const mma::x_t* x, const u8* w0, const u8* w1, const u8* w2, mma::y_t* y0, mma::y_t* y1,   \
-        mma::y_t* y2, u32 m, u32 n0, u32 n1, u32 n2, u32 k) {                                      \
-        RUN(x, w0, w1, w2, y0, y1, y2, nullptr, nullptr, m, n0, n1, n2, k, 1u); }
-#define FG_MX_M4_DEF(NAME, TH, BLK, RUN)                                                           \
-    extern "C" __global__ __launch_bounds__(TH, BLK) void NAME(                                    \
-        const mma::x_t* x, const u8* w0, const u8* w1, const u8* w2, const u8* w3, mma::y_t* y0,   \
-        mma::y_t* y1, mma::y_t* y2, mma::y_t* y3, u32 m, u32 n0, u32 n1, u32 n2, u32 n3, u32 k) {  \
-        RUN(x, w0, w1, w2, w3, y0, y1, y2, y3, nullptr, nullptr, m, n0, n1, n2, n3, k, 1u); }
-#define FG_MX_M2_SK_DEF(NAME, TH, BLK, RUN)                                                        \
-    extern "C" __global__ __launch_bounds__(TH, BLK) void NAME(                                    \
-        const mma::x_t* x, const u8* w0, const u8* w1, mma::y_t* y0, mma::y_t* y1,                 \
-        u32 m, u32 n0, u32 n1, u32 k, u32 ks, float* part, u32* cnt) {                             \
-        RUN(x, w0, w1, y0, y1, part, cnt, m, n0, n1, k, ks); }
-#define FG_MX_M3_SK_DEF(NAME, TH, BLK, RUN)                                                        \
-    extern "C" __global__ __launch_bounds__(TH, BLK) void NAME(                                    \
-        const mma::x_t* x, const u8* w0, const u8* w1, const u8* w2, mma::y_t* y0, mma::y_t* y1,   \
-        mma::y_t* y2, u32 m, u32 n0, u32 n1, u32 n2, u32 k, u32 ks, float* part, u32* cnt) {       \
-        RUN(x, w0, w1, w2, y0, y1, y2, part, cnt, m, n0, n1, n2, k, ks); }
-#define FG_MX_M4_SK_DEF(NAME, TH, BLK, RUN)                                                        \
-    extern "C" __global__ __launch_bounds__(TH, BLK) void NAME(                                    \
-        const mma::x_t* x, const u8* w0, const u8* w1, const u8* w2, const u8* w3, mma::y_t* y0,   \
-        mma::y_t* y1, mma::y_t* y2, mma::y_t* y3, u32 m, u32 n0, u32 n1, u32 n2, u32 n3, u32 k,    \
-        u32 ks, float* part, u32* cnt) {                                                           \
-        RUN(x, w0, w1, w2, w3, y0, y1, y2, y3, part, cnt, m, n0, n1, n2, n3, k, ks); }
+#define FG_MX_M2_DEF(NAME, TH, BLK, RUN) extern "C" __global__ __launch_bounds__(TH, BLK) void NAME(const mma::x_t* x, const u8* w0, const u8* w1, mma::y_t* y0, mma::y_t* y1, u32 m, u32 n0, u32 n1, u32 k) { RUN(x, w0, w1, y0, y1, nullptr, nullptr, m, n0, n1, k, 1u); }
+#define FG_MX_M3_DEF(NAME, TH, BLK, RUN) extern "C" __global__ __launch_bounds__(TH, BLK) void NAME(const mma::x_t* x, const u8* w0, const u8* w1, const u8* w2, mma::y_t* y0, mma::y_t* y1, mma::y_t* y2, u32 m, u32 n0, u32 n1, u32 n2, u32 k) { RUN(x, w0, w1, w2, y0, y1, y2, nullptr, nullptr, m, n0, n1, n2, k, 1u); }
+#define FG_MX_M4_DEF(NAME, TH, BLK, RUN) extern "C" __global__ __launch_bounds__(TH, BLK) void NAME(const mma::x_t* x, const u8* w0, const u8* w1, const u8* w2, const u8* w3, mma::y_t* y0, mma::y_t* y1, mma::y_t* y2, mma::y_t* y3, u32 m, u32 n0, u32 n1, u32 n2, u32 n3, u32 k) { RUN(x, w0, w1, w2, w3, y0, y1, y2, y3, nullptr, nullptr, m, n0, n1, n2, n3, k, 1u); }
+#define FG_MX_M2_SK_DEF(NAME, TH, BLK, RUN) extern "C" __global__ __launch_bounds__(TH, BLK) void NAME(const mma::x_t* x, const u8* w0, const u8* w1, mma::y_t* y0, mma::y_t* y1, u32 m, u32 n0, u32 n1, u32 k, u32 ks, float* part, u32* cnt) { RUN(x, w0, w1, y0, y1, part, cnt, m, n0, n1, k, ks); }
+#define FG_MX_M3_SK_DEF(NAME, TH, BLK, RUN) extern "C" __global__ __launch_bounds__(TH, BLK) void NAME(const mma::x_t* x, const u8* w0, const u8* w1, const u8* w2, mma::y_t* y0, mma::y_t* y1, mma::y_t* y2, u32 m, u32 n0, u32 n1, u32 n2, u32 k, u32 ks, float* part, u32* cnt) { RUN(x, w0, w1, w2, y0, y1, y2, part, cnt, m, n0, n1, n2, k, ks); }
+#define FG_MX_M4_SK_DEF(NAME, TH, BLK, RUN) extern "C" __global__ __launch_bounds__(TH, BLK) void NAME(const mma::x_t* x, const u8* w0, const u8* w1, const u8* w2, const u8* w3, mma::y_t* y0, mma::y_t* y1, mma::y_t* y2, mma::y_t* y3, u32 m, u32 n0, u32 n1, u32 n2, u32 n3, u32 k, u32 ks, float* part, u32* cnt) { RUN(x, w0, w1, w2, w3, y0, y1, y2, y3, part, cnt, m, n0, n1, n2, n3, k, ks); }
 
 #define FG_CAT2(a, b) a##b
 #define FG_CAT(a, b) FG_CAT2(a, b)

@@ -3,7 +3,7 @@
 use super::linear_source_with;
 use crate::epi::{has_bias2, has_other, rocm_o_bf16};
 use crate::{Backend, io_defs, needs};
-use tessera_device::epilogue::{self, EPI_ROW_SCALE_ADD};
+use tessera_device::epilogue::{self, EPI_ADD, EPI_ROW_SCALE_ADD};
 use tessera_graph::Order;
 use tessera_linear::io::{RocmSource, epi_accepts, push_epi_reads, rocm_needs, x_accepts};
 use tessera_lower::form::Load as Stored;
@@ -27,6 +27,7 @@ use tessera_lower::{Arg, Draft, Kernel, Launch, Load, Needs, Read, Shape, Step, 
         (self.y_bf16, self.o_bf16),
     )),
     unproven,
+    pdl,
 )]
 pub(super) struct FastMmReduce {
     pub(super) m: usize,
@@ -39,13 +40,41 @@ pub(super) struct FastMmReduce {
     pub(super) o_bf16: bool,
 }
 
+fn mm_red_vec4(r: &FastMmReduce) -> bool {
+    r.rocm.0.is_none() && r.n.is_multiple_of(4)
+}
+
+fn mm_red_items(r: &FastMmReduce) -> usize {
+    if mm_red_vec4(r) {
+        (r.m * r.n) >> 2
+    } else {
+        r.m * r.n
+    }
+}
+
 fn red_source(r: &FastMmReduce) -> tessera_lower::Source {
     if let Some(src) = r.rocm.0 {
         return tessera_lower::Source::rocm(src, "rocm_mm_reduce");
     }
-    let rsa = epilogue::code(r.mode) == EPI_ROW_SCALE_ADD;
+    let code = epilogue::code(r.mode);
+    let rsa = code == EPI_ROW_SCALE_ADD;
     let blk = r.min_blocks.map(|v| ("MM_RED_BLK", v as usize));
     let mut defs = io_defs(blk, false, r.y_bf16, r.o_bf16);
+    let threads = mm_red_threads(r);
+    if threads != 256 {
+        defs.push(("MM_RED_THREADS", threads));
+    }
+    if mm_red_vec4(r) {
+        defs.push(("MM_RED_VEC4", 1));
+    }
+    if mm_red_items(r) > u32::MAX as usize {
+        defs.push(("MM_RED_WIDE", 1));
+    }
+    if code == 0 {
+        defs.push(("MM_RED_PLAIN", 1));
+    } else if code == EPI_ADD {
+        defs.push(("MM_RED_ADD", 1));
+    }
     let entry = if rsa {
         defs.push(("MM_ROW_SCALE_ADD", 1));
         "tessera_mm_reduce_rsa"
@@ -73,6 +102,8 @@ fn mm_red_threads(r: &FastMmReduce) -> usize {
         } else {
             256
         }
+    } else if mm_red_vec4(r) && r.m * r.n <= 262_144 {
+        64
     } else {
         256
     }
@@ -87,13 +118,18 @@ fn mm_red_needs(r: &FastMmReduce) -> Needs {
     }
 }
 
-fn mm_red_load(r: &FastMmReduce, _: usize) -> Option<Load> {
+fn mm_red_grid(r: &FastMmReduce) -> (usize, usize) {
     let threads = mm_red_threads(r);
+    (mm_red_items(r).div_ceil(threads), threads)
+}
+
+fn mm_red_load(r: &FastMmReduce, _: usize) -> Option<Load> {
+    let (blocks, group) = mm_red_grid(r);
     let mut reads = vec![(4 * r.ks * r.m * r.n) as f64];
     push_epi_reads(&mut reads, r.mode, r.o_bf16, r.m, r.n);
     Some(Load {
-        threads: (r.m * r.n).div_ceil(threads) * threads,
-        group: threads,
+        threads: blocks * group,
+        group,
         trips: r.ks as f64,
         reads,
         written: (if r.y_bf16 { 2 } else { 4 } * r.m * r.n) as f64,
@@ -103,8 +139,8 @@ fn mm_red_load(r: &FastMmReduce, _: usize) -> Option<Load> {
 }
 
 fn mm_red_launches(r: &FastMmReduce, step: &Step) -> Vec<Launch> {
-    let threads = mm_red_threads(r);
-    let shape = Shape::grid(((r.m * r.n).div_ceil(threads), 1), threads);
+    let (blocks, threads) = mm_red_grid(r);
+    let shape = Shape::grid((blocks, 1), threads);
     let pick = |ok, i| step.read(if ok { i } else { 0 });
     let args = vec![
         step.read(0),
