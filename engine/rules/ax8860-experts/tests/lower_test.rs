@@ -153,6 +153,9 @@ fn routers_match() {
         for &(m, planned) in &ms[..if hi { 1 } else { 3 }] {
             let mut p = Parity::new(&wide, Pins::all(BF16_FORM));
             (p.planned, p.device.compute) = (planned, Compute::Bf16);
+            if hi {
+                p.device = p.device.without("ax8860_argmax");
+            }
             let _ = (w == 40).then(|| p.device.knobs.parse("ax8860_route:max_cores=1").unwrap());
             let mut x = p.inputs(&[(Rows, m)]);
             let s = x[0].floats().unwrap().iter().enumerate().map(hard);
