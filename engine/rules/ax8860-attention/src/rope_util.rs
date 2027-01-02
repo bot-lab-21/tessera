@@ -243,7 +243,7 @@ pub(crate) fn build_rope_draft(kernel: &Axk, tree: &Tree, spec: RopeSpec<'_>) ->
             base: base_k,
             kept_out: KeptOut::None,
             skip_tail: 0,
-            passes,
+            passes: passes.into(),
             commit_text: None,
         };
         Some(Draft::new(wrapped, spec.from, len))

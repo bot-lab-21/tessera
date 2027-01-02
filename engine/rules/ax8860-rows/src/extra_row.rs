@@ -608,12 +608,12 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
             base: kernel,
             kept_out: KeptOut::None,
             skip_tail: 0,
-            passes: (r_own / chunks).max(1),
+            passes: (r_own / chunks).max(1).into(),
             commit_text: None,
         };
         Draft::new(looped, sp.reads, sp.out_len)
     } else if loop_passes > 1 {
-        Draft::new(kernel.repeats(loop_passes), sp.reads, sp.out_len)
+        Draft::new(kernel.repeats(loop_passes.into()), sp.reads, sp.out_len)
     } else {
         Draft::new(kernel, sp.reads, sp.out_len)
     };

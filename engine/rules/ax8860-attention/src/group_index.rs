@@ -283,7 +283,7 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         },
         kept_out: keeping.map_or(KeptOut::None, KeptOut::Pair),
         skip_tail: 0,
-        passes: 1,
+        passes: 1.into(),
         commit_text,
     };
     Some(vec![Draft::new(kernel, reads, out_len)])

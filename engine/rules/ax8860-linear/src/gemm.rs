@@ -681,7 +681,7 @@ fn make_draft(tree: &Tree, at: T, x: T, w: T, built: Built, s: Shape, out_len: u
         base: kernel,
         kept_out: KeptOut::None,
         skip_tail: 0,
-        passes: built.passes,
+        passes: built.passes.into(),
         commit_text: None,
     };
     Draft::new(kept, [x, w], out_len)

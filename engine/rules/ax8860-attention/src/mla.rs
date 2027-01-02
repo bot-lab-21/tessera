@@ -543,7 +543,7 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
             },
             kept_out: KeptOut::None,
             skip_tail: 0,
-            passes,
+            passes: passes.into(),
             commit_text: None,
         };
         drafts.push(Draft::new(kernel, sh.from.clone(), len).choice(choice));

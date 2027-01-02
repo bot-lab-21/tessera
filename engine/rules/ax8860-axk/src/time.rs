@@ -3,54 +3,137 @@
 use npu_sim::timing::{Costs, simulate};
 use npu_tinyc::{asm::write_axmodel, compile::Source};
 use std::collections::BTreeMap;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use tessera_lower::{Load, Ops};
 
-/// Cycles of each kernel text and number of passes.
-static CYCLES: Mutex<BTreeMap<(&'static str, usize), f64>> = Mutex::new(BTreeMap::new());
+/// Cycles of each core for 1, 2, ... passes.
+type Cycles = Arc<Vec<Vec<f64>>>;
+
+/// Cycles by kernel text.
+static CYCLES: Mutex<BTreeMap<&'static str, Cycles>> = Mutex::new(BTreeMap::new());
 
 /// Passes to simulate before each pass adds the same time.
 const PASSES: usize = 3;
 
-/// Cycles from the start of `text` to its completion.
-fn cycles(text: &'static str, passes: usize) -> f64 {
+/// Mean passes of each core, for equally frequent cases.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Passes(pub Vec<Vec<f64>>);
+
+impl From<usize> for Passes {
+    fn from(passes: usize) -> Self {
+        Self(vec![vec![passes as f64]])
+    }
+}
+
+impl From<Vec<usize>> for Passes {
+    fn from(cores: Vec<usize>) -> Self {
+        Self(vec![cores.into_iter().map(|n| n as f64).collect()])
+    }
+}
+
+/// A kernel text that gives a part of a time.
+#[derive(Clone, Debug)]
+pub(crate) struct Part {
+    pub text: &'static str,
+    /// Times that each core runs the text.
+    pub runs: Vec<usize>,
+    pub passes: Passes,
+}
+
+/// Cycles for 1 to `most` passes of each loop.
+fn core_cycles(text: &'static str, most: usize) -> Cycles {
     let mut known = CYCLES.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(&cycles) = known.get(&(text, passes)) {
-        return cycles;
+    let mut cycles = Vec::new();
+    if let Some(before) = known.get(text) {
+        if before.len() >= most {
+            return before.clone();
+        }
+        cycles.clone_from(before);
     }
     let program = Source::parse(text)
         .and_then(|source| source.module(&[]))
         .and_then(|module| write_axmodel(&module))
         .expect("a rule's kernel compiles");
-    let run = |passes: usize| {
+    for passes in cycles.len() + 1..=most {
+        // The cores of a joined launch start only one time.
         let costs = Costs {
             until_passes: passes as f64,
+            launch_next_core: 0.0,
             ..Costs::MAIX2027
         };
         let report = simulate(&program, &costs).expect("a rule's kernel has a time");
-        report.core_cycles
-    };
-    let mut cores = run(passes.min(PASSES));
-    // Extend each core, because the slowest core can change.
-    if passes > PASSES {
-        let rest = (passes - PASSES) as f64;
-        for (core, before) in cores.iter_mut().zip(run(PASSES - 1)) {
-            *core += (*core - before) * rest;
-        }
+        cycles.push(report.core_cycles);
     }
-    let cycles = cores.into_iter().fold(0.0, f64::max);
-    known.insert((text, passes), cycles);
+    let cycles = Arc::new(cycles);
+    known.insert(text, cycles.clone());
     cycles
 }
 
-/// One thread with a step for each cycle of `text`.
-pub(crate) fn load(text: &'static str, passes: usize) -> Load {
+/// Cycles of `core`. The time is linear in the passes.
+fn core_time(cycles: &Cycles, core: usize, passes: f64) -> f64 {
+    let low = (passes.floor() as usize).clamp(1, PASSES - 1);
+    let time = cycles[low - 1][core];
+    let rest = passes - low as f64;
+    if rest == 0.0 {
+        return time;
+    }
+    f64::max(time + (cycles[low][core] - time) * rest, 0.0)
+}
+
+/// The last entry is for all further numbers.
+fn at<V>(list: &[V], number: usize) -> &V {
+    &list[number.min(list.len() - 1)]
+}
+
+impl Part {
+    /// Cycles for the numbers of passes that the time needs.
+    fn cycles(&self) -> Cycles {
+        let passes = self.passes.0.iter().flatten();
+        let one = passes.clone().all(|&passes| passes == 1.0);
+        let most = passes.fold(2.0, |most, &passes| f64::max(most, passes.ceil()));
+        core_cycles(self.text, if one { 1 } else { PASSES.min(most as usize) })
+    }
+}
+
+impl Passes {
+    fn of(&self, case: usize, core: usize) -> f64 {
+        *at(at(&self.0, case), core)
+    }
+}
+
+/// Mean cycles of the slowest core for `parts` in sequence.
+fn mean_cycles(parts: &[Part]) -> f64 {
+    let cases = parts.iter().map(|part| part.passes.0.len());
+    let cases = cases.fold(1, usize::max);
+    let all: Vec<_> = parts.iter().map(Part::cycles).collect();
+    let cores = all.first().map_or(0, |cycles| cycles[0].len());
+    let mut sum = 0.0;
+    for case in 0..cases {
+        let mut slowest = 0.0;
+        for core in 0..cores {
+            let mut total = 0.0;
+            for (part, cycles) in parts.iter().zip(&all) {
+                let runs = *at(&part.runs, core);
+                if runs > 0 {
+                    let one = core_time(cycles, core, part.passes.of(case, core));
+                    total += one * runs as f64;
+                }
+            }
+            slowest = f64::max(slowest, total);
+        }
+        sum += slowest;
+    }
+    sum / cases as f64
+}
+
+/// One thread with a step for each cycle of `parts`.
+pub(crate) fn load_parts(parts: &[Part]) -> Load {
     Load {
         threads: 1,
         group: 1,
         trips: 1.0,
         trip: Ops {
-            float: cycles(text, passes),
+            float: mean_cycles(parts),
             ..Ops::default()
         },
         ..Load::default()

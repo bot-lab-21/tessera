@@ -363,7 +363,7 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         base,
         kept_out,
         skip_tail: 0,
-        passes: max_passes,
+        passes: max_passes.into(),
         commit_text,
     };
     Some(vec![Draft::new(kernel, reads, out_len).scratch(scratch)])

@@ -5,7 +5,7 @@ use npu_sim::timing::{Costs, simulate};
 use npu_tinyc::compile::flatten;
 use tessera_ax8860_axk::testutil::{Board, model};
 use tessera_ax8860_axk::{
-    AxKernel, IDS_AXK, INT_MATH_AXK, KeptKernel, KeptOut, fp32_flag, pick_cores,
+    AxKernel, IDS_AXK, INT_MATH_AXK, KeptKernel, KeptOut, Passes, fp32_flag, pick_cores,
 };
 use tessera_lower::form::{BF16_FORM, F32_FORM, U32_FORM};
 use tessera_lower::kernels::CopyBytes;
@@ -15,7 +15,12 @@ fn buf(id: u32) -> Arg {
     Arg::Buffer(Slot::floats(id, 4), Extent::Fixed(0))
 }
 
-fn kept(text: &'static str, writes: usize, kept_out: KeptOut, passes: usize) -> KeptKernel {
+fn kept(
+    text: &'static str,
+    writes: usize,
+    kept_out: KeptOut,
+    passes: impl Into<Passes>,
+) -> KeptKernel {
     KeptKernel {
         base: AxKernel {
             name: "test_k",
@@ -27,7 +32,7 @@ fn kept(text: &'static str, writes: usize, kept_out: KeptOut, passes: usize) -> 
         },
         kept_out,
         skip_tail: 0,
-        passes,
+        passes: passes.into(),
         commit_text: Some("commit"),
     }
 }
@@ -108,8 +113,16 @@ fn uneven_core_loops() {
         ..Costs::MAIX2027
     };
     let full = simulate(&model(text), &costs).unwrap();
-    let load = kept(text, 1, KeptOut::None, 200).load(1).unwrap();
-    assert!((load.trip.float / (full.total - full.launch) - 1.0).abs() < 1e-2);
+    let time = |passes: Passes| {
+        let load = kept(text, 1, KeptOut::None, passes).load(1);
+        load.unwrap().trip.float
+    };
+    let long = time(200.into());
+    assert!((long / (full.total - full.launch) - 1.0).abs() < 1e-2);
+    // Each core has its passes, and cases give a mean.
+    assert!(time(vec![1, 200].into()) < long / 10.0);
+    let mean = time(Passes(vec![vec![200.0], vec![100.0]]));
+    assert!((mean * 2.0 / (long + time(100.into())) - 1.0).abs() < 1e-6);
 }
 
 #[test]

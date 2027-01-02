@@ -1,6 +1,6 @@
 //! The launch that every `.axk` kernel shares.
 
-use crate::time;
+use crate::time::{Part, Passes, load_parts};
 use tessera_lower::form::Load as Stored;
 use tessera_lower::{
     Backend, GUESS, Keeping, Kernel, KernelRef, Lanes, Launch, Load, Needs, Shape, Source, Step,
@@ -81,7 +81,7 @@ pub struct KeptKernel {
     pub kept_out: KeptOut,
     pub skip_tail: usize,
     /// Times that each segment with `until` runs.
-    pub passes: usize,
+    pub passes: Passes,
     pub commit_text: Option<&'static str>,
 }
 
@@ -146,8 +146,9 @@ fn kept_commit(k: &KeptKernel) -> Option<KernelRef> {
             ..k.base.clone()
         },
         kept_out,
+        skip_tail: k.skip_tail,
+        passes: k.passes.clone(),
         commit_text: None,
-        ..*k
     };
     match k.kept_out {
         KeptOut::None => None,
@@ -157,11 +158,20 @@ fn kept_commit(k: &KeptKernel) -> Option<KernelRef> {
 }
 
 fn load(k: &AxKernel, _: usize) -> Option<Load> {
-    Some(time::load(k.text, 1))
+    Some(load_parts(&[Part {
+        text: k.text,
+        runs: vec![1],
+        passes: 1.into(),
+    }]))
 }
 
 fn kept_load(k: &KeptKernel, _: usize) -> Option<Load> {
-    Some(time::load(k.base.text, k.passes))
+    let passes = k.passes.clone();
+    Some(load_parts(&[Part {
+        text: k.base.text,
+        runs: vec![1],
+        passes,
+    }]))
 }
 
 /// Whether `form` is bf16. `None` if not a float.

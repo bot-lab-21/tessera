@@ -271,7 +271,7 @@ pub(crate) fn stream_draft(tree: &Tree, s: Stream) -> Vec<Draft> {
         base,
         kept_out: s.keeping.map_or(KeptOut::None, KeptOut::Single),
         skip_tail: 0,
-        passes: s.passes,
+        passes: s.passes.into(),
         commit_text: s.commit_text,
     };
     vec![Draft::new(kernel, reads, s.out_len)]

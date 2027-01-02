@@ -488,7 +488,7 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
             base,
             kept_out: KeptOut::None,
             skip_tail: 0,
-            passes,
+            passes: passes.into(),
             commit_text: None,
         };
         let draft = Draft::new(kernel, reads.clone(), tree.elements(at));

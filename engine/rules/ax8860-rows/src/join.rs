@@ -3,7 +3,7 @@
 use crate::cost::{BEAT, Costs, Tile, fastest, load, store};
 use crate::permute::{elem_bytes, even_part};
 use crate::view::{KERNEL, ViewTune};
-use tessera_ax8860_axk::{OCM_BYTES, Steps, core_part, largest_tiles};
+use tessera_ax8860_axk::{OCM_BYTES, Passes, Steps, core_part, largest_tiles};
 use tessera_lower::Tree;
 
 /// Rows of two inputs that become one row each.
@@ -175,7 +175,7 @@ impl Join<'_> {
     }
 
     /// The kernel text and its passes.
-    pub fn build(&self, tree: &Tree) -> Option<(&'static str, usize)> {
+    pub fn build(&self, tree: &Tree) -> Option<(&'static str, Passes)> {
         let [jobs, _] = self.parts();
         largest_tiles(
             tree,

@@ -195,7 +195,7 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
             base: kernel,
             kept_out: KeptOut::None,
             skip_tail: 0,
-            passes,
+            passes: passes.into(),
             commit_text: None,
         };
         Draft::new(kept, [x], len).choice(way)

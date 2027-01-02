@@ -1,7 +1,7 @@
 //! Programs that exchange two blocks of axes.
 
 use crate::cost::{BEAT, Costs, Tile, fastest, load, store};
-use tessera_ax8860_axk::{Axk, OCM_BYTES, Range, STEPS_AXK, Steps, largest_tiles};
+use tessera_ax8860_axk::{Axk, OCM_BYTES, Passes, Range, STEPS_AXK, Steps, largest_tiles};
 use tessera_lower::{Tree, plan_target};
 
 static KERNEL: Axk = Axk::including(include_str!("permute.axk"), &[("steps.axk", STEPS_AXK)]);
@@ -157,7 +157,7 @@ impl Swap {
     }
 
     /// The kernel text and its passes.
-    pub fn compile(&self, tree: &Tree) -> Option<(&'static str, usize)> {
+    pub fn compile(&self, tree: &Tree) -> Option<(&'static str, Passes)> {
         let tune = PermuteTune::at(&tree.knobs, plan_target(tree, self.outer));
         let mut plans = Vec::new();
         for way in [Way::Rows, Way::Pack, Way::Turn, Way::Spread] {
@@ -513,7 +513,7 @@ impl Tiles {
         range: Range,
         plan: &Plan,
         bufs: usize,
-    ) -> Option<(&'static str, usize)> {
+    ) -> Option<(&'static str, Passes)> {
         let s = plan.swap;
         let (by_outer, steps) = self.steps(plan, bufs);
         // Copies of fp32 and u32 have the same bits.

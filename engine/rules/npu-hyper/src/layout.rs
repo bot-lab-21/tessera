@@ -75,7 +75,7 @@ pub(crate) fn looped(base: AxKernel, passes: usize) -> KeptKernel {
         base,
         kept_out: KeptOut::None,
         skip_tail: 0,
-        passes,
+        passes: passes.into(),
         commit_text: None,
     }
 }

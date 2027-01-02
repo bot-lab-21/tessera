@@ -451,7 +451,7 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
             },
             kept_out: KeptOut::None,
             skip_tail,
-            passes,
+            passes: passes.into(),
             commit_text: None,
         };
         let draft = Draft::new(DualKernel { run, timed }, reads.clone(), out_len);

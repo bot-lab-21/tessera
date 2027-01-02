@@ -4,7 +4,7 @@ use crate::join::Join;
 use crate::permute::{Swap, elem_bytes};
 use crate::pick_cores;
 use tessera_ax8860_axk::{
-    AxKernel, Axk, LACKS, LANES, STEPS_AXK, Steps, core_part, is_bf16, largest_tiles,
+    AxKernel, Axk, LACKS, LANES, Passes, STEPS_AXK, Steps, core_part, is_bf16, largest_tiles,
 };
 use tessera_graph::{Op, View};
 use tessera_lower::form::Load as Stored;
@@ -179,7 +179,7 @@ impl Spec {
     }
 
     /// The kernel text and its passes.
-    fn compile(&self, tree: &Tree, kinds: [usize; 2]) -> Option<(&'static str, usize)> {
+    fn compile(&self, tree: &Tree, kinds: [usize; 2]) -> Option<(&'static str, Passes)> {
         let tune = ViewTune::at(&tree.knobs, plan_target(tree, self.outer));
         let cores = pick_cores(self.outer, tune.core_outer(), tune.max_cores());
         // Vector units change the bits of integers.

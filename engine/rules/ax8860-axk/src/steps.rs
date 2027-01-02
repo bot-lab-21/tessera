@@ -2,6 +2,7 @@
 
 use crate::kernel::{AxKernel, KeptKernel, KeptOut, LANES};
 use crate::source::{Axk, Const};
+use crate::time::Passes;
 use tessera_lower::Tree;
 
 /// Start of the programs in OCM.
@@ -118,7 +119,7 @@ impl Steps {
         Some(words)
     }
 
-    /// The kernel for `params`, and its passes.
+    /// The kernel for `params`, and the passes of each core.
     pub fn build(
         &self,
         tree: &Tree,
@@ -126,7 +127,7 @@ impl Steps {
         kernel: &Axk,
         params: &[(&'static str, usize)],
         consts: &[(&'static str, Const)],
-    ) -> Option<(&'static str, usize)> {
+    ) -> Option<(&'static str, Passes)> {
         if !self.fits(range) {
             return None;
         }
@@ -139,7 +140,8 @@ impl Steps {
         let mut consts = consts.to_vec();
         consts.push(("step_tbl", Const::Words(self.table()?)));
         let text = kernel.exact_with(tree, &params, &consts)?;
-        Some((text, self.passes()))
+        let passes = self.cores.iter().map(|&(blocks, _)| self.looped(blocks));
+        Some((text, passes.collect::<Vec<_>>().into()))
     }
 }
 
@@ -193,7 +195,7 @@ pub fn core_part(n: usize, cores: usize, core: usize) -> usize {
 
 impl AxKernel {
     /// This kernel with segments that run `passes` times.
-    pub fn repeats(self, passes: usize) -> KeptKernel {
+    pub fn repeats(self, passes: Passes) -> KeptKernel {
         KeptKernel {
             base: self,
             kept_out: KeptOut::None,

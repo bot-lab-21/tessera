@@ -131,7 +131,7 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         },
         kept_out: KeptOut::Single(Keeping::Stores),
         skip_tail: 0,
-        passes: 1,
+        passes: 1.into(),
         commit_text: None,
     };
     let reads = [
