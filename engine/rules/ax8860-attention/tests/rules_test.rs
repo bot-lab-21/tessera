@@ -84,6 +84,33 @@ fn attends_kept_rows() {
         c.kept = kept::named("paged").unwrap();
         assert!(lower(&g, 0, &[(Rows, 4), (Context, 16)], &c).is_err());
     }
+    let m = Model::new(vec![
+        d(Seqs, 3),
+        Dim::bounded(Context, 4096),
+        d(Rows, 1),
+        d(Hidden, 512),
+    ]);
+    let [x, s, p] = m.entry(Step, [floats([Rows, Hidden]), ids([Rows]), ids([Rows])]);
+    let k = m.kept(TensorType::new(
+        vec![Seqs.into(), Context.into(), Hidden.into()],
+        DType::F32,
+    ));
+    let g = m.finish([(Logits, &x.append(&k, [&s, &p]))]);
+    let bf = bf16_pins().weights;
+    let dev = device(bf16_pins().kept(bf).outputs(bf));
+    let pl = lower(&g, 0, &[(Rows, 1), (Context, 4096)], &dev).unwrap();
+    let xv = Tensor::f32(
+        vec![1, 512],
+        (0..512).map(|i| ((i % 16) + 1) as f32 * 0.25).collect(),
+    );
+    let (s2, p64) = (
+        Tensor::u32(vec![1], vec![2]),
+        Tensor::u32(vec![1], vec![64]),
+    );
+    let raw = Board::default().run(&pl, &[], &[xv.clone(), s2, p64]);
+    let got = pl.outputs[0].slot.form.unpack_all(&raw[0]);
+    let at = (2 * 4096 + 64) * 512;
+    assert_eq!(diff(&got[at..at + 512], xv.floats().unwrap()), 0.0);
 }
 
 fn same_ring(g: &Graph, d: &Device, hi: u64) {
