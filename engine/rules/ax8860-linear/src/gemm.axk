@@ -1,9 +1,14 @@
-# General matmul: conv.bf16 for aligned BF16, exact de-interleave for small K, tiled 4-TENG FP32 otherwise.
+# General matmul with pass loops and multi-core splits.
 kernel ax_gemm
 
 param n_cores = 1 in [1, 4]
 param active_cores = 1 in [1, 2, 3, 4]
-param split_cols = 0 in [0, 1]
+# 0 batches, 1 batch rows, 2 rows, 3 cols.
+param split = 0 in 0..=3
+param group = 1
+param bufs = 1
+param block_parts = 1
+param min_loop = 3
 param rows = 1
 param m = 1
 param batches = 1
@@ -20,7 +25,6 @@ param deint_terms = 3 in [1, 2, 3]
 param fp32_conv_terms = 2 in [1, 2, 3]
 param kb_rotate = 1 in [0, 1]
 param double_buf = 1 in [0, 1]
-param seg_batches = 1
 param col_step = 8
 param tile_m = 16
 param tile_n = 64
@@ -58,74 +62,74 @@ def clear_u(to, value, u) {
     to[:] = teng.min(value, value) on teng[u]
 }
 
-def load_x_bf16(dst, r0, m_len, k0, k_len, ch) {
+def load_x_bf16(dst, xs, r0, m_len, k0, k_len, ch) {
     if x_div == 1 {
-        dst[:, ..k_len] = load x[r0..+m_len, k0..+k_len] on sdma[ch]
+        dst[:, ..k_len] = load xs[r0..+m_len, k0..+k_len] on sdma[ch]
     } else {
         for rm in 0..m_len {
             let xr = (r0 + rm) / x_div
-            dst[rm..+1, ..k_len] = load x[xr..+1, k0..+k_len] on sdma[ch]
+            dst[rm..+1, ..k_len] = load xs[xr..+1, k0..+k_len] on sdma[ch]
         }
     }
 }
 
-def load_x_fp32(dst, r0, m_len, k0, k_len, k_pad, one32) {
+def load_x_fp32(dst, xs, r0, m_len, k0, k_len, k_pad, one32) {
     if fp32_x == 1 {
         if x_div == 1 {
-            dst[:, ..k_len] = load x[r0..+m_len, k0..+k_len] on sdma[0]
+            dst[:, ..k_len] = load xs[r0..+m_len, k0..+k_len] on sdma[0]
         } else {
             for rm in 0..m_len {
                 let xr = (r0 + rm) / x_div
-                dst[rm..+1, ..k_len] = load x[xr..+1, k0..+k_len] on sdma[0]
+                dst[rm..+1, ..k_len] = load xs[xr..+1, k0..+k_len] on sdma[0]
             }
         }
     } else {
         buffer lo bf16[m_len, k_pad]
-        load_x_bf16(lo, r0, m_len, k0, k_len, 0)
+        load_x_bf16(lo, xs, r0, m_len, k0, k_len, 0)
         dst[:] = teng.mul(lo, one32) on teng[0]
     }
 }
 
-def load_w_fp32(dst, wb, n0, n_len, k0, k_len, k_pad, one32, ch_base) {
+def load_w_fp32(dst, ws, wb, n0, n_len, k0, k_len, k_pad, one32, ch_base) {
     if fp32_w == 1 {
         if n_len >= 2 {
             let h = n_len / 2
-            dst[..h, ..k_len] = load w[wb, n0..+h, k0..+k_len] on sdma[ch_base % 2]
-            dst[h.., ..k_len] = load w[wb, n0 + h..+(n_len - h), k0..+k_len] on sdma[(ch_base + 1) % 2]
+            dst[..h, ..k_len] = load ws[wb, n0..+h, k0..+k_len] on sdma[ch_base % 2]
+            dst[h.., ..k_len] = load ws[wb, n0 + h..+(n_len - h), k0..+k_len] on sdma[(ch_base + 1) % 2]
         } else {
-            dst[:, ..k_len] = load w[wb, n0..+n_len, k0..+k_len] on sdma[ch_base % 2]
+            dst[:, ..k_len] = load ws[wb, n0..+n_len, k0..+k_len] on sdma[ch_base % 2]
         }
     } else {
         buffer lo bf16[n_len, k_pad]
         if n_len >= 2 {
             let h = n_len / 2
-            lo[..h, ..k_len] = load w[wb, n0..+h, k0..+k_len] on sdma[ch_base % 2]
-            lo[h.., ..k_len] = load w[wb, n0 + h..+(n_len - h), k0..+k_len] on sdma[(ch_base + 1) % 2]
+            lo[..h, ..k_len] = load ws[wb, n0..+h, k0..+k_len] on sdma[ch_base % 2]
+            lo[h.., ..k_len] = load ws[wb, n0 + h..+(n_len - h), k0..+k_len] on sdma[(ch_base + 1) % 2]
         } else {
-            lo[:, ..k_len] = load w[wb, n0..+n_len, k0..+k_len] on sdma[ch_base % 2]
+            lo[:, ..k_len] = load ws[wb, n0..+n_len, k0..+k_len] on sdma[ch_base % 2]
         }
         dst[:] = teng.mul(lo, one32) on teng[1]
     }
 }
 
 def sum_rows(dst, src, parts, n_len, k_pad, unit) {
-    if n_len > 1 {
+    if n_len >= 2 {
         dst[:] = teng.sum(src) on teng[unit]
     } else {
         parts[:] = teng.sum(fp32[2, k_pad / 2] of src) on teng[unit]
-        dst[:] = teng.add(parts[..1, :], parts[1.., :]) on teng[unit]
+        dst[:] = teng.add(parts[..1, :], parts[1..2, :]) on teng[unit]
     }
 }
 
-def conv_step(xb, wb_buf, acc, part, wb, n0, n_end, n_chunks, r0, m_len, k0, k_len, kb_i, w_slots, one, zero) {
+def conv_step(xb, wb_buf, acc, part, xs, ws, wb, n0, n_end_t, n_chunks, r0, m_len, k0, k_len, kb_i, w_slots, one, zero) {
     let x_ch = kb_i % 2
-    load_x_bf16(xb, r0, m_len, k0, k_len, x_ch)
+    load_x_bf16(xb, xs, r0, m_len, k0, k_len, x_ch)
     for c in 0..n_chunks {
         let c0 = n0 + c * 128
-        let c_len = min(128, n_end - c0)
+        let c_len = min(128, n_end_t - c0)
         let cu = (wb * n_chunks + c + kb_i) % 4
         let w_ch = (w_slots == 2) * (kb_i % 2) + (w_slots == 1) * ((c + kb_i) % 2)
-        wb_buf[c][..c_len, :] = load w[wb, c0..+c_len, k0..+k_len] on sdma[w_ch]
+        wb_buf[c][..c_len, :] = load ws[wb, c0..+c_len, k0..+k_len] on sdma[w_ch]
         if c_len < 128 {
             clear_u(wb_buf[c][c_len..128, :], zero, cu)
         }
@@ -138,11 +142,11 @@ def conv_step(xb, wb_buf, acc, part, wb, n0, n_end, n_chunks, r0, m_len, k0, k_l
     }
 }
 
-def split_conv_step(x0, x1, xf, xf0, w0, w1, wf, wf0, acc, part, wb, n0, n_end, n_chunks, r0, m_len, k0, k_len, kb_i, one, one32) {
+def split_conv_step(x0, x1, xf, xf0, w0, w1, wf, wf0, acc, part, xs, ws, wb, n0, n_end_t, n_chunks, r0, m_len, k0, k_len, kb_i, one, one32) {
     let ch = kb_i % 2
     let tu = (kb_i % 2) * 2
     if fp32_x == 1 {
-        load_x_fp32(xf, r0, m_len, k0, k_len, k_len, one32)
+        load_x_fp32(xf, xs, r0, m_len, k0, k_len, k_len, one32)
         x0[:] = teng.mul(xf, one32) on teng[tu]
         if fp32_conv_terms >= 2 {
             xf0[:] = teng.mul(x0, one32) on teng[tu]
@@ -150,19 +154,19 @@ def split_conv_step(x0, x1, xf, xf0, w0, w1, wf, wf0, acc, part, wb, n0, n_end, 
             x1[:] = teng.mul(xf, one32) on teng[tu]
         }
     } else {
-        load_x_bf16(x0, r0, m_len, k0, k_len, ch)
+        load_x_bf16(x0, xs, r0, m_len, k0, k_len, ch)
     }
     for c in 0..n_chunks {
         let c0 = n0 + c * 128
-        let c_len = min(128, n_end - c0)
+        let c_len = min(128, n_end_t - c0)
         let cu = (wb * n_chunks + c + kb_i) % 4
         if fp32_w == 1 {
             if c_len >= 2 {
                 let h = c_len / 2
-                wf[c][..h, :] = load w[wb, c0..+h, k0..+k_len] on sdma[ch]
-                wf[c][h..c_len, :] = load w[wb, c0 + h..+(c_len - h), k0..+k_len] on sdma[1 - ch]
+                wf[c][..h, :] = load ws[wb, c0..+h, k0..+k_len] on sdma[ch]
+                wf[c][h..c_len, :] = load ws[wb, c0 + h..+(c_len - h), k0..+k_len] on sdma[1 - ch]
             } else {
-                wf[c][..c_len, :] = load w[wb, c0..+c_len, k0..+k_len] on sdma[ch]
+                wf[c][..c_len, :] = load ws[wb, c0..+c_len, k0..+k_len] on sdma[ch]
             }
             w0[c][..c_len, :] = teng.mul(wf[c][..c_len, :], one32) on teng[cu]
             if fp32_conv_terms >= 2 {
@@ -171,7 +175,7 @@ def split_conv_step(x0, x1, xf, xf0, w0, w1, wf, wf0, acc, part, wb, n0, n_end, 
                 w1[c][..c_len, :] = teng.mul(wf[c][..c_len, :], one32) on teng[cu]
             }
         } else {
-            w0[c][..c_len, :] = load w[wb, c0..+c_len, k0..+k_len] on sdma[ch]
+            w0[c][..c_len, :] = load ws[wb, c0..+c_len, k0..+k_len] on sdma[ch]
         }
         if kb_i == 0 {
             acc[c][:] = conv.bf16(x0, w0[c], one) on conv[cu]
@@ -194,9 +198,9 @@ def split_conv_step(x0, x1, xf, xf0, w0, w1, wf, wf0, acc, part, wb, n0, n_end, 
     }
 }
 
-def teng_step(xb, wb_buf, acc, wb, r0, m_len, n0, n_len, n_groups, k0, k_len, k_pad, kb_i, split_fine, units, one32) {
-    load_x_fp32(xb, r0, m_len, k0, k_len, k_pad, one32)
-    load_w_fp32(wb_buf, wb, n0, n_len, k0, k_len, k_pad, one32, kb_i + 1)
+def teng_step(xb, wb_buf, acc, xs, ws, wb, r0, m_len, n0, n_len, n_groups, k0, k_len, k_pad, kb_i, split_fine, units, one32) {
+    load_x_fp32(xb, xs, r0, m_len, k0, k_len, k_pad, one32)
+    load_w_fp32(wb_buf, ws, wb, n0, n_len, k0, k_len, k_pad, one32, kb_i + 1)
     if k_len < k_pad {
         hi_m = load tail_hi
         lo_m = load tail_lo
@@ -255,395 +259,552 @@ def teng_step(xb, wb_buf, acc, wb, r0, m_len, n0, n_len, n_groups, k0, k_len, k_
     }
 }
 
-if core < active_cores {
-    let r_start = (1 - split_cols) * (core * rows / active_cores)
-    let r_end = (1 - split_cols) * ((core + 1) * rows / active_cores) + split_cols * rows
-    let r_own = r_end - r_start
-    let col_blks = div_ceil(n, col_step)
-    let cb_start = split_cols * (core * col_blks / active_cores)
-    let cb_end = split_cols * ((core + 1) * col_blks / active_cores) + (1 - split_cols) * col_blks
-    let n_start = split_cols * min(cb_start * col_step, n)
-    let n_end = split_cols * min(cb_end * col_step, n) + (1 - split_cols) * n
-    let n_own = n_end - n_start
+let k_blks = div_ceil(k, tile_k)
+let has_rot = kb_rotate * min(active_cores - 1, 1) * min(k_blks - 1, 1)
+let kb_step = 2 - fp32_w
+let kb_shift = has_rot * ((core * kb_step) % k_blks)
 
-    if r_own > 0 && n_own > 0 {
-        let n_blks = div_ceil(n_own, tile_n)
-        let k_blks = div_ceil(k, tile_k)
-        let b_start = r_start / w_div
-        let b_end = div_ceil(r_end, w_div)
-        let b_own = b_end - b_start
-        let has_rot = kb_rotate * min(active_cores - 1, 1) * min(k_blks - 1, 1)
-        let kb_step = 2 - fp32_w
-        let kb_shift = has_rot * ((core * kb_step) % k_blks)
+def deint_load_w(d0, ws, wb, n0, blks, one, one32, p_mat) {
+    let g_cols = 128 / k
+    buffer w_bf0 bf16[blks, 128]
+    if fp32_w == 1 {
+        buffer w_f fp32[blks, 128]
+        w_f[:] = load (fp32[batches, n * k / 128, 128] of ws)[wb, n0 / g_cols..+blks, :] on sdma[0]
+        w_bf0[:] = teng.mul(w_f, one32) on teng[0]
+        d0[:] = conv.bf16(w_bf0, p_mat, one) on conv[0]
+        if deint_terms >= 2 {
+            buffer w_f0 fp32[blks, 128]
+            buffer r1 fp32[blks, 128]
+            buffer w_bf1 bf16[blks, 128]
+            buffer d1 fp32[blks, 128]
+            w_f0[:] = teng.mul(w_bf0, one32) on teng[1]
+            r1[:] = teng.sub(w_f, w_f0) on teng[1]
+            w_bf1[:] = teng.mul(r1, one32) on teng[1]
+            d1[:] = conv.bf16(w_bf1, p_mat, one) on conv[1]
+            if deint_terms >= 3 {
+                buffer w_f1 fp32[blks, 128]
+                buffer r2 fp32[blks, 128]
+                buffer w_bf2 bf16[blks, 128]
+                buffer d2 fp32[blks, 128]
+                w_f1[:] = teng.mul(w_bf1, one32) on teng[2]
+                r2[:] = teng.sub(r1, w_f1) on teng[2]
+                w_bf2[:] = teng.mul(r2, one32) on teng[2]
+                d2[:] = conv.bf16(w_bf2, p_mat, one) on conv[2]
+                d0[:] = teng.add(d0, d1) on teng[0]
+                d0[:] = teng.add(d0, d2) on teng[0]
+            } else {
+                d0[:] = teng.add(d0, d1) on teng[0]
+            }
+        }
+    } else {
+        w_bf0[:] = load (bf16[batches, n * k / 128, 128] of ws)[wb, n0 / g_cols..+blks, :] on sdma[0]
+        d0[:] = conv.bf16(w_bf0, p_mat, one) on conv[0]
+    }
+}
 
-        if use_deint == 1 {
-            let g_cols = 128 / k
-            for b_grp in 0..div_ceil(b_own, seg_batches) {
-                let wb_lo = b_start + b_grp * seg_batches
-                let wb_hi = min(b_end, wb_lo + seg_batches)
-                for nb in 0..n_blks {
-                    let n0 = n_start + nb * tile_n
-                    let n_len = min(tile_n, n_end - n0)
-                    let blocks = n_len / g_cols
-                    segment {
-                        one = load one_scale
-                        one32 = load unity32
-                        zero = load zero32
-                        p_raw = load deint_p
-                        let p_mat = bf16[128, 128] of p_raw
-                        xm_raw = load deint_xm
-                        let xm = fp32[k, 16] of xm_raw
-                        hi_m = load tail_hi
-                        lo_m = load tail_lo
-                        buffer w_bf0 bf16[blocks, 128]
-                        buffer d0 fp32[blocks, 128]
-                        for wb in wb_lo..wb_hi {
-                            let lo_r = max(r_start, wb * w_div)
-                            let hi_r = min(r_end, (wb + 1) * w_div)
-                            let wb_rows = hi_r - lo_r
-                            if fp32_w == 1 {
-                                buffer w_f fp32[blocks, 128]
-                                w_f[:] = load (fp32[batches, n * k / 128, 128] of w)[wb, n0 / g_cols..+blocks, :] on sdma[0]
-                                w_bf0[:] = teng.mul(w_f, one32) on teng[0]
-                                d0[:] = conv.bf16(w_bf0, p_mat, one) on conv[0]
-                                if deint_terms >= 2 {
-                                    buffer w_f0 fp32[blocks, 128]
-                                    buffer r1 fp32[blocks, 128]
-                                    buffer w_bf1 bf16[blocks, 128]
-                                    buffer d1 fp32[blocks, 128]
-                                    w_f0[:] = teng.mul(w_bf0, one32) on teng[1]
-                                    r1[:] = teng.sub(w_f, w_f0) on teng[1]
-                                    w_bf1[:] = teng.mul(r1, one32) on teng[1]
-                                    d1[:] = conv.bf16(w_bf1, p_mat, one) on conv[1]
-                                    if deint_terms >= 3 {
-                                        buffer w_f1 fp32[blocks, 128]
-                                        buffer r2 fp32[blocks, 128]
-                                        buffer w_bf2 bf16[blocks, 128]
-                                        buffer d2 fp32[blocks, 128]
-                                        w_f1[:] = teng.mul(w_bf1, one32) on teng[2]
-                                        r2[:] = teng.sub(r1, w_f1) on teng[2]
-                                        w_bf2[:] = teng.mul(r2, one32) on teng[2]
-                                        d2[:] = conv.bf16(w_bf2, p_mat, one) on conv[2]
-                                        d0[:] = teng.add(d0, d1) on teng[0]
-                                        d0[:] = teng.add(d0, d2) on teng[0]
-                                    } else {
-                                        d0[:] = teng.add(d0, d1) on teng[0]
-                                    }
-                                }
-                            } else {
-                                w_bf0[:] = load (bf16[batches, n * k / 128, 128] of w)[wb, n0 / g_cols..+blocks, :] on sdma[0]
-                                d0[:] = conv.bf16(w_bf0, p_mat, one) on conv[0]
-                            }
-                            for mb in 0..div_ceil(wb_rows, tile_m) {
-                                let r0 = lo_r + mb * tile_m
-                                let m_len = min(tile_m, hi_r - r0)
-                                let r_units = min(4, m_len)
-                                buffer x_mat fp32[m_len, 16]
-                                load_x_fp32(x_mat, r0, m_len, 0, k, 16, one32)
-                                x_mat[:] = teng.min(x_mat, fp32[1, 16] of hi_m) on teng[0]
-                                x_mat[:] = teng.max(x_mat, fp32[1, 16] of lo_m) on teng[0]
-                                buffer xp[r_units] fp32[k, 16]
-                                buffer xs[r_units] fp32[k, 1]
-                                buffer yr[r_units] fp32[blocks, g_cols]
-                                buffer y16[r_units] bf16[blocks, g_cols]
-                                for rm in 0..m_len {
-                                    let u = rm % r_units
-                                    xp[u][:] = teng.mul(xm, x_mat[rm..+1, :]) on teng[u]
-                                    xs[u][:] = teng.sum(xp[u]) on teng[u]
-                                    yr[u][:] = teng.mul(d0[:, ..g_cols], xs[u][..1, :]) on teng[u]
-                                    for kk in 1..k {
-                                        yr[u][:] = teng.mul_add(d0[:, kk * g_cols..+g_cols], xs[u][kk..+1, :], yr[u]) on teng[u]
-                                    }
-                                    if fp32_out == 1 {
-                                        out[r0 + rm..+1, n0..+n_len] = store (fp32[1, n_len] of yr[u]) on sdma[rm % 2]
-                                    } else {
-                                        y16[u][:] = teng.mul(yr[u], one32) on teng[u]
-                                        out[r0 + rm..+1, n0..+n_len] = store (bf16[1, n_len] of y16[u]) on sdma[rm % 2]
-                                    }
-                                }
+def deint_rows(d0, xs, os, r0, m_len, n0, n_len, blks, one32, xm, hi_m, lo_m) {
+    let g_cols = 128 / k
+    let r_units = min(4, m_len)
+    buffer x_mat fp32[m_len, 16]
+    load_x_fp32(x_mat, xs, r0, m_len, 0, k, 16, one32)
+    x_mat[:] = teng.min(x_mat, fp32[1, 16] of hi_m) on teng[0]
+    x_mat[:] = teng.max(x_mat, fp32[1, 16] of lo_m) on teng[0]
+    buffer xp[r_units] fp32[k, 16]
+    buffer xs_v[r_units] fp32[k, 1]
+    buffer yr[r_units] fp32[blks, g_cols]
+    buffer y16[r_units] bf16[blks, g_cols]
+    for rm in 0..m_len {
+        let u = rm % r_units
+        xp[u][:] = teng.mul(xm, x_mat[rm..+1, :]) on teng[u]
+        xs_v[u][:] = teng.sum(xp[u]) on teng[u]
+        yr[u][:] = teng.mul(d0[:, ..g_cols], xs_v[u][..1, :]) on teng[u]
+        for kk in 1..k {
+            yr[u][:] = teng.mul_add(d0[:, kk * g_cols..+g_cols], xs_v[u][kk..+1, :], yr[u]) on teng[u]
+        }
+        if fp32_out == 1 {
+            os[r0 + rm..+1, n0..+n_len] = store (fp32[1, n_len] of yr[u]) on sdma[rm % 2]
+        } else {
+            y16[u][:] = teng.mul(yr[u], one32) on teng[u]
+            os[r0 + rm..+1, n0..+n_len] = store (bf16[1, n_len] of y16[u]) on sdma[rm % 2]
+        }
+    }
+}
+
+def deint_tile(xs, ws, os, wb, r0, m_len, n0, n_len, one, one32, p_mat, xm, hi_m, lo_m) {
+    let blks = n_len / (128 / k)
+    buffer d0 fp32[blks, 128]
+    deint_load_w(d0, ws, wb, n0, blks, one, one32, p_mat)
+    deint_rows(d0, xs, os, r0, m_len, n0, n_len, blks, one32, xm, hi_m, lo_m)
+}
+
+def conv_tile(xs, ws, os, wb, r0, m_len, n0, n_len, one, one32, zero) {
+    let n_end_t = n0 + n_len
+    let n_chunks = div_ceil(n_len, 128)
+    let w_slots = 1 + double_buf * min(k_blks - 1, 1)
+    buffer acc[n_chunks] fp32[m_len, 128]
+    buffer part[n_chunks] fp32[m_len, 128]
+    if use_conv == 2 {
+        let kf = min(tile_k, k)
+        let wf_rows = min(128, n_len)
+        buffer sx0_0 bf16[m_len, kf]
+        buffer sx1_0 bf16[m_len, kf]
+        buffer sxf_0 fp32[m_len, kf]
+        buffer sxf0_0 fp32[m_len, kf]
+        buffer sw0_0[n_chunks] bf16[128, kf]
+        buffer sw1_0[n_chunks] bf16[128, kf]
+        buffer swf_0[n_chunks] fp32[wf_rows, kf]
+        buffer swf0_0[n_chunks] fp32[wf_rows, kf]
+        for c in 0..n_chunks {
+            let c0 = n0 + c * 128
+            let c_len = min(128, n_end_t - c0)
+            if c_len < 128 {
+                clear_u(sw0_0[c][c_len..128, :], zero, c % 4)
+                if fp32_w == 1 && fp32_conv_terms >= 2 {
+                    clear_u(sw1_0[c][c_len..128, :], zero, c % 4)
+                }
+            }
+        }
+        if w_slots == 2 {
+            buffer part1[n_chunks] fp32[m_len, 128]
+            buffer sx0_1 bf16[m_len, kf]
+            buffer sx1_1 bf16[m_len, kf]
+            buffer sxf_1 fp32[m_len, kf]
+            buffer sxf0_1 fp32[m_len, kf]
+            buffer sw0_1[n_chunks] bf16[128, kf]
+            buffer sw1_1[n_chunks] bf16[128, kf]
+            buffer swf_1[n_chunks] fp32[wf_rows, kf]
+            buffer swf0_1[n_chunks] fp32[wf_rows, kf]
+            for c in 0..n_chunks {
+                let c0 = n0 + c * 128
+                let c_len = min(128, n_end_t - c0)
+                if c_len < 128 {
+                    clear_u(sw0_1[c][c_len..128, :], zero, (c + 1) % 4)
+                    if fp32_w == 1 && fp32_conv_terms >= 2 {
+                        clear_u(sw1_1[c][c_len..128, :], zero, (c + 1) % 4)
+                    }
+                }
+            }
+            for kb_i in 0..k_blks {
+                let kb = (kb_i + kb_shift) % k_blks
+                let k0 = kb * tile_k
+                let k_len = min(tile_k, k - k0)
+                if k_len == kf {
+                    if kb_i % 2 == 0 {
+                        split_conv_step(sx0_0, sx1_0, sxf_0, sxf0_0, sw0_0, sw1_0, swf_0, swf0_0, acc, part, xs, ws, wb, n0, n_end_t, n_chunks, r0, m_len, k0, k_len, kb_i, one, one32)
+                    } else {
+                        split_conv_step(sx0_1, sx1_1, sxf_1, sxf0_1, sw0_1, sw1_1, swf_1, swf0_1, acc, part1, xs, ws, wb, n0, n_end_t, n_chunks, r0, m_len, k0, k_len, kb_i, one, one32)
+                    }
+                } else {
+                    buffer tx0 bf16[m_len, k_len]
+                    buffer tx1 bf16[m_len, k_len]
+                    buffer txf fp32[m_len, k_len]
+                    buffer txf0 fp32[m_len, k_len]
+                    buffer tw0[n_chunks] bf16[128, k_len]
+                    buffer tw1[n_chunks] bf16[128, k_len]
+                    buffer twf[n_chunks] fp32[wf_rows, k_len]
+                    buffer twf0[n_chunks] fp32[wf_rows, k_len]
+                    for c in 0..n_chunks {
+                        let c0 = n0 + c * 128
+                        let c_len = min(128, n_end_t - c0)
+                        if c_len < 128 {
+                            clear_u(tw0[c][c_len..128, :], zero, c % 4)
+                            if fp32_w == 1 && fp32_conv_terms >= 2 {
+                                clear_u(tw1[c][c_len..128, :], zero, c % 4)
                             }
                         }
+                    }
+                    split_conv_step(tx0, tx1, txf, txf0, tw0, tw1, twf, twf0, acc, part, xs, ws, wb, n0, n_end_t, n_chunks, r0, m_len, k0, k_len, kb_i, one, one32)
+                }
+            }
+        } else {
+            for kb_i in 0..k_blks {
+                let kb = (kb_i + kb_shift) % k_blks
+                let k0 = kb * tile_k
+                let k_len = min(tile_k, k - k0)
+                if k_len == kf {
+                    split_conv_step(sx0_0, sx1_0, sxf_0, sxf0_0, sw0_0, sw1_0, swf_0, swf0_0, acc, part, xs, ws, wb, n0, n_end_t, n_chunks, r0, m_len, k0, k_len, kb_i, one, one32)
+                } else {
+                    buffer tx0 bf16[m_len, k_len]
+                    buffer tx1 bf16[m_len, k_len]
+                    buffer txf fp32[m_len, k_len]
+                    buffer txf0 fp32[m_len, k_len]
+                    buffer tw0[n_chunks] bf16[128, k_len]
+                    buffer tw1[n_chunks] bf16[128, k_len]
+                    buffer twf[n_chunks] fp32[wf_rows, k_len]
+                    buffer twf0[n_chunks] fp32[wf_rows, k_len]
+                    for c in 0..n_chunks {
+                        let c0 = n0 + c * 128
+                        let c_len = min(128, n_end_t - c0)
+                        if c_len < 128 {
+                            clear_u(tw0[c][c_len..128, :], zero, c % 4)
+                            if fp32_w == 1 && fp32_conv_terms >= 2 {
+                                clear_u(tw1[c][c_len..128, :], zero, c % 4)
+                            }
+                        }
+                    }
+                    split_conv_step(tx0, tx1, txf, txf0, tw0, tw1, twf, twf0, acc, part, xs, ws, wb, n0, n_end_t, n_chunks, r0, m_len, k0, k_len, kb_i, one, one32)
+                }
+            }
+        }
+    } else {
+        if k_blks == 1 {
+            buffer x_bf bf16[m_len, k]
+            buffer w_bf[n_chunks] bf16[128, k]
+            conv_step(x_bf, w_bf, acc, part, xs, ws, wb, n0, n_end_t, n_chunks, r0, m_len, 0, k, 0, 1, one, zero)
+        } else {
+            buffer x_bf0 bf16[m_len, tile_k]
+            buffer w_bf0[n_chunks] bf16[128, tile_k]
+            if w_slots == 2 {
+                buffer x_bf1 bf16[m_len, tile_k]
+                buffer w_bf1[n_chunks] bf16[128, tile_k]
+                for kb_i in 0..k_blks {
+                    let kb = (kb_i + kb_shift) % k_blks
+                    let k0 = kb * tile_k
+                    let k_len = min(tile_k, k - k0)
+                    if k_len == tile_k {
+                        if kb_i % 2 == 0 {
+                            conv_step(x_bf0, w_bf0, acc, part, xs, ws, wb, n0, n_end_t, n_chunks, r0, m_len, k0, k_len, kb_i, 2, one, zero)
+                        } else {
+                            conv_step(x_bf1, w_bf1, acc, part, xs, ws, wb, n0, n_end_t, n_chunks, r0, m_len, k0, k_len, kb_i, 2, one, zero)
+                        }
+                    } else {
+                        buffer xt bf16[m_len, k_len]
+                        buffer wt[n_chunks] bf16[128, k_len]
+                        conv_step(xt, wt, acc, part, xs, ws, wb, n0, n_end_t, n_chunks, r0, m_len, k0, k_len, kb_i, 1, one, zero)
+                    }
+                }
+            } else {
+                for kb_i in 0..k_blks {
+                    let kb = (kb_i + kb_shift) % k_blks
+                    let k0 = kb * tile_k
+                    let k_len = min(tile_k, k - k0)
+                    if k_len == tile_k {
+                        conv_step(x_bf0, w_bf0, acc, part, xs, ws, wb, n0, n_end_t, n_chunks, r0, m_len, k0, k_len, kb_i, 1, one, zero)
+                    } else {
+                        buffer xt bf16[m_len, k_len]
+                        buffer wt[n_chunks] bf16[128, k_len]
+                        conv_step(xt, wt, acc, part, xs, ws, wb, n0, n_end_t, n_chunks, r0, m_len, k0, k_len, kb_i, 1, one, zero)
+                    }
+                }
+            }
+        }
+    }
+    if fp32_out == 1 {
+        for c in 0..n_chunks {
+            let c0 = n0 + c * 128
+            let c_len = min(128, n_end_t - c0)
+            os[r0..+m_len, c0..+c_len] = store acc[c][:, ..c_len] on sdma[(wb + c) % 2]
+        }
+    } else {
+        buffer o16[n_chunks] bf16[m_len, 128]
+        for c in 0..n_chunks {
+            let c0 = n0 + c * 128
+            let c_len = min(128, n_end_t - c0)
+            let cu = (wb * n_chunks + c) % 4
+            o16[c][:] = teng.mul(acc[c], one32) on teng[cu]
+            os[r0..+m_len, c0..+c_len] = store o16[c][:, ..c_len] on sdma[(wb + c) % 2]
+        }
+    }
+}
+
+def teng_tile(xs, ws, os, wb, r0, m_len, n0, n_len, one32, zero) {
+    let k_full_pad = div_ceil(min(tile_k, k), 16) * 16
+    let w_slots = 1 + double_buf * min(k_blks - 1, 1)
+    let n_groups = div_ceil(n_len, 8)
+    let al_ok = max(fp32_out, 1 - min(1, n_len % 8))
+    let split_fine = min(1, max(0, 4 - n_groups)) * min(1, max(0, n_len - 1)) * min(1, max(0, 2 - m_len)) * al_ok
+    let units = split_fine * min(4, n_len) + (1 - split_fine) * min(4, n_groups)
+    let max_uc = split_fine * div_ceil(n_len, units) + (1 - split_fine) * div_ceil(n_groups, units) * 8
+    let u_pad = div_ceil(max_uc, 16) * 16
+    buffer acc[units * m_len] fp32[u_pad, 1]
+    for u in 0..units {
+        for rm in 0..m_len {
+            clear_u(acc[u * m_len + rm], zero, u)
+        }
+    }
+    buffer xv0 fp32[m_len, k_full_pad]
+    buffer wv0 fp32[n_len, k_full_pad]
+    if w_slots == 2 {
+        buffer xv1 fp32[m_len, k_full_pad]
+        buffer wv1 fp32[n_len, k_full_pad]
+        for kb_i in 0..k_blks {
+            let kb = (kb_i + kb_shift) % k_blks
+            let k0 = kb * tile_k
+            let k_len = min(tile_k, k - k0)
+            let k_pad = div_ceil(k_len, 16) * 16
+            if k_pad == k_full_pad {
+                if kb_i % 2 == 0 {
+                    teng_step(xv0, wv0, acc, xs, ws, wb, r0, m_len, n0, n_len, n_groups, k0, k_len, k_pad, kb_i, split_fine, units, one32)
+                } else {
+                    teng_step(xv1, wv1, acc, xs, ws, wb, r0, m_len, n0, n_len, n_groups, k0, k_len, k_pad, kb_i, split_fine, units, one32)
+                }
+            } else {
+                buffer xvt fp32[m_len, k_pad]
+                buffer wvt fp32[n_len, k_pad]
+                teng_step(xvt, wvt, acc, xs, ws, wb, r0, m_len, n0, n_len, n_groups, k0, k_len, k_pad, kb_i, split_fine, units, one32)
+            }
+        }
+    } else {
+        for kb_i in 0..k_blks {
+            let kb = (kb_i + kb_shift) % k_blks
+            let k0 = kb * tile_k
+            let k_len = min(tile_k, k - k0)
+            let k_pad = div_ceil(k_len, 16) * 16
+            if k_pad == k_full_pad {
+                teng_step(xv0, wv0, acc, xs, ws, wb, r0, m_len, n0, n_len, n_groups, k0, k_len, k_pad, kb_i, split_fine, units, one32)
+            } else {
+                buffer xvt fp32[m_len, k_pad]
+                buffer wvt fp32[n_len, k_pad]
+                teng_step(xvt, wvt, acc, xs, ws, wb, r0, m_len, n0, n_len, n_groups, k0, k_len, k_pad, kb_i, split_fine, units, one32)
+            }
+        }
+    }
+    if split_fine == 1 {
+        buffer lo_out[units] bf16[1, u_pad]
+        for u in 0..units {
+            let uc0 = u * n_len / units
+            let uc_len = (u + 1) * n_len / units - uc0
+            let acc_row = fp32[1, u_pad] of acc[u]
+            if fp32_out == 1 {
+                os[r0..+1, n0 + uc0..+uc_len] = store acc_row[:, ..uc_len] on sdma[u % 2]
+            } else {
+                lo_out[u][:] = teng.mul(acc_row, one32) on teng[u]
+                os[r0..+1, n0 + uc0..+uc_len] = store lo_out[u][:, ..uc_len] on sdma[u % 2]
+            }
+        }
+    } else {
+        buffer lo_out[units] bf16[1, u_pad]
+        for u in 0..units {
+            let g_lo = u * n_groups / units
+            let g_hi = (u + 1) * n_groups / units
+            let uc0 = g_lo * 8
+            let uc_len = min(g_hi * 8, n_len) - uc0
+            for rm in 0..m_len {
+                let acc_row = fp32[1, u_pad] of acc[u * m_len + rm]
+                if fp32_out == 1 {
+                    os[r0 + rm..+1, n0 + uc0..+uc_len] = store acc_row[:, ..uc_len] on sdma[u % 2]
+                } else {
+                    lo_out[u][:] = teng.mul(acc_row, one32) on teng[u]
+                    os[r0 + rm..+1, n0 + uc0..+uc_len] = store lo_out[u][:, ..uc_len] on sdma[u % 2]
+                }
+            }
+        }
+    }
+}
+
+let c_id = min(core, active_cores - 1)
+let n_blks_all = div_ceil(n, tile_n)
+let t_blks = div_ceil(w_div, tile_m)
+let col_blks = div_ceil(n, col_step)
+let c_n_start = min((c_id * col_blks / active_cores) * col_step, n)
+let c_n_end = min(((c_id + 1) * col_blks / active_cores) * col_step, n)
+let c_n_own = c_n_end - c_n_start
+let c_n_blks = div_ceil(c_n_own, tile_n)
+let units_axis = batches * (split == 0) + w_div * (split == 1) + rows * (split == 2) + 1 * (split == 3)
+let u_start = c_id * units_axis / active_cores
+let u_end = (c_id + 1) * units_axis / active_cores
+let own = u_end - u_start
+
+def run_tiles(s0, count, xs, ws, os) {
+    one = load one_scale
+    one32 = load unity32
+    zero = load zero32
+    if use_deint == 1 {
+        p_raw = load deint_p
+        let p_mat = bf16[128, 128] of p_raw
+        xm_raw = load deint_xm
+        let xm = fp32[k, 16] of xm_raw
+        hi_m = load tail_hi
+        lo_m = load tail_lo
+        let g_cols = 128 / k
+        if split == 1 && batches == 1 && n_blks_all == 1 {
+            let blks = n / g_cols
+            buffer d0 fp32[blks, 128]
+            deint_load_w(d0, ws, 0, 0, blks, one, one32, p_mat)
+            for s in s0..s0 + count {
+                let at = u_start + s * tile_m
+                let m_len = min(tile_m, u_end - at)
+                deint_rows(d0, xs, os, at, m_len, 0, n, blks, one32, xm, hi_m, lo_m)
+            }
+        } else {
+            if split == 0 || split == 3 {
+                for g in s0 / t_blks..div_ceil(s0 + count, t_blks) {
+                    let nb = (split == 3) * (g / batches) + (split == 0) * (g % n_blks_all)
+                    let wb = (split == 3) * (g % batches) + (split == 0) * (u_start + g / n_blks_all)
+                    let n0 = (split == 3) * (c_n_start + nb * tile_n) + (split == 0) * (nb * tile_n)
+                    let n_len = min(tile_n, (split == 3) * c_n_end + (split == 0) * n - n0)
+                    let blks = n_len / g_cols
+                    buffer d0 fp32[blks, 128]
+                    deint_load_w(d0, ws, wb, n0, blks, one, one32, p_mat)
+                    let mb_lo = max(s0, g * t_blks) - g * t_blks
+                    let mb_hi = min(s0 + count, (g + 1) * t_blks) - g * t_blks
+                    for mb in mb_lo..mb_hi {
+                        let at = mb * tile_m
+                        let m_len = min(tile_m, w_div - at)
+                        deint_rows(d0, xs, os, wb * w_div + at, m_len, n0, n_len, blks, one32, xm, hi_m, lo_m)
+                    }
+                }
+            } else {
+                for s in s0..s0 + count {
+                    let n0 = (s % n_blks_all) * tile_n
+                    let n_len = min(tile_n, n - n0)
+                    let rest = s / n_blks_all
+                    let wb = rest % batches
+                    let at = u_start + (rest / batches) * tile_m
+                    let m_len = min(tile_m, u_end - at)
+                    deint_tile(xs, ws, os, wb, wb * w_div + at, m_len, n0, n_len, one, one32, p_mat, xm, hi_m, lo_m)
+                }
+            }
+        }
+    } else {
+        for s in s0..s0 + count {
+            if split == 3 {
+                let sub_c = batches * t_blks
+                let nb = s / sub_c
+                let rem = s % sub_c
+                let wb = rem / t_blks
+                let at = (rem % t_blks) * tile_m
+                let m_len = min(tile_m, w_div - at)
+                let n0 = c_n_start + nb * tile_n
+                let n_len = min(tile_n, c_n_end - n0)
+                if use_conv >= 1 {
+                    conv_tile(xs, ws, os, wb, wb * w_div + at, m_len, n0, n_len, one, one32, zero)
+                } else {
+                    teng_tile(xs, ws, os, wb, wb * w_div + at, m_len, n0, n_len, one32, zero)
+                }
+            } else {
+                let n0 = (s % n_blks_all) * tile_n
+                let n_len = min(tile_n, n - n0)
+                let rest = s / n_blks_all
+                let wb = (split == 1) * (rest % batches) + (split == 0) * (u_start + rest / t_blks)
+                let at = (split == 1) * (u_start + (rest / batches) * tile_m) + (split == 0) * ((rest % t_blks) * tile_m)
+                let m_len = min(tile_m, (split == 1) * u_end + (split == 0) * w_div - at)
+                if use_conv >= 1 {
+                    conv_tile(xs, ws, os, wb, wb * w_div + at, m_len, n0, n_len, one, one32, zero)
+                } else {
+                    teng_tile(xs, ws, os, wb, wb * w_div + at, m_len, n0, n_len, one32, zero)
+                }
+            }
+        }
+    }
+}
+
+def pass_out(s0, count, pass, xs, ws) {
+    if fp32_out == 1 {
+        run_tiles(s0, count, xs, ws, fp32[rows, n] at out + pass[1])
+    } else {
+        run_tiles(s0, count, xs, ws, bf16[rows, n] at out + pass[1])
+    }
+}
+
+def pass_w(s0, count, pass, xs) {
+    if fp32_w == 1 {
+        pass_out(s0, count, pass, xs, fp32[batches, n, k] at w + pass[2])
+    } else {
+        pass_out(s0, count, pass, xs, bf16[batches, n, k] at w + pass[2])
+    }
+}
+
+def run_pass(s0, count, pass) {
+    if fp32_x == 1 {
+        pass_w(s0, count, pass, fp32[m, k] at x + pass[0])
+    } else {
+        pass_w(s0, count, pass, bf16[m, k] at x + pass[0])
+    }
+}
+
+def run_rows() {
+    for wb in u_start / w_div..div_ceil(u_end, w_div) {
+        let first = max(u_start, wb * w_div)
+        let last = min(u_end, (wb + 1) * w_div)
+        if use_deint == 1 {
+            let g_cols = 128 / k
+            for nb in 0..n_blks_all {
+                let n0 = nb * tile_n
+                let n_len = min(tile_n, n - n0)
+                let blks = n_len / g_cols
+                segment {
+                    one = load one_scale
+                    one32 = load unity32
+                    zero = load zero32
+                    p_raw = load deint_p
+                    let p_mat = bf16[128, 128] of p_raw
+                    xm_raw = load deint_xm
+                    let xm = fp32[k, 16] of xm_raw
+                    hi_m = load tail_hi
+                    lo_m = load tail_lo
+                    buffer d0 fp32[blks, 128]
+                    deint_load_w(d0, w, wb, n0, blks, one, one32, p_mat)
+                    for mb in 0..div_ceil(last - first, tile_m) {
+                        let r0 = first + mb * tile_m
+                        let m_len = min(tile_m, last - r0)
+                        deint_rows(d0, x, out, r0, m_len, n0, n_len, blks, one32, xm, hi_m, lo_m)
                     }
                 }
             }
         } else {
-            if use_conv >= 1 {
-                for b_grp in 0..div_ceil(b_own, seg_batches) {
-                    let wb_lo = b_start + b_grp * seg_batches
-                    let wb_hi = min(b_end, wb_lo + seg_batches)
-                    for nb in 0..n_blks {
-                        let n0 = n_start + nb * tile_n
-                        let n_len = min(tile_n, n_end - n0)
-                        let n_chunks = div_ceil(n_len, 128)
-                        let w_slots = 1 + double_buf * min(k_blks - 1, 1)
-                        segment {
-                            one = load one_scale
-                            one32 = load unity32
-                            zero = load zero32
-                            for wb in wb_lo..wb_hi {
-                                let lo_r = max(r_start, wb * w_div)
-                                let hi_r = min(r_end, (wb + 1) * w_div)
-                                let wb_rows = hi_r - lo_r
-                                for mb in 0..div_ceil(wb_rows, tile_m) {
-                                    let r0 = lo_r + mb * tile_m
-                                    let m_len = min(tile_m, hi_r - r0)
-                                    buffer acc[n_chunks] fp32[m_len, 128]
-                                    buffer part[n_chunks] fp32[m_len, 128]
-                                    if use_conv == 2 {
-                                        let kf = min(tile_k, k)
-                                        let wf_rows = min(128, n_len)
-                                        buffer sx0_0 bf16[m_len, kf]
-                                        buffer sx1_0 bf16[m_len, kf]
-                                        buffer sxf_0 fp32[m_len, kf]
-                                        buffer sxf0_0 fp32[m_len, kf]
-                                        buffer sw0_0[n_chunks] bf16[128, kf]
-                                        buffer sw1_0[n_chunks] bf16[128, kf]
-                                        buffer swf_0[n_chunks] fp32[wf_rows, kf]
-                                        buffer swf0_0[n_chunks] fp32[wf_rows, kf]
-                                        for c in 0..n_chunks {
-                                            let c0 = n0 + c * 128
-                                            let c_len = min(128, n_end - c0)
-                                            if c_len < 128 {
-                                                clear_u(sw0_0[c][c_len..128, :], zero, c % 4)
-                                                if fp32_w == 1 && fp32_conv_terms >= 2 {
-                                                    clear_u(sw1_0[c][c_len..128, :], zero, c % 4)
-                                                }
-                                            }
-                                        }
-                                        if w_slots == 2 {
-                                            buffer part1[n_chunks] fp32[m_len, 128]
-                                            buffer sx0_1 bf16[m_len, kf]
-                                            buffer sx1_1 bf16[m_len, kf]
-                                            buffer sxf_1 fp32[m_len, kf]
-                                            buffer sxf0_1 fp32[m_len, kf]
-                                            buffer sw0_1[n_chunks] bf16[128, kf]
-                                            buffer sw1_1[n_chunks] bf16[128, kf]
-                                            buffer swf_1[n_chunks] fp32[wf_rows, kf]
-                                            buffer swf0_1[n_chunks] fp32[wf_rows, kf]
-                                            for c in 0..n_chunks {
-                                                let c0 = n0 + c * 128
-                                                let c_len = min(128, n_end - c0)
-                                                if c_len < 128 {
-                                                    clear_u(sw0_1[c][c_len..128, :], zero, (c + 1) % 4)
-                                                    if fp32_w == 1 && fp32_conv_terms >= 2 {
-                                                        clear_u(sw1_1[c][c_len..128, :], zero, (c + 1) % 4)
-                                                    }
-                                                }
-                                            }
-                                            for kb_i in 0..k_blks {
-                                                let kb = (kb_i + kb_shift) % k_blks
-                                                let k0 = kb * tile_k
-                                                let k_len = min(tile_k, k - k0)
-                                                if k_len == kf {
-                                                    if kb_i % 2 == 0 {
-                                                        split_conv_step(sx0_0, sx1_0, sxf_0, sxf0_0, sw0_0, sw1_0, swf_0, swf0_0, acc, part, wb, n0, n_end, n_chunks, r0, m_len, k0, k_len, kb_i, one, one32)
-                                                    } else {
-                                                        split_conv_step(sx0_1, sx1_1, sxf_1, sxf0_1, sw0_1, sw1_1, swf_1, swf0_1, acc, part1, wb, n0, n_end, n_chunks, r0, m_len, k0, k_len, kb_i, one, one32)
-                                                    }
-                                                } else {
-                                                    buffer tx0 bf16[m_len, k_len]
-                                                    buffer tx1 bf16[m_len, k_len]
-                                                    buffer txf fp32[m_len, k_len]
-                                                    buffer txf0 fp32[m_len, k_len]
-                                                    buffer tw0[n_chunks] bf16[128, k_len]
-                                                    buffer tw1[n_chunks] bf16[128, k_len]
-                                                    buffer twf[n_chunks] fp32[wf_rows, k_len]
-                                                    buffer twf0[n_chunks] fp32[wf_rows, k_len]
-                                                    for c in 0..n_chunks {
-                                                        let c0 = n0 + c * 128
-                                                        let c_len = min(128, n_end - c0)
-                                                        if c_len < 128 {
-                                                            clear_u(tw0[c][c_len..128, :], zero, c % 4)
-                                                            if fp32_w == 1 && fp32_conv_terms >= 2 {
-                                                                clear_u(tw1[c][c_len..128, :], zero, c % 4)
-                                                            }
-                                                        }
-                                                    }
-                                                    split_conv_step(tx0, tx1, txf, txf0, tw0, tw1, twf, twf0, acc, part, wb, n0, n_end, n_chunks, r0, m_len, k0, k_len, kb_i, one, one32)
-                                                }
-                                            }
-                                        } else {
-                                            for kb_i in 0..k_blks {
-                                                let kb = (kb_i + kb_shift) % k_blks
-                                                let k0 = kb * tile_k
-                                                let k_len = min(tile_k, k - k0)
-                                                if k_len == kf {
-                                                    split_conv_step(sx0_0, sx1_0, sxf_0, sxf0_0, sw0_0, sw1_0, swf_0, swf0_0, acc, part, wb, n0, n_end, n_chunks, r0, m_len, k0, k_len, kb_i, one, one32)
-                                                } else {
-                                                    buffer tx0 bf16[m_len, k_len]
-                                                    buffer tx1 bf16[m_len, k_len]
-                                                    buffer txf fp32[m_len, k_len]
-                                                    buffer txf0 fp32[m_len, k_len]
-                                                    buffer tw0[n_chunks] bf16[128, k_len]
-                                                    buffer tw1[n_chunks] bf16[128, k_len]
-                                                    buffer twf[n_chunks] fp32[wf_rows, k_len]
-                                                    buffer twf0[n_chunks] fp32[wf_rows, k_len]
-                                                    for c in 0..n_chunks {
-                                                        let c0 = n0 + c * 128
-                                                        let c_len = min(128, n_end - c0)
-                                                        if c_len < 128 {
-                                                            clear_u(tw0[c][c_len..128, :], zero, c % 4)
-                                                            if fp32_w == 1 && fp32_conv_terms >= 2 {
-                                                                clear_u(tw1[c][c_len..128, :], zero, c % 4)
-                                                            }
-                                                        }
-                                                    }
-                                                    split_conv_step(tx0, tx1, txf, txf0, tw0, tw1, twf, twf0, acc, part, wb, n0, n_end, n_chunks, r0, m_len, k0, k_len, kb_i, one, one32)
-                                                }
-                                            }
-                                        }
-                                    } else {
-                                        if k_blks == 1 {
-                                            buffer x_bf bf16[m_len, k]
-                                            buffer w_bf[n_chunks] bf16[128, k]
-                                            conv_step(x_bf, w_bf, acc, part, wb, n0, n_end, n_chunks, r0, m_len, 0, k, 0, 1, one, zero)
-                                        } else {
-                                            buffer x_bf0 bf16[m_len, tile_k]
-                                            buffer w_bf0[n_chunks] bf16[128, tile_k]
-                                            if w_slots == 2 {
-                                                buffer x_bf1 bf16[m_len, tile_k]
-                                                buffer w_bf1[n_chunks] bf16[128, tile_k]
-                                                for kb_i in 0..k_blks {
-                                                    let kb = (kb_i + kb_shift) % k_blks
-                                                    let k0 = kb * tile_k
-                                                    let k_len = min(tile_k, k - k0)
-                                                    if k_len == tile_k {
-                                                        if kb_i % 2 == 0 {
-                                                            conv_step(x_bf0, w_bf0, acc, part, wb, n0, n_end, n_chunks, r0, m_len, k0, k_len, kb_i, 2, one, zero)
-                                                        } else {
-                                                            conv_step(x_bf1, w_bf1, acc, part, wb, n0, n_end, n_chunks, r0, m_len, k0, k_len, kb_i, 2, one, zero)
-                                                        }
-                                                    } else {
-                                                        buffer xt bf16[m_len, k_len]
-                                                        buffer wt[n_chunks] bf16[128, k_len]
-                                                        conv_step(xt, wt, acc, part, wb, n0, n_end, n_chunks, r0, m_len, k0, k_len, kb_i, 1, one, zero)
-                                                    }
-                                                }
-                                            } else {
-                                                for kb_i in 0..k_blks {
-                                                    let kb = (kb_i + kb_shift) % k_blks
-                                                    let k0 = kb * tile_k
-                                                    let k_len = min(tile_k, k - k0)
-                                                    if k_len == tile_k {
-                                                        conv_step(x_bf0, w_bf0, acc, part, wb, n0, n_end, n_chunks, r0, m_len, k0, k_len, kb_i, 1, one, zero)
-                                                    } else {
-                                                        buffer xt bf16[m_len, k_len]
-                                                        buffer wt[n_chunks] bf16[128, k_len]
-                                                        conv_step(xt, wt, acc, part, wb, n0, n_end, n_chunks, r0, m_len, k0, k_len, kb_i, 1, one, zero)
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    }
-                                    if fp32_out == 1 {
-                                        for c in 0..n_chunks {
-                                            let c0 = n0 + c * 128
-                                            let c_len = min(128, n_end - c0)
-                                            out[r0..+m_len, c0..+c_len] = store acc[c][:, ..c_len] on sdma[(wb + c) % 2]
-                                        }
-                                    } else {
-                                        buffer o16[n_chunks] bf16[m_len, 128]
-                                        for c in 0..n_chunks {
-                                            let c0 = n0 + c * 128
-                                            let c_len = min(128, n_end - c0)
-                                            let cu = (wb * n_chunks + c) % 4
-                                            o16[c][:] = teng.mul(acc[c], one32) on teng[cu]
-                                            out[r0..+m_len, c0..+c_len] = store o16[c][:, ..c_len] on sdma[(wb + c) % 2]
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            } else {
-                let k_full_pad = div_ceil(min(tile_k, k), 16) * 16
-                let w_slots = 1 + double_buf * min(k_blks - 1, 1)
-                for wb in b_start..b_end {
-                    let lo_r = max(r_start, wb * w_div)
-                    let hi_r = min(r_end, (wb + 1) * w_div)
-                    let wb_rows = hi_r - lo_r
-                    for mb in 0..div_ceil(wb_rows, tile_m) {
-                        let r0 = lo_r + mb * tile_m
-                        let m_len = min(tile_m, hi_r - r0)
-                        for nb in 0..n_blks {
-                            let n0 = n_start + nb * tile_n
-                            let n_len = min(tile_n, n_end - n0)
-                            let n_groups = div_ceil(n_len, 8)
-                            let al_ok = max(fp32_out, 1 - min(1, n_len % 8))
-                            let split_fine = min(1, max(0, 4 - n_groups)) * min(1, max(0, n_len - 1)) * min(1, max(0, 2 - m_len)) * al_ok
-                            let units = split_fine * min(4, n_len) + (1 - split_fine) * min(4, n_groups)
-                            let max_uc = split_fine * div_ceil(n_len, units) + (1 - split_fine) * div_ceil(n_groups, units) * 8
-                            let u_pad = div_ceil(max_uc, 16) * 16
-                            segment {
-                                one32 = load unity32
-                                zero = load zero32
-                                buffer acc[units * m_len] fp32[u_pad, 1]
-                                for u in 0..units {
-                                    for rm in 0..m_len {
-                                        clear_u(acc[u * m_len + rm], zero, u)
-                                    }
-                                }
-                                buffer xv0 fp32[m_len, k_full_pad]
-                                buffer wv0 fp32[n_len, k_full_pad]
-                                if w_slots == 2 {
-                                    buffer xv1 fp32[m_len, k_full_pad]
-                                    buffer wv1 fp32[n_len, k_full_pad]
-                                    for kb_i in 0..k_blks {
-                                        let kb = (kb_i + kb_shift) % k_blks
-                                        let k0 = kb * tile_k
-                                        let k_len = min(tile_k, k - k0)
-                                        let k_pad = div_ceil(k_len, 16) * 16
-                                        if k_pad == k_full_pad {
-                                            if kb_i % 2 == 0 {
-                                                teng_step(xv0, wv0, acc, wb, r0, m_len, n0, n_len, n_groups, k0, k_len, k_pad, kb_i, split_fine, units, one32)
-                                            } else {
-                                                teng_step(xv1, wv1, acc, wb, r0, m_len, n0, n_len, n_groups, k0, k_len, k_pad, kb_i, split_fine, units, one32)
-                                            }
-                                        } else {
-                                            buffer xvt fp32[m_len, k_pad]
-                                            buffer wvt fp32[n_len, k_pad]
-                                            teng_step(xvt, wvt, acc, wb, r0, m_len, n0, n_len, n_groups, k0, k_len, k_pad, kb_i, split_fine, units, one32)
-                                        }
-                                    }
-                                } else {
-                                    for kb_i in 0..k_blks {
-                                        let kb = (kb_i + kb_shift) % k_blks
-                                        let k0 = kb * tile_k
-                                        let k_len = min(tile_k, k - k0)
-                                        let k_pad = div_ceil(k_len, 16) * 16
-                                        if k_pad == k_full_pad {
-                                            teng_step(xv0, wv0, acc, wb, r0, m_len, n0, n_len, n_groups, k0, k_len, k_pad, kb_i, split_fine, units, one32)
-                                        } else {
-                                            buffer xvt fp32[m_len, k_pad]
-                                            buffer wvt fp32[n_len, k_pad]
-                                            teng_step(xvt, wvt, acc, wb, r0, m_len, n0, n_len, n_groups, k0, k_len, k_pad, kb_i, split_fine, units, one32)
-                                        }
-                                    }
-                                }
-                                buffer lo_out[units] bf16[1, u_pad]
-                                for u in 0..units {
-                                    let uc0 = split_fine * (u * n_len / units) + (1 - split_fine) * ((u * n_groups / units) * 8)
-                                    let uc_len = split_fine * ((u + 1) * n_len / units - uc0) + (1 - split_fine) * (min(((u + 1) * n_groups / units) * 8, n_len) - uc0)
-                                    for rm in 0..m_len {
-                                        let acc_row = fp32[1, u_pad] of acc[u * m_len + rm]
-                                        if fp32_out == 1 {
-                                            out[r0 + rm..+1, n0 + uc0..+uc_len] = store acc_row[:, ..uc_len] on sdma[u % 2]
-                                        } else {
-                                            lo_out[u][:] = teng.mul(acc_row, one32) on teng[u]
-                                            out[r0 + rm..+1, n0 + uc0..+uc_len] = store lo_out[u][:, ..uc_len] on sdma[u % 2]
-                                        }
-                                    }
-                                }
-                            }
+            for mb in 0..div_ceil(last - first, tile_m) {
+                let r0 = first + mb * tile_m
+                let m_len = min(tile_m, last - r0)
+                for nb in 0..n_blks_all {
+                    let n0 = nb * tile_n
+                    let n_len = min(tile_n, n - n0)
+                    segment {
+                        one = load one_scale
+                        one32 = load unity32
+                        zero = load zero32
+                        if use_conv >= 1 {
+                            conv_tile(x, w, out, wb, r0, m_len, n0, n_len, one, one32, zero)
+                        } else {
+                            teng_tile(x, w, out, wb, r0, m_len, n0, n_len, one32, zero)
                         }
                     }
                 }
             }
         }
+    }
+}
+
+if core < active_cores {
+    if split == 2 {
+        if own > 0 {
+            run_rows()
+        } else {
+            segment {
+                zero = load zero32
+            }
+        }
     } else {
-        segment {
-            zero = load zero32
+        let sub = (split == 0) * (x_div * t_blks * n_blks_all) + (split == 1) * (batches * n_blks_all) + (split == 3) * (batches * t_blks)
+        let blocks = (split == 0) * (own / x_div) + (split == 1) * (own / tile_m) + (split == 3) * (c_n_own / tile_n)
+        let total = (split == 0) * (own * t_blks * n_blks_all) + (split == 1) * (div_ceil(own, tile_m) * batches * n_blks_all) + (split == 3) * (c_n_blks * batches * t_blks)
+        if total > 0 {
+            let sub_step = sub / block_parts
+            let passes = blocks * block_parts / group
+            let loops = (min_loop > 0) * (passes >= min_loop)
+            let looped = loops * passes * group * sub_step
+            for part in 0..div_ceil(group * sub_step, bufs) * loops {
+                let s0 = part * bufs
+                segment {
+                    keep buffer pass s32[8]
+                    pass[:] = load step_tbl[..8] on sdma[0]
+                }
+                segment until pass[4 + core] {
+                    run_pass(s0, min(bufs, group * sub_step - s0), pass)
+                    let next = s32[8] at step_tbl + pass[3]
+                    pass[:] = load next on sdma[0]
+                }
+            }
+            for part in 0..div_ceil(total - looped, bufs) {
+                let s0 = looped + part * bufs
+                segment {
+                    run_tiles(s0, min(bufs, total - s0), x, w, out)
+                }
+            }
+        } else {
+            segment {
+                zero = load zero32
+            }
         }
     }
 } else {

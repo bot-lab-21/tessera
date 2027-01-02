@@ -35,7 +35,7 @@ fn sim_cycles(form: &str, m: u64, k: u64, n: u64, kv: &str) -> f64 {
 
 /// Zero is `Rows`. A stored matrix has the shape `flat`.
 fn matmul_graph(xs: &[u64], ws: &[u64], flat: Option<&[u64]>) -> Graph {
-    let m = Model::new(vec![Dim::bounded(Rows, 16)]);
+    let m = Model::new(vec![Dim::bounded(Rows, 64)]);
     let dims = |s: &[u64]| -> Vec<DimExpr> {
         let dim = |&n: &u64| if n == 0 { Rows.into() } else { n.into() };
         s.iter().map(dim).collect()
@@ -213,7 +213,7 @@ fn mixes_rows() {
 #[test]
 fn gemm_multiplies_general() {
     let graphs = [
-        dense(8, 21, 1, 0),
+        dense(64, 21, 1, 0),
         matmul_graph(&[0, 40], &[11, 40], None),
         matmul_graph(&[3, 0, 21], &[3, 11, 21], None),
         matmul_graph(&[0, 21], &[0, 3, 5, 21], None),
@@ -226,14 +226,26 @@ fn gemm_multiplies_general() {
         for k in kv.split_whitespace() {
             p.device.knobs.parse(&format!("ax8860_gemm:{k}")).unwrap();
         }
-        for rows in [1u64, 5] {
+        for rows in [1u64, 5, 50] {
             let inp = p.inputs(&[(Rows, rows)]);
             assert!(p.step(&[(Rows, rows)], &inp, rules) < lim);
         }
     };
     for g in &graphs {
-        run(g, Pins::default(), "tile_k=16", &["ax8860_gemm"], 5e-5);
-        run(g, bf.clone(), "tile_k=16", &["ax8860_gemm"], 1.2e-2);
+        run(
+            g,
+            Pins::default(),
+            "tile_k=16 tile_m=2",
+            &["ax8860_gemm"],
+            5e-5,
+        );
+        run(
+            g,
+            bf.clone(),
+            "tile_k=16 tile_m=2",
+            &["ax8860_gemm"],
+            1.2e-2,
+        );
     }
     let sc = matmul_graph(&[0, 64], &[64, 64], None);
     run(
@@ -260,7 +272,7 @@ fn gemm_multiplies_general() {
     );
     // Step 2 uses `conv.bf16` for unaligned outputs.
     for out_n in [11, 136] {
-        let mut g = chain(&[Dim::bounded(Rows, 8)], out_n, 32, 1);
+        let mut g = chain(&[Dim::bounded(Rows, 64)], out_n, 32, 1);
         let pad = |s: &mut Vec<DimExpr>| drop(s.splice(0..0, [1.into(), 1.into()]));
         pad(&mut g.entries[0].inputs[0].ty.shape.0);
         pad(&mut g.weights[1].ty.shape.0);
@@ -270,6 +282,11 @@ fn gemm_multiplies_general() {
         run(&g, bf16_pins(), "tile_k=16", &["ax8860_gemm"; 2], 1.5e-2);
         run(&g, bf.clone(), "tile_k=16", &["ax8860_gemm"; 2], 1.5e-2);
     }
+    let huge = matmul_graph(&[1, 4096], &[300_000, 4096], None);
+    let mut one_core = device(Pins::default());
+    assert!(lower(&huge, 0, &[(Rows, 1)], &one_core).is_err());
+    one_core.knobs.parse("ax8860_gemm:max_cores=1").unwrap();
+    assert!(lower(&huge, 0, &[(Rows, 1)], &one_core).is_err());
     bf.outputs = named("f16").unwrap();
     assert!(lower(&graphs[1], 0, &[(Rows, 2)], &device(bf)).is_err());
     let mut pg = moe_layer(&[Dim::bounded(Rows, 4)], [4, 2, 32, 32]);
