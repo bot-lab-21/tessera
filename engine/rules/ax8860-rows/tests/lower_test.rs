@@ -419,14 +419,37 @@ fn runs_extra_rows() {
             xs[1] = Values::u32(vec![68], (0..68).map(|i| (i * 7) % 20).collect());
         });
     }
-    let mt = model(&[(Hidden, 20), (DimName::Picks, 3)]);
-    let pt = [floats([Rows, Hidden]), ids([Rows, DimName::Picks])];
-    let [xt, it] = mt.entry(EntryKind::Forward, pt);
+    let p_t = [floats([Rows, Hidden]), ids([Rows, DimName::Picks])];
+    let mt = model(&[(Hidden, 20), (DimName::Picks, 6)]);
+    let [xt, it] = mt.entry(EntryKind::Forward, p_t.clone());
     let gt = mt.finish([(Logits, &xt.take(&it))]);
-    check_mut(&gt, (d.clone(), 8, 1e-5), &[er], |v, xs| {
-        (v[1], v[5], v[23]) = (ni, ni, ni);
-        xs[1] = Values::u32(vec![8, 3], (0..24).map(|i| i * 5 % 21).collect());
-    });
+    for (p, nr) in [(d.clone(), 8u64), (bf16_pins(), 67u64)] {
+        check_mut(&gt, (p, nr, 6e-3), &[er], |v, xs| {
+            (v[1], v[5], v[23]) = (ni, f32::INFINITY, ni);
+            let iv = (0..(nr * 6) as u32).map(|i| if i % 7 == 0 { u32::MAX } else { (i * 5) % 22 });
+            xs[1] = Values::u32(vec![nr as usize, 6], iv.collect());
+        });
+    }
+    let ms = Model::new(vec![
+        Dim::bounded(Rows, 4096),
+        Dim::fixed(Hidden, 129_280),
+        Dim::fixed(DimName::Picks, 4),
+    ]);
+    let [x0, i0] = ms.entry(EntryKind::Forward, p_t);
+    let mut gs = ms.finish([(Logits, &x0.take(&i0))]);
+    gs.nodes[0].ty.placement = tessera_graph::Placement::Split { axis: 1, groups: 0 };
+    let dv = device(bf16_pins()).ranked(vec![0, 1, 2, 3]).as_rank(1);
+    let ps = lower(&gs, 0, &[(Rows, 1)], &dv).unwrap();
+    let p2k = lower(&gs, 0, &[(Rows, 2048)], &dv).unwrap();
+    let mut xv = vec![0.0f32; 32_320];
+    (xv[0], xv[32_319]) = (3.5, ni);
+    let ix = Values::u32(vec![1, 4], vec![32_319, 32_320, 64_639, 64_640]);
+    let o = Board::default().run(&ps, &[], &[Values::f32(vec![1, 32_320], xv), ix]);
+    let w: Vec<u8> = [0.0f32, 3.5, ni, 0.0]
+        .into_iter()
+        .flat_map(f32::to_le_bytes)
+        .collect();
+    assert!(ps.steps[0].rule == er && p2k.steps[0].rule == er && o[0] == w);
     let p8 = &[15u32, 16, 5, 0, u32::MAX, 2, 4, 1][..];
     for (tr, w, pk) in [(768, 1, &[513][..]), (768, 3, &p8[..5]), (16, 516, p8)] {
         let m = model(&[(Vocab, tr), (Hidden, w)]);

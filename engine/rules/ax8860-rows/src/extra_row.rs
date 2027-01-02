@@ -1,7 +1,8 @@
 //! Extra NPU row, select, and cast lowering rules.
 
 use tessera_ax8860_axk::{
-    AxKernel, Axk, Const, IDS_AXK, INT_MATH_AXK, LACKS, fp32_flag, is_bf16, pick_cores,
+    AxKernel, Axk, Const, IDS_AXK, INT_MATH_AXK, KeptKernel, KeptOut, LACKS, fp32_flag, is_bf16,
+    pick_cores,
 };
 use tessera_graph::{Op, Select, Stage};
 use tessera_lower::{Draft, T, Term, Tree, plan_target, sites};
@@ -12,6 +13,8 @@ static KERNEL: Axk = Axk::including(
 );
 const BEAT_BYTES: usize = 32;
 const W_STEP: usize = 16;
+const LANES: usize = 16;
+const EXACT_F32: usize = 1 << 24;
 
 tessera_lower::knob_table! {
     kernel "ax8860_extra_row" as ExtraRowTune;
@@ -19,6 +22,8 @@ tessera_lower::knob_table! {
     tile_w = 512, knob 16..=4096;
     // Rows batched per segment on one core.
     row_tile = 256, knob 1..=1024;
+    // Rows per core above which take loops.
+    take_loop_rows = 16, knob 1..=1024;
     // Rows needed to split across 4 cores.
     core_rows = 4, knob 1..=1024;
     // Most cores for one launch.
@@ -31,6 +36,47 @@ fn bits(v: f32) -> i32 {
 
 fn seq_words(n: usize, start: usize) -> Vec<i32> {
     (0..n).map(|i| bits((start + i) as f32)).collect()
+}
+
+fn take_step_words(
+    rows: usize,
+    cores: usize,
+    chunk: usize,
+    picks: usize,
+    out_bytes: usize,
+) -> Option<Vec<i32>> {
+    let lo_own = rows / cores;
+    let hi_own = rows.div_ceil(cores);
+    let full_c = hi_own.min(chunk);
+    let tail = |own: usize| own - (own.div_ceil(chunk) - 1) * chunk;
+    let (lo_tail, hi_tail) = (tail(lo_own), tail(hi_own));
+    let mut words = Vec::with_capacity((full_c + 1) * 8);
+    let id_stride = picks.checked_mul(4)?;
+    let out_stride = picks.checked_mul(out_bytes)?;
+    for step in 0..=full_c {
+        let mut line = [0i32; 8];
+        line[0] = i32::try_from(step.checked_mul(id_stride)?).ok()?;
+        line[1] = i32::try_from(step.checked_mul(out_stride)?).ok()?;
+        line[2] = i32::try_from((step + 1).checked_mul(32)?).ok()?;
+        line[4] = i32::from(step >= full_c);
+        line[5] = i32::from(step >= lo_tail);
+        line[6] = i32::from(step >= hi_tail);
+        words.extend_from_slice(&line);
+    }
+    Some(words)
+}
+
+fn take_info_words(first: usize, width: usize, elem_bytes: usize) -> Vec<i32> {
+    vec![
+        bits(first as f32),
+        bits(width as f32),
+        bits(elem_bytes as f32),
+        0,
+        0,
+        0,
+        0,
+        0,
+    ]
 }
 
 struct Spec {
@@ -173,6 +219,11 @@ fn match_spec(tree: &Tree, at: T) -> Option<Spec> {
                 return None;
             }
             let (first, _) = tree.row_share(x);
+            let fx = fp32_flag(tree.node(x).form)?;
+            let fo = fp32_flag(node.form)?;
+            if first + width >= EXACT_F32 {
+                return None;
+            }
             Some(Spec {
                 mode: 4,
                 name: "ax8860_take",
@@ -181,9 +232,9 @@ fn match_spec(tree: &Tree, at: T) -> Option<Spec> {
                 picks,
                 table_rows: 1,
                 weighted: 0,
-                fx: fp32_flag(tree.node(x).form)?,
+                fx,
                 fw: 1,
-                fo: fp32_flag(node.form)?,
+                fo,
                 sub_op: 0,
                 reads: vec![x, ids],
                 out_len,
@@ -274,21 +325,49 @@ fn match_spec(tree: &Tree, at: T) -> Option<Spec> {
 }
 
 fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
+    if tree.lanes != LANES {
+        return None;
+    }
     let sp = match_spec(tree, at)?;
     if sp.rows == 0 || sp.width == 0 || sp.out_len == 0 || !sp.param.is_finite() {
         return None;
     }
     let tune = ExtraRowTune::at(&tree.knobs, plan_target(tree, sp.rows));
     let cores = pick_cores(sp.rows, tune.core_rows(), tune.max_cores());
+    let elem_bytes = if sp.sub_op == 1 || sp.fx == 1 { 4 } else { 2 };
+    let out_bytes = if sp.sub_op == 1 || sp.fo == 1 { 4 } else { 2 };
+    let r_own = sp.rows.div_ceil(cores);
+    let take_chunk = if sp.mode == 4 {
+        (EXACT_F32 / sp.width).max(1)
+    } else {
+        1
+    };
+    let take_loop = sp.mode == 4 && r_own > tune.take_loop_rows();
+    let take_steps = if take_loop {
+        take_step_words(sp.rows, cores, take_chunk, sp.picks, out_bytes)?
+    } else {
+        vec![0; 8]
+    };
+    let take_info = if sp.mode == 4 {
+        take_info_words(sp.first, sp.width, elem_bytes)
+    } else {
+        vec![0; 8]
+    };
     let full_row = matches!(sp.mode, 0..=2);
-    let mut tile_w = if full_row {
+    let mut tile_w = if sp.mode == 4 {
+        W_STEP
+    } else if full_row {
         sp.width.next_multiple_of(W_STEP)
     } else {
         tune.tile_w()
             .min(sp.width.next_multiple_of(W_STEP))
             .next_multiple_of(W_STEP)
     };
-    let most_rows = tune.row_tile().min(sp.rows.div_ceil(cores));
+    let most_rows = if take_loop {
+        1
+    } else {
+        tune.row_tile().min(r_own)
+    };
     let text = loop {
         let params = [
             ("n_cores", cores),
@@ -303,13 +382,10 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
             ("fp32_out", sp.fo),
             ("sub_op", sp.sub_op),
             ("tile_w", tile_w),
+            ("take_loop", usize::from(take_loop)),
+            ("take_chunk", take_chunk),
         ];
-        let col_len = if matches!(sp.mode, 3 | 4) {
-            tile_w
-        } else {
-            W_STEP
-        };
-        let elem_bytes = if sp.sub_op == 1 || sp.fx == 1 { 4 } else { 2 };
+        let col_len = if sp.mode == 3 { tile_w } else { W_STEP };
         let tr_idx = vec![
             bits(sp.table_rows as f32),
             bits((sp.width * elem_bytes) as f32),
@@ -327,31 +403,46 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
             ("tile_step", Const::Value(tile_w as f32)),
             ("col_idx", Const::Words(seq_words(col_len, sp.first))),
             ("tr_idx", Const::Words(tr_idx)),
+            ("take_info", Const::Words(take_info.clone())),
+            ("take_steps", Const::Words(take_steps.clone())),
         ];
         if let Some((t, _)) = KERNEL.largest_with(tree, &params, &consts, "row_tile", most_rows) {
             break t;
         }
-        if full_row || tile_w <= W_STEP {
+        if sp.mode == 4 || full_row || tile_w <= W_STEP {
             return None;
         }
         tile_w = (tile_w / 2).next_multiple_of(W_STEP);
     };
 
     let read_forms: Vec<_> = sp.reads.iter().map(|&t| tree.node(t).form).collect();
-    let mult = match sp.mode {
-        4 => sp.picks,
-        _ => 1,
+    let work = match sp.mode {
+        4 => sp.out_len,
+        _ => sp.out_len.max(sp.rows * sp.width),
     };
     let out_form = tree.node(at).form;
     let kernel = AxKernel {
         name: sp.name,
         text,
         sizes: vec![sp.mode, sp.rows, sp.width, sp.picks],
-        work: sp.out_len.max(sp.rows * sp.width * mult),
+        work,
         reads: read_forms,
         writes: vec![out_form],
     };
-    Some(vec![Draft::new(kernel, sp.reads, sp.out_len)])
+    let draft = if take_loop {
+        let chunks = r_own.div_ceil(take_chunk);
+        let looped = KeptKernel {
+            base: kernel,
+            kept_out: KeptOut::None,
+            skip_tail: 0,
+            passes: (r_own / chunks).max(1),
+            commit_text: None,
+        };
+        Draft::new(looped, sp.reads, sp.out_len)
+    } else {
+        Draft::new(kernel, sp.reads, sp.out_len)
+    };
+    Some(vec![draft])
 }
 
 tessera_lower::rule!("ax8860_extra_row", propose, lacks = LACKS);
