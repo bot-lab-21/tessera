@@ -833,6 +833,8 @@ impl<'a, H: Host> Batch<'a, H> {
             let seqs: Vec<&Seq> = self.active.iter().filter(|s| !s.scoring_prompt()).collect();
             let mut rows = self.policy.pick(&seqs, self.fold_budget(mixed));
             self.trim_rows(&mut rows);
+            // Cores can divide the KV stores of sorted rows.
+            rows.sort_by_key(|r| r.slot);
             if rows.is_empty() {
                 return Ok(read || scored);
             }
@@ -889,6 +891,8 @@ impl<'a, H: Host> Batch<'a, H> {
             }
         }
         if !warm.is_empty() {
+            // Each rank warms its range of the sorted rows.
+            warm.sort_by_key(|r| r.slot);
             self.engine.warm_ple(warm);
         }
         let mut err = None;
