@@ -284,8 +284,28 @@ fn runs_dual_pool_comp() {
         (&[0, 1, 3, 3], &[5, 1, 0, 1], 4, 0),
     ];
     run_rows(&gp, Pins::default(), "ax8860_pool_kv:max_cores=3", 2, rows);
-    let sz = [(Rows, 4), (Context, 16)];
-    let mut dev = device(Pins::default());
+    let fast: Steps = &[
+        (&[2; 3], &[0, 1, 2], 3, 0),
+        (&[2], &[3], 1, 0),
+        (&[m], &[0], 1, 0),
+        (&[1; 4], &[0, 1, 2, 3], 4, 1),
+        (&[2, 0, 1, 2], &[4, 0, 4, 5], 2, 1),
+        (&[m; 4], &[0; 4], 4, 0),
+        (&[2, 1, 2, 1], &[5, 4, 6, 5], 4, 0),
+    ];
+    run_rows(&gp, Pins::default(), "ax8860_pool_kv:fast_batch=3", 2, fast);
+    let mut pb = Parity::new(&gp, bf16_pins());
+    for k in [
+        "ax8860_pool_kv:fast_batch=4",
+        "ax8860_pool_kv:group_batch=1",
+        "ax8860_pool_kv:max_cores=1",
+    ] {
+        pb.device.knobs.parse(k).unwrap();
+    }
+    let (mut dev, sz) = (device(Pins::default()), [(Rows, 4), (Context, 16)]);
+    let mut xb = pb.inputs(&sz);
+    (xb[2], xb[3]) = (u32t(vec![1; 4]), u32t(vec![0, 1, 2, 3]));
+    assert!(pb.step(&sz, &xb, &[r2[0]]) < 0.005);
     same_ring(&dual_graph(1, 1_048_576, 32, 1), &dev, 1_048_576);
     assert!(lower(&dual_graph(2, 16, 24, 3), 0, &sz, &dev).is_err());
     dev.kept = kept::named("paged").unwrap();
