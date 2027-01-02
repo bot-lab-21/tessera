@@ -6,6 +6,7 @@ use tessera_graph::{Op, View};
 use tessera_lower::{Draft, T, Term, Tree, plan_target};
 
 static KERNEL: Axk = Axk::new(include_str!("sinkhorn.axk"));
+static LINES: Axk = Axk::new(include_str!("sinkhorn_lines.axk"));
 const CELLS: usize = 16;
 
 tessera_lower::knob_table! {
@@ -13,6 +14,8 @@ tessera_lower::knob_table! {
     tile = 512, knob 1..=u32::MAX as u64;
     core_rows = 64, knob 1..=u32::MAX as u64;
     max_cores = 4, knob 1..=4;
+    // Most matrices with a line for each matrix row.
+    lines = 8, knob 0..=u32::MAX as u64;
 }
 
 /// The input and start of a last-axis slice.
@@ -59,7 +62,6 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let tune = SinkhornTune::at(&tree.knobs, plan_target(tree, rows));
     let cores = crate::pick_cores(rows, tune.core_rows(), tune.max_cores());
     let params = [
-        ("n_cores", cores),
         ("rows", rows),
         ("stride", stride),
         ("offset", offset),
@@ -68,18 +70,25 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         ("fp32_x", fp32_flag(x_form)?),
         ("fp32_out", fp32_flag(out_form)?),
     ];
+    let consts = [("eps", Const::Value(eps))];
     let most = tune.tile().min(rows.div_ceil(cores));
-    let (text, _) =
-        KERNEL.largest_with(tree, &params, &[("eps", Const::Value(eps))], "tile", most)?;
-    let kernel = AxKernel {
-        name: "ax8860_sinkhorn",
-        text,
-        sizes: vec![rows, steps],
-        work: len * steps,
-        reads: vec![x_form],
-        writes: vec![out_form],
-    };
-    Some(vec![Draft::new(kernel, [x], len)])
+    let split = [&params[..], &[("n_cores", cores)]].concat();
+    let mut texts = vec![KERNEL.largest_with(tree, &split, &consts, "tile", most)?.0];
+    if rows <= tune.lines() && offset.is_multiple_of(4) && stride.is_multiple_of(4) {
+        texts.extend(LINES.exact_with(tree, &params, &consts));
+    }
+    let drafts = texts.into_iter().enumerate().map(|(way, text)| {
+        let kernel = AxKernel {
+            name: "ax8860_sinkhorn",
+            text,
+            sizes: vec![rows, steps],
+            work: len * steps,
+            reads: vec![x_form],
+            writes: vec![out_form],
+        };
+        Draft::new(kernel, [x], len).choice(way)
+    });
+    Some(drafts.collect())
 }
 
 tessera_lower::rule!("ax8860_sinkhorn", propose, lacks = LACKS);

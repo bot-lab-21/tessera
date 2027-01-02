@@ -1,0 +1,126 @@
+# Sinkhorn steps for a few 4x4 matrices. Each matrix row is a line.
+kernel sinkhorn_lines
+
+param rows = 1
+param stride = 16
+param offset = 0
+param steps = 7
+param padded = 1 in [0, 1]
+param fp32_x = 1 in [0, 1]
+param fp32_out = 1 in [0, 1]
+
+cores 1
+
+if fp32_x == 1 {
+    input x fp32[rows, stride]
+} else {
+    input x bf16[rows, stride]
+}
+if fp32_out == 1 {
+    output out fp32[rows, 4, 4]
+} else {
+    output out bf16[rows, 4, 4]
+}
+
+include "constants"
+const unity32 = teng.fp32(1.0)
+const zero32 = teng.fp32(0.0)
+const log2e = teng.fp32(1.4426950408889634)
+const exp2_table = teng.exp2_table()
+
+let lines = 4 * rows
+let jobs = div_ceil(lines, 8)
+
+# Divides `here` and its transposed copy `other` by the sums of the lines of `here`.
+def normalize(here, other, s) {
+    for g in 0..jobs {
+        let n = min(8, lines - 8 * g)
+        let t = fp32[8, 1] of s[g, :]
+        t[..n, :] = teng.sum(here[8 * g..+n, :]) on teng[g % 4]
+    }
+    let all = fp32[jobs * 8, 1] of s
+    here[:, ..4] = teng.div(here[:, ..4], all[..lines, :]) on teng[0]
+    let sets = fp32[jobs * 2, 4] of s
+    for r in 0..rows {
+        other[4 * r..+4, ..4] = teng.div(other[4 * r..+4, ..4], sets[r..+1, :]) on teng[1 + r % 3]
+    }
+}
+
+const least = teng.fp32(-85070591730234615865843651857942052864.0)
+
+# a has the matrix rows, and b has the matrix columns. Element 4 of a line is eps.
+segment {
+    one32 = load unity32
+    zero = load zero32
+    low = load least
+    eps_w = load eps
+    exp2 = load exp2_table
+    to_exp2 = load log2e
+    buffer a fp32[lines, 8]
+    buffer b fp32[lines, 8]
+    buffer s fp32[jobs, 8]
+    if fp32_x == 1 {
+        let cells = fp32[rows, stride / 4, 4] of x
+        for r in 0..rows {
+            a[4 * r..+4, ..4] = load cells[r, offset / 4..+4, :] on sdma[0]
+            for j in 0..4 {
+                let line = fp32[8, 1] of b[4 * r + j, :]
+                line[..4, :] = load cells[r, offset / 4..+4, j..+1] on sdma[1]
+            }
+        }
+    } else {
+        let cells = bf16[rows, stride / 4, 4] of x
+        buffer a16 bf16[lines, 16]
+        buffer b16 bf16[lines, 16]
+        for r in 0..rows {
+            a16[4 * r..+4, ..4] = load cells[r, offset / 4..+4, :] on sdma[0]
+            for j in 0..4 {
+                let line = bf16[16, 1] of b16[4 * r + j, :]
+                line[..4, :] = load cells[r, offset / 4..+4, j..+1] on sdma[1]
+            }
+        }
+        a[:, ..4] = teng.mul(a16[:, ..4], one32) on teng[0]
+        b[:, ..4] = teng.mul(b16[:, ..4], one32) on teng[1]
+    }
+    a[:, 4..8] = teng.min(low, low) on teng[0]
+    for g in 0..jobs {
+        let n = min(8, lines - 8 * g)
+        let t = fp32[8, 1] of s[g, :]
+        t[..n, :] = teng.row_max(a[8 * g..+n, :]) on teng[g % 4]
+    }
+    let all = fp32[jobs * 8, 1] of s
+    let sets = fp32[jobs * 2, 4] of s
+    a[:] = teng.sub(a, all[..lines, :]) on teng[0]
+    a[:] = teng.exp2(exp2, a, to_exp2) on teng[0]
+    for r in 0..rows {
+        b[4 * r..+4, ..4] = teng.sub(b[4 * r..+4, ..4], sets[r..+1, :]) on teng[1 + r % 3]
+        b[4 * r..+4, ..4] = teng.exp2(exp2, b[4 * r..+4, ..4], to_exp2) on teng[1 + r % 3]
+    }
+    normalize(a, b, s)
+    a[:, ..4] = teng.add(a[:, ..4], eps_w) on teng[0]
+    b[:, ..4] = teng.add(b[:, ..4], eps_w) on teng[1]
+    a[:, 4..8] = teng.mul(zero, one32) on teng[2]
+    b[:, 4..8] = teng.mul(zero, one32) on teng[3]
+    if padded == 1 {
+        a[:, 4..5] = teng.mul(eps_w, one32) on teng[2]
+        b[:, 4..5] = teng.mul(eps_w, one32) on teng[3]
+    }
+    for step in 0..steps {
+        if step % 2 == 0 {
+            normalize(b, a, s)
+        } else {
+            normalize(a, b, s)
+        }
+    }
+    if fp32_out == 1 {
+        for r in 0..rows {
+            out[r, :, :] = store b[4 * r..+4, ..4] on sdma[r % 2]
+        }
+    } else {
+        buffer short bf16[lines, 16]
+        short[:, ..4] = teng.mul(b[:, ..4], one32) on teng[0]
+        for r in 0..rows {
+            out[r, :, :] = store short[4 * r..+4, ..4] on sdma[r % 2]
+        }
+    }
+}

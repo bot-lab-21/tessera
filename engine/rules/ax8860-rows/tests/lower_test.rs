@@ -385,7 +385,9 @@ fn balances_matrices() {
             c = wide.unwrap_or_else(|| c.unit_sum());
         }
         let g = m.finish([(Logits, &c)]);
-        let knobs = ["ax8860_sinkhorn:tile=3", "ax8860_sinkhorn:core_rows=8"];
-        check(&g, &knobs, &[1, 8], &["ax8860_sinkhorn"]);
+        let blocks = ["tile=3", "core_rows=8", "lines=0"].map(|k| format!("ax8860_sinkhorn:{k}"));
+        let blocks: Vec<&str> = blocks.iter().map(String::as_str).collect();
+        check(&g, &blocks, &[1, 8], &["ax8860_sinkhorn"]);
+        check(&g, &[], &[1, 3], &["ax8860_sinkhorn"]);
     }
 }
