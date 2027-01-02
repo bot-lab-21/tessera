@@ -33,6 +33,13 @@ enum Op {
     Silu,
 }
 
+/// Unary stages fused onto one secondary input.
+pub struct Branch {
+    pub stages: Vec<MapStage>,
+    pub narrow: bool,
+    pub needs_widen: bool,
+}
+
 /// An operation, its target, and its operands.
 #[derive(Clone, Copy, Debug)]
 struct Step {
@@ -48,6 +55,11 @@ pub struct Program {
     constants: Vec<u32>,
     inputs: usize,
     temps: usize,
+    base_temp: usize,
+    /// Step index where post-norm stages begin.
+    post_start: Option<usize>,
+    /// Register read by the norm when post-norm stages follow.
+    summed: Option<usize>,
     /// The norm after the steps reads the exp2 table.
     exp2: bool,
     /// The register with the running value.
@@ -61,9 +73,24 @@ impl Program {
             constants: Vec::new(),
             inputs,
             temps: 1,
+            base_temp: 0,
+            post_start: None,
+            summed: None,
             exp2: false,
             value: 0,
         }
+    }
+
+    /// Starts post-norm stages reading the norm result in temp 0.
+    pub fn begin_post(&mut self) {
+        self.summed = Some(self.value);
+        self.post_start = Some(self.steps.len());
+        self.value = self.inputs;
+    }
+
+    /// Register that the norm reads.
+    pub fn summed(&self) -> usize {
+        self.summed.unwrap_or(self.value)
     }
 
     /// Adds a temporary and the exp2 table.
@@ -78,8 +105,9 @@ impl Program {
     }
 
     fn temp(&mut self, index: usize) -> usize {
-        self.temps = self.temps.max(index + 1);
-        self.inputs + index
+        let slot = self.base_temp + index;
+        self.temps = self.temps.max(slot + 1);
+        self.inputs + slot
     }
 
     fn constant(&mut self, value: f32) -> usize {
@@ -107,13 +135,17 @@ impl Program {
 
     /// Adds `other`. A product before it becomes one step.
     fn add(&mut self, other: usize) {
-        match self.steps.last_mut() {
-            Some(last) if last.op == Op::Mul && last.to == self.value => {
-                last.op = Op::MulAdd;
-                last.args[2] = other;
-            }
-            _ => self.set(Op::Add, [self.value, other]),
+        let floor = self.post_start.unwrap_or(0);
+        if self.steps.len() > floor
+            && let Some(last) = self.steps.last_mut()
+            && last.op == Op::Mul
+            && last.to == self.value
+        {
+            last.op = Op::MulAdd;
+            last.args[2] = other;
+            return;
         }
+        self.set(Op::Add, [self.value, other]);
     }
 
     /// `to = 1 + exp(from * rate)`.
@@ -237,23 +269,66 @@ impl Program {
         Some(())
     }
 
-    /// Adds `stages`. Declines a stage without a kernel.
-    pub fn stages(&mut self, stages: &[MapStage], is_narrow: bool) -> Option<()> {
-        let mut operands = 1..self.inputs;
+    /// Adds `stages`, pulling binary operands from `first_operand`.
+    pub fn stages_from(
+        &mut self,
+        stages: &[MapStage],
+        is_narrow: bool,
+        first_operand: usize,
+    ) -> Option<()> {
+        self.stages_with(stages, is_narrow, first_operand, &[])
+    }
+
+    /// Evaluates an optional unary branch on `operand`, returning its register.
+    fn eval_branch(&mut self, operand: usize, branch: Option<&Branch>) -> Option<usize> {
+        let Some(b) = branch else {
+            return Some(operand);
+        };
+        let saved = self.value;
+        let saved_base = self.base_temp;
+        let main_narrow = self.is_narrow();
+        self.base_temp = saved_base + 1;
+        self.value = operand;
+        let narrow = if b.needs_widen {
+            self.widen();
+            false
+        } else {
+            b.narrow && !main_narrow
+        };
+        self.stages_from(&b.stages, narrow, self.inputs)?;
+        let out = self.value;
+        self.base_temp = saved_base;
+        self.value = saved;
+        Some(out)
+    }
+
+    /// Adds `stages`, applying optional unary `branches` to secondary operands.
+    pub fn stages_with(
+        &mut self,
+        stages: &[MapStage],
+        is_narrow: bool,
+        first_operand: usize,
+        branches: &[Option<Branch>],
+    ) -> Option<()> {
+        let mut operands = first_operand..self.inputs;
         for (i, stage) in stages.iter().enumerate() {
             let v = self.value;
             match *stage {
                 MapStage::Add => {
-                    let operand = operands.next()?;
-                    self.add(operand);
+                    let op = operands.next()?;
+                    let b = branches.get(op - first_operand).and_then(Option::as_ref);
+                    let rhs = self.eval_branch(op, b)?;
+                    self.add(rhs);
                 }
                 MapStage::Shift(by) => {
                     let by = self.constant(by);
                     self.add(by);
                 }
                 MapStage::Mul => {
-                    let operand = operands.next()?;
-                    self.set(Op::Mul, [v, operand]);
+                    let op = operands.next()?;
+                    let b = branches.get(op - first_operand).and_then(Option::as_ref);
+                    let rhs = self.eval_branch(op, b)?;
+                    self.set(Op::Mul, [v, rhs]);
                 }
                 MapStage::Scale(by) => {
                     let by = self.constant(by);
@@ -269,9 +344,12 @@ impl Program {
                     self.set(Op::Max, [v, low]);
                 }
                 MapStage::MulClamp(most) => {
-                    let (operand, t) = (operands.next()?, self.temp(1));
+                    let op = operands.next()?;
+                    let b = branches.get(op - first_operand).and_then(Option::as_ref);
+                    let rhs = self.eval_branch(op, b)?;
+                    let t = self.temp(1);
                     let (high, low) = (self.constant(most), self.constant(-most));
-                    self.push(Op::Min, t, [operand, high]);
+                    self.push(Op::Min, t, [rhs, high]);
                     self.push(Op::Max, t, [t, low]);
                     self.set(Op::Mul, [v, t]);
                 }
@@ -279,6 +357,26 @@ impl Program {
                 MapStage::Sin | MapStage::Cos => return None,
             }
         }
+        Some(())
+    }
+
+    /// Writes `value * gain + value` to the output.
+    pub fn plus_one(&mut self, gain: usize) {
+        let v = self.value;
+        self.push(Op::MulAdd, OUT, [v, gain, v]);
+        self.value = OUT;
+    }
+
+    /// Runs unary `stages` on `gate` and multiplies into `value`.
+    pub fn mul_gate(&mut self, gate: usize, stages: &[MapStage], is_narrow: bool) -> Option<()> {
+        let norm = self.value;
+        self.base_temp = 1;
+        self.value = gate;
+        self.stages_from(stages, is_narrow, self.inputs)?;
+        let gated = self.value;
+        self.base_temp = 0;
+        self.push(Op::Mul, OUT, [norm, gated]);
+        self.value = OUT;
         Some(())
     }
 
@@ -296,11 +394,15 @@ impl Program {
 
     /// Writes the last value to the output.
     pub fn finish(&mut self, is_narrow: bool) {
-        match self.steps.last_mut() {
-            // The table gives bf16 only.
-            Some(last) if last.op != Op::Silu || is_narrow => last.to = OUT,
-            _ => self.copy(OUT),
+        let floor = self.post_start.unwrap_or(0);
+        if self.steps.len() > floor
+            && let Some(last) = self.steps.last_mut()
+            && (last.op != Op::Silu || is_narrow)
+        {
+            last.to = OUT;
+            return;
         }
+        self.copy(OUT);
     }
 
     /// Whether the running value is bf16 from the table.
@@ -330,11 +432,14 @@ impl Program {
         if !fits {
             return None;
         }
+        let pre = self.post_start.unwrap_or(self.steps.len());
+        let post = self.steps.len() - pre;
         let has = |op| usize::from(self.steps.iter().any(|s| s.op == op));
         let mut params = vec![
             ("inputs", self.inputs),
             ("temps", self.temps),
-            ("steps", self.steps.len()),
+            ("steps", pre),
+            ("post_steps", post),
             (
                 "tables",
                 usize::from(self.exp2).max(has(Op::Exp2)) + 2 * has(Op::Silu),

@@ -7,7 +7,7 @@ use tessera_graph::{Act::*, DType, Dim, DimExpr, DimName, EntryKind, Graph, Port
 use tessera_interp::Tensor as Values;
 use tessera_lower::{Pins, form::named, lower};
 use tessera_testkit::{graphs::*, group_index::u32t};
-use tessera_trace::{Embed, Model, Norm, Tensor, Weights, declare, mask_port};
+use tessera_trace::{Embed, Model, Norm, Tensor, Vector, Weights, declare, mask_port};
 
 fn binary(width: u64, role: Role, f: impl Fn(&Tensor, &Tensor) -> Tensor) -> Graph {
     let m = Model::new(vec![Dim::bounded(Rows, 64), Dim::fixed(Hidden, width)]);
@@ -32,7 +32,7 @@ fn check(g: &Graph, knobs: &[&str], rows: &[u64], rules: &[&str]) {
 
 #[test]
 fn norms_follow_sums() {
-    let r = ["ax8860_rms_norm", "ax8860_rms_norm", "ax8860_map"];
+    let r = ["ax8860_rms_norm", "ax8860_norm_post"];
     for w in [1024, 4112] {
         let g = residual_norm(&[Dim::bounded(Rows, 64)], w);
         check(&g, &[], &[1, 9, 64], &r);
@@ -53,22 +53,151 @@ fn norms_follow_sums() {
         }
         if w == 37 || w == 64 {
             let gf = binary(w, Logits, |x, y| x.add(y).l2_clip(2.0, 1e-6).scale(0.5));
-            check(&gf, &[], &[1, 9], &["ax8860_l2_clip", "ax8860_map"]);
+            check(&gf, &[], &[1, 9], &["ax8860_norm_post"]);
         }
     }
 }
 
 #[test]
+fn norms_fuse_post() {
+    let (np, rn) = (["ax8860_norm_post"], ["ax8860_rms_norm"]);
+    let two = |ds: &[(DimName, u64)], ax: &[DimName]| {
+        let m = model(ds);
+        let p = || Port {
+            role: Logits,
+            ty: TensorType::new(
+                ax.iter().map(|&d| DimExpr::Dim(d)).collect::<Vec<_>>(),
+                DType::F32,
+            ),
+        };
+        let [a, b] = m.entry(EntryKind::Forward, [p(), p()]);
+        (m, a, b)
+    };
+    let shape_flat = || vec![Rows.into(), Heads * Hidden];
+    let m2 = model(&[(Heads, 4), (Hidden, 32)]);
+    let fp = Port {
+        role: Logits,
+        ty: TensorType::new(shape_flat(), DType::F32),
+    };
+    let [a] = m2.entry(EntryKind::Forward, [fp]);
+    let k = a
+        .act(Silu)
+        .reshape([Rows, Heads, Hidden])
+        .rms(1e-6)
+        .scale(0.25);
+    check(&m2.finish([(Logits, &k)]), &[], &[1, 5], &np);
+    for act in [Sigmoid, Silu] {
+        let (mg, u, v) = two(&[(Hidden, 64)], &[Rows, Hidden]);
+        let w = Norm::declare(&mg, &mut Vec::new(), &[Hidden.into()]);
+        let out = u.rms_norm(&w, 1e-6).mul(&v.act(act));
+        let k = ["ax8860_rows:max_cores=1"];
+        check(&mg.finish([(Logits, &out)]), &k, &[1, 5], &np);
+    }
+    let (ma, u, v) = two(&[(Hidden, 64)], &[Rows, Hidden]);
+    let w = Norm::declare(&ma, &mut Vec::new(), &[Hidden.into()]);
+    let out = v.add(&u.rms_norm(&w, 1e-6));
+    check(&ma.finish([(Logits, &out)]), &[], &[1, 5], &np);
+    let g_sm = binary(64, Logits, |u, v| u.mul(v).softmax().shift(0.5));
+    check(&g_sm, &[], &[1, 5], &np);
+    let g_ord = binary(64, Logits, |u, v| v.add(&u.rms(1e-6)).act(Tanh));
+    check(&g_ord, &[], &[1, 5], &["ax8860_rms_norm", "ax8860_map"]);
+    for n in [2, 3] {
+        let mut d = device(Pins::default());
+        d.knobs
+            .parse(&format!("ax8860_rows:max_cores={n}"))
+            .unwrap();
+        assert!(lower(&g_sm, 0, &[(Rows, 1)], &d).is_err());
+    }
+    // Absorbed expands: hc_post + grouped norm, hc_post + flat RMS, col scale.
+    let hc = |p1: bool| {
+        let mh = model(&[(Heads, 4), (Hidden, 64)]);
+        let [hx, hy, hw] = mh.entry(
+            EntryKind::Forward,
+            [
+                floats([Rows, Heads, Hidden]),
+                floats([Rows, Hidden]),
+                floats([Rows, Heads]),
+            ],
+        );
+        let one: DimExpr = 1u64.into();
+        let ye = hy
+            .reshape(vec![Rows.into(), one.clone(), Hidden.into()])
+            .expand(1, Heads);
+        let we = hw
+            .scale(0.25)
+            .act(Sigmoid)
+            .scale(2.0)
+            .reshape(vec![Rows.into(), Heads.into(), one])
+            .expand(2, Hidden);
+        let st = hx.add(&ye.mul(&we));
+        let out = if p1 {
+            let gain = Vector::declare(&mh, &mut Vec::new(), &[Heads * Hidden]);
+            let r = st.rms(1e-6).reshape(shape_flat());
+            r.add(&r.mul_vector(&gain))
+        } else {
+            st.reshape(shape_flat()).rms(1e-6)
+        };
+        mh.finish([(Logits, &out), (Logits, &st)])
+    };
+    let g_hc = hc(true);
+    let (kc, kp) = (["ax8860_rows:core_cycles=0"], ["ax8860_rows:fuse_post=0"]);
+    check(&g_hc, &kc, &[1, 5, 8], &np);
+    check(&g_hc, &kp, &[1, 5], &["ax8860_rms_norm", "ax8860_map"]);
+    check(&hc(false), &kc, &[1, 5, 8], &rn);
+    let ms = model(&[(Hidden, 64)]);
+    let f2 = floats([Rows, Hidden]);
+    let [sa, sb, sc] = ms.entry(EntryKind::Forward, [f2.clone(), f2, floats([Rows])]);
+    let se = sc
+        .act(Sigmoid)
+        .reshape(vec![Rows.into(), 1u64.into()])
+        .expand(1, Hidden);
+    let g_col = ms.finish([(Logits, &sa.add(&sb.mul(&se)))]);
+    check(&g_col, &[], &[1, 5], &["ax8860_map"]);
+    let ke = ["ax8860_rows:fuse_expand=0"];
+    check(
+        &g_col,
+        &ke,
+        &[5],
+        &["ax8860_map", "ax8860_view", "ax8860_map"],
+    );
+}
+
+#[test]
 fn maps_match_reference() {
+    let mp = &["ax8860_map"];
     let gate = |x: &Tensor, y: &Tensor| x.rms(1e-6).act(Silu).mul(&y.rms(1e-6));
-    let rules = ["ax8860_rms_norm", "ax8860_rms_norm", "ax8860_map"];
+    let rules = ["ax8860_rms_norm", "ax8860_norm_post"];
     check(&binary(5632, Logits, gate), &[], &[1, 64], &rules);
     for act in [
         Gelu, GeluTanh, Silu, Sigmoid, Exp, Tanh, Softplus, SignedSqrt,
     ] {
         let f = |x: &Tensor, y: &Tensor| x.scale(3.0).add(y).act(act).max(0.1).shift(0.5);
-        check(&binary(100, Logits, f), &[], &[3], &["ax8860_map"]);
+        check(&binary(100, Logits, f), &[], &[3], mp);
     }
+    let m1 = model(&[(Heads, 2), (Hidden, 32)]);
+    let [a, db, al] = m1.entry(
+        EntryKind::Forward,
+        [
+            floats([Rows, Heads, Hidden]),
+            floats([Heads, Hidden]),
+            floats([Hidden]),
+        ],
+    );
+    let g1 = m1.finish([(
+        Logits,
+        &a.add(&db).act(Softplus).mul(&al.act(Exp)).scale(-1.0),
+    )]);
+    check(&g1, &[], &[1, 5], mp);
+    let k = ["ax8860_rows:fuse_branch=0"];
+    check(&g1, &k, &[1], &["ax8860_map"; 2]);
+    let m3 = model(&[(Heads, 64), (Hidden, 1)]);
+    let [x] = m3.entry(EntryKind::Forward, [floats([Rows, Heads, Hidden])]);
+    check(
+        &m3.finish([(Logits, &x.scale(0.5).shift(1.0))]),
+        &[],
+        &[1, 8],
+        mp,
+    );
 }
 
 #[derive(Weights)]

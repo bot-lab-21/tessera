@@ -15,9 +15,11 @@ param ahead = 8 in 1..=1024
 # Groups between a job and its store.
 param lag = 12 in 0..=1024
 
-# Digits of 8: bf16, + 2 for one row, + 4 for one value.
+# Digits of 16: bf16, + 2 row, + 4 scalar, + 6 period, + 8 col, + 10 repeat.
 param inputs = 1
 param shapes = 0
+param period = 1
+param norm_group = 1 in 1..=8
 param fp32_results = 0 in [0, 1]
 # Stores the summed rows: 1 as bf16, 2 as fp32.
 param saves = 0 in [0, 1, 2]
@@ -35,6 +37,7 @@ param tables = 0 in 0..=3
 # 12 is a bf16 register, 13 is `sum`, 14 is `y`.
 # 16 is the first constant.
 param steps = 0
+param post_steps = 0
 param p0 = 0
 param p1 = 0
 param p2 = 0
@@ -67,7 +70,10 @@ param k14 = 0
 param k15 = 0
 
 cores n_cores
-assert rows >= cores, "each core must have a row"
+assert rows % period == 0, "rows must be whole periods"
+assert rows >= cores * period, "each core must have a period"
+assert period == 1 || (group <= period && period % group == 0), "group must divide period"
+assert norm_group == 1 || (norm == 1 && group == norm_group && period == norm_group), "bad norm group"
 assert norm == 0 || norm == 3 || norm == 4 || width % 16 == 0, "a norm needs full beats"
 
 # Rows in OCM start at full beats.
@@ -75,9 +81,10 @@ let pad = div_ceil(width, 16) * 16
 let half = 1 << 16
 
 for i in 0..inputs {
-    let shape = shapes / (1 << 3 * i) % 8
-    let r = max(1, rows * (shape < 2))
-    let c = max(1, width * (shape < 4))
+    let shape = shapes / (1 << 4 * i) % 16
+    let kind = shape / 2
+    let r = rows * (kind == 0 || kind == 4) + (kind == 1 || kind == 2) + period * (kind == 3) + (rows / period) * (kind == 5)
+    let c = width * (kind != 2 && kind != 4) + (kind == 2 || kind == 4)
     if shape % 2 == 1 {
         input a[i] bf16[r, c]
     } else {
@@ -160,17 +167,19 @@ def step(left, op, d, qa, qb, qc, a, b, c, r, slot, unit, n, exp2, silu) {
     if left == 0 {
         emit(op, d, a, b, c, exp2, silu, unit)
     } else {
-        let shape = shapes / (1 << 3 * min(qa, 20)) % 8
+        let shape = shapes / (1 << 4 * min(qa, 14)) % 16
+        let kind = shape / 2
+        let varies = kind == 0 || kind == 3 || kind == 4 || kind == 5
         let own = ahead * inputs + unit * (temps + 1)
         let is_input = qa < inputs
         let is_constant = qa >= 16
         let is_narrow = qa == 12
-        let in_ring = slot * (shape < 2) * inputs + qa
+        let in_ring = slot * varies * inputs + qa
         let in_temps = own + (qa - inputs) * (is_narrow == 0) + temps * is_narrow
         let last = ahead * inputs + units * (temps + 1)
         let at = is_input * in_ring + (is_input == 0 && is_constant == 0) * in_temps + is_constant * last
-        let m = max(1, n * (shape < 2 && is_constant == 0))
-        let w = max(1, pad * (shape < 4 && is_constant == 0))
+        let m = max(1, n * (is_constant == 0 && (is_input == 0 || kind == 0 || kind == 3 || kind == 4)))
+        let w = max(1, pad * (is_constant == 0 && (is_input == 0 || (kind != 2 && kind != 4))))
         let from = max(0, qa - 16)
         if is_narrow || is_input * shape % 2 == 1 {
             step(left - 1, op, d, qb, qc, qa, b, c, (bf16[2 * group, pad] of r[at])[..m, ..w], r, slot, unit, n, exp2, silu)
@@ -273,6 +282,65 @@ def store_group(g, start, count, outs, sums) {
     }
 }
 
+def run_step(i, r, own, out_g, sum_g, slot, unit, n, exp2, silu) {
+    let k = i / 2
+    let word = p0 * (k == 0) + p1 * (k == 1) + p2 * (k == 2) + p3 * (k == 3) + p4 * (k == 4) + p5 * (k == 5) + p6 * (k == 6) + p7 * (k == 7) + p8 * (k == 8) + p9 * (k == 9) + p10 * (k == 10) + p11 * (k == 11)
+    let s = word / (1 << 24 * (i % 2))
+    let q = s / 16 % 32
+    let op = s % 16
+    let qa = s / (1 << 9) % 32
+    let qb = s / (1 << 14) % 32
+    let qc = s / (1 << 19) % 32
+    if q < 12 {
+        step(3, op, r[ahead * inputs + unit * (temps + 1) + q - inputs][..n, :], qa, qb, qc, own, own, own, r, slot, unit, n, exp2, silu)
+    }
+    if q == 12 {
+        step(3, op, (bf16[2 * group, pad] of r[ahead * inputs + unit * (temps + 1) + temps])[..n, :], qa, qb, qc, own, own, own, r, slot, unit, n, exp2, silu)
+    }
+    if q == 13 {
+        step(3, op, sum_g[..n, :], qa, qb, qc, own, own, own, r, slot, unit, n, exp2, silu)
+    }
+    if q == 14 {
+        step(3, op, out_g[..n, :], qa, qb, qc, own, own, own, r, slot, unit, n, exp2, silu)
+    }
+}
+
+def apply_norm(dst, h, own, p, r, exp2, values, one, z0, n, unit) {
+    if norm == 3 {
+        softmax(dst, p, h, exp2, values[14..+1, :], values[15..+1, :], n, unit)
+    } else {
+        if norm == 4 {
+            l2_clip(dst, p, h, values[14..+1, :], values[15..+1, :], one, z0, n, unit)
+        } else {
+            buffer rate fp32[n, 1]
+            if norm_group > 1 {
+                sum_sq(rate, h, n, unit)
+                buffer tot fp32[1, 1]
+                tot[:] = teng.add(rate[0..+1, :], rate[1..+1, :]) on teng[unit]
+                for j in 2..norm_group {
+                    tot[:] = teng.add(tot, rate[j..+1, :]) on teng[unit]
+                }
+                tot[:] = teng.mul_add(tot, values[14..+1, :], values[15..+1, :]) on teng[unit]
+                tot[:] = teng.sqrt(tot) on teng[unit]
+                tot[:] = teng.reciprocal(tot) on teng[unit]
+                dst[:] = teng.mul(h, tot) on teng[unit]
+            } else {
+                rate_of(rate, h, values[14..+1, :], values[15..+1, :], n, unit)
+                if norm == 1 {
+                    dst[:] = teng.mul(h, rate) on teng[unit]
+                } else {
+                    own[..n, :] = teng.mul(h, rate) on teng[unit]
+                    if shapes / (1 << 4 * (inputs - 1)) % 2 == 1 {
+                        dst[:] = teng.mul(own[..n, :], (bf16[2 * group, pad] of r[inputs - 1])[..1, :]) on teng[unit]
+                    } else {
+                        dst[:] = teng.mul(own[..n, :], r[inputs - 1][..1, :]) on teng[unit]
+                    }
+                }
+            }
+        }
+    }
+}
+
 # A store reads `outs` and `sums`, so each group has its own.
 def run_groups(start, count, r, outs, sums, exp2, silu, one, z0) {
     let last = r[ahead * inputs + units * (temps + 1)]
@@ -288,12 +356,15 @@ def run_groups(start, count, r, outs, sums, exp2, silu, one, z0) {
         let unit = g % units
         let n = min(group, count - group * g)
         for i in 0..inputs {
-            let shape = shapes / (1 << 3 * i) % 8
-            if shape < 2 || g == 0 {
-                let to = r[slot * (shape < 2) * inputs + i]
-                let m = max(1, n * (shape < 2))
-                let w = max(1, width * (shape < 4))
-                let from = (start + group * g) * (shape < 2)
+            let shape = shapes / (1 << 4 * i) % 16
+            let kind = shape / 2
+            let varies = kind == 0 || kind == 3 || kind == 4 || kind == 5
+            if varies || g == 0 {
+                let to = r[slot * varies * inputs + i]
+                let m = max(1, n * (kind == 0 || kind == 3 || kind == 4))
+                let w = max(1, width * (kind != 2 && kind != 4))
+                let base = start + group * g
+                let from = base * (kind == 0 || kind == 4) + (base % period) * (kind == 3) + (base / period) * (kind == 5)
                 if shape % 2 == 1 {
                     let narrow = (bf16[2 * group, pad] of to)[..m, ..w]
                     narrow[:] = load a[i][from..+m, :] on sdma[(g + i) % 2]
@@ -304,52 +375,20 @@ def run_groups(start, count, r, outs, sums, exp2, silu, one, z0) {
         }
         let own = r[ahead * inputs + unit * (temps + 1)]
         for i in 0..steps {
-            let k = i / 2
-            let word = p0 * (k == 0) + p1 * (k == 1) + p2 * (k == 2) + p3 * (k == 3) + p4 * (k == 4) + p5 * (k == 5) + p6 * (k == 6) + p7 * (k == 7) + p8 * (k == 8) + p9 * (k == 9) + p10 * (k == 10) + p11 * (k == 11)
-            let s = word / (1 << 24 * (i % 2))
-            let q = s / 16 % 32
-            let op = s % 16
-            let qa = s / (1 << 9) % 32
-            let qb = s / (1 << 14) % 32
-            let qc = s / (1 << 19) % 32
-            if q < 12 {
-                step(3, op, r[ahead * inputs + unit * (temps + 1) + q - inputs][..n, :], qa, qb, qc, own, own, own, r, slot, unit, n, exp2, silu)
-            }
-            if q == 12 {
-                step(3, op, (bf16[2 * group, pad] of r[ahead * inputs + unit * (temps + 1) + temps])[..n, :], qa, qb, qc, own, own, own, r, slot, unit, n, exp2, silu)
-            }
-            if q == 13 {
-                step(3, op, sums[g][..n, :], qa, qb, qc, own, own, own, r, slot, unit, n, exp2, silu)
-            }
-            if q == 14 {
-                step(3, op, outs[g][..n, :], qa, qb, qc, own, own, own, r, slot, unit, n, exp2, silu)
-            }
+            run_step(i, r, own, outs[g], sums[g], slot, unit, n, exp2, silu)
         }
         if norm > 0 {
             let is_input = summed < inputs
             let h = r[is_input * (slot * inputs + summed) + (is_input == 0) * (ahead * inputs + unit * (temps + 1) + summed - inputs)][..n, :]
-            if norm == 3 {
-                let p = r[ahead * inputs + unit * (temps + 1) + 1][..n, :]
-                softmax(outs[g][..n, :], p, h, exp2, values[14..+1, :], values[15..+1, :], n, unit)
+            let p = r[ahead * inputs + unit * (temps + 1) + (norm == 3 || pad > width)][..n, :]
+            if post_steps == 0 {
+                apply_norm(outs[g][..n, :], h, own, p, r, exp2, values, one, z0, n, unit)
             } else {
-                if norm == 4 {
-                    let p = r[ahead * inputs + unit * (temps + 1) + (pad > width)][..n, :]
-                    l2_clip(outs[g][..n, :], p, h, values[14..+1, :], values[15..+1, :], one, z0, n, unit)
-                } else {
-                    buffer rate fp32[n, 1]
-                    rate_of(rate, h, values[14..+1, :], values[15..+1, :], n, unit)
-                    if norm == 1 {
-                        outs[g][..n, :] = teng.mul(h, rate) on teng[unit]
-                    } else {
-                        own[..n, :] = teng.mul(h, rate) on teng[unit]
-                        if shapes / (1 << 3 * (inputs - 1)) % 2 == 1 {
-                            outs[g][..n, :] = teng.mul(own[..n, :], (bf16[2 * group, pad] of r[inputs - 1])[..1, :]) on teng[unit]
-                        } else {
-                            outs[g][..n, :] = teng.mul(own[..n, :], r[inputs - 1][..1, :]) on teng[unit]
-                        }
-                    }
-                }
+                apply_norm(own[..n, :], h, own, p, r, exp2, values, one, z0, n, unit)
             }
+        }
+        for i in steps..steps + post_steps {
+            run_step(i, r, own, outs[g], sums[g], slot, unit, n, exp2, silu)
         }
         if g >= lag {
             store_group(g - lag, start, count, outs, sums)
@@ -403,13 +442,15 @@ def with_sums(start, count, r, outs, groups) {
     }
 }
 
-let first = core * rows / cores
-let own_rows = (core + 1) * rows / cores - first
+let periods = rows / period
+let first = (core * periods / cores) * period
+let own_rows = ((core + 1) * periods / cores) * period - first
+let tile_rows = tile * period
 
-for block in 0..div_ceil(own_rows, tile) {
+for block in 0..div_ceil(own_rows, tile_rows) {
     segment {
-        let start = first + block * tile
-        let count = min(tile, own_rows - block * tile)
+        let start = first + block * tile_rows
+        let count = min(tile_rows, own_rows - block * tile_rows)
         let groups = div_ceil(count, group)
         buffer r[ahead * inputs + units * (temps + 1) + 1] fp32[group, pad]
         if fp32_results == 1 {
