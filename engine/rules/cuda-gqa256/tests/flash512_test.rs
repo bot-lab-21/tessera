@@ -11,7 +11,7 @@ use tessera_graph::{DType, Dim, EntryKind, Graph, Mask, Port, Role, TensorType};
 use tessera_interp::{Store, Tensor, run_kept};
 use tessera_lower::form::{BF16_FORM, F32_FORM, FP8_FORM, Load, NVFP4_FORM, Pins};
 use tessera_lower::{Compute, Device, Settings, kept, lower};
-use tessera_rule_cases::testing::cuda::{cuda_runs, find_step, step_entry};
+use tessera_rule_cases::testing::cuda::{cuda_runs, find_step, step_entry, step_text};
 use tessera_rule_cases::testing::{close, has_step, reverse_pages, run_step, test_platform};
 use tessera_run::open;
 use tessera_testkit::Noise;
@@ -139,10 +139,30 @@ fn flash512_selection_and_bounds() {
         let p = lower(&g, 0, &[(Context, 1024), (Rows, 64)], &dev).unwrap();
         let st = p.steps.iter().find(|s| s.rule == rule).unwrap();
         assert_eq!(step_entry(st), want);
+        (st.kernel.needs(), step_text(st))
     };
     chk("sm_121", bf, false, false, m, "tessera_flash512_bf16");
     chk("sm_121", bf, true, true, m, "bf16xy_tessera_flash512_bf16");
-    chk("sm_121", fp, true, true, m, "bf16xy_tessera_flash512_fp8");
+    let (n121, t121) = chk("sm_121", fp, true, true, m, "bf16xy_tessera_flash512_fp8");
+    assert_eq!((n121.dynamic_shared, n121.mxfp8_tile), (49_920, true));
+    assert!(!t121.contains("#define F512_FP8_MIN_BLOCKS 2"));
+    chk("sm_89", fp, false, false, m, "tessera_flash512_fp8");
+    let (n89, t89) = chk("sm_89", fp, true, true, m, "bf16xy_tessera_flash512_fp8");
+    assert_eq!((n89.dynamic_shared, n89.mxfp8_tile), (49_920, false));
+    assert!(t89.contains("#define F512_FP8_MIN_BLOCKS 2"));
+    let (n89b, t89b) = chk("sm_89", bf, true, true, m, "bf16xy_tessera_flash512_bf16");
+    assert_eq!(n89b.dynamic_shared, 41_984);
+    assert!(!t89b.contains("#define F512_MIN_BLOCKS 2"));
+    let (n86, _) = chk(
+        "sm_86",
+        fp,
+        true,
+        true,
+        fb,
+        "bf16xy_tessera_flash512_fp8_bf16",
+    );
+    assert_eq!((n86.dynamic_shared, n86.mxfp8_tile), (41_984, false));
+    chk("sm_86", fp, false, false, fb, "tessera_flash512_fp8_bf16");
     chk("sm_80", fp, false, false, fb, "tessera_flash512_fp8_bf16");
     chk("sm_121", f3, false, false, m, "tessera_flash512_f32");
     chk("sm_121", n4, false, false, m, "tessera_flash512_nvfp4");

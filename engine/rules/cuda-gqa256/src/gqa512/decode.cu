@@ -140,7 +140,7 @@ TESSERA_FN void g512_ldkv(const u8* buf, u64 off, float dst[CW]) {
         }
     } else {
         const u8* p = buf + (off >> 4u) * 9ull;
-        float sc = prim::from_e4m3(p[0]);
+        float sc = mma::e4m3_to_f32(p[0]);
         u32 bo = 1u + (static_cast<u32>(off & 15u) >> 1u);
 #pragma unroll
         for (u32 i = 0u; i < (CW >> 1u); i++) {
@@ -390,7 +390,9 @@ TESSERA_FN void g512_dec(const G512Args& a) {
             }
         }
         __syncthreads();
-        for (u32 g = 0u; g < gn; g++) {
+#pragma unroll
+        for (u32 g = 0u; g < GC; g++) {
+            if (g >= gn) break;
 #pragma unroll
             for (u32 c = 0u; c < NC; c++) {
                 u32 d0 = half * 256u + c * (32u * CW) + lane * CW;
@@ -456,45 +458,71 @@ TESSERA_FN void g512_wwrite(
 
 template <u32 KV_FMT, u32 CW, u32 NC, bool FROM_SMEM>
 TESSERA_FN void g512_ver_step(
-    u32 gn, u32 lane, const float qv[2][16], const float* sk, const float* sv,
+    u32 gn, u32 lane, const float qv[2][16], const float4 (*sk)[32], const float4 (*sv)[32],
     const u8* ks_p, const u8* vs_p, u64 kb,
     float m_g[2], float l_g[2], float acc[2][16]) {
     float dot[2] = {0.f, 0.f};
+    if constexpr (FROM_SMEM) {
 #pragma unroll
-    for (u32 c = 0u; c < NC; c++) {
-        u32 d0 = c * (32u * CW) + lane * CW;
-        float kv[CW];
-        if constexpr (FROM_SMEM) {
-#pragma unroll
-            for (u32 i = 0u; i < CW; i++) kv[i] = sk[d0 + i];
-        } else {
-            g512_ldkv<KV_FMT, CW>(ks_p, kb + u64(d0), kv);
+        for (u32 k4 = 0u; k4 < 4u; k4++) {
+            float4 kv = sk[k4][lane];
+            u32 k = k4 << 2u;
+            dot[0] = fmaf(qv[0][k], kv.x, dot[0]);
+            dot[0] = fmaf(qv[0][k + 1u], kv.y, dot[0]);
+            dot[0] = fmaf(qv[0][k + 2u], kv.z, dot[0]);
+            dot[0] = fmaf(qv[0][k + 3u], kv.w, dot[0]);
+            if (gn > 1u) {
+                dot[1] = fmaf(qv[1][k], kv.x, dot[1]);
+                dot[1] = fmaf(qv[1][k + 1u], kv.y, dot[1]);
+                dot[1] = fmaf(qv[1][k + 2u], kv.z, dot[1]);
+                dot[1] = fmaf(qv[1][k + 3u], kv.w, dot[1]);
+            }
         }
+    } else {
 #pragma unroll
-        for (u32 i = 0u; i < CW; i++) {
-            u32 k = c * CW + i;
-            dot[0] = fmaf(qv[0][k], kv[i], dot[0]);
-            if (gn > 1u) dot[1] = fmaf(qv[1][k], kv[i], dot[1]);
+        for (u32 c = 0u; c < NC; c++) {
+            u32 d0 = c * (32u * CW) + lane * CW;
+            float kv[CW];
+            g512_ldkv<KV_FMT, CW>(ks_p, kb + u64(d0), kv);
+#pragma unroll
+            for (u32 i = 0u; i < CW; i++) {
+                u32 k = c * CW + i;
+                dot[0] = fmaf(qv[0][k], kv[i], dot[0]);
+                if (gn > 1u) dot[1] = fmaf(qv[1][k], kv[i], dot[1]);
+            }
         }
     }
     float corr[2], wt[2];
     g512_step(g512_wsum(dot[0]), m_g[0], l_g[0], corr[0], wt[0]);
     if (gn > 1u) g512_step(g512_wsum(dot[1]), m_g[1], l_g[1], corr[1], wt[1]);
+    if constexpr (FROM_SMEM) {
 #pragma unroll
-    for (u32 c = 0u; c < NC; c++) {
-        u32 d0 = c * (32u * CW) + lane * CW;
-        float vv[CW];
-        if constexpr (FROM_SMEM) {
-#pragma unroll
-            for (u32 i = 0u; i < CW; i++) vv[i] = sv[d0 + i];
-        } else {
-            g512_ldkv<KV_FMT, CW>(vs_p, kb + u64(d0), vv);
+        for (u32 k4 = 0u; k4 < 4u; k4++) {
+            float4 vv = sv[k4][lane];
+            u32 k = k4 << 2u;
+            acc[0][k] = fmaf(vv.x, wt[0], acc[0][k] * corr[0]);
+            acc[0][k + 1u] = fmaf(vv.y, wt[0], acc[0][k + 1u] * corr[0]);
+            acc[0][k + 2u] = fmaf(vv.z, wt[0], acc[0][k + 2u] * corr[0]);
+            acc[0][k + 3u] = fmaf(vv.w, wt[0], acc[0][k + 3u] * corr[0]);
+            if (gn > 1u) {
+                acc[1][k] = fmaf(vv.x, wt[1], acc[1][k] * corr[1]);
+                acc[1][k + 1u] = fmaf(vv.y, wt[1], acc[1][k + 1u] * corr[1]);
+                acc[1][k + 2u] = fmaf(vv.z, wt[1], acc[1][k + 2u] * corr[1]);
+                acc[1][k + 3u] = fmaf(vv.w, wt[1], acc[1][k + 3u] * corr[1]);
+            }
         }
+    } else {
 #pragma unroll
-        for (u32 i = 0u; i < CW; i++) {
-            u32 k = c * CW + i;
-            acc[0][k] = fmaf(vv[i], wt[0], acc[0][k] * corr[0]);
-            if (gn > 1u) acc[1][k] = fmaf(vv[i], wt[1], acc[1][k] * corr[1]);
+        for (u32 c = 0u; c < NC; c++) {
+            u32 d0 = c * (32u * CW) + lane * CW;
+            float vv[CW];
+            g512_ldkv<KV_FMT, CW>(vs_p, kb + u64(d0), vv);
+#pragma unroll
+            for (u32 i = 0u; i < CW; i++) {
+                u32 k = c * CW + i;
+                acc[0][k] = fmaf(vv[i], wt[0], acc[0][k] * corr[0]);
+                if (gn > 1u) acc[1][k] = fmaf(vv[i], wt[1], acc[1][k] * corr[1]);
+            }
         }
     }
 }
@@ -504,9 +532,10 @@ template <u32 KV_FMT>
 TESSERA_FN void g512_verify(const G512Args& a) {
     constexpr u32 CW = (KV_FMT == 0u) ? 4u : ((KV_FMT == 1u) ? 8u : 16u);
     constexpr u32 NC = 16u / CW;
-    __shared__ float sm_k[4][G512_D];
-    __shared__ float sm_v[4][G512_D];
+    __shared__ float4 sm_k[4][4][32];
+    __shared__ float4 sm_v[4][4][32];
     __shared__ u32 sm_slot[4], sm_pos[4];
+    static_assert(sizeof(sm_k) + sizeof(sm_v) == 16384u, "verify kv smem");
 
     u32 sp = blockIdx.x % a.splits, rk = blockIdx.x / a.splits;
     u32 kvh = rk % a.kv_heads, row0 = (rk / a.kv_heads) * 4u;
@@ -569,10 +598,16 @@ TESSERA_FN void g512_verify(const G512Args& a) {
                         u32 d0 = c * (32u * CW) + lane * CW;
                         g512_ldkv<KV_FMT, CW>(ks_p, kb + u64(d0), tmp);
 #pragma unroll
-                        for (u32 i = 0u; i < CW; i++) sm_k[warp][d0 + i] = tmp[i];
+                        for (u32 i = 0u; i < CW; i += 4u) {
+                            sm_k[warp][(c * CW + i) >> 2u][lane] =
+                                make_float4(tmp[i], tmp[i + 1u], tmp[i + 2u], tmp[i + 3u]);
+                        }
                         g512_ldkv<KV_FMT, CW>(vs_p, kb + u64(d0), tmp);
 #pragma unroll
-                        for (u32 i = 0u; i < CW; i++) sm_v[warp][d0 + i] = tmp[i];
+                        for (u32 i = 0u; i < CW; i += 4u) {
+                            sm_v[warp][(c * CW + i) >> 2u][lane] =
+                                make_float4(tmp[i], tmp[i + 1u], tmp[i + 2u], tmp[i + 3u]);
+                        }
                     }
                 }
                 __syncthreads();
@@ -610,8 +645,9 @@ template <u32 KV_FMT>
 TESSERA_FN void g512_dec16(const G512Args& a) {
     constexpr u32 CW = (KV_FMT == 0u) ? 4u : ((KV_FMT == 1u) ? 8u : 16u);
     constexpr u32 NC = 16u / CW;
-    __shared__ float sm_k[4][G512_D];
-    __shared__ float sm_v[4][G512_D];
+    __shared__ float4 sm_k[4][4][32];
+    __shared__ float4 sm_v[4][4][32];
+    static_assert(sizeof(sm_k) + sizeof(sm_v) == 16384u, "dec16 kv smem");
 
     u32 sp = blockIdx.x % a.splits, rk = blockIdx.x / a.splits;
     u32 kvh = rk % a.kv_heads, row = rk / a.kv_heads;
@@ -652,7 +688,7 @@ TESSERA_FN void g512_dec16(const G512Args& a) {
                 u64 kr = kv_row_tier(a.page_table, slot, tk, a.context, a.page_shift, is_host);
                 const u8* buf = (warp < 4u) ? (is_host ? a.k_host : a.k_buf)
                                             : (is_host ? a.v_host : a.v_buf);
-                float* dst_sm = (warp < 4u) ? sm_k[warp] : sm_v[warp - 4u];
+                float4 (*dst_sm)[32] = (warp < 4u) ? sm_k[warp] : sm_v[warp - 4u];
                 u64 kb = (kr * a.kv_heads + kvh) * u64(G512_D);
                 float tmp[CW];
 #pragma unroll
@@ -660,7 +696,10 @@ TESSERA_FN void g512_dec16(const G512Args& a) {
                     u32 d0 = c * (32u * CW) + lane * CW;
                     g512_ldkv<KV_FMT, CW>(buf, kb + u64(d0), tmp);
 #pragma unroll
-                    for (u32 i = 0u; i < CW; i++) dst_sm[d0 + i] = tmp[i];
+                    for (u32 i = 0u; i < CW; i += 4u) {
+                        dst_sm[(c * CW + i) >> 2u][lane] =
+                            make_float4(tmp[i], tmp[i + 1u], tmp[i + 2u], tmp[i + 3u]);
+                    }
                 }
             }
             __syncthreads();

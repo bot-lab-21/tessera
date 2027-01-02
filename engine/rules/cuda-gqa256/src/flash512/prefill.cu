@@ -24,7 +24,7 @@ constexpr u32 F512_BQ = 32u;
 constexpr u32 F512_THREADS = 256u;
 constexpr float F512_LOG2E = 1.4426950408889634f;
 
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1200)
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 890)
 constexpr bool F512_HAS_FP8 = true;
 #else
 constexpr bool F512_HAS_FP8 = false;
@@ -41,12 +41,15 @@ struct F512Smem {
     alignas(16) Elem s_k[BK][F512_D];
     alignas(16) Elem s_v[BK][F512_D];
     union {
-        float sc[2][4][NT][4][32];
+        float4 sc[2][4][NT][32];
         float qmax[2][4][16];
     };
-    u32 slot_s[F512_BQ], pos_s[F512_BQ], from_s[F512_BQ], to_s[F512_BQ];
-    u32 uniq_s[F512_BQ], n_uniq;
+    u32 slot_s[F512_BQ], from_s[F512_BQ], to_s[F512_BQ];
+    u32 uniq_s[F512_BQ], n_uniq, cur_ui;
 };
+
+static_assert(sizeof(F512Smem<false>) <= 41984u, "f512 bf16 smem");
+static_assert(sizeof(F512Smem<true>) <= 49920u, "f512 fp8 smem");
 
 struct F512Args {
     const mma::x_t* q;
@@ -68,11 +71,16 @@ TESSERA_FN float f512_rsum4(float v) {
     return v + __shfl_xor_sync(0xffffffffu, v, 2);
 }
 
+TESSERA_FN void f512_rg_sync(u32 rg) {
+    if (rg == 0u) asm volatile("bar.sync 1, 128;" ::: "memory");
+    else asm volatile("bar.sync 2, 128;" ::: "memory");
+}
+
 TESSERA_FN u32 f512_swz16(u32 r, u32 c) { return (r << 10u) + ((c ^ (r & 7u)) << 4u); }
 TESSERA_FN u32 f512_swz8(u32 r, u32 c) { return (r << 9u) + ((c ^ (r & 7u)) << 4u); }
 
 TESSERA_FN u32 f512_e4m3x2(float lo, float hi) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1200)
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 890)
     u16 out;
     asm("cvt.rn.satfinite.e4m3x2.f32 %0, %2, %1;" : "=h"(out) : "f"(lo), "f"(hi));
     return out;
@@ -86,7 +94,7 @@ TESSERA_FN u32 f512_e4m3x4(float a, float b, float c, float d) {
 }
 
 TESSERA_FN void f512_mma_fp8(float d[4], const u32 a[4], const u32 b[2]) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1200)
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 890)
     asm("mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32 "
         "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
         : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
@@ -238,7 +246,7 @@ TESSERA_FN void f512_load_q(
             sm.qmax[rg][dw][g] = am0;
             sm.qmax[rg][dw][g + 8u] = am1;
         }
-        asm volatile("bar.sync %0, 128;" :: "r"(rg + 1u) : "memory");
+        f512_rg_sync(rg);
         float gm0 = fmaxf(fmaxf(sm.qmax[rg][0][g], sm.qmax[rg][1][g]),
                           fmaxf(sm.qmax[rg][2][g], sm.qmax[rg][3][g]));
         float gm1 = fmaxf(fmaxf(sm.qmax[rg][0][g + 8u], sm.qmax[rg][1][g + 8u]),
@@ -296,12 +304,10 @@ TESSERA_FN void f512_body(const F512Args& a) {
         if (tid < live_q) {
             u32 pos = a.positions[q0 + tid];
             sm.slot_s[tid] = a.slots[q0 + tid];
-            sm.pos_s[tid] = pos;
             sm.from_s[tid] = (pos > a.before) ? (pos - a.before) : 0u;
             sm.to_s[tid] = (u64(pos) + u64(a.after) < u64(a.keys)) ? (pos + a.after + 1u) : a.keys;
         } else {
             sm.slot_s[tid] = 0xffffffffu;
-            sm.pos_s[tid] = 0u;
             sm.from_s[tid] = 0u;
             sm.to_s[tid] = 0u;
         }
@@ -318,16 +324,17 @@ TESSERA_FN void f512_body(const F512Args& a) {
             if (!dup) sm.uniq_s[nu++] = s;
         }
         sm.n_uniq = nu;
+        sm.cur_ui = 0u;
     }
     __syncthreads();
 
     const u32 ktile = u32(__cvta_generic_to_shared(sm.s_k));
     const u32 vtile = u32(__cvta_generic_to_shared(sm.s_v));
     const u32 ql0 = rg * 16u + g, ql1 = ql0 + 8u;
-    const u32 r0 = q0 + ql0, r1 = q0 + ql1;
-    const u32 n_uniq = sm.n_uniq;
 
-    for (u32 ui = 0u; ui < n_uniq; ui++) {
+    while (true) {
+        u32 ui = sm.cur_ui;
+        if (ui >= sm.n_uniq) break;
         u32 slot = sm.uniq_s[ui];
         u32 u_from = a.keys, u_to = 0u;
         u32 rg_max_f = 0u, rg_min_t = a.keys;
@@ -348,10 +355,6 @@ TESSERA_FN void f512_body(const F512Args& a) {
                 rg_all = false;
             }
         }
-        u32 from0 = (r0 < a.rows && sm.slot_s[ql0] == slot) ? sm.from_s[ql0] : 0u;
-        u32 to0 = (r0 < a.rows && sm.slot_s[ql0] == slot) ? sm.to_s[ql0] : 0u;
-        u32 from1 = (r1 < a.rows && sm.slot_s[ql1] == slot) ? sm.from_s[ql1] : 0u;
-        u32 to1 = (r1 < a.rows && sm.slot_s[ql1] == slot) ? sm.to_s[ql1] : 0u;
 
         u32 q_a[KS][4];
         float qi0 = 1.0f, qi1 = 1.0f;
@@ -378,46 +381,61 @@ TESSERA_FN void f512_body(const F512Args& a) {
 #pragma unroll
                     for (u32 nt = 0u; nt < NT; nt++) sc[nt][0] = sc[nt][1] = sc[nt][2] = sc[nt][3] = 0.0f;
                     if constexpr (USE_FP8) {
+                        u32 kb[4], kbn[4];
+                        auto ld_k = [&](u32 dst[4], u32 ks, u32 np) {
+                            u32 kr = np * 16u + (lane & 7u) + ((lane >> 4u) << 3u);
+                            u32 ch = dw * 8u + ks * 2u + ((lane >> 3u) & 1u);
+                            attn_ldm_x4_s(dst, ktile + f512_swz8(kr, ch));
+                        };
+                        ld_k(kb, 0u, 0u);
 #pragma unroll
-                        for (u32 ks = 0u; ks < 4u; ks++) {
-#pragma unroll
-                            for (u32 np = 0u; np < 2u; np++) {
-                                u32 kb[4];
-                                u32 kr = np * 16u + (lane & 7u) + ((lane >> 4u) << 3u);
-                                u32 ch = dw * 8u + ks * 2u + ((lane >> 3u) & 1u);
-                                attn_ldm_x4_s(kb, ktile + f512_swz8(kr, ch));
-                                f512_mma_fp8(sc[np * 2u], q_a[ks], kb);
-                                f512_mma_fp8(sc[np * 2u + 1u], q_a[ks], kb + 2u);
+                        for (u32 step = 0u; step < 8u; step++) {
+                            u32 ks = step >> 1u, np = step & 1u;
+                            if (step + 1u < 8u) ld_k(kbn, (step + 1u) >> 1u, (step + 1u) & 1u);
+                            f512_mma_fp8(sc[np * 2u], q_a[ks], kb);
+                            f512_mma_fp8(sc[np * 2u + 1u], q_a[ks], kb + 2u);
+                            if (step + 1u < 8u) {
+                                kb[0] = kbn[0]; kb[1] = kbn[1]; kb[2] = kbn[2]; kb[3] = kbn[3];
                             }
                         }
                     } else {
+                        u32 kb[4], kbn[4];
+                        u32 kr = (lane & 7u) + ((lane >> 4u) << 3u);
+                        auto ld_k = [&](u32 dst[4], u32 ks) {
+                            u32 ch = dw * 16u + ks * 2u + ((lane >> 3u) & 1u);
+                            attn_ldm_x4_s(dst, ktile + f512_swz16(kr, ch));
+                        };
+                        ld_k(kb, 0u);
 #pragma unroll
                         for (u32 ks = 0u; ks < 8u; ks++) {
-                            u32 kb[4];
-                            u32 kr = (lane & 7u) + ((lane >> 4u) << 3u);
-                            u32 ch = dw * 16u + ks * 2u + ((lane >> 3u) & 1u);
-                            attn_ldm_x4_s(kb, ktile + f512_swz16(kr, ch));
+                            if (ks + 1u < 8u) ld_k(kbn, ks + 1u);
                             mma::mma_bf16_m16n8k16(sc[0], q_a[ks], kb);
                             mma::mma_bf16_m16n8k16(sc[1], q_a[ks], kb + 2u);
+                            if (ks + 1u < 8u) {
+                                kb[0] = kbn[0]; kb[1] = kbn[1]; kb[2] = kbn[2]; kb[3] = kbn[3];
+                            }
                         }
                     }
 #pragma unroll
                     for (u32 nt = 0u; nt < NT; nt++) {
-#pragma unroll
-                        for (u32 e = 0u; e < 4u; e++) sm.sc[rg][dw][nt][e][lane] = sc[nt][e];
+                        sm.sc[rg][dw][nt][lane] = make_float4(sc[nt][0], sc[nt][1], sc[nt][2], sc[nt][3]);
                     }
-                    asm volatile("bar.sync %0, 128;" :: "r"(rg + 1u) : "memory");
+                    f512_rg_sync(rg);
                     bool fast = rg_all && (k0 >= rg_max_f) && (k0 + BK <= rg_min_t);
+                    u32 from0 = 0u, to0 = 0u, from1 = 0u, to1 = 0u;
+                    if (!fast) {
+                        if (ql0 < live_q && sm.slot_s[ql0] == slot) { from0 = sm.from_s[ql0]; to0 = sm.to_s[ql0]; }
+                        if (ql1 < live_q && sm.slot_s[ql1] == slot) { from1 = sm.from_s[ql1]; to1 = sm.to_s[ql1]; }
+                    }
 #pragma unroll
                     for (u32 nt = 0u; nt < NT; nt++) {
-                        float s0 = (sm.sc[rg][0][nt][0][lane] + sm.sc[rg][1][nt][0][lane] +
-                                    sm.sc[rg][2][nt][0][lane] + sm.sc[rg][3][nt][0][lane]) * sl0;
-                        float s1 = (sm.sc[rg][0][nt][1][lane] + sm.sc[rg][1][nt][1][lane] +
-                                    sm.sc[rg][2][nt][1][lane] + sm.sc[rg][3][nt][1][lane]) * sl0;
-                        float s2 = (sm.sc[rg][0][nt][2][lane] + sm.sc[rg][1][nt][2][lane] +
-                                    sm.sc[rg][2][nt][2][lane] + sm.sc[rg][3][nt][2][lane]) * sl1;
-                        float s3 = (sm.sc[rg][0][nt][3][lane] + sm.sc[rg][1][nt][3][lane] +
-                                    sm.sc[rg][2][nt][3][lane] + sm.sc[rg][3][nt][3][lane]) * sl1;
+                        float4 sv = sm.sc[rg][0][nt][lane];
+#pragma unroll
+                        for (u32 w = 1u; w < 4u; w++) {
+                            float4 rv = sm.sc[rg][w][nt][lane];
+                            sv.x += rv.x; sv.y += rv.y; sv.z += rv.z; sv.w += rv.w;
+                        }
+                        float s0 = sv.x * sl0, s1 = sv.y * sl0, s2 = sv.z * sl1, s3 = sv.w * sl1;
                         if (!fast) {
                             u32 j0 = k0 + nt * 8u + (t << 1u), j1 = j0 + 1u;
                             if (j0 < from0 || j0 >= to0) s0 = attn_neg_inf();
@@ -492,25 +510,39 @@ TESSERA_FN void f512_body(const F512Args& a) {
 
                 if (rg_on) {
                     if constexpr (USE_FP8) {
+                        u32 raw[4], nxt[4];
+                        auto ld_v = [&](u32 dst[4], u32 dp) {
+                            attn_ldm_x4_ts(dst, vtile + f512_swz8(lane, dw * 8u + dp));
+                        };
+                        ld_v(raw, 0u);
 #pragma unroll
                         for (u32 dp = 0u; dp < F512_DT / 2u; dp++) {
-                            u32 raw[4];
-                            attn_ldm_x4_ts(raw, vtile + f512_swz8(lane, dw * 8u + dp));
+                            if (dp + 1u < F512_DT / 2u) ld_v(nxt, dp + 1u);
                             u32 vb0[2] = {__byte_perm(raw[0], raw[1], 0x6420u), __byte_perm(raw[2], raw[3], 0x6420u)};
                             f512_mma_fp8(o_acc[dp * 2u], p_a, vb0);
                             u32 vb1[2] = {__byte_perm(raw[0], raw[1], 0x7531u), __byte_perm(raw[2], raw[3], 0x7531u)};
                             f512_mma_fp8(o_acc[dp * 2u + 1u], p_a, vb1);
+                            if (dp + 1u < F512_DT / 2u) {
+                                raw[0] = nxt[0]; raw[1] = nxt[1]; raw[2] = nxt[2]; raw[3] = nxt[3];
+                            }
                         }
                     } else {
                         u32 mi = lane >> 3u;
                         u32 vr = (mi & 1u) * 8u + (lane & 7u);
+                        u32 vb[4], vbn[4];
+                        auto ld_v = [&](u32 dst[4], u32 dp) {
+                            u32 ch = dw * 16u + dp * 2u + (mi >> 1u);
+                            attn_ldm_x4_ts(dst, vtile + f512_swz16(vr, ch));
+                        };
+                        ld_v(vb, 0u);
 #pragma unroll
                         for (u32 dp = 0u; dp < F512_DT / 2u; dp++) {
-                            u32 vb[4];
-                            u32 ch = dw * 16u + dp * 2u + (mi >> 1u);
-                            attn_ldm_x4_ts(vb, vtile + f512_swz16(vr, ch));
+                            if (dp + 1u < F512_DT / 2u) ld_v(vbn, dp + 1u);
                             mma::mma_bf16_m16n8k16(o_acc[dp * 2u], p_a, vb);
                             mma::mma_bf16_m16n8k16(o_acc[dp * 2u + 1u], p_a, vb + 2u);
+                            if (dp + 1u < F512_DT / 2u) {
+                                vb[0] = vbn[0]; vb[1] = vbn[1]; vb[2] = vbn[2]; vb[3] = vbn[3];
+                            }
                         }
                     }
                 }
@@ -522,10 +554,14 @@ TESSERA_FN void f512_body(const F512Args& a) {
             }
         }
 
-        if (ui + 1u == n_uniq) TESSERA_PDL_GO();
-        if (r0 < a.rows && sm.slot_s[ql0] == slot) f512_store_row<USE_FP8>(a, o_acc, 0u, r0, hq, dw, t, m0, l0);
-        if (r1 < a.rows && sm.slot_s[ql1] == slot) f512_store_row<USE_FP8>(a, o_acc, 2u, r1, hq, dw, t, m1, l1);
-        if (ui + 1u < n_uniq) __syncthreads();
+        bool last = (sm.cur_ui + 1u == sm.n_uniq);
+        if (last) TESSERA_PDL_GO();
+        if (ql0 < live_q && sm.slot_s[ql0] == slot) f512_store_row<USE_FP8>(a, o_acc, 0u, q0 + ql0, hq, dw, t, m0, l0);
+        if (ql1 < live_q && sm.slot_s[ql1] == slot) f512_store_row<USE_FP8>(a, o_acc, 2u, q0 + ql1, hq, dw, t, m1, l1);
+        if (last) break;
+        __syncthreads();
+        if (tid == 0u) sm.cur_ui++;
+        __syncthreads();
     }
 }
 

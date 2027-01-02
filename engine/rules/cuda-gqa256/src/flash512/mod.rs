@@ -17,7 +17,7 @@ const THREADS: usize = 256;
 const BF16_BK: usize = 16;
 const FP8_BK: usize = 32;
 const BF16_SMEM: usize = 41_984;
-const FP8_SMEM: usize = 50_176;
+const FP8_SMEM: usize = 49_920;
 
 const PREFILL_SOURCE: &str = include_str!("prefill.cu");
 
@@ -28,6 +28,7 @@ tessera_lower::knob_table! {
     min_rows = 16, knob 1..=128;
     min_blocks, knob 1..=2, unset;
     fp8_min_blocks, knob 1..=2, unset;
+    fp8_min_blocks = 2, chip "sm_89";
 }
 
 fn f512_entry(kv: &str, fp8_mma: bool, x_bf16: bool, y_bf16: bool) -> Option<&'static str> {
@@ -77,6 +78,7 @@ struct Flash512 {
     scale: f32,
     window: (usize, usize),
     fp8_mma: bool,
+    need_mxfp8: bool,
     min_blocks: Option<u32>,
     x_bf16: bool,
     y_bf16: bool,
@@ -121,7 +123,7 @@ fn pf_needs(k: &Flash512) -> Needs {
     Needs {
         dynamic_shared: k.smem(),
         bf16_tile: true,
-        mxfp8_tile: k.fp8_mma,
+        mxfp8_tile: k.need_mxfp8,
         ..needs(Backend::Cuda, 0, THREADS)
     }
 }
@@ -261,6 +263,7 @@ fn f512_check(tree: &Tree, at: T, fallback: bool) -> Option<Result<Vec<Draft>, S
         return Some(Err("flash512 geometry exceeds u32 launch bounds".into()));
     }
     let fp8_mma = is_fp8 && !fallback;
+    let sm89_fp8 = tessera_device::sm_arch(&tree.chip) == Some(89);
     let (x_bf16, y_bf16) = (q_form.name() == "bf16", y_form.name() == "bf16");
     let Some(entry) = f512_entry(kv_form.name(), fp8_mma, x_bf16, y_bf16) else {
         return Some(Err(format!(
@@ -285,6 +288,7 @@ fn f512_check(tree: &Tree, at: T, fallback: bool) -> Option<Result<Vec<Draft>, S
         scale: a.scale,
         window,
         fp8_mma,
+        need_mxfp8: fp8_mma && !sm89_fp8,
         min_blocks: min_blocks.map(|v| v as u32),
         x_bf16,
         y_bf16,
