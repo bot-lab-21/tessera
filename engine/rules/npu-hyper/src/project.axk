@@ -1,0 +1,184 @@
+# Multiplies rows by columns, with optional RMS, scale and bias.
+kernel hyper_project
+
+param n_cores = 1 in [1, 4]
+param rows = 1
+param k = 24
+param n = 64
+param rms = 0 in [0, 1]
+# Columns for each scale. The last scale has the rest.
+param span = 4
+param scales = 0
+param fp32_x = 1 in [0, 1]
+param fp32_w = 1 in [0, 1]
+param fp32_s = 1 in [0, 1]
+param fp32_b = 1 in [0, 1]
+param fp32_out = 1 in [0, 1]
+# Elements of one product, and the rows of one segment.
+param tile_n = 1024 in 16..=65536 step 16
+param tile_m = 4 in 1..=1024
+# Widest row that a sum job reads.
+param sum_n = 128 in 16..=65536
+# Loaded tiles in OCM.
+param ahead = 4 in 1..=64
+
+cores n_cores
+assert k >= cores, "each core must have a column"
+
+if fp32_x == 1 {
+    input x fp32[rows, n]
+} else {
+    input x bf16[rows, n]
+}
+if fp32_w == 1 {
+    input w fp32[k, n]
+} else {
+    input w bf16[k, n]
+}
+if scales > 0 {
+    if fp32_s == 1 {
+        input scale fp32[scales]
+    } else {
+        input scale bf16[scales]
+    }
+    if fp32_b == 1 {
+        input bias fp32[1, k]
+    } else {
+        input bias bf16[1, k]
+    }
+}
+if fp32_out == 1 {
+    output out fp32[rows, k]
+} else {
+    output out bf16[rows, k]
+}
+
+const unity32 = teng.fp32(1.0)
+const zero32 = teng.fp32(0.0)
+include "constants"
+include "common.axk"
+
+let r_start = 0
+let r_end = rows
+let least_rows = rows
+let units = min(4, div_ceil(n, tile_n))
+let tiles = div_ceil(n, tile_n)
+let k_start = core * k / cores
+let own = (core + 1) * k / cores - k_start
+let own_pad = div_ceil(own, 16) * 16
+
+# Adds a * b. A part beat needs another job.
+def add_product(to, a, b, len, unit) {
+    let full = len / 8 * 8
+    if full > 0 {
+        to[:, ..full] = teng.mul_add(a[:, ..full], b[:, ..full], to[:, ..full]) on teng[unit]
+    }
+    if len > full {
+        to[:, full..len] = teng.mul_add(a[:, full..len], b[:, full..len], to[:, full..len]) on teng[unit]
+    }
+}
+
+# The first tile of each unit starts the sums.
+def product(to, a, b, tile, len, zero) {
+    let unit = tile % units
+    if tile < units && len == tile_n {
+        to[:] = teng.mul(a, b) on teng[unit]
+    } else {
+        if tile < units {
+            to[:] = teng.min(zero, zero) on teng[unit]
+        }
+        add_product(to, a, b, len, unit)
+    }
+}
+
+def products(xs, ws, acc, squares, moves, at, m) {
+    zero = load zero32
+    for tile in 0..tiles {
+        let c0 = tile * tile_n
+        let len = min(tile_n, n - c0)
+        let slot = tile % ahead
+        let u = tile % units
+        load_rows(xs[slot], x, n, fp32_x, 0, moves, at, m, c0, len, tile % 2)
+        ws[slot][:, ..len] = load w[k_start..+own, c0..+len] on sdma[(tile + 1) % 2]
+        for r in 0..m {
+            product(acc[u][r * own..+own, :], ws[slot], xs[slot][r..+1, :], tile, len, zero)
+        }
+        if rms == 1 {
+            product(squares[u], xs[slot], xs[slot], tile, len, zero)
+        }
+    }
+}
+
+def with_x(xs, acc, squares, moves, at, m) {
+    if fp32_w == 1 {
+        buffer ws[ahead] fp32[own, tile_n]
+        products(xs, ws, acc, squares, moves, at, m)
+    } else {
+        buffer ws[ahead] bf16[own, tile_n]
+        products(xs, ws, acc, squares, moves, at, m)
+    }
+}
+
+def results(to, acc, squares, factors, offsets, one32, moves, at, m) {
+    buffer sums[units] fp32[m, own_pad]
+    for u in 0..units {
+        sum_rows(sums[u], acc[u], m, own, tile_n, sum_n, u)
+    }
+    join_parts(sums, units)
+    if rms == 1 {
+        buffer totals[units] fp32[1, div_ceil(m, 16) * 16]
+        for u in 0..units {
+            sum_rows(totals[u], squares[u], 1, m, tile_n, sum_n, u)
+        }
+        join_parts(totals, units)
+        divide_by_rms(sums[0], totals[0], m)
+    }
+    if scales > 0 {
+        to[:] = teng.mul_add(sums[0], factors, offsets) on teng[0]
+    } else {
+        to[:] = teng.mul(sums[0], one32) on teng[0]
+    }
+    store_rows(out, to, k, fp32_out, 1, moves, at, m, 0, m, k_start, own, 0)
+}
+
+def load_factors(to, one32) {
+    if fp32_s == 1 {
+        for j in 0..own {
+            to[:, j..+1] = load scale[min((k_start + j) / span, scales - 1)..+1] on sdma[j % 2]
+        }
+    } else {
+        buffer short bf16[1, own_pad]
+        for j in 0..own {
+            short[:, j..+1] = load scale[min((k_start + j) / span, scales - 1)..+1] on sdma[j % 2]
+        }
+        to[:] = teng.mul(short, one32) on teng[0]
+    }
+}
+
+def block(moves, at, m, tile) {
+    one32 = load unity32
+    buffer acc[units] fp32[m * own, tile_n]
+    buffer squares[units] fp32[m * rms + (rms == 0), tile_n * rms + 16 * (rms == 0)]
+    buffer factors fp32[1, own_pad]
+    buffer offsets fp32[1, own_pad]
+    if scales > 0 {
+        load_factors(factors, one32)
+        load_small(offsets, bias, k, fp32_b, 0, 0, 0, 1, k_start, own, own_pad, one32)
+    }
+    if fp32_x == 1 {
+        buffer xs[ahead] fp32[m, tile_n]
+        with_x(xs, acc, squares, moves, at, m)
+    } else {
+        buffer xs[ahead] bf16[m, tile_n]
+        with_x(xs, acc, squares, moves, at, m)
+    }
+    if fp32_out == 1 {
+        buffer to fp32[m, own_pad]
+        results(to, acc, squares, factors, offsets, one32, moves, at, m)
+    } else {
+        buffer to bf16[m, own_pad]
+        results(to, acc, squares, factors, offsets, one32, moves, at, m)
+    }
+}
+
+all_rows(0)

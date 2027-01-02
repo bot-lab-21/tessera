@@ -1,0 +1,211 @@
+# Sums the gated streams, with an optional RMS norm.
+kernel hyper_mix
+
+param n_cores = 1 in [1, 4]
+param rows = 1
+# Streams of each row.
+param count = 4
+param n = 64
+# 1: one gate for each element, and a mean.
+param wide = 0 in [0, 1]
+# Distance between row gates, and the first gate.
+param stride = 4
+param start = 0
+param sigmoid = 0 in [0, 1]
+param norm = 0 in [0, 1]
+param fp32_h = 1 in [0, 1]
+param fp32_g = 1 in [0, 1]
+param fp32_k = 1 in [0, 1]
+param fp32_out = 1 in [0, 1]
+# 1: cores share the columns. 0: cores share the rows.
+param by_columns = 0 in [0, 1]
+# Columns and rows of one segment.
+param tile_n = 1024 in 16..=65536 step 16
+param tile_m = 4 in 1..=1024
+# Widest row that a sum job reads.
+param sum_n = 128 in 16..=65536
+# TENG units that share the columns of a segment.
+param parts = 4 in 1..=4
+
+cores n_cores
+assert norm == 0 || (n % 16 == 0 && tile_n >= n), "a norm needs full rows"
+assert wide == 0 || sigmoid == 1, "these gates have a sigmoid"
+
+if fp32_h == 1 {
+    input hyper fp32[rows, count * n]
+} else {
+    input hyper bf16[rows, count * n]
+}
+let g_row = wide * (count * n) + (1 - wide) * stride
+if fp32_g == 1 {
+    input gates fp32[rows, g_row]
+} else {
+    input gates bf16[rows, g_row]
+}
+if norm == 1 {
+    if fp32_k == 1 {
+        input gain fp32[n]
+    } else {
+        input gain bf16[n]
+    }
+}
+if fp32_out == 1 {
+    output out fp32[rows, n]
+} else {
+    output out bf16[rows, n]
+}
+
+const unity32 = teng.fp32(1.0)
+if sigmoid == 1 {
+    const exp2_table = teng.exp2_table()
+}
+include "constants"
+include "common.axk"
+
+let g_pad = div_ceil(count, 16) * 16
+let tiles = div_ceil(n, tile_n)
+let own_rows = by_columns == 0
+let r_start = core * rows / cores * own_rows
+let r_end = (core + 1) * rows / cores * own_rows + rows * by_columns
+let least_rows = rows / cores * own_rows + rows * by_columns
+let t_start = core * tiles / cores * by_columns
+let t_end = (core + 1) * tiles / cores * by_columns + tiles * own_rows
+
+# Sums h[t] * gate[t] in columns from..to.
+def add_streams(acc, h, gate, from, to, unit) {
+    acc[:, from..to] = teng.mul(h[0][:, from..to], gate[:, ..1]) on teng[unit]
+    for t in 1..count {
+        acc[:, from..to] = teng.mul_add(h[t][:, from..to], gate[:, t..+1], acc[:, from..to]) on teng[unit]
+    }
+}
+
+# Sums h[t] * sigmoid(g[t]). Each unit has whole streams.
+def add_gated(acc, h, g, one32, log_rate, exp2, m, pad) {
+    buffer term[count] fp32[m, pad]
+    for t in 0..count {
+        let unit = t % parts
+        term[t][:] = teng.exp2(exp2, g[t], log_rate) on teng[unit]
+        term[t][:] = teng.add(term[t], one32) on teng[unit]
+        if t == 0 {
+            acc[:] = teng.div(h[t], term[t]) on teng[unit]
+        } else {
+            term[t][:] = teng.div(h[t], term[t]) on teng[unit]
+            acc[:] = teng.add(acc, term[t]) on teng[unit]
+        }
+    }
+}
+
+# Divides each row by its RMS and applies the gains.
+def normalize(to, acc, k, m) {
+    buffer totals[parts] fp32[1, div_ceil(m, 16) * 16]
+    buffer squares[parts] fp32[m, n]
+    for p in 0..parts {
+        let from = n / 16 * p / parts * 16
+        let end = n / 16 * (p + 1) / parts * 16
+        let here = squares[p][:, ..end - from]
+        here[:] = teng.mul(acc[:, from..end], acc[:, from..end]) on teng[p]
+        sum_rows(totals[p], here, 1, m, end - from, sum_n, p)
+    }
+    join_parts(totals, parts)
+    divide_by_rms(acc, totals[0], m)
+    for r in 0..m {
+        to[r..+1, :] = teng.mul(acc[r..+1, :], k) on teng[r % parts]
+    }
+}
+
+def narrow(to, acc, scale, pad) {
+    for p in 0..parts {
+        let from = pad / 16 * p / parts * 16
+        let end = pad / 16 * (p + 1) / parts * 16
+        if end > from {
+            to[:, from..end] = teng.mul(acc[:, from..end], scale) on teng[p]
+        }
+    }
+}
+
+def finish(to, acc, one32, moves, at, m, c0, len, pad) {
+    if norm == 1 {
+        if fp32_k == 1 {
+            buffer k fp32[1, n]
+            k[0, :] = load gain[:] on sdma[1]
+            normalize(to, acc, k, m)
+        } else {
+            buffer k bf16[1, n]
+            k[0, :] = load gain[:] on sdma[1]
+            normalize(to, acc, k, m)
+        }
+    } else {
+        if wide == 1 {
+            by_count = load inv_count
+            narrow(to, acc, by_count, pad)
+        } else {
+            narrow(to, acc, one32, pad)
+        }
+    }
+    for r in 0..m {
+        store_rows(out, to, n, fp32_out, 2, moves, at, m, r, 1, c0, len, r % 2)
+    }
+}
+
+def load_streams(to, from, is_fp32, word, moves, at, m, c0, len) {
+    for t in 0..count {
+        load_rows(to[t], from, count * n, is_fp32, word, moves, at, m, t * n + c0, len, t % 2)
+    }
+}
+
+def with_wide(acc, h, g, one32, moves, at, m, c0, len, pad) {
+    load_streams(g, gates, fp32_g, 1, moves, at, m, c0, len)
+    exp2 = load exp2_table
+    rate = load log_rate
+    add_gated(acc, h, g, one32, rate, exp2, m, pad)
+}
+
+def with_streams(acc, h, one32, moves, at, m, c0, len, pad) {
+    load_streams(h, hyper, fp32_h, 0, moves, at, m, c0, len)
+    if wide == 1 {
+        if fp32_g == 1 {
+            buffer g[count] fp32[m, pad]
+            with_wide(acc, h, g, one32, moves, at, m, c0, len, pad)
+        } else {
+            buffer g[count] bf16[m, pad]
+            with_wide(acc, h, g, one32, moves, at, m, c0, len, pad)
+        }
+    } else {
+        buffer gate fp32[m, g_pad]
+        load_small(gate, gates, g_row, fp32_g, 1, moves, at, m, start, count, g_pad, one32)
+        squash(gate, sigmoid, one32)
+        for p in 0..parts {
+            let from = pad / 16 * p / parts * 16
+            let end = pad / 16 * (p + 1) / parts * 16
+            if end > from {
+                add_streams(acc, h, gate, from, end, p)
+            }
+        }
+    }
+}
+
+def block(moves, at, m, tile) {
+    let c0 = tile * tile_n
+    let len = min(tile_n, n - c0)
+    let pad = div_ceil(len, 16) * 16
+    one32 = load unity32
+    buffer acc fp32[m, pad]
+    if fp32_h == 1 {
+        buffer h[count] fp32[m, pad]
+        with_streams(acc, h, one32, moves, at, m, c0, len, pad)
+    } else {
+        buffer h[count] bf16[m, pad]
+        with_streams(acc, h, one32, moves, at, m, c0, len, pad)
+    }
+    if fp32_out == 1 {
+        buffer to fp32[m, pad]
+        finish(to, acc, one32, moves, at, m, c0, len, pad)
+    } else {
+        buffer to bf16[m, pad]
+        finish(to, acc, one32, moves, at, m, c0, len, pad)
+    }
+}
+
+for tile in t_start..t_end {
+    all_rows(tile)
+}

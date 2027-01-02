@@ -280,6 +280,7 @@ for offline analysis.
 <tr><td>&emsp;&emsp;<a href="engine/rules/metal-trellis">metal-trellis/</a></td><td>tessera-metal-trellis</td><td>Metal dense and picked trellis matmuls, registered as lowering rules</td></tr>
 <tr><td>&emsp;&emsp;<a href="engine/rules/metal-trellis-a8">metal-trellis-a8/</a></td><td>tessera-metal-trellis-a8</td><td>Metal int8 activation prefill for rotated pmul1x-f16 trellis on tensor ops</td></tr>
 <tr><td>&emsp;&emsp;<a href="engine/rules/metal-trellis-pg">metal-trellis-pg/</a></td><td>tessera-metal-trellis-pg</td><td>Metal 4 picked-group trellis tensor-op and split-NR lowering rules</td></tr>
+<tr><td>&emsp;&emsp;<a href="engine/rules/npu-hyper">npu-hyper/</a></td><td>tessera-npu-hyper</td><td>NPU rules for hyper-connections with any number of streams</td></tr>
 <tr><td>&emsp;&emsp;<a href="engine/rules/p2p-ce">p2p-ce/</a></td><td>tessera-p2p-ce</td><td>Copy-Engine DMA collectives, pluggable wire codecs and grid sums</td></tr>
 <tr><td>&emsp;&emsp;<a href="engine/rules/resident">resident/</a></td><td>tessera-resident</td><td>Runs one persistent kernel per rank, with its host proxy</td></tr>
 <tr><td>&emsp;&emsp;<a href="engine/rules/rocm-dflash">rocm-dflash/</a></td><td>tessera-rocm-dflash</td><td>ROCm fused DFlash bridge and refine kernels</td></tr>

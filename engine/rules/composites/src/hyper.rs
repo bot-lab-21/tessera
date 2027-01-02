@@ -81,6 +81,19 @@ pub fn residual(tree: &Tree, at: T) -> Option<Residual> {
     None
 }
 
+/// Matches `comb @ streams` at `at`. Returns `comb` and the streams.
+pub fn mixed_streams(tree: &Tree, at: T) -> Option<(T, T)> {
+    let &[comb, swapped] = tree.inner(at, &Term::Op(Op::Matmul))? else {
+        return None;
+    };
+    let streams = unswapped(tree, swapped)?;
+    let shape = &tree.node(streams).shape;
+    let axis = shape.len().checked_sub(2)?;
+    let square = [&shape[..=axis], &shape[axis..=axis]].concat();
+    (tree.node(comb).shape[..] == square[..] && tree.node(at).shape == *shape)
+        .then_some((comb, streams))
+}
+
 /// `mag * sigmoid(rate * x) + shift`.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Squash {
@@ -101,7 +114,7 @@ pub struct Gates {
 }
 
 /// The input and function of an unshared sigmoid chain.
-fn squashed(tree: &Tree, t: T) -> Option<(T, Squash)> {
+pub fn squashed(tree: &Tree, t: T) -> Option<(T, Squash)> {
     let mut at = tree.strip_reshapes(t);
     let mut scalar = |want: fn(&Stage) -> Option<f32>, none: f32| {
         let node = tree.node(at);

@@ -1,0 +1,142 @@
+# Adds gated y to each stream, or to mixed streams.
+kernel hyper_update
+
+param n_cores = 1 in [1, 4]
+param rows = 1
+# Streams of each row.
+param count = 4
+param n = 64
+# Distance between row gates, and the first gate.
+param stride = 4
+param start = 0
+param sigmoid = 0 in [0, 1]
+param mixed = 0 in [0, 1]
+param fp32_h = 1 in [0, 1]
+param fp32_y = 1 in [0, 1]
+param fp32_g = 1 in [0, 1]
+param fp32_c = 1 in [0, 1]
+param fp32_out = 1 in [0, 1]
+# 1: cores share the columns. 0: cores share the rows.
+param by_columns = 0 in [0, 1]
+# Columns and rows of one segment.
+param tile_n = 1024 in 16..=65536 step 16
+param tile_m = 4 in 1..=1024
+
+cores n_cores
+
+if fp32_h == 1 {
+    input hyper fp32[rows, count * n]
+} else {
+    input hyper bf16[rows, count * n]
+}
+if fp32_y == 1 {
+    input y fp32[rows, n]
+} else {
+    input y bf16[rows, n]
+}
+if fp32_g == 1 {
+    input gates fp32[rows, stride]
+} else {
+    input gates bf16[rows, stride]
+}
+if mixed == 1 {
+    if fp32_c == 1 {
+        input comb fp32[rows, count * count]
+    } else {
+        input comb bf16[rows, count * count]
+    }
+}
+if fp32_out == 1 {
+    output next fp32[rows, count * n]
+} else {
+    output next bf16[rows, count * n]
+}
+
+const unity32 = teng.fp32(1.0)
+if sigmoid == 1 {
+    const exp2_table = teng.exp2_table()
+}
+include "constants"
+include "common.axk"
+
+let units = min(4, count)
+let g_pad = div_ceil(count, 16) * 16
+let c_pad = div_ceil(count * count, 16) * 16
+let tiles = div_ceil(n, tile_n)
+let own_rows = by_columns == 0
+let r_start = core * rows / cores * own_rows
+let r_end = (core + 1) * rows / cores * own_rows + rows * by_columns
+let least_rows = rows / cores * own_rows + rows * by_columns
+let t_start = core * tiles / cores * by_columns
+let t_end = (core + 1) * tiles / cores * by_columns + tiles * own_rows
+
+def store_sum(to, ys, gate, base, moves, at, m, c0, len, i) {
+    to[:] = teng.mul_add(ys, gate[:, i..+1], base) on teng[i % units]
+    store_rows(next, to, count * n, fp32_out, 4, moves, at, m, 0, m, i * n + c0, len, i % 2)
+}
+
+def finish(ys, gate, base, moves, at, m, c0, len, pad) {
+    for i in 0..count {
+        if fp32_out == 1 {
+            buffer to fp32[m, pad]
+            store_sum(to, ys, gate, base[i], moves, at, m, c0, len, i)
+        } else {
+            buffer to bf16[m, pad]
+            store_sum(to, ys, gate, base[i], moves, at, m, c0, len, i)
+        }
+    }
+}
+
+def with_rows(h, ys, gate, one32, moves, at, m, c0, len, pad) {
+    for t in 0..count {
+        load_rows(h[t], hyper, count * n, fp32_h, 0, moves, at, m, t * n + c0, len, t % 2)
+    }
+    if mixed == 1 {
+        buffer parts fp32[m, c_pad]
+        let all = count * count
+        load_small(parts, comb, all, fp32_c, 3, moves, at, m, 0, all, c_pad, one32)
+        buffer acc[count] fp32[m, pad]
+        for i in 0..count {
+            let u = i % units
+            acc[i][:] = teng.mul(h[0], parts[:, i * count..+1]) on teng[u]
+            for t in 1..count {
+                acc[i][:] = teng.mul_add(h[t], parts[:, i * count + t..+1], acc[i]) on teng[u]
+            }
+        }
+        finish(ys, gate, acc, moves, at, m, c0, len, pad)
+    } else {
+        finish(ys, gate, h, moves, at, m, c0, len, pad)
+    }
+}
+
+def with_y(ys, gate, one32, moves, at, m, c0, len, pad) {
+    load_rows(ys, y, n, fp32_y, 1, moves, at, m, c0, len, 1)
+    if fp32_h == 1 {
+        buffer h[count] fp32[m, pad]
+        with_rows(h, ys, gate, one32, moves, at, m, c0, len, pad)
+    } else {
+        buffer h[count] bf16[m, pad]
+        with_rows(h, ys, gate, one32, moves, at, m, c0, len, pad)
+    }
+}
+
+def block(moves, at, m, tile) {
+    let c0 = tile * tile_n
+    let len = min(tile_n, n - c0)
+    let pad = div_ceil(len, 16) * 16
+    one32 = load unity32
+    buffer gate fp32[m, g_pad]
+    load_small(gate, gates, stride, fp32_g, 2, moves, at, m, start, count, g_pad, one32)
+    squash(gate, sigmoid, one32)
+    if fp32_y == 1 {
+        buffer ys fp32[m, pad]
+        with_y(ys, gate, one32, moves, at, m, c0, len, pad)
+    } else {
+        buffer ys bf16[m, pad]
+        with_y(ys, gate, one32, moves, at, m, c0, len, pad)
+    }
+}
+
+for tile in t_start..t_end {
+    all_rows(tile)
+}

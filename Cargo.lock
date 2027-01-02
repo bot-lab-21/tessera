@@ -4699,6 +4699,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "tessera-npu-hyper"
+version = "0.1.0"
+dependencies = [
+ "tessera-ax8860-axk",
+ "tessera-composites",
+ "tessera-graph",
+ "tessera-interp",
+ "tessera-lower",
+ "tessera-testkit",
+ "tessera-trace",
+]
+
+[[package]]
 name = "tessera-overlay"
 version = "0.1.0"
 dependencies = [
@@ -5147,6 +5160,7 @@ dependencies = [
  "tessera-metal-mhc",
  "tessera-metal-trellis",
  "tessera-metal-trellis-pg",
+ "tessera-npu-hyper",
  "tessera-rocm-dflash",
  "tessera-rocm-kernels",
  "tessera-rocm-linear",

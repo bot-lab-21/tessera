@@ -44,7 +44,9 @@ fn decoder_device_match() {
     let g = stepper::<Norm, Swiglu>(&cfg);
     let lo = |s, r| {
         let p = lower(&g, 0, &[(Seqs, s), (Rows, r), (Ctx, 16)], &dev).unwrap();
-        assert!(p.steps.iter().all(|st| st.rule.starts_with("ax8860_")));
+        let npu = ["ax8860_", "npu_"];
+        let on_npu = |rule: &str| npu.iter().any(|name| rule.starts_with(name));
+        assert!(p.steps.iter().all(|st| on_npu(st.rule)));
         p
     };
     let (p0, mut w) = (lo(4, 4), weights(&g, &mut Noise(7)));

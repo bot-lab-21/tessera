@@ -1,0 +1,128 @@
+# Loops over rows, sums of rows, and stream gates.
+
+# Loads rows. With `moves`, `at` has the byte offsets.
+def load_rows(to, from, row, is_fp32, word, moves, at, m, c0, len, unit) {
+    if moves == 0 {
+        to[:, ..len] = load from[at..+m, c0..+len] on sdma[unit]
+    } else {
+        if is_fp32 == 1 {
+            let here = fp32[m, row] at from[r_start.., :] + at[word]
+            to[:, ..len] = load here[:, c0..+len] on sdma[unit]
+        } else {
+            let here = bf16[m, row] at from[r_start.., :] + at[word]
+            to[:, ..len] = load here[:, c0..+len] on sdma[unit]
+        }
+    }
+}
+
+# Stores h rows from row r of a block.
+def store_rows(to, from, row, is_fp32, word, moves, at, m, r, h, c0, len, unit) {
+    if moves == 0 {
+        to[at + r..+h, c0..+len] = store from[r..+h, ..len] on sdma[unit]
+    } else {
+        if is_fp32 == 1 {
+            let here = fp32[m, row] at to[r_start.., :] + at[word]
+            here[r..+h, c0..+len] = store from[r..+h, ..len] on sdma[unit]
+        } else {
+            let here = bf16[m, row] at to[r_start.., :] + at[word]
+            here[r..+h, c0..+len] = store from[r..+h, ..len] on sdma[unit]
+        }
+    }
+}
+
+# Runs `block` on all rows. Equal blocks share one program.
+def all_rows(tile) {
+    let all = r_end - r_start
+    let full = all / tile_m
+    if full < 2 {
+        for b in 0..div_ceil(all, tile_m) {
+            segment {
+                block(0, r_start + b * tile_m, min(tile_m, all - b * tile_m), tile)
+            }
+        }
+    } else {
+        let steps = s32[full + 1, 8] of step_words[..(full + 1) * 8]
+        segment {
+            keep buffer at s32[8]
+            at[:] = load steps[0, :] on sdma[0]
+        }
+        # Cores with one more pass use the second flag.
+        segment until at[6 + full - least_rows / tile_m] {
+            block(1, at, tile_m, tile)
+            let next = s32[8] at steps + at[5]
+            at[:] = load next on sdma[0]
+        }
+        if all > full * tile_m {
+            segment {
+                block(0, r_start + full * tile_m, all - full * tile_m, tile)
+            }
+        }
+    }
+}
+
+# Loads small rows as fp32.
+def load_small(to, from, row, is_fp32, word, moves, at, m, c0, len, pad, one32) {
+    if is_fp32 == 1 {
+        load_rows(to, from, row, 1, word, moves, at, m, c0, len, 0)
+    } else {
+        buffer short bf16[m, pad]
+        load_rows(short, from, row, 0, word, moves, at, m, c0, len, 0)
+        to[:] = teng.mul(short, one32) on teng[0]
+    }
+}
+
+# Applies the optional scaled sigmoid.
+def squash(gate, sigmoid, one32) {
+    if sigmoid == 1 {
+        exp2 = load exp2_table
+        rate = load log_rate
+        top = load mag
+        add = load shift
+        gate[:] = teng.exp2(exp2, gate, rate) on teng[0]
+        gate[:] = teng.add(gate, one32) on teng[0]
+        gate[:] = teng.div(top, gate) on teng[0]
+        gate[:] = teng.add(gate, add) on teng[0]
+    }
+}
+
+# Sums the rows of `from` and changes `from`.
+def sum_rows(to, from, m, each, width, sum_n, unit) {
+    if width > sum_n && width % 32 == 0 {
+        let half = width / 2
+        from[:, ..half] = teng.add(from[:, ..half], from[:, half..width]) on teng[unit]
+        sum_rows(to, from, m, each, half, sum_n, unit)
+    } else {
+        for r in 0..m {
+            let column = fp32[div_ceil(each, 16) * 16, 1] of to[r..+1, :]
+            # A sum job has 2 to 8 rows.
+            for g in 0..div_ceil(each, 8) {
+                let count = min(8, each - g * 8)
+                let here = from[r * each + g * 8..+count, ..width]
+                if count > 1 {
+                    column[g * 8..+count, :] = teng.sum(here) on teng[unit]
+                } else {
+                    buffer two fp32[2, 1]
+                    two[:] = teng.sum(fp32[2, width / 2] of here) on teng[unit]
+                    column[g * 8..+1, :] = teng.add(two[..1, :], two[1.., :]) on teng[unit]
+                }
+            }
+        }
+    }
+}
+
+# parts[0] = the sum of all parts.
+def join_parts(parts, count) {
+    for p in 1..count {
+        parts[0][:] = teng.add(parts[0], parts[p]) on teng[0]
+    }
+}
+
+# row = row / sqrt(sum + eps)
+def divide_by_rms(row, sum, m) {
+    inv = load inv_width
+    least = load eps
+    sum[:] = teng.mul_add(sum, inv, least) on teng[0]
+    sum[:] = teng.sqrt(sum) on teng[0]
+    sum[:] = teng.reciprocal(sum) on teng[0]
+    row[:] = teng.mul(row, (fp32[div_ceil(m, 16) * 16, 1] of sum)[..m, :]) on teng[0]
+}
