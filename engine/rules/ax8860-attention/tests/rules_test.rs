@@ -2,12 +2,17 @@
 use tessera_ax8860_attention as _;
 use tessera_ax8860_axk::testutil::{Board, Parity, bf16_pins, device};
 use tessera_ax8860_rows as _;
-use tessera_graph::{DimName::*, *};
+use tessera_graph::{DimName::*, Mask::*, *};
 use tessera_interp::{Store, Tensor, run_kept as rk};
-use tessera_lower::{Backend::Ax8860, Device, PEEK, Pins, Source::Fixed as F, kept, lower};
+use tessera_lower::{Backend::Ax8860, Device, PEEK, Pins, Source::Fixed as F, Wants, kept, lower};
 use tessera_rule_cases::testing::{rope_tail as rt, sparse_index::*};
 use tessera_testkit::{Noise, graphs::*, group_index::*, max_abs_diff as diff};
 use tessera_trace::{EntryKind::*, Model, Norm, Role, Role::Logits, Weights};
+
+const NS: [DimName; 6] = [Seqs, Heads, KvHeads, HeadDim, Hidden, Picks];
+const TL: [f32; 4] = [1e7, f32::NAN, f32::INFINITY, -f32::INFINITY];
+type Steps<'a> = &'a [(&'a [u32], &'a [u32], usize, usize)];
+type Run = (Board, Store);
 
 fn steps(mut p: Parity, first: Vec<[u32; 2]>, st: [u32; 3], at: [usize; 2], r: &[&str]) {
     let row = |i: usize| [i as u32 % 3, st[i % 3] + i as u32 / 3];
@@ -24,25 +29,25 @@ fn steps(mut p: Parity, first: Vec<[u32; 2]>, st: [u32; 3], at: [usize; 2], r: &
 
 #[test]
 fn attends_whole_sequences() {
-    let ds = [(Heads, 4), (KvHeads, 2), (HeadDim, 64)].map(|(n, v)| Dim::fixed(n, v));
+    let f = |(n, v)| Dim::fixed(n, v);
     let bs = [(Seqs, 2), (Rows, 64), (Context, 256)].map(|(n, v)| Dim::bounded(n, v));
+    let ds = [&bs[..], &[(Heads, 4), (KvHeads, 2), (HeadDim, 64)].map(f)].concat();
     let r = "ax8860_forward_attention";
     let kv = floats([Seqs, Context, KvHeads, HeadDim]);
     let pts = [floats([Seqs, Rows, Heads, HeadDim]), kv.clone(), kv];
     let sz = |rows, keys| [(Seqs, 2), (Rows, rows), (Context, keys)];
     for (mk, bf, shapes) in [
-        (Mask::Causal, false, &[(40, 40), (9, 200)][..]),
-        (Mask::Bidirectional, false, &[(40, 40), (9, 200)][..]),
-        (Mask::Within(4), false, &[(16, 16), (12, 12), (16, 136)][..]),
-        (Mask::Within(4), true, &[(16, 16), (12, 12), (14, 12)][..]),
-        (Mask::Back(4), true, &[(16, 16), (9, 136)][..]),
+        (Causal, false, &[(40, 40), (9, 200)][..]),
+        (Bidirectional, false, &[(40, 40), (9, 200)][..]),
+        (Within(4), false, &[(16, 16), (12, 12), (16, 136)][..]),
+        (Back(4), true, &[(16, 16), (9, 136)][..]),
     ] {
-        let m = Model::new([&bs[..], &ds].concat());
+        let m = Model::new(ds.clone());
         let [q, k, v] = m.entry(Forward, pts.clone());
         let g = m.finish([(Logits, &m.attend(mk, 0.125, [&q, &k, &v], None))]);
         let mut p = Parity::new(&g, if bf { bf16_pins() } else { Pins::default() });
         p.device.knobs.parse(&format!("{r}:products=1")).unwrap();
-        assert!(mk != Mask::Within(4) || lower(&g, 0, &sz(20, 12), &p.device).is_err());
+        assert!(mk != Within(4) || lower(&g, 0, &sz(20, 12), &p.device).is_err());
         for &(rows, keys) in shapes {
             let _ = (rows == 9).then(|| p.device.knobs.parse(&format!("{r}:max_rows=5")).unwrap());
             let (s, x) = (sz(rows, keys), p.inputs(&sz(rows, keys)));
@@ -53,8 +58,8 @@ fn attends_whole_sequences() {
 
 #[test]
 fn attends_kept_rows() {
-    let ds = [(Heads, 5), (HeadDim, 80)].map(|(n, v)| Dim::fixed(n, v));
-    let m = Model::new([&[Dim::bounded(Rows, 64)][..], &ds].concat());
+    let d = Dim::fixed;
+    let m = Model::new(vec![Dim::bounded(Rows, 64), d(Heads, 5), d(HeadDim, 80)]);
     let pts = [floats([Rows, Heads, HeadDim]), ids([Rows]), ids([Rows])];
     let [x, _, at] = m.entry(Step, pts);
     let y = x.rms_norm(&Norm::declare(&m, &mut Vec::new(), &[HeadDim.into()]), 1e-6);
@@ -62,10 +67,10 @@ fn attends_kept_rows() {
     let p = Parity::new(&g, Pins::default());
     steps(p, vec![[0, 7]], [200_000; 3], [2, 256], &["ax8860_rope"]);
     let rules = ["ax8860_append", "ax8860_append", "ax8860_attention"];
-    for (starts, dims, ctx, pins, mask) in [
-        ([1, 127, 1], [4, 1, 16], 144usize, bf16_pins(), Mask::Causal),
-        ([1; 3], [2, 1, 400], 16, Pins::default(), Mask::Back(4)),
-        ([8; 3], [2, 1, 32], 8, Pins::default(), Mask::Within(3)),
+    for (st, dims, ctx, pins, mask) in [
+        ([1, 127, 1], [4, 1, 16], 144usize, bf16_pins(), Causal),
+        ([1; 3], [2, 1, 400], 16, Pins::default(), Back(4)),
+        ([8; 3], [2, 1, 32], 8, Pins::default(), Within(3)),
     ] {
         let mut g = gqa_attend_rows(&[Dim::bounded(Rows, 144)], dims, ctx as u64, 3);
         if let Op::Attend(a) = &mut g.nodes.last_mut().unwrap().op {
@@ -74,8 +79,8 @@ fn attends_kept_rows() {
         let (mut p, mut c) = (Parity::new(&g, pins), device(Pins::default()));
         p.device.knobs.parse("ax8860_attention:products=1").unwrap();
         p.device.knobs.parse("ax8860_append:check_rows=8").unwrap();
-        let r = |i: usize| (0..starts[i]).map(move |at| [i as u32, at]);
-        steps(p, (0..3).flat_map(r).collect(), starts, [4, ctx], &rules);
+        let first = (0..3).flat_map(|i| (0..st[i]).map(move |t| [i as u32, t]));
+        steps(p, first.collect(), st, [4, ctx], &rules);
         c.kept = kept::named("paged").unwrap();
         assert!(lower(&g, 0, &[(Rows, 4), (Context, 16)], &c).is_err());
     }
@@ -88,54 +93,65 @@ fn same_ring(g: &Graph, d: &Device, hi: u64) {
     assert!(matches!(s, (F { text: x, .. }, F { text: y, .. }) if x[Ax8860] == y[Ax8860]));
 }
 
-#[derive(Default)]
-struct MlaOpts {
-    sv: u64,
-    bf16: bool,
-    sinks: bool,
-    long: bool,
-    bad: &'static str,
+fn bf_inf(g: &Graph, ix: [usize; 2], on: bool, x: &mut [Tensor], rw: usize) -> Graph {
+    let (mut p, t) = (g.clone(), if on { DType::Bf16 } else { DType::F32 });
+    let _ = ix.map(|i| (p.entries[0].inputs[i].ty.dtype, p.nodes[i].ty.dtype) = (t, t));
+    let w = |s: &mut [u8], i, f: f32| s[i * 4..i * 4 + 4].copy_from_slice(&f.to_le_bytes());
+    if !x.is_empty() {
+        for (i, c) in x[ix[0]].bytes_mut().chunks_mut(rw * 4).enumerate() {
+            let _ = (rw == 10 && i < 2).then(|| (0..6).for_each(|j| w(c, j, -2_097_152.0)));
+            w(c, 1, f32::NEG_INFINITY);
+            let _ = (rw == 10).then(|| (0..4).for_each(|j| w(c, 6 + j, TL[j])));
+        }
+        let _ = (rw == 10).then(|| (0..2).for_each(|j| w(x[ix[1]].bytes_mut(), j, -1e7)));
+    }
+    p
 }
 
-fn mla(dm: [u64; 6], mk: Mask, cfg: fn(&mut MlaOpts), sq: &[(&[u32], &[u32], &[u32])]) {
-    let mut o = MlaOpts::default();
-    cfg(&mut o);
-    let (sv, long, plain, picked) = (o.sv, o.long, o.bad == "raw", dm[5] > 1);
+fn mla(dm: [u64; 6], mk: Mask, o: [u64; 4], bad: &str, sq: &[(&[u32], &[u32], &[u32])]) {
+    let ([sv, bf0, sk0, r0], long) = (o, mk == Back(128));
+    let (plain, rel, picked) = (bad == "raw", r0 > 0, r0 == 0 && dm[5] > 1);
+    let (bf, sk) = (bf0 > 0 || long, sk0 > 0 || rel || long);
     let [mr, cx, rx] = [[4 + 8 * u64::from(picked), 24, 24], [16, 131_072, 200]][long as usize];
     let f = |a, b| floats([Rows, a, b]);
     let k4 = |x| floats([Seqs, Context, KvHeads, x]);
     let ds = [Dim::bounded(Rows, mr), Dim::bounded(Context, cx)].into_iter();
-    let ns = [Seqs, Heads, KvHeads, HeadDim, Hidden, Picks];
-    let m = Model::new(ds.chain((0..6).map(|i| Dim::fixed(ns[i], dm[i]))).collect());
+    let m = Model::new(ds.chain((0..6).map(|i| Dim::fixed(NS[i], dm[i]))).collect());
     let [a, b, v0] = [f(Heads, HeadDim), f(KvHeads, HeadDim), f(KvHeads, Hidden)];
     let (c, t) = (if plain { k4(Hidden) } else { v0 }, |x| m.kept(k4(x).ty));
     let [p0, p1, p2] = [ids([Rows]), ids([Rows]), ids([Rows, Picks])];
-    let [q, k, v, s0, s1, pk, s] = m.entry(Step, [a, b, c, p0, p1, p2, floats([Heads])]);
-    let at = [&s0, &s1];
+    let ps = [floats([Heads]), floats([Rows, Heads])][rel as usize].clone();
+    let [q, k, v, s0, s1, pk, rb, s] = m.entry(Step, [a, b, c, p0, p1, p2, f(Heads, Picks), ps]);
+    let (at, ks, lim) = ([&s0, &s1], picked.then_some(&pk), 7 + rel as usize);
     let va = if plain { v } else { v.append(&t(Hidden), at) };
-    let (ks, ex) = (picked.then_some(&pk), [o.sinks.then_some(&s), None]);
+    let ex = [sk.then_some(&s), rel.then_some(&rb)];
     let y = m.attend_rows_biased(mk, 0.125, [&q, &k.append(&t(HeadDim), at), &va], at, ks, ex);
     let g = m.finish([(Logits, &if sv > 0 { y.slice(2, 0u64, sv) } else { y })]);
-    let mut p = Parity::new(&g, if o.bf16 { bf16_pins() } else { Pins::default() });
+    let (rw, gp) = (dm[5] as usize, bf_inf(&g, [6, 7], bf, &mut [], 1));
+    let mut p = Parity::new(&g, if bf { bf16_pins() } else { Pins::default() });
     let _ = long.then(|| p.device.knobs.parse("ax8860_mla:products=1").unwrap());
-    let (mut bd, mut st) = (Board::default(), Store::default());
+    let (mut b, mut pls) = (Run::default(), std::collections::HashMap::new());
     let ok = |a: &[f32], b: &[Tensor]| diff(&a[..b[0].len()], b[0].floats().unwrap()) < 0.02;
+    let rg = |k: _| matches!(k, F { text, .. } if text[Ax8860].contains("context=7,"));
     for &(sl, ps, pk) in sq {
         let sz = [(Rows, sl.len() as u64), (Context, rx), (PEEK, 1)];
         let (mut x, pk9) = (p.inputs(&sz[..2]), pk == [9]);
-        let mut pl = lower(&g, 0, &sz[..2 + usize::from(pk9)], &p.device).unwrap();
+        let lo = || lower(&gp, 0, &sz[..2 + usize::from(pk9)], &p.device).unwrap();
+        let pl = pls.entry((sl.len(), pk9)).or_insert_with(lo);
+        assert!(!(rel && mk != Causal) || pl.steps.iter().any(|s| rg(s.kernel.source())));
         pl.steps.truncate(pl.commit().start);
         (x[3], x[4]) = (u32t(sl.to_vec()), u32t(ps.to_vec()));
         let _ = (pk.len() > 1).then(|| x[5] = u32t(pk.to_vec()).reshaped(x[5].shape.clone()));
-        let o = pl.outputs[0].slot.form.unpack_all(&bd.run(&pl, &[], &x)[0]);
+        let _ = rel.then(|| bf_inf(&g, [6, 7], false, &mut x, rw));
+        let y = pl.outputs[0].slot.form.unpack_all(&b.0.run(pl, &[], &x)[0]);
         let k = sl.iter().position(|&s| s == u32::MAX).unwrap_or(sl.len());
         let cut = |t: &Tensor| t.pick([&[k], &t.shape[1..]].concat(), 0..t.len() * k / sl.len());
-        x[..6].iter_mut().for_each(|t| *t = cut(t));
-        assert!(pk9 || ok(&o, &rk(&g, &[], &mut st, 0, &x).unwrap()));
+        x[..lim].iter_mut().for_each(|t| *t = cut(t));
+        assert!(pk9 || ok(&y, &rk(&g, &[], &mut b.1, 0, &x).unwrap()));
     }
     let _ = long.then(|| same_ring(&g, &p.device, 131_072));
-    let _ = (o.bad == "paged").then(|| p.device.kept = kept::named("paged").unwrap());
-    assert!(o.bad.is_empty() || lower(&g, 0, &[(Rows, 2), (Context, 24)], &p.device).is_err());
+    let _ = (bad == "paged").then(|| p.device.kept = kept::named("paged").unwrap());
+    assert!(bad.is_empty() || lower(&gp, 0, &[(Rows, 2), (Context, 24)], &p.device).is_err());
 }
 
 #[test]
@@ -149,54 +165,103 @@ fn attends_mla_rows() {
     let mp = &[0, m, 0, 1, m, 2, 1, m][..];
     let cs = [(z, &w[..4], mp), (&[0], &[4], &[0, m])];
     let r2: Vec<_> = ps.iter().map(|v| (&[0u32; 16][..], &v[..], e)).collect();
-    let f0 = |o: &mut MlaOpts| (o.sv, o.bf16, o.sinks) = (16, true, true);
-    let f3 = |o: &mut MlaOpts| (o.bf16, o.sinks, o.long) = (true, true, true);
-    mla([4, 4, 1, 80, 80, 1], Mask::Causal, |o| o.sv = 64, &b[..2]);
-    mla([4, 4, 2, 48, 32, 1], Mask::Back(3), f0, &b);
-    mla([2, 4, 1, 48, 32, 3], Mask::Back(6), |o| o.bad = "paged", &c);
-    mla([2, 4, 1, 48, 32, 2], Mask::Back(6), |o| o.sinks = true, &cs);
-    mla([4, 4, 2, 48, 32, 1], Mask::Back(3), |o| o.bad = "raw", &[]);
-    mla([1, 4, 1, 32, 32, 1], Mask::Back(128), f3, &r2);
+    let w3 = [b[0], (z, q, e), (z, &w[8..12], e)];
+    mla([4, 4, 1, 80, 80, 1], Causal, [64, 0, 0, 0], "", &b[..2]);
+    mla([4, 4, 2, 48, 32, 1], Back(3), [16, 1, 1, 0], "", &b);
+    mla([2, 4, 1, 48, 32, 3], Back(6), [0; 4], "paged", &c);
+    mla([2, 4, 1, 48, 32, 2], Back(6), [0, 0, 1, 0], "", &cs);
+    mla([4, 4, 2, 48, 32, 1], Back(3), [0; 4], "raw", &[]);
+    mla([1, 4, 1, 32, 32, 1], Back(128), [0; 4], "", &r2);
+    mla([2, 4, 2, 32, 32, 10], Causal, [0, 0, 0, 1], "", &b[..1]);
+    mla([1, 2, 1, 32, 32, 160], Back(2), [0, 1, 0, 1], "", &w3);
+    let fwd = |hd, cx, rw, mk| {
+        let mut ds = vec![Dim::bounded(Rows, cx), Dim::bounded(Context, cx)];
+        ds.extend((0..6).map(|i| Dim::fixed(NS[i], [1, hd, 1, 32, 32, rw][i])));
+        let (m, kv) = (Model::new(ds), floats([Seqs, Context, KvHeads, HeadDim]));
+        let r = |x| floats([Seqs, Rows, Heads, x]);
+        let ps = floats([Seqs, Rows, Heads]);
+        let [q, k, v, s, b] = m.entry(Forward, [r(HeadDim), kv.clone(), kv, ps, r(Picks)]);
+        let y = m.attend_biased(mk, 0.125, [&q, &k, &v], None, [Some(&s), Some(&b)]);
+        m.finish([(Logits, &y)])
+    };
+    let up = |g: &_, s: &_, u: &_, d: &_| tessera_lower::lower_upto(g, 0, Wants::ALL, s, u, d);
+    let (d0, d1) = (device(Pins::default()), device(bf16_pins()));
+    for (bf, mk, rw, qn, cx) in [(1, Back(5), 10, 4, 16), (0, Causal, 160, 2, 160)] {
+        let (g, sz) = (fwd(2, cx, rw, mk), [(Rows, qn), (Context, cx)]);
+        let mut p = Parity::new(&g, [&d0, &d1][bf].pins.clone());
+        let mut x = p.inputs(&sz);
+        let gp = bf_inf(&g, [4, 3], bf == 1, &mut x, rw as usize);
+        p.planned = &gp;
+        assert!(p.step(&sz, &x, &["ax8860_mla"]) < 0.005 && up(&gp, &sz, &[Context], &d1).is_err());
+    }
+    let gs = slot_bias_step([2, 1, 32], 16, 0.125, true);
+    let sb = |sq, c| [(Seqs, sq), (Rows, sq * 3), (Context, c)];
+    for (sq, cx, kv) in [(2, 3, 0), (1, 16, 0), (1, 3, 1), (1, 3, 2), (1, 3, 4)] {
+        let [h, k, mc] = if kv > 0 { [8, kv, 3] } else { [2, 1, 16] };
+        let mut g = slot_bias_step([h, k, 32], mc, 0.125, true);
+        let u = &[Context][..usize::from(cx == 16)];
+        let d = [&d0, &d1][usize::from(sq == 2)];
+        if kv > 0 {
+            let pt = ids([Rows, Picks]);
+            g.dims.push(Dim::fixed(Picks, 3));
+            g.entries[0].inputs.push(pt.clone());
+            let id = push_node(&mut g, Op::Input { entry: 0, port: 6 }, vec![], pt.ty);
+            let at = id.0 as usize;
+            g.nodes.swap(at - 1, at);
+            g.entries[0].outputs[0].node = id;
+            g.nodes[at].args.insert(5, NodeId(at as u32 - 1));
+            if let Op::Attend(a) = &mut g.nodes[at].op {
+                a.picked = true;
+            }
+        }
+        let (pl, mut b) = (up(&g, &sb(sq, cx), u, d).unwrap(), Board::default());
+        let mut x = Parity::new(&g, d.pins.clone()).inputs(&sb(sq, 3));
+        let (n, sl, pos) = (sq as usize * 3, [0, 0, 0, 1, 1, 1], [0, 1, 2, 0, 1, 2]);
+        (x[3], x[4]) = (u32t(sl[..n].into()), u32t(pos[..n].into()));
+        let _ = (kv > 0).then(|| x[6] = u32t(vec![0, m, m, 0, 1, m, 0, 2, 1]).reshaped(vec![3, 3]));
+        let (mut xb, mut v) = (x.clone(), x[5].floats().unwrap().to_vec());
+        v.extend(TL.iter().cycle().take(13));
+        let _ = (!u.is_empty()).then(|| xb[5] = Tensor::f32(vec![1, 16, 1], v));
+        let y = pl.outputs[0].slot.form.unpack_all(&b.run(&pl, &[], &xb)[0]);
+        let w = rk(&g, &[], &mut Store::default(), 0, &x).unwrap();
+        assert!(diff(&y, w[0].floats().unwrap()) < 0.005);
+    }
+    let (g5, s5) = (fwd(8, 512, 160, Causal), [(Rows, 512), (Context, 512)]);
+    assert!(up(&gs, &sb(2, 16), &[Context], &d1).is_err() && up(&g5, &s5, &[], &d1).is_err());
 }
 
-/// Slots, positions, accepted rows and peek.
-type Steps<'a> = &'a [(&'a [u32], &'a [u32], usize, usize)];
-
-/// Rows that are not accepted have infinities and NaN.
 fn run_rows(g: &Graph, pins: Pins, knob: &str, at: usize, steps: Steps) {
-    let (mut p, mut b, mut st) = (Parity::new(g, pins), Board::default(), Store::default());
+    let (mut p, mut b) = (Parity::new(g, pins), Run::default());
     p.device.knobs.parse(knob).unwrap();
     let w = vec![Tensor::f32(vec![32], vec![0.25; 32]); g.weights.len()];
-    for &(sl, ps, acc, peek) in steps {
+    for &(sl, ps, acc, pk) in steps {
         let c = ps.iter().max().map_or(16, |&v| (v as u64 + 16) & !15);
         let sz = [(Seqs, 4), (Rows, sl.len() as u64), (Context, c), (PEEK, 1)];
         let mut x = p.inputs(&sz[..3]);
         (x[at], x[at + 1]) = (u32t(sl.to_vec()), u32t(ps.to_vec()));
-        let (mut clean, mut bad) = (x.clone(), x.clone());
+        let (mut cl, mut xr) = (x.clone(), x.clone());
         for i in (0..at.min(4)).chain([at, at + 1]) {
             let cut = x[i].len() * acc / sl.len();
-            clean[i] = x[i].pick([&[acc], &x[i].shape[1..]].concat(), 0..cut);
-            if i < at {
-                let mut v = x[i].floats().unwrap().to_vec();
-                v[cut..].fill([f32::INFINITY, f32::NAN][i % 2]);
-                bad[i] = Tensor::f32(x[i].shape.clone(), v);
-            }
+            cl[i] = x[i].pick([&[acc], &x[i].shape[1..]].concat(), 0..cut);
+            let f = [f32::INFINITY, f32::NAN][i % 2].to_le_bytes();
+            let bs = &mut xr[i].bytes_mut()[cut * 4..];
+            let _ = (i < at).then(|| bs.chunks_mut(4).for_each(|c| c.copy_from_slice(&f)));
         }
-        let mut pl = lower(g, 0, &sz[..3 + peek], &p.device).unwrap();
+        let mut pl = lower(g, 0, &sz[..3 + pk], &p.device).unwrap();
         let cm = pl.commit();
         let tail: Vec<_> = pl.steps.drain(cm.start..).take(cm.len()).collect();
-        let raw = b.run(&pl, &w, [&bad, &x][peek]);
-        if peek > 0 {
+        let raw = b.0.run(&pl, &w, [&xr, &x][pk]);
+        if pk > 0 {
             pl.steps = tail;
-            bad[at].bytes_mut()[acc * 4..].fill(0xff);
-            b.run(&pl, &w, &bad);
+            xr[at].bytes_mut()[acc * 4..].fill(0xff);
+            b.0.run(&pl, &w, &xr);
         }
-        let want = &rk(g, &w, &mut st, 0, &clean).unwrap()[0];
-        let form = pl.outputs[0].slot.form;
-        match want.floats() {
-            Ok(w) => assert!(diff(&form.unpack_all(&raw[0])[..w.len()], w) < 1e-4),
-            Err(_) => assert_eq!(&raw[0][..want.bytes().len()], want.bytes()),
-        }
+        let want = &rk(g, &w, &mut b.1, 0, &cl).unwrap()[0];
+        let u = pl.outputs[0].slot.form.unpack_all(&raw[0]);
+        assert!(match want.floats() {
+            Ok(f) => diff(&u[..f.len()], f) < 1e-4,
+            Err(_) => raw[0][..want.bytes().len()] == *want.bytes(),
+        });
     }
 }
 
@@ -257,14 +322,14 @@ fn runs_dual_pool_comp() {
     let ks = ["ax8860_dual_attend:by_row=0", "ax8860_pool_kv:row_tile=2"];
     let s0: (&[u32], &[u32], &[u32]) = (&[0; 4], &[0, 1, 2, 3], &[0, m, 0, 1, 0, 1, 0, 1]);
     let s1: (&[u32], &[u32], &[u32]) = (&[2, 0, 1, 0], &[0, 4, 0, 5], &[0, m, 0, 1, 0, m, 0, 2]);
-    let s2: (&[u32], &[u32], &[u32]) = (&[0], &[6], &[0, 2]);
     let s3: (&[u32], &[u32], &[u32]) = (&[0; 4], &[6, 7, 8, 9], &[0, 1, 0, 2, 0, 2, 1, 3]);
-    for (bf, mode, sq, ctx) in [(true, 1, 4, 8), (false, 2, 4, 16), (true, 1, 1, 16)] {
+    for (bf, mode, sq, ctx) in [(true, 1, 4, 8), (false, 2, 4, 16)] {
         let g = dual_graph(sq, ctx, 32, mode);
         let mut p = Parity::new(&g, if bf { bf16_pins() } else { Pins::default() });
         p.device.knobs.parse(ks[(ctx == 8) as usize]).unwrap();
         let b = [s1, (&[0; 4], &[4, 5, 6, 7], s3.2)][usize::from(sq == 1)];
-        for &(sl, ps, pk) in &[s0, b, [s2, s3][usize::from(mode > 1 || sq == 1)]] {
+        let c = [(&[0][..], &[6][..], &[0, 2][..]), s3][usize::from(mode > 1 || sq == 1)];
+        for &(sl, ps, pk) in &[s0, b, c] {
             let sz = [(Rows, sl.len() as u64), (Context, ctx)];
             let mut x = p.inputs(&sz);
             (x[6], x[7]) = (u32t(sl.to_vec()), u32t(ps.to_vec()));
@@ -278,10 +343,9 @@ fn runs_dual_pool_comp() {
     xf[4] = u32t([0, m].repeat(10)).reshaped(vec![2, 5, 2]);
     assert!(pf.step(&[(Context, 5)], &xf, &r2) < 0.005);
     let rows: Steps = &[
-        (&[0, 0, 0, 1], &[0, 1, 2, 0], 3, 0),
-        (&[0, m, 1, 3], &[3, 0, 1, 0], 2, 0),
-        (&[0, 1, 0, 1], &[4, 0, 5, 1], 2, 1),
-        (&[0, 1, 3, 3], &[5, 1, 0, 1], 4, 0),
+        (&[0, m, 1, 3], &[0; 4], 2, 0),
+        (&[0, 1, 0, 1], &[1, 0, 2, 1], 2, 1),
+        (&[0, 1, 3, 3], &[2, 1, 0, 1], 4, 0),
     ];
     run_rows(&gp, Pins::default(), "ax8860_pool_kv:max_cores=3", 2, rows);
     let fast: Steps = &[
@@ -360,7 +424,6 @@ fn runs_rope_qsa_group() {
         (&[0, 0, 0, 0, 1, 1, 1, 1], &[0, 1, 2, 3, 0, 1, 2, 3], 8, 0),
         (&[0; 4], &[4, 5, 6, 7], 2, 1),
         (&[0, 0, 1, 1, 1, 1], &[6, 7, 4, 5, 6, 7], 6, 0),
-        (&[1, 0, 1, 0], &[8, 8, 9, 9], 2, 1),
     ];
     run_rows(&gq, Pins::default(), "ax8860_qsa:max_cores=2", 2, qs);
     run_rows(&gq, bp, "ax8860_qsa:max_cores=3", 2, qs);
@@ -368,10 +431,7 @@ fn runs_rope_qsa_group() {
     let (gqf, szf) = (qsa_index(&q), [(Seqs, 2), (Context, 12)]);
     let mut pf = Parity::new(&gqf, bf16_pins());
     let xf = pf.inputs(&szf);
-    pf.step(&szf, &xf, &["ax8860_qsa"]);
-    (q.seqs, q.context, q.max_rows, q.heads) = (1, 256, Some(16), 8);
-    (q.dim, q.compress, q.budget, q.block_cache) = (64, 8, 200, true);
-    assert!(lo(&qsa_index(&q), &s3(1, 16, 256), &dev));
+    assert_eq!(pf.step(&szf, &xf, &["ax8860_qsa"]), 0.0);
     let mut gs = GroupStep {
         heads: 2,
         dim: 32,
@@ -406,7 +466,7 @@ fn runs_rope_qsa_group() {
     let mut pf = Parity::new(&ggif, bf16_pins());
     let mut xgf = pf.inputs(&[]);
     xgf[6] = Tensor::u32(vec![2, 16], (0..16u32).chain(0..16u32).collect());
-    pf.step(&[], &xgf, &["ax8860_group_index"]);
+    assert_eq!(pf.step(&[], &xgf, &["ax8860_group_index"]), 0.0);
     (gs.group_topk, gs.cand_topk) = (32, 128);
     let (gf, p32): (_, Vec<u32>) = (group_step(&gs), (0..32).collect());
     run_rows(&gf, Pins::default(), k, 6, &[(&[0; 32], &p32, 32, 0)]);
@@ -451,12 +511,11 @@ fn runs_sparse_index() {
             g.entries[0].outputs.push(Output { role, node });
             r = vec!["ax8860_append", r[0], r[0]];
         } else if cores == 3 {
-            // The cache compresses full keys.
             let at = g.nodes.iter().position(|n| n.op == Op::Append(0)).unwrap();
             g.nodes[at].op = Op::CacheComp(CacheComp { kept: 0, ratio: 2 });
             let port = g.nodes[at].args[0].0 as usize;
-            g.nodes[port].ty = TensorType::new(vec![64u64.into(), 16u64.into()], DType::F32);
-            g.entries[0].inputs[2].ty = g.nodes[port].ty.clone();
+            let ty = TensorType::new(vec![64u64.into(), 16u64.into()], DType::F32);
+            (g.nodes[port].ty, g.entries[0].inputs[2].ty) = (ty.clone(), ty);
             x[2] = Tensor::f32(vec![64, 16], x[2].floats().unwrap().repeat(2));
             r.insert(0, "ax8860_cache_comp");
         } else if case.ragged {

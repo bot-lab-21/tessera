@@ -1,8 +1,9 @@
-# Ragged attention with distinct K/V widths, slice fusion, windows, sinks, and picked keys.
+# Extended attention with distinct K/V widths, slice fusion, windows, sinks, biases, and picked keys.
 kernel mla_attend
 
 param n_cores = 1 in [1, 4]
 param by_row = 0 in [0, 1]
+param listed = 1 in [0, 1]
 param batch = 1
 param heads = 8
 param kv_heads = 1
@@ -16,12 +17,19 @@ param keys = 128
 param window = 0
 param ring_kv = 0 in [0, 1]
 param has_sinks = 0 in [0, 1]
+param row_sinks = 0 in [0, 1]
+param has_rel = 0 in [0, 1]
+param rel_win = 1
+param rel_dyn = 0 in [0, 1]
+param has_sb = 0 in [0, 1]
+param sb_stride = 1
 param picked = 0 in [0, 1]
 param picks = 1
 param fp32_q = 0 in [0, 1]
 param fp32_k = 0 in [0, 1]
 param fp32_v = 0 in [0, 1]
 param fp32_sinks = 1 in [0, 1]
+param fp32_rel = 1 in [0, 1]
 param fp32_out = 0 in [0, 1]
 param rows = 16
 param products = 4
@@ -37,12 +45,17 @@ let row_own = ((core + 1) * batch / cores - row_start) * by_row + batch * (1 - b
 let kv_start = start / group
 let kvs = (start + own - 1) / group + 1 - kv_start
 let most_inputs = 384
+let rel_dyn_w = 144
 let q_parts = div_ceil(k_width, most_inputs)
 let wide_v = div_ceil(out_width, 128) * 128
+let has_bias = max(has_rel, has_sb)
+let rel_eb = 2 + 2 * fp32_rel
+let rel_w = rel_dyn * rel_dyn_w + (1 - rel_dyn) * div_ceil(rel_win, 16) * 16
 
 assert heads % kv_heads == 0, "heads must divide by kv_heads"
 assert own > 0, "each core must own a head"
 assert row_own > 0, "each core must own a row"
+assert listed == 1 || by_row == 0, "constant places need whole batches"
 assert k_width % 16 == 0 && v_width % 16 == 0 && out_width % 16 == 0, "widths must be multiples of 16"
 assert out_width <= v_width, "out_width cannot exceed v_width"
 
@@ -61,17 +74,37 @@ if fp32_v == 1 {
 } else {
     input v bf16[slots * context, kv_heads, v_width]
 }
-input slot s32[batch]
-input position s32[batch]
+if listed == 1 {
+    input slot s32[batch]
+    input position s32[batch]
+}
 if picked == 1 {
     input ids s32[batch, picks]
 }
 if has_sinks == 1 {
-    if fp32_sinks == 1 {
-        input sinks fp32[heads]
+    if row_sinks == 1 {
+        if fp32_sinks == 1 {
+            input sinks fp32[batch, heads]
+        } else {
+            input sinks bf16[batch, heads]
+        }
     } else {
-        input sinks bf16[heads]
+        if fp32_sinks == 1 {
+            input sinks fp32[heads]
+        } else {
+            input sinks bf16[heads]
+        }
     }
+}
+if has_rel == 1 {
+    if fp32_rel == 1 {
+        input rel fp32[batch, heads, rel_win]
+    } else {
+        input rel bf16[batch, heads, rel_win]
+    }
+}
+if has_sb == 1 {
+    input sb fp32[slots * sb_stride, kv_heads]
 }
 if fp32_out == 1 {
     output out fp32[batch, heads, out_width]
@@ -102,6 +135,40 @@ if picked == 1 {
     const last_slot = teng.fp32(1.0 * (slots - 1))
     const invalid_id = teng.fp32(100000000.0)
 }
+if has_bias == 1 {
+    const bias_max = teng.fp32(10000000000000000000000000000.0)
+    const bias_min = teng.fp32(-10000000000000000000000000000.0)
+}
+if picked == 1 && has_sb == 1 {
+    const sb_row_b = teng.fp32(1.0 * kv_heads * 4)
+    const sb_cb0 = teng.fp32(0.0)
+    if n_cores == 4 {
+        const sb_cb1 = teng.fp32(1.0 * (((1 * heads / 4) * (1 - by_row)) / group) * 4)
+        const sb_cb2 = teng.fp32(1.0 * (((2 * heads / 4) * (1 - by_row)) / group) * 4)
+        const sb_cb3 = teng.fp32(1.0 * (((3 * heads / 4) * (1 - by_row)) / group) * 4)
+    }
+}
+if has_rel == 1 {
+    if rel_dyn == 1 {
+        const rel_max_base = teng.fp32(1.0 * (rel_win - rel_dyn_w))
+        const inv_16 = teng.fp32(1.0 / 16.0)
+        const sh_16 = teng.fp32(0.5 - 0.5 / 16.0)
+        const f_16 = teng.fp32(16.0)
+        const f_15 = teng.fp32(15.0)
+        const rel_eb_f = teng.fp32(1.0 * rel_eb)
+        const rel_head_b = teng.fp32(1.0 * rel_win * rel_eb)
+        const rel_head128_b = teng.fp32(128.0 * rel_win * rel_eb)
+        const rel_row_b = teng.fp32(1.0 * heads * rel_win * rel_eb)
+        const rel_pass_b = teng.fp32(1.0 * rows * heads * rel_win * rel_eb)
+        const rel_pass128_b = teng.fp32(128.0 * rows * heads * rel_win * rel_eb)
+        const rel_cb0 = teng.fp32(0.0)
+        if n_cores == 4 {
+            const rel_cb1 = teng.fp32(1.0 * ((1 * batch / 4) * by_row * heads + (1 * heads / 4) * (1 - by_row)) * rel_win * rel_eb)
+            const rel_cb2 = teng.fp32(1.0 * ((2 * batch / 4) * by_row * heads + (2 * heads / 4) * (1 - by_row)) * rel_win * rel_eb)
+            const rel_cb3 = teng.fp32(1.0 * ((3 * batch / 4) * by_row * heads + (3 * heads / 4) * (1 - by_row)) * rel_win * rel_eb)
+        }
+    }
+}
 
 def fetch_kv_rows(to, src, first, count, s, is_fp32, take_w, unit) {
     let there = min(count, keys - first)
@@ -114,32 +181,212 @@ def fetch_kv_rows(to, src, first, count, s, is_fp32, take_w, unit) {
     }
 }
 
-def init_sinks(best, weight, n) {
+def init_sinks(best, weight, from_row, count, n) {
     one32 = load unity32
     least = load lowest
     zero = load zero32
     if has_sinks == 1 {
         clear(weight, one32)
-        if fp32_sinks == 1 {
-            buffer sk fp32[own, 8]
-            for h in 0..own {
-                sk[h..+1, ..1] = load sinks[start + h..+1] on sdma[0]
-                for r in 0..n {
-                    best[h * n + r..+1, :] = teng.mul(sk[h..+1, ..1], one32) on teng[0]
+        if row_sinks == 1 {
+            if fp32_sinks == 1 {
+                let own_pad = div_ceil(own, 8) * 8
+                buffer sk fp32[n, own_pad]
+                sk[..count, ..own] = load sinks[from_row..+count, start..+own] on sdma[0]
+                for r in count..n {
+                    sk[r..+1, ..own] = load sinks[from_row..+1, start..+own] on sdma[0]
+                }
+                for h in 0..own {
+                    best[h * n..+n, :] = teng.mul(sk[:, h..+1], one32) on teng[0]
+                }
+            } else {
+                let own_pad = div_ceil(own, 16) * 16
+                buffer sk bf16[n, own_pad]
+                sk[..count, ..own] = load sinks[from_row..+count, start..+own] on sdma[0]
+                for r in count..n {
+                    sk[r..+1, ..own] = load sinks[from_row..+1, start..+own] on sdma[0]
+                }
+                for h in 0..own {
+                    best[h * n..+n, :] = teng.mul(sk[:, h..+1], one32) on teng[0]
                 }
             }
         } else {
-            buffer sk bf16[own, 16]
-            for h in 0..own {
-                sk[h..+1, ..1] = load sinks[start + h..+1] on sdma[0]
-                for r in 0..n {
-                    best[h * n + r..+1, :] = teng.mul(sk[h..+1, ..1], one32) on teng[0]
+            if fp32_sinks == 1 {
+                buffer sk fp32[own, 8]
+                for h in 0..own {
+                    sk[h..+1, ..1] = load sinks[start + h..+1] on sdma[0]
+                    for r in 0..n {
+                        best[h * n + r..+1, :] = teng.mul(sk[h..+1, ..1], one32) on teng[0]
+                    }
+                }
+            } else {
+                buffer sk bf16[own, 16]
+                for h in 0..own {
+                    sk[h..+1, ..1] = load sinks[start + h..+1] on sdma[0]
+                    for r in 0..n {
+                        best[h * n + r..+1, :] = teng.mul(sk[h..+1, ..1], one32) on teng[0]
+                    }
                 }
             }
         }
     } else {
         clear(best, least)
         clear(weight, zero)
+    }
+}
+
+def softmax_biased(shares, top, total, raw, bias, exp2, to_exp2, factor, lines, some, q_parts) {
+    for g in 0..div_ceil(lines, 8) {
+        let begin = min(8 * g, lines - 2)
+        let size = min(8 * g + 8, lines) - begin
+        let at = begin..+size
+        let unit = (g + begin - 8 * g) % 4
+        let fresh = 8 * g..min(8 * g + 8, lines)
+        for part in 1..q_parts {
+            raw[0][fresh, :] = teng.add(raw[0][fresh, :], raw[part][fresh, :]) on teng[unit]
+        }
+        softmax(shares[at, :], top[at, :], total[at, :], raw[0][at, :], bias[at, :], exp2, to_exp2, factor, size, some, unit)
+    }
+}
+
+def clear0(to, value) {
+    to[:] = teng.min(value, value) on teng[0]
+}
+
+def fill_ramp_col(ramp_col, number, eye, one, one32, zero) {
+    buffer rc bf16[128, 64]
+    buffer rt fp32[64, 128]
+    clear0(rc, zero)
+    rc[0..+1, :] = teng.mul(number[:, ..64], one32) on teng[0]
+    rc[1..+1, :] = teng.mul(number[:, 64..128], one32) on teng[0]
+    rt[:] = conv.bf16(eye[..64, ..64], rc, one) on conv[0]
+    ramp_col[..64, :] = teng.mul(rt[:, ..1], one32) on teng[0]
+    ramp_col[64..128, :] = teng.mul(rt[:, 1..2], one32) on teng[0]
+}
+
+def split_rel_fp32(rel_hi, rel_lo, rel_f, one32, b_min, b_max) {
+    buffer rel_rem fp32[own, rel_w]
+    rel_f[:] = teng.min(rel_f, b_max) on teng[0]
+    rel_f[:] = teng.max(rel_f, b_min) on teng[0]
+    rel_hi[:] = teng.mul(rel_f, one32) on teng[0]
+    rel_rem[:] = teng.sub(rel_f, rel_hi) on teng[0]
+    rel_lo[:] = teng.mul(rel_rem, one32) on teng[0]
+}
+
+def rel_conv_sel(out_r, rel_hi, rel_lo, d_adj, rel_ramp, max_c, use_max_c, one, one32, zero) {
+    buffer sel_f fp32[128, rel_w]
+    buffer sel_bf bf16[128, rel_w]
+    sel_f[:] = teng.sub(rel_ramp, d_adj) on teng[0]
+    sel_f[:] = teng.mul(sel_f, sel_f) on teng[0]
+    sel_f[:] = teng.sub(one32, sel_f) on teng[0]
+    sel_f[:] = teng.max(sel_f, zero) on teng[0]
+    if use_max_c == 1 {
+        buffer c_ok fp32[1, rel_w]
+        c_ok[:] = teng.sub(max_c, rel_ramp) on teng[0]
+        c_ok[:] = teng.max(c_ok, zero) on teng[0]
+        c_ok[:] = teng.min(c_ok, one32) on teng[0]
+        sel_f[:] = teng.mul(sel_f, c_ok) on teng[0]
+    }
+    sel_bf[:] = teng.mul(sel_f, one32) on teng[0]
+    if fp32_rel == 1 {
+        buffer out_lo fp32[own, 128]
+        out_r[:] = conv.bf16(rel_hi, sel_bf, one) on conv[0]
+        out_lo[:] = conv.bf16(rel_lo, sel_bf, one) on conv[1]
+        out_r[:] = teng.add(out_r, out_lo) on teng[0]
+    } else {
+        out_r[:] = conv.bf16(rel_hi, sel_bf, one) on conv[0]
+    }
+}
+
+def load_rel_static(rel_hi, rel_lo, r, take_w, one32, zero, b_min, b_max) {
+    if fp32_rel == 1 {
+        buffer rel_f fp32[own, rel_w]
+        if take_w == rel_w {
+            rel_f[:] = load rel[r, start..+own, ..take_w] on sdma[0]
+        } else {
+            buffer raw_r fp32[own, rel_w]
+            raw_r[:, ..take_w] = load rel[r, start..+own, ..take_w] on sdma[0]
+            clear0(rel_f, zero)
+            rel_f[:, ..take_w] = teng.mul(raw_r[:, ..take_w], one32) on teng[0]
+        }
+        split_rel_fp32(rel_hi, rel_lo, rel_f, one32, b_min, b_max)
+    } else {
+        if take_w == rel_w {
+            rel_hi[:] = load rel[r, start..+own, ..take_w] on sdma[0]
+        } else {
+            buffer raw_r bf16[own, rel_w]
+            raw_r[:, ..take_w] = load rel[r, start..+own, ..take_w] on sdma[0]
+            clear0(rel_hi, zero)
+            rel_hi[:, ..take_w] = teng.mul(raw_r[:, ..take_w], one32) on teng[0]
+        }
+        rel_hi[:] = teng.min(rel_hi, b_max) on teng[0]
+        rel_hi[:] = teng.max(rel_hi, b_min) on teng[0]
+    }
+}
+
+def load_rel_dyn(rel_hi, rel_lo, r_base_b, base16, ramp_col, one32, zero, b_min, b_max) {
+    rhb = load rel_head_b
+    rh128 = load rel_head128_b
+    reb = load rel_eb_f
+    buffer h_base fp32[1, 1]
+    h_base[:] = teng.mul_add(base16[:, ..1], reb, r_base_b) on teng[0]
+    if fp32_rel == 1 {
+        buffer rel_f fp32[own, rel_w]
+        for hb in 0..div_ceil(own, 128) {
+            let h0 = hb * 128
+            let hn = min(128, own - h0)
+            let hp = div_ceil(hn, 8) * 8
+            buffer off_f fp32[hp, 1]
+            buffer off_s s32[hp]
+            clear0(off_f, zero)
+            off_f[..hn, :] = teng.mul_add(ramp_col[..hn, :], rhb, h_base) on teng[0]
+            to_s32_wide(off_s, off_f, hp)
+            for hl in 0..hn {
+                let src_r = fp32[1, rel_dyn_w] at rel + off_s[hl]
+                rel_f[h0 + hl..+1, :] = load src_r[:] on sdma[hl % 2]
+            }
+            if hb + 1 < div_ceil(own, 128) {
+                h_base[:] = teng.add(h_base, rh128) on teng[0]
+            }
+        }
+        split_rel_fp32(rel_hi, rel_lo, rel_f, one32, b_min, b_max)
+    } else {
+        for hb in 0..div_ceil(own, 128) {
+            let h0 = hb * 128
+            let hn = min(128, own - h0)
+            let hp = div_ceil(hn, 8) * 8
+            buffer off_f fp32[hp, 1]
+            buffer off_s s32[hp]
+            clear0(off_f, zero)
+            off_f[..hn, :] = teng.mul_add(ramp_col[..hn, :], rhb, h_base) on teng[0]
+            to_s32_wide(off_s, off_f, hp)
+            for hl in 0..hn {
+                let src_r = bf16[1, rel_dyn_w] at rel + off_s[hl]
+                rel_hi[h0 + hl..+1, :] = load src_r[:] on sdma[hl % 2]
+            }
+            if hb + 1 < div_ceil(own, 128) {
+                h_base[:] = teng.add(h_base, rh128) on teng[0]
+            }
+        }
+        rel_hi[:] = teng.min(rel_hi, b_max) on teng[0]
+        rel_hi[:] = teng.max(rel_hi, b_min) on teng[0]
+    }
+}
+
+def add_slot_bias(bias, s, first, some, n, zero, b_min, b_max) {
+    let kvs_pad = div_ceil(kvs, 8) * 8
+    let there = min(some, keys - first)
+    buffer sb_raw fp32[there, kvs_pad]
+    sb_raw[:, ..kvs] = load sb[s * sb_stride + first..+there, kv_start..+kvs] on sdma[0]
+    buffer sb_col fp32[some, 1]
+    buffer sb_1d fp32[some]
+    for j in 0..kvs {
+        let head = max(start, (kv_start + j) * group) - start
+        let end = min(start + own, (kv_start + j + 1) * group) - start
+        clear0(sb_col, zero)
+        sb_col[..there, :] = teng.min(sb_raw[:, j..+1], b_max) on teng[0]
+        sb_col[..there, :] = teng.max(sb_col[..there, :], b_min) on teng[0]
+        sb_1d[:] = dau.pack(sb_col) on dau[0]
+        bias[head * n..end * n, :] = teng.add(bias[head * n..end * n, :], fp32[1, some] of sb_1d) on teng[0]
     }
 }
 
@@ -152,7 +399,7 @@ if picked == 0 {
         let all = div_ceil(n, 8) * 8
         let set_lines = max(n, own * max(0, 2 - n))
         let blocks = max(div_ceil(keys, span), 2)
-        let numbers = div_ceil(max(max(span, slots), blocks), 128) * 128
+        let numbers = div_ceil(max(max(max(span, slots), blocks), has_rel * max(rel_w, rows)), 128) * 128
         let ring_all = all * ring_kv + (1 - ring_kv)
         segment {
             keep buffer queries bf16[own, n, k_width]
@@ -167,20 +414,28 @@ if picked == 0 {
             keep buffer values fp32[lines, out_width]
             keep buffer pos_mod fp32[ring_all, 1]
             keep buffer pos_lim fp32[ring_all, 1]
+            keep buffer ramp_col fp32[128 * has_rel + (1 - has_rel), 1]
+            keep buffer rel_row_off fp32[1, 1]
             for h in 0..own {
                 fetch(queries[h, ..count, :], q[from_row..+count, start + h, :], fp32_q, h % 2)
                 for r in count..n {
                     fetch(queries[h, r..+1, :], q[from_row..+1, start + h, :], fp32_q, h % 2)
                 }
             }
-            buffer ids_b s32[2, all]
-            ids_b[0, ..count] = load slot[from_row..+count]
-            ids_b[1, ..count] = load position[from_row..+count]
-            for r in count..all {
-                ids_b[0, r..+1] = load slot[from_row..+1]
-                ids_b[1, r..+1] = load position[from_row..+1]
+            if listed == 1 {
+                buffer ids_b s32[2, all]
+                ids_b[0, ..count] = load slot[from_row..+count]
+                ids_b[1, ..count] = load position[from_row..+count]
+                for r in count..all {
+                    ids_b[0, r..+1] = load slot[from_row..+1]
+                    ids_b[1, r..+1] = load position[from_row..+1]
+                }
+                to_values(at_row, ids_b, 2 * all)
+            } else {
+                placed = load places
+                let block = pass * 2 * div_ceil(rows, 8) * 8
+                to_values(at_row, s32[2, all] of placed[block..+2 * all], 2 * all)
             }
-            to_values(at_row, ids_b, 2 * all)
             if ring_kv == 1 {
                 ring_mod(pos_mod, at_row[all.., :], all)
                 wb = load win_back
@@ -194,7 +449,39 @@ if picked == 0 {
                 find_blocks(reads, firsts, fp32[blocks, 1] of number[0, ..blocks], fp32[1, all] of at_row[all.., :], far, blocks, slots, all, min(window, 1), 0)
             }
             zero = load zero32
-            init_sinks(best, weight, n)
+            if has_rel == 1 {
+                one = load one_scale
+                eye = load identity
+                one32 = load unity32
+                fill_ramp_col(ramp_col, number, eye, one, one32, zero)
+                if rel_dyn == 1 {
+                    if core == 0 {
+                        cb = load rel_cb0
+                        clear0(rel_row_off, cb)
+                    }
+                    if n_cores == 4 {
+                        if core == 1 {
+                            cb = load rel_cb1
+                            clear0(rel_row_off, cb)
+                        }
+                        if core == 2 {
+                            cb = load rel_cb2
+                            clear0(rel_row_off, cb)
+                        }
+                        if core == 3 {
+                            cb = load rel_cb3
+                            clear0(rel_row_off, cb)
+                        }
+                    }
+                    rpb = load rel_pass_b
+                    rel_row_off[:] = teng.mul_add(number[:, pass % 128..+1], rpb, rel_row_off) on teng[0]
+                    if pass >= 128 {
+                        rp128 = load rel_pass128_b
+                        rel_row_off[:] = teng.mul_add(number[:, pass / 128..+1], rp128, rel_row_off) on teng[0]
+                    }
+                }
+            }
+            init_sinks(best, weight, from_row, count, n)
             clear(values, zero)
         }
         for s in 0..slots {
@@ -268,7 +555,93 @@ if picked == 0 {
                         buffer shares bf16[lines, some]
                         buffer top fp32[lines, 1]
                         buffer total fp32[lines, 1]
-                        softmax_sets(shares, top, total, raw, seen, exp2, to_exp2, factor, lines, set_lines, n, some, q_parts)
+                        if has_bias == 0 {
+                            softmax_sets(shares, top, total, raw, seen, exp2, to_exp2, factor, lines, set_lines, n, some, q_parts)
+                        } else {
+                            least = load lowest
+                            b_max = load bias_max
+                            b_min = load bias_min
+                            buffer vis fp32[n, some]
+                            buffer inv_vis fp32[n, some]
+                            vis[:] = teng.add(seen, one32) on teng[3]
+                            vis[:] = teng.max(vis, zero) on teng[3]
+                            inv_vis[:] = teng.sub(one32, vis) on teng[3]
+                            buffer bias fp32[lines, some]
+                            clear0(bias, zero)
+                            if has_sb == 1 {
+                                add_slot_bias(bias, s, first, some, n, zero, b_min, b_max)
+                            }
+                            if has_rel == 1 {
+                                let rel_ramp = number[:, ..rel_w]
+                                let lo_m = fp32_rel * own + (1 - fp32_rel)
+                                let lo_w = fp32_rel * rel_w + (1 - fp32_rel) * 16
+                                for rl in 0..count {
+                                    buffer rel_hi bf16[own, rel_w]
+                                    buffer rel_lo bf16[lo_m, lo_w]
+                                    if rel_dyn == 0 {
+                                        load_rel_static(rel_hi, rel_lo, from_row + rl, rel_win, one32, zero, b_min, b_max)
+                                    }
+                                    for t in 0..some / 128 {
+                                        let u0 = t * 128
+                                        buffer d_hi fp32[1, 1]
+                                        buffer d_col fp32[128, 1]
+                                        d_hi[:] = teng.sub(place[rl..+1, :], number[:, u0..+1]) on teng[0]
+                                        d_col[:] = teng.sub(d_hi, ramp_col) on teng[0]
+                                        if ring_kv == 1 {
+                                            m_one = load minus_one
+                                            n_ring = load neg_ring
+                                            buffer wrap_c fp32[128, 1]
+                                            wrap_c[:] = teng.min(d_col, zero) on teng[0]
+                                            wrap_c[:] = teng.max(wrap_c, m_one) on teng[0]
+                                            d_col[:] = teng.mul_add(wrap_c, n_ring, d_col) on teng[0]
+                                        }
+                                        buffer rel_out fp32[own, 128]
+                                        if rel_dyn == 0 {
+                                            rel_conv_sel(rel_out, rel_hi, rel_lo, d_col, rel_ramp, d_col[..1, :], 0, one, one32, zero)
+                                            for h in 0..own {
+                                                bias[h * n + rl..+1, u0..+128] = teng.add(bias[h * n + rl..+1, u0..+128], rel_out[h..+1, :]) on teng[0]
+                                            }
+                                        } else {
+                                            rmb = load rel_max_base
+                                            inv16 = load inv_16
+                                            sh16 = load sh_16
+                                            f16 = load f_16
+                                            f15 = load f_15
+                                            m_one = load minus_one
+                                            rrb = load rel_row_b
+                                            buffer d_cl fp32[1, 8]
+                                            buffer q16 fp32[1, 8]
+                                            buffer base16 fp32[1, 8]
+                                            buffer r_base_b fp32[1, 1]
+                                            buffer d_adj fp32[128, 1]
+                                            d_cl[:] = teng.max(d_col[127..+1, :], zero) on teng[0]
+                                            d_cl[:] = teng.min(d_cl, rmb) on teng[0]
+                                            div_floor(q16, d_cl, inv16, sh16, f16, f15, one32, zero, m_one)
+                                            base16[:] = teng.mul(q16, f16) on teng[0]
+                                            r_base_b[:] = teng.mul_add(number[:, rl..+1], rrb, rel_row_off) on teng[0]
+                                            load_rel_dyn(rel_hi, rel_lo, r_base_b, base16, ramp_col, one32, zero, b_min, b_max)
+                                            d_adj[:] = teng.sub(d_col, base16[:, ..1]) on teng[0]
+                                            rel_conv_sel(rel_out, rel_hi, rel_lo, d_adj, rel_ramp, base16[:, ..1], 0, one, one32, zero)
+                                            for h in 0..own {
+                                                bias[h * n + rl..+1, u0..+128] = teng.add(bias[h * n + rl..+1, u0..+128], rel_out[h..+1, :]) on teng[0]
+                                            }
+                                            if ring_kv == 1 {
+                                                load_rel_static(rel_hi, rel_lo, from_row + rl, rel_dyn_w, one32, zero, b_min, b_max)
+                                                rel_conv_sel(rel_out, rel_hi, rel_lo, d_col, rel_ramp, base16[:, ..1], 1, one, one32, zero)
+                                                for h in 0..own {
+                                                    bias[h * n + rl..+1, u0..+128] = teng.add(bias[h * n + rl..+1, u0..+128], rel_out[h..+1, :]) on teng[0]
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            for h in 0..own {
+                                bias[h * n..+n, :] = teng.mul(bias[h * n..+n, :], vis) on teng[0]
+                                bias[h * n..+n, :] = teng.mul_add(inv_vis, least, bias[h * n..+n, :]) on teng[0]
+                            }
+                            softmax_biased(shares, top, total, raw, bias, exp2, to_exp2, factor, lines, some, q_parts)
+                        }
                         sv_merge(best, weight, values, shares, columns, top, total, exp2, to_exp2, one, one32, lines, n, some, parts, wide_v, out_width, most_inputs, start, own, kv_start, kvs, group)
                     }
                 }
@@ -293,6 +666,11 @@ if picked == 0 {
             keep buffer weight fp32[lines, 1]
             keep buffer values fp32[lines, out_width]
             keep buffer any_ok fp32[1, 1]
+            if has_rel == 1 {
+                let rel_num = div_ceil(rel_w, 128) * 128
+                keep buffer rel_num_b fp32[1, rel_num]
+                fill_ramp(rel_num_b, rel_num)
+            }
             for h in 0..own {
                 for dup in 0..n {
                     fetch(queries[h, dup..+1, :], q[r..+1, start + h, :], fp32_q, h % 2)
@@ -304,7 +682,7 @@ if picked == 0 {
                 ids_b[1, i..+1] = load position[r..+1]
             }
             to_values(at_row, ids_b, 16)
-            init_sinks(best, weight, n)
+            init_sinks(best, weight, r, 1, n)
             clear(values, zero)
             if has_sinks == 1 {
                 clear(any_ok, one32)
@@ -410,7 +788,88 @@ if picked == 0 {
                 buffer shares bf16[lines, some]
                 buffer top fp32[lines, 1]
                 buffer total fp32[lines, 1]
-                softmax_sets(shares, top, total, raw, seen, exp2, to_exp2, factor, lines, lines, 1, some, q_parts)
+                if has_bias == 0 {
+                    softmax_sets(shares, top, total, raw, seen, exp2, to_exp2, factor, lines, lines, 1, some, q_parts)
+                } else {
+                    b_max = load bias_max
+                    b_min = load bias_min
+                    buffer inv_vis fp32[1, some]
+                    inv_vis[:] = teng.sub(one32, valid[0..+1, :]) on teng[3]
+                    buffer bias fp32[lines, some]
+                    clear0(bias, zero)
+                    if has_sb == 1 {
+                        let kvs_pad = div_ceil(kvs, 8) * 8
+                        buffer sb_raw fp32[some, kvs_pad]
+                        if kv_heads % 8 == 0 && kvs % 8 == 0 && kv_start % 8 == 0 {
+                            for t in 0..some / 128 {
+                                let ord = order[t * 128..+128]
+                                sb_raw[t * 128..+128, ..kvs] = load sb[ord, kv_start..+kvs] on sdma[0]
+                            }
+                        } else {
+                            sb_rb = load sb_row_b
+                            buffer sb_off_f fp32[some, 1]
+                            buffer sb_off_s s32[some]
+                            if core == 0 {
+                                sb_cb = load sb_cb0
+                                sb_off_f[:] = teng.mul_add(safe, sb_rb, sb_cb) on teng[0]
+                            }
+                            if n_cores == 4 {
+                                if core == 1 {
+                                    sb_cb = load sb_cb1
+                                    sb_off_f[:] = teng.mul_add(safe, sb_rb, sb_cb) on teng[0]
+                                }
+                                if core == 2 {
+                                    sb_cb = load sb_cb2
+                                    sb_off_f[:] = teng.mul_add(safe, sb_rb, sb_cb) on teng[0]
+                                }
+                                if core == 3 {
+                                    sb_cb = load sb_cb3
+                                    sb_off_f[:] = teng.mul_add(safe, sb_rb, sb_cb) on teng[0]
+                                }
+                            }
+                            to_s32_wide(sb_off_s, sb_off_f, some)
+                            for i in 0..here {
+                                let src_sb = fp32[1, kvs] at sb + sb_off_s[i]
+                                sb_raw[i..+1, ..kvs] = load src_sb[:] on sdma[i % 2]
+                            }
+                        }
+                        buffer sb_col fp32[some, 1]
+                        buffer sb_1d fp32[some]
+                        for j in 0..kvs {
+                            let head = max(start, (kv_start + j) * group) - start
+                            let end = min(start + own, (kv_start + j + 1) * group) - start
+                            clear0(sb_col, zero)
+                            sb_col[..here, :] = teng.min(sb_raw[..here, j..+1], b_max) on teng[0]
+                            sb_col[..here, :] = teng.max(sb_col[..here, :], b_min) on teng[0]
+                            sb_1d[:] = dau.pack(sb_col) on dau[0]
+                            bias[head * n..end * n, :] = teng.add(bias[head * n..end * n, :], fp32[1, some] of sb_1d) on teng[0]
+                        }
+                    }
+                    if has_rel == 1 {
+                        let lo_m = fp32_rel * own + (1 - fp32_rel)
+                        let lo_w = fp32_rel * rel_w + (1 - fp32_rel) * 16
+                        buffer rel_hi bf16[own, rel_w]
+                        buffer rel_lo bf16[lo_m, lo_w]
+                        load_rel_static(rel_hi, rel_lo, r, rel_win, one32, zero, b_min, b_max)
+                        for t in 0..some / 128 {
+                            let u0 = t * 128
+                            buffer d_col fp32[128, 1]
+                            buffer rel_out fp32[own, 128]
+                            d_col[:] = teng.sub(at_row[8..+1, :], id_vals[u0..+128, :]) on teng[0]
+                            rel_conv_sel(rel_out, rel_hi, rel_lo, d_col, rel_num_b[:, ..rel_w], d_col[..1, :], 0, one, one32, zero)
+                            for h in 0..own {
+                                for dup in 0..n {
+                                    bias[h * n + dup..+1, u0..+128] = teng.add(bias[h * n + dup..+1, u0..+128], rel_out[h..+1, :]) on teng[0]
+                                }
+                            }
+                        }
+                    }
+                    for line in 0..lines {
+                        bias[line..+1, :] = teng.mul(bias[line..+1, :], valid[0..+1, :]) on teng[0]
+                        bias[line..+1, :] = teng.mul_add(inv_vis, least, bias[line..+1, :]) on teng[0]
+                    }
+                    softmax_biased(shares, top, total, raw, bias, exp2, to_exp2, factor, lines, some, q_parts)
+                }
                 buffer miss fp32[1, 1]
                 miss[:] = teng.sub(one32, any_valid[..1, :]) on teng[3]
                 top[:] = teng.mul_add(miss, least, top) on teng[3]

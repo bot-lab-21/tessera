@@ -174,7 +174,12 @@ fn whole(tree: &Tree, at: T) -> Option<Vec<Draft>> {
 }
 
 /// Slot and position words for each pass of `rows`.
-fn places(batch: usize, queries: usize, [first, step]: [usize; 2], rows: usize) -> Vec<i32> {
+pub(crate) fn places(
+    batch: usize,
+    queries: usize,
+    [first, step]: [usize; 2],
+    rows: usize,
+) -> Vec<i32> {
     let block = rows.div_ceil(8) * 8;
     let mut words = Vec::with_capacity(2 * block * batch.div_ceil(rows));
     for from in (0..batch).step_by(rows) {
