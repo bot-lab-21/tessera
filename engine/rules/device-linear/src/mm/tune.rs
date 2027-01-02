@@ -166,7 +166,7 @@ impl MmKind {
             Int4Split | Int4TcSplit => Int4SkTune::at(knobs, target).min_blocks(),
             Int4Wide => Int4Tune::at(knobs, target).wide_min_blocks(),
             Int4WideSplit => Int4SkTune::at(knobs, target).wide_min_blocks(),
-            Int4Tall => Int4Tune::at(knobs, target).tall_min_blocks(),
+            Int4Mid | Int4Tall => Int4Tune::at(knobs, target).tall_min_blocks(),
             Int4TallSplit => Int4SkTune::at(knobs, target).tall_min_blocks(),
         }
         .map(|v| v as u32)

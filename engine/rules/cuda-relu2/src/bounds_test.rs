@@ -8,6 +8,10 @@ fn knobs_and_bounds() {
     for (k, v) in [
         ("cuda_picked_mxfp4:evict", 3),
         ("cuda_picked_mxfp4:bf16_narrow_n", 1025),
+        ("cuda_picked_mxfp4:bf16_tc", 2),
+        ("cuda_picked_mxfp4:grp_bm", 3),
+        ("cuda_picked_mxfp4:grp_bm", 33),
+        ("cuda_picked_mxfp4:grp_bn128", 2),
     ] {
         assert!(kn.set(k, v).is_err());
     }

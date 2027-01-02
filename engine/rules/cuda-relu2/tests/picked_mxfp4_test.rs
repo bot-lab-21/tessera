@@ -589,3 +589,134 @@ fn picked_mxfp4_codes_scale() {
         }
     }
 }
+
+#[test]
+fn picked_mxfp4_k768_tc() {
+    let gb10 = cuda_sized("sm_121a", "NVIDIA GB10", 48, 273e9, None);
+    let sm75 = cuda_sized("sm_75", "NVIDIA T4", 40, 300e9, None);
+    let g = picked_graph(PickSpec::new(512, 10, 4096, 768).fl(3), None);
+    let dev = mxfp4_dev(&gb10, true, Compute::Bf16);
+    for (rows, xrows, hyb, bn128, smem, across, bm) in [
+        (4u64, 8usize, false, false, 27_824usize, 64usize, 8usize),
+        (8, 8, false, true, 27_824, 32, 8),
+        (16, 8, true, true, 29_872, 32, 16),
+        (32, 8, true, true, 29_872, 32, 32),
+    ] {
+        let p = lower(&g, 0, &[(Rows, rows)], &dev).unwrap();
+        assert_eq!(p.steps[0].kernel.sizes()[2], bm);
+        let s = p.steps.last().unwrap();
+        assert_eq!(step_entry(s), GRP4_K768);
+        assert_eq!(s.kernel.needs().group_bytes, smem);
+        assert!(matches!(
+            s.kernel.shape(),
+            Some(Shape::Grid { across: a, threads: 128, .. }) if a == across
+        ));
+        let txt = step_text(s);
+        assert!(txt.contains("#define MX4_K768_TC 1"));
+        assert!(txt.contains(&format!("#define MX4_K768_XROWS {xrows}")));
+        assert_eq!(txt.contains("#define MX4_K768_HYB 1"), hyb);
+        assert_eq!(txt.contains("#define MX4_K768_BN128 1"), bn128);
+    }
+    let mut off = dev.clone();
+    off.knobs.parse("cuda_picked_mxfp4:bf16_tc=0").unwrap();
+    for d in [
+        off,
+        mxfp4_dev(&sm75, true, Compute::Bf16),
+        mxfp4_dev(&gb10, true, Compute::Exact),
+    ] {
+        let p = lower(&g, 0, &[(Rows, 32)], &d).unwrap();
+        assert_eq!(p.steps[0].kernel.sizes()[2], 4);
+        assert!(!step_text(p.steps.last().unwrap()).contains("#define MX4_K768_TC 1"));
+    }
+    let Some(settings) = cuda_settings().filter(|s| {
+        let p = tessera_run::sizer::platform(s);
+        p.backend == tessera_lower::Backend::Cuda.name()
+            && tessera_device::sm_arch(&p.arch).is_some_and(|v| v >= 80)
+    }) else {
+        return;
+    };
+    let run_tc = |s: PickSpec, tok: usize, wp: &[u8], xr: &[f32], id: &[u32]| {
+        let d = Device::guess(&settings)
+            .pinned(mx4_pins(s.bf16))
+            .with_compute(Compute::Bf16);
+        let p = lower(&picked_graph(s, None), 0, &[(Rows, tok as u64)], &d).unwrap();
+        let st = p.steps.last().unwrap();
+        assert_eq!(step_entry(st), GRP4_K768);
+        assert!(step_text(st).contains("#define MX4_K768_TC 1"));
+        let mut rt = tessera_run::open(p, &settings).unwrap();
+        rt.load_packed(0, wp).unwrap();
+        let xi = act_in(vec![tok, 768], xr, s.bf16);
+        let ii = Tensor::u32(vec![tok, s.top_k as usize], id.to_vec());
+        rt.run(&[xi.view(), ii.view()])
+            .unwrap()
+            .remove(0)
+            .view()
+            .to_f32()
+            .unwrap()
+    };
+    let mx4 = named("mxfp4").expect("mxfp4 form");
+    // Covers nr=1..32, OOB, BF16/F32 IO, and tail N=130.
+    let mut ids = Vec::with_capacity(128);
+    for (e, cnt) in [
+        (0u32, 32usize),
+        (1, 27),
+        (2, 20),
+        (3, 16),
+        (4, 8),
+        (5, 3),
+        (6, 2),
+        (7, 1),
+    ] {
+        ids.extend(std::iter::repeat_n(e, cnt));
+    }
+    ids.extend([99u32; 19]);
+    for (n, fl) in [(130u64, 3u8), (256, 1), (130, 0)] {
+        let s = PickSpec::new(8, 2, n, 768).fl(fl);
+        let mut rng = Noise(901 + n + u64::from(fl));
+        let w_raw: Vec<f32> = (0..8 * n as usize * 768)
+            .map(|_| rng.draw() * 0.35)
+            .collect();
+        let w_rt = mx4.roundtrip(&w_raw);
+        let w_packed = mx4.pack(&w_rt);
+        let act = if s.bf16 { BF16_FORM } else { F32_FORM };
+        let x_raw: Vec<f32> = (0..64 * 768).map(|_| rng.draw() * 0.5).collect();
+        let x_rt = act.roundtrip(&x_raw);
+        let want = picked_reference(&w_rt, &x_rt, &ids, s, 64, (0, 8));
+        let got = run_tc(s, 64, &w_packed, &x_rt, &ids);
+        let tol = if s.relu2 { 1.5 } else { 0.25 };
+        close(&got, &want, tol, 0.9999, &format!("k768_tc n={n} fl={fl}"));
+    }
+    // Mixed extreme E8M0 scales in one 2-slab burst.
+    let mut wp = vec![0u8; 4 * 34 * 408];
+    wp[1..17].fill(0x66);
+    wp[408 + 17] = 0xFF;
+    wp[408 + 18..408 + 34].fill(0x66);
+    wp[2 * 408 + 17] = 0xFF;
+    wp[3 * 408 + 17] = 125;
+    wp[3 * 408 + 18] = 0x06;
+    wp[4 * 408 + 34] = 31;
+    wp[4 * 408 + 35] = 0x02;
+    wp[5 * 408 + 51] = 1;
+    wp[5 * 408 + 52] = 0x02;
+    let mut xr = vec![0.0f32; 24 * 768];
+    for r in 0..24 {
+        (xr[r * 768], xr[r * 768 + 32]) = (1.0, 2.0f32.powi(126));
+        (xr[r * 768 + 64], xr[r * 768 + 96]) = (2.0f32.powi(125), 2.0f32.powi(126));
+    }
+    let got = run_tc(
+        PickSpec::new(4, 1, 34, 768).fl(1),
+        24,
+        &wp,
+        &xr,
+        &[0u32; 24],
+    );
+    for r in 0..24 {
+        let b = r * 34;
+        assert_eq!(got[b], 0.0);
+        assert!(got[b + 1].is_infinite() && got[b + 1] > 0.0);
+        assert!(got[b + 2].is_nan());
+        assert_eq!(got[b + 3], 2.0f32.powi(126));
+        assert_eq!(got[b + 4], 2.0f32.powi(29));
+        assert_eq!(got[b + 5], 1.0);
+    }
+}

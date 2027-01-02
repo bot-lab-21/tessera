@@ -734,10 +734,16 @@ fn int4_knobs() {
         assert!(propose_mm(&t, t.outputs[0].0).is_none());
     }
     // Parity shapes lower to intended entries and grids across presets.
-    let (r64, r64s) = ("tessera_mm_int4_r64", "tessera_mm_int4_r64_sk");
+    let (r32, r64, r64s) = (
+        "tessera_mm_int4_g32_r32",
+        "tessera_mm_int4_r64",
+        "tessera_mm_int4_r64_sk",
+    );
     for (f, cfg, want) in cases![
         (q, (768u64, 2048u64, 3u64, true, 0u32), (g8tc, (128, 1), 256)); (q, (3072, 512, 3, true, 4), (g8tcs, (128, 1), 256));
-        (q, (3072, 512, 12, true, 4), (g16s, (128, 1), 256)); (q, (2048, 1024, 64, true, 0), (r64s, (64, 1), 256));
+        (q, (3072, 512, 12, true, 4), (g16s, (128, 1), 256)); (q, (3072, 3072, 24, true, 0), (r32, (48, 1), 256));
+        (q, (3072, 6144, 32, true, 0), (r32, (96, 1), 256)); (q, (3072, 3072, 24, true, 4), (r64s, (96, 1), 256));
+        (q, (2048, 1024, 64, true, 0), (r64s, (64, 1), 256));
         (q, (1024, 1024, 40, false, 0), (r64s, (32, 1), 256)); (q, (1024, 2048, 128, true, 1), (r64, (16, 2), 256));
         ("rocmfp4", (1024, 2048, 4, true, 0), (l8, (128, 1), 128)); ("rocmfp4", (1024, 2048, 12, false, 0), (l16, (128, 1), 128));
         ("rocmfp2", (1024, 2048, 4, true, 0), (l8, (128, 1), 128))

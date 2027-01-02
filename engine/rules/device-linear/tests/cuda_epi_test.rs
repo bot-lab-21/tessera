@@ -455,6 +455,62 @@ fn cuda_int4_n64_parity() {
     }
 }
 #[test]
+fn cuda_int4_r32_parity() {
+    let Some((set, plat)) = cuda_runner() else {
+        return;
+    };
+    if !tessera_device::sm_arch(&plat.arch).is_some_and(|v| v >= 90) {
+        return;
+    }
+    let (i4, r32) = (named("int4_g32").unwrap(), "tessera_mm_int4_g32_r32");
+    let (r64, r64s, e0) = ("tessera_mm_int4_r64", "tessera_mm_int4_r64_sk", &[][..]);
+    let (s1, s3): (&[&str], &[&str]) =
+        (&["fast_mm_int4_sk:splits=1"], &["fast_mm_int4_sk:splits=3"]);
+    let mut rng = Noise(0xC0DA_3200);
+    // Covers rem=1/3/4, tail N, st.ef, Y_BF16/Y_F32, and epilogues.
+    for (k, n, m, mode, yb, want) in cases![
+        (256u64, 3072u64, 17u64, 0u8, false, (r32, false, e0));
+        (768, 3088, 24, 8 | 16, true, (r32, false, e0));
+        (2816, 3088, 24, 2 | 16, false, (r32, false, e0));
+        (3072, 8192, 32, 0, false, (r32, false, e0));
+        (3072, 6144, 24, 8 | 16, true, (r32, false, e0));
+        (1024, 8192, 64, 0, false, (r64, false, s1));
+        (3072, 8192, 96, 1, false, (r64, false, s1));
+        (3072, 3072, 64, 0, true, (r64s, true, s3))
+    ] {
+        let w = floats_weight(i4, vec![n as usize, k as usize], 0.5, &mut rng);
+        dense_parity(
+            &set,
+            &plat,
+            i4,
+            w,
+            (k, n, m, mode, true, yb),
+            Some(want),
+            &mut rng,
+        );
+    }
+    // Exercises X_F32 under Compute::Bf16 on r32.
+    let g = with_epi(linear(&[Dim::bounded(Rows, 64)], 1024, 3072), 1);
+    let dev = Device::default()
+        .on(plat)
+        .pinned(Pins::all(i4))
+        .favoring("fast_mm")
+        .requiring_favored(true)
+        .with_compute(Compute::Bf16);
+    let pl = lower(&g, 0, &[(Rows, 32)], &dev).unwrap();
+    assert_eq!(
+        (pl.steps.len(), pl.steps[0].kernel.source().entry()),
+        (1, r32)
+    );
+    let ws = vec![floats_weight(i4, vec![3072, 1024], 0.5, &mut rng)];
+    let ins = vec![
+        x_pair(32, 1024, false, &mut rng),
+        same(vec![32, 3072], 0.5, &mut rng),
+    ];
+    let (cos, _) = parity(&set, pl, &g, &ws, &ins, false);
+    assert!(cos.is_finite() && cos >= 0.9999, "r32 f32x: {cos}");
+}
+#[test]
 fn cuda_trellis_parity() {
     let Some((settings, platform)) = cuda_runner() else {
         return;

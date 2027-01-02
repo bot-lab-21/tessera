@@ -1,6 +1,7 @@
 // Warp-cooperative direct and expert-grouped MXFP4 picked matmul kernels.
 
 #include <tessera/1/core>
+#include <tessera/1/matmul>
 #include <tessera/1/mma>
 #include "linear_util.cuh"
 #include "picked_group/picked_group.cuh"
@@ -23,7 +24,13 @@
 #endif
 #define MX4_GRP_THREADS 128
 #ifndef MX4_GRP_BLK
-#if defined(MX4_K768) && MX4_K768 == 1 && defined(X_BF16)
+#if defined(MX4_K768_TC) && MX4_K768_TC == 1
+#if defined(MX4_K768_XROWS) && MX4_K768_XROWS <= 8
+#define MX4_GRP_BLK 3
+#else
+#define MX4_GRP_BLK 2
+#endif
+#elif defined(MX4_K768) && MX4_K768 == 1 && defined(X_BF16)
 #define MX4_GRP_BLK 8
 #else
 #define MX4_GRP_BLK 4
@@ -128,7 +135,11 @@ TESSERA_FN uint4 mx4_ld_w4(const void* p, u64 pol) {
 
 #if defined(MX4_K768) && MX4_K768 == 1
 constexpr u32 MX4_K768_WIDE_COLS = 32u;
+#if defined(MX4_K768_BN128) && MX4_K768_BN128 == 1
+constexpr u32 MX4_K768_GRP_COLS = 128u;
+#else
 constexpr u32 MX4_K768_GRP_COLS = 64u;
+#endif
 
 template <typename T>
 TESSERA_FN T mx4_k768_ld_w(const void* p, u64 pol) {
@@ -696,7 +707,9 @@ cuda_picked_mxfp4_group(const u32* __restrict__ ids, u32* __restrict__ meta, u32
 }
 #endif
 
-#if !defined(MX4_ONLY_KIND) || MX4_ONLY_KIND == 5
+#if (!defined(MX4_ONLY_KIND) || MX4_ONLY_KIND == 5) && \
+    !(defined(MX4_K768) && MX4_K768 == 1 && defined(MX4_K768_TC) && MX4_K768_TC == 1 && \
+      defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800)
 // Expert-grouped BM=4 warp-cooperative MXFP4 picked matmul with EP OOB zero-fill.
 #if defined(MX4_K768) && MX4_K768 == 1
 extern "C" __global__ __launch_bounds__(MX4_GRP_THREADS, MX4_GRP_BLK) void

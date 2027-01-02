@@ -42,9 +42,16 @@ const F32_W8: &str = include_str!("f32_w8.cu");
 const BF16: &str = include_str!("bf16.cu");
 const INT4: &str = include_str!("int4.cu");
 const INT4_N64: &str = include_str!("int4_n64.cuh");
+const INT4_R32: &str = include_str!("int4_r32.cuh");
 fn int4_text() -> &'static str {
     static TEXT: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
-    TEXT.get_or_init(|| Box::leak(INT4.replace("// @int4_n64", INT4_N64).into_boxed_str()))
+    TEXT.get_or_init(|| {
+        Box::leak(
+            INT4.replace("// @int4_n64", INT4_N64)
+                .replace("// @int4_r32", INT4_R32)
+                .into_boxed_str(),
+        )
+    })
 }
 const MX8: &str = include_str!("mx8.cu");
 pub(super) const MX64_SMEM: usize = (64 * 140 + 64 * 36 + 64) * 4;
@@ -93,6 +100,7 @@ pub(super) enum MmKind {
     Int4TcSplit,
     Int4Wide,
     Int4WideSplit,
+    Int4Mid,
     Int4Tall,
     Int4TallSplit,
     F32Narrow,
@@ -112,7 +120,7 @@ impl MmKind {
             Mxfp8Split | Mxfp8WideSplit | Mxfp8MidSplit | Mxfp8TallSplit | Mxfp8TallDbufSplit => {
                 "fast_mm_mxfp8_sk"
             }
-            Int4 | Int4Tc | Int4Wide | Int4Tall => "fast_mm_int4",
+            Int4 | Int4Tc | Int4Wide | Int4Mid | Int4Tall => "fast_mm_int4",
             Int4Split | Int4TcSplit | Int4WideSplit | Int4TallSplit => "fast_mm_int4_sk",
             F32Narrow | F32NarrowW8 => "fast_mm_f32",
         }
@@ -143,6 +151,7 @@ impl MmKind {
                 | Int4TcSplit
                 | Int4Wide
                 | Int4WideSplit
+                | Int4Mid
                 | Int4Tall
                 | Int4TallSplit
         )
@@ -237,8 +246,8 @@ impl MmKind {
         use MmKind::*;
         match self {
             Bf16Tall | Bf16TallSplit | Bf16Wide | Bf16Big | Mxint8 | Mxint8Split | Mxint8Big
-            | Mxfp8Tall | Mxfp8TallSplit | Mxfp8TallDbuf | Mxfp8TallDbufSplit | Int4Tall
-            | Int4TallSplit | F32Narrow | F32NarrowW8 | Bf16Narrow => 256,
+            | Mxfp8Tall | Mxfp8TallSplit | Mxfp8TallDbuf | Mxfp8TallDbufSplit | Int4Mid
+            | Int4Tall | Int4TallSplit | F32Narrow | F32NarrowW8 | Bf16Narrow => 256,
             Int4 | Int4Split | Int4Tc | Int4TcSplit | Int4Wide | Int4WideSplit
                 if form.name() == "int4_g32" =>
             {
@@ -270,6 +279,7 @@ impl MmKind {
             Int4Wide | Int4WideSplit if i4g && i4_n64 => (64 * 36 + 16 * 132) * 4,
             Int4Tc | Int4TcSplit | Int4Wide | Int4WideSplit if i4g => 16 * 148 * 4,
             Int4 | Int4Split | Int4Tc | Int4TcSplit | Int4Wide | Int4WideSplit => 16 * 76 * 4,
+            Int4Mid => (64 * 148 + 2 * 32 * 32) * 4,
             Int4Tall | Int4TallSplit => (128 * 36 + 2 * 64 * 32) * 4,
             F32Narrow => 8 * 17 * 4,
             F32NarrowW8 => 2 * 8 * 256 * 4,
@@ -324,6 +334,7 @@ impl MmKind {
             Mxfp8Split => ((n / 16) * ks, 1),
             Int4 | Int4Tc => (n / 16, m.div_ceil(8)),
             Int4Split | Int4TcSplit => ((n / 16) * ks, m.div_ceil(8)),
+            Int4Mid => (n.div_ceil(64), m.div_ceil(32)),
             Int4TallSplit => (n.div_ceil(128) * ks, m.div_ceil(64)),
             F32Narrow => {
                 if m <= 32 {
@@ -461,7 +472,10 @@ fn mm_needs(k: &FastMm) -> Needs {
     let (w_f16, mxfp8) = (is_f16(k.form), k.kind.needs_mxfp8_tile());
     let i4g_sm = k.form.name() == "int4_g32"
         && k.kind.is_int4()
-        && !matches!(k.kind, MmKind::Int4Tall | MmKind::Int4TallSplit);
+        && !matches!(
+            k.kind,
+            MmKind::Int4Mid | MmKind::Int4Tall | MmKind::Int4TallSplit
+        );
     Needs {
         fp16_tile: !mxfp8
             && !i4g_sm
@@ -563,6 +577,7 @@ fn mm_load(k: &FastMm, _: usize) -> Option<Load> {
         Int4 | Int4Split | Int4Tc | Int4TcSplit | Int4Wide | Int4WideSplit => {
             mx8::int4_small_load(t, k.kind, k.m, k.form.name() == "int4_g32");
         }
+        Int4Mid => set(t, 4096, 6.25),
         Int4Tall | Int4TallSplit => set(t, 16384, 20.5),
         F32Narrow | F32NarrowW8 => {
             let cols = if k.m <= 32 { 1 } else { k.n };

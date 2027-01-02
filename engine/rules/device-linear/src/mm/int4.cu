@@ -64,6 +64,9 @@
 #define MM_I4_R8_SK_BLK_EFF MM_I4_CLAMP(MM_I4_R8_SK_BLK, MM_I4_R8_MAX_BLK)
 #define MM_I4_R16_BLK_EFF MM_I4_CLAMP(MM_I4_R16_BLK, MM_I4_R16_MAX_BLK)
 #define MM_I4_R16_SK_BLK_EFF MM_I4_CLAMP(MM_I4_R16_SK_BLK, 3)
+#ifndef MM_I4_R32_BLK
+#define MM_I4_R32_BLK 2
+#endif
 #ifndef MM_I4_R64_BLK
 #define MM_I4_R64_BLK 2
 #endif
@@ -95,6 +98,15 @@ static __device__ __forceinline__ u64 i4_r64_pol(bool evict) {
 }
 static __device__ __forceinline__ uint4 i4_r64_ld4(const void* p, u64 pol) {
     return MM_I4_R64_EVICT ? matmul::ld_evict4(p, pol) : ((void)pol, matmul::ld_nc4(p));
+}
+static __device__ __forceinline__ void i4_r64_st_ef4(float* p, float4 v, u64 pol) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    asm volatile("st.global.L1::no_allocate.L2::cache_hint.v4.f32 [%0], {%1,%2,%3,%4}, %5;"
+                 :: "l"(p), "f"(v.x), "f"(v.y), "f"(v.z), "f"(v.w), "l"(pol));
+#else
+    (void)pol;
+    *reinterpret_cast<float4*>(p) = v;
+#endif
 }
 static __device__ __forceinline__ void i4_ldm4(u32 (&r)[4], const void* p) { mma::ldmatrix_x4(r, p); }
 static __device__ __forceinline__ u32 i4_dec(u32 b) {
@@ -848,6 +860,15 @@ static __device__ __forceinline__ void fg_int4_r64(
     constexpr u32 NW_IT = (MM_I4_FORM == 3) ? 3u : 5u;
     u64 w_pol = MM_I4_R64_EVICT ? i4_r64_pol(mb == 1u) : 0ull;
     const u8* w_ch = w + u64(n0 + w_row0) * row_bytes + u64(ch0) * CH_B;
+#if MM_I4_FORM == 0 && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    const u8* w_pf = nullptr;
+    bool pf_en = false;
+    if constexpr (!SPLIT) {
+        u32 pf_r = lane & 15u, pf_c = lane >> 4u;
+        w_pf = w_ch + u64(pf_r) * row_bytes + u64(pf_c << 7u);
+        pf_en = (ch_per >= 4u) && (n0 + w_row0 + pf_r < n);
+    }
+#endif
     for (u32 ch = ch0; ch < ch1; ch++) {
         uint4 c[NW_IT];
 #pragma unroll
@@ -875,11 +896,21 @@ static __device__ __forceinline__ void fg_int4_r64(
             }
         }
         prim::block_sync();
+#if MM_I4_FORM == 0 && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+        if constexpr (!SPLIT) {
+            if (pf_en && ch + 1u < ch1) asm volatile("prefetch.global.L2 [%0];" :: "l"(w_pf + CH_B));
+            w_pf += CH_B;
+        }
+#endif
         w_ch += CH_B;
         i4_r64_run_subs(sm, x, acc, r0, ch << 8u, m, k, r0_t, col16, n_base, g, mr0, mr2, lb_half, t, active);
     }
 #endif
     prim::block_sync();
+#if !defined(Y_BF16) && !defined(Y_F16) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    u64 ef_pol = 0ull;
+    if constexpr (!SPLIT) ef_pol = MM_I4_R64_EVICT ? i4_r64_pol(true) : 0ull;
+#endif
     u32 sr = tid >> 5u, sc4 = (tid & 31u) << 2u, col = n0 + sc4;
     for (u32 q = 0u; q < 2u; q++) {
         if (wm == q) {
@@ -904,11 +935,20 @@ static __device__ __forceinline__ void fg_int4_r64(
                 v.z = matmul::epilogue(v.z, other, off + 2u, col + 2u, mode, bias_p);
                 v.w = matmul::epilogue(v.w, other, off + 3u, col + 3u, mode, bias_p);
             }
+#if !defined(Y_BF16) && !defined(Y_F16) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+            if constexpr (!SPLIT) {
+                if (MM_I4_R64_EVICT && nb >= 64u && (reinterpret_cast<u64>(out + off) & 15ull) == 0ull) {
+                    i4_r64_st_ef4(out + off, v, ef_pol);
+                    continue;
+                }
+            }
+#endif
             mma::store_y4(out + off, v);
         }
         if (q == 0u) prim::block_sync();
     }
 }
+// @int4_r32
 #endif
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
@@ -941,6 +981,11 @@ I4_PAIR(g32_r16, MM_I4_SMALL_THREADS, MM_I4_R16_BLK_EFF, MM_I4_R16_SK_BLK_EFF, i
 #else
 I4_PAIR(g32_r16, MM_I4_SMALL_THREADS, MM_I4_R16_BLK_EFF, MM_I4_R16_SK_BLK_EFF, i4_r16_smem, fg_int4_r16)
 #endif
+extern "C" __global__ __launch_bounds__(MM_I4_R64_THREADS, MM_I4_R32_BLK) void tessera_mm_int4_g32_r32(
+    const mma::x_t* x, const u8* w, const mma::o_t* other, const u8* bias_p,
+    mma::y_t* out, u32 m, u32 n, u32 k, u32 mode) {
+    I4_RUN(i4_r32_smem, fg_int4_r32, false, 1u);
+}
 #else
 I4_PAIR(r8, MM_I4_SMALL_THREADS, MM_I4_R8_BLK_EFF, MM_I4_R8_SK_BLK_EFF, i4_r8_smem, fg_int4_r8)
 I4_PAIR(r16, MM_I4_SMALL_THREADS, MM_I4_R16_BLK_EFF, MM_I4_R16_SK_BLK_EFF, i4_r16_smem, fg_int4_r16)

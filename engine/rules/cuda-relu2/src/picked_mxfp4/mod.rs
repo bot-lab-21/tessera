@@ -7,18 +7,26 @@ use tessera_device_linear::picked_group::{GRP_BM, HEADER, SORT_SMEM, SORT_THREAD
 use tessera_graph::Order;
 use tessera_lower::form::{Load as Stored, writable};
 use tessera_lower::{
-    Draft, Kernel, Launch, Load, Ops, Read, Shape, Source, Step, T, Tree, load_key, plan_target,
+    Compute, Draft, Kernel, Launch, Load, Ops, Read, Shape, Source, Step, T, Tree, load_key,
+    plan_target,
 };
 
-const SRC: &str = include_str!("picked_mxfp4.cu");
+const SRC: &str = concat!(
+    include_str!("picked_mxfp4.cu"),
+    "\n",
+    include_str!("k768_tc.cuh")
+);
 const WIDE_WARPS: usize = 4;
 const SMEM_U32_PER_WARP: usize = 140;
 const WIDE_SMEM: usize = WIDE_WARPS * SMEM_U32_PER_WARP * 4;
 const K768_WIDE_COLS: usize = 32;
 const K768_GRP_COLS: usize = 64;
+const K768_GRP_COLS_WIDE: usize = 128;
 const K768_WIDE_SMEM: usize = 1636 * 4;
 const K768_X_ELEMS: usize = 4 * 768;
 const K768_GRP_SMEM_BASE: usize = K768_WIDE_SMEM + 4 * 8 + 4 * 4;
+const K768_TC8_SMEM: usize = 27_824;
+const K768_TC8_HYB_SMEM: usize = 29_872;
 
 fn k768_grp_smem(x_bf16: bool) -> usize {
     K768_GRP_SMEM_BASE + K768_X_ELEMS * if x_bf16 { 2 } else { 4 }
@@ -43,6 +51,9 @@ tessera_lower::knob_table! {
     evict = 1, knob 0..=2;
     evict = 2, chip "sm_121";
     min_blocks, knob 1..=8, unset;
+    bf16_tc = 1, knob 0..=1;
+    grp_bm, knob 4..=32, unset;
+    grp_bn128, knob 0..=1, unset;
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -155,6 +166,17 @@ fn common_defs(
     }
     if k.is_k768() {
         defs.push(("MX4_K768", 1));
+        if k.k768_tc {
+            defs.push(("MX4_K768_TC", 1));
+            defs.push(("MX4_K768_XROWS", k.k768_xrows()));
+            if k.grp_bm > 8 {
+                defs.push(("MX4_K768_HYB", 1));
+                defs.push(("MX4_K768_HYB_TILES", if k.grp_bm <= 16 { 2 } else { 4 }));
+            }
+            if k.grp_bn128 {
+                defs.push(("MX4_K768_BN128", 1));
+            }
+        }
         return defs;
     }
     if k.k < 1024 {
@@ -188,7 +210,7 @@ fn common_defs(
     load = picked_load,
     load_key = load_key((
         (self.kind, self.rows, self.n, self.k, self.count, self.stride, self.offset, self.repeat),
-        (self.aux, self.x_bf16, self.y_bf16, self.relu2, self.mid_bf16, self.clamp_bits, self.evict, self.min_blocks, self.form.name()),
+        (self.aux, self.x_bf16, self.y_bf16, self.relu2, self.mid_bf16, self.clamp_bits, self.evict, self.min_blocks, self.k768_tc, self.grp_bm, self.grp_bn128, self.form.name()),
     )),
     pdl,
     unproven,
@@ -210,6 +232,9 @@ struct CudaPickedMxfp4 {
     clamp_bits: u32,
     evict: u32,
     min_blocks: Option<u32>,
+    k768_tc: bool,
+    grp_bm: usize,
+    grp_bn128: bool,
     form: &'static dyn Stored,
 }
 
@@ -222,8 +247,14 @@ impl CudaPickedMxfp4 {
             && self.stride.is_multiple_of(2)
     }
 
+    fn k768_xrows(&self) -> usize {
+        8
+    }
+
     fn max_blk(&self) -> u32 {
-        if self.is_k768()
+        if self.k768_tc {
+            3
+        } else if self.is_k768()
             && (self.kind == PickKind::Wide || (self.kind == PickKind::Grp && self.x_bf16))
         {
             8
@@ -235,7 +266,11 @@ impl CudaPickedMxfp4 {
     fn across(&self) -> usize {
         if self.is_k768() {
             let cols = if self.kind == PickKind::Grp {
-                K768_GRP_COLS
+                if self.k768_tc && self.grp_bn128 {
+                    K768_GRP_COLS_WIDE
+                } else {
+                    K768_GRP_COLS
+                }
             } else {
                 K768_WIDE_COLS
             };
@@ -246,7 +281,13 @@ impl CudaPickedMxfp4 {
     }
 
     fn smem(&self) -> usize {
-        if self.is_k768() {
+        if self.k768_tc {
+            if self.grp_bm <= 8 {
+                K768_TC8_SMEM
+            } else {
+                K768_TC8_HYB_SMEM
+            }
+        } else if self.is_k768() {
             if self.kind == PickKind::Grp {
                 k768_grp_smem(self.x_bf16)
             } else {
@@ -284,8 +325,11 @@ fn picked_load(k: &CudaPickedMxfp4, _: usize) -> Option<Load> {
     let x_rows = k.rows / k.repeat;
     let threads = k.kind.threads();
     let (tile_rows, meta_bytes, step_k, float_ops, held) = if k.kind == PickKind::Grp {
-        let est = k.rows.div_ceil(GRP_BM).max(k.rows.min(k.count));
-        (est, 4 * meta_len(k.rows, k.count)?, 1024.0, 40.0, 64.0)
+        let bm = k.grp_bm;
+        let est = k.rows.div_ceil(bm).max(k.rows.min(k.count));
+        let mlen = tile_layout(k.rows, k.count, bm)?.1;
+        let fops = if k.k768_tc { 12.0 } else { 40.0 };
+        (est, 4 * mlen, 1024.0, fops, 64.0)
     } else {
         let sk = match k.kind {
             PickKind::Nar4 => 4096.0,
@@ -296,7 +340,7 @@ fn picked_load(k: &CudaPickedMxfp4, _: usize) -> Option<Load> {
     };
     let groups = k.across() * tile_rows;
     let trips = if k.is_k768() {
-        4.0
+        if k.k768_tc && k.grp_bn128 { 8.0 } else { 4.0 }
     } else {
         (k.k as f64 / step_k).max(1.0)
     };
@@ -326,11 +370,11 @@ fn picked_load(k: &CudaPickedMxfp4, _: usize) -> Option<Load> {
     })
 }
 
-/// Groups routed MXFP4 picks into `BM=4` tiles plus OOB.
+/// Groups routed MXFP4 picks into `bm` tiles plus OOB.
 #[derive(Clone, Copy, Debug, Kernel)]
 #[launch(
     name = "cuda_picked_mxfp4_group",
-    sizes = [self.rows, self.count, GRP_BM],
+    sizes = [self.rows, self.count, self.bm],
     work = self.rows + self.count,
     accepts = grp_meta_accepts,
     emits = u32_only,
@@ -340,7 +384,7 @@ fn picked_load(k: &CudaPickedMxfp4, _: usize) -> Option<Load> {
     launches = grp_meta_launches,
     shape = Shape::grid((1, 1), SORT_THREADS),
     load = grp_meta_load,
-    load_key = load_key((self.rows, self.count, self.first)),
+    load_key = load_key((self.rows, self.count, self.first, self.bm)),
     shared,
     pdl,
     unproven,
@@ -349,6 +393,7 @@ struct CudaPickedMxfp4Group {
     rows: usize,
     count: usize,
     first: usize,
+    bm: usize,
 }
 
 fn grp_meta_accepts(_: &CudaPickedMxfp4Group, input: usize, form: &dyn Stored) -> bool {
@@ -360,12 +405,12 @@ fn u32_only<K>(_: &K, form: &dyn Stored) -> bool {
 }
 
 fn grp_meta_launches(g: &CudaPickedMxfp4Group, step: &Step) -> Vec<Launch> {
-    let counts = [g.rows, g.count, g.first, GRP_BM];
+    let counts = [g.rows, g.count, g.first, g.bm];
     vec![Launch::plain(step, &counts, g.shape().expect("a grid"))]
 }
 
 fn grp_meta_load(g: &CudaPickedMxfp4Group, _: usize) -> Option<Load> {
-    let out_words = meta_len(g.rows, g.count)?;
+    let out_words = tile_layout(g.rows, g.count, g.bm)?.1;
     Some(Load {
         threads: SORT_THREADS,
         group: SORT_THREADS,
@@ -417,7 +462,32 @@ fn propose_picked_mxfp4(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let tune = PickedMx4Tune::at(&tree.knobs, target);
     let evict = tune.evict() as u32;
     let min_blocks = tune.min_blocks().map(|v| v as u32);
+    let k768_ok = site.k == 768
+        && site.n.is_multiple_of(2)
+        && pick.offset.is_multiple_of(2)
+        && pick.stride.is_multiple_of(2);
+    let k768_tc = k768_ok
+        && tune.bf16_tc() != 0
+        && tree.compute_at(at) == Compute::Bf16
+        && tree.compute_at(mat_t) == Compute::Bf16
+        && tessera_device::sm_arch(&tree.chip).is_some_and(|v| v >= 80);
+    let grp_bm = if k768_tc {
+        tune.grp_bm().unwrap_or(if x_rows <= 8 {
+            8
+        } else if x_rows <= 16 {
+            16
+        } else {
+            32
+        })
+    } else {
+        GRP_BM
+    };
+    let grp_bn128 = k768_tc
+        && tune
+            .grp_bn128()
+            .map_or(x_rows >= 8 && site.n >= K768_GRP_COLS_WIDE, |v| v != 0);
     let make = |kind: PickKind, aux: usize| {
+        let tc = kind == PickKind::Grp && k768_tc;
         let mut kern = CudaPickedMxfp4 {
             kind,
             rows: site.m,
@@ -435,15 +505,22 @@ fn propose_picked_mxfp4(tree: &Tree, at: T) -> Option<Vec<Draft>> {
             clamp_bits,
             evict,
             min_blocks: None,
+            k768_tc: tc,
+            grp_bm: if tc { grp_bm } else { GRP_BM },
+            grp_bn128: tc && grp_bn128,
             form: site.form,
         };
         kern.min_blocks = min_blocks.map(|v| v.min(kern.max_blk()));
         kern
     };
     let use_grouped = site.m >= tune.group_min_rows();
+    let grp_layout = if k768_tc {
+        tile_layout(site.m, pick.count, grp_bm)
+    } else {
+        max_tiles(site.m, pick.count).zip(meta_len(site.m, pick.count))
+    };
     if use_grouped
-        && let (Some(mt), Some(mlen)) =
-            (max_tiles(site.m, pick.count), meta_len(site.m, pick.count))
+        && let Some((mt, mlen)) = grp_layout
         && u16::try_from(mt).is_ok()
         && u32::try_from(mlen).is_ok()
     {
@@ -453,6 +530,7 @@ fn propose_picked_mxfp4(tree: &Tree, at: T) -> Option<Vec<Draft>> {
                 rows: site.m,
                 count: pick.count,
                 first,
+                bm: grp_bm,
             };
             return Some(vec![
                 Draft::new(group, [Read::Node(pick.ids)], mlen),

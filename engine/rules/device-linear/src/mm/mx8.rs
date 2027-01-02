@@ -858,6 +858,7 @@ pub(super) fn mm_entry_blk(kind: MmKind, form: &str) -> (&'static str, &'static 
         Int4TcSplit => ("tessera_mm_int4_g32_r8tc_sk", "MM_I4_R8TC_SK_BLK"),
         Int4Wide => (i4!("r16"), "MM_I4_R16_BLK"),
         Int4WideSplit => (i4!("r16_sk"), "MM_I4_R16_SK_BLK"),
+        Int4Mid => ("tessera_mm_int4_g32_r32", "MM_I4_R32_BLK"),
         Int4Tall => ("tessera_mm_int4_r64", "MM_I4_R64_BLK"),
         Int4TallSplit => ("tessera_mm_int4_r64_sk", "MM_I4_R64_SK_BLK"),
         F32Narrow => ("tessera_mm_f32_narrow", "MM_F32_NARROW_BLK"),
@@ -906,6 +907,14 @@ pub(super) fn int4_pick(
             (false, false, false) => MmKind::Int4,
         };
         (kind, ks)
+    } else if f == "int4_g32"
+        && x_bf16
+        && tessera_device::sm_arch(chip).is_some_and(|v| v >= 90)
+        && m <= 32
+        && set.is_none()
+        && n.div_ceil(64) >= 48
+    {
+        (MmKind::Int4Mid, 1)
     } else {
         let base = n.div_ceil(128) * m.div_ceil(64);
         let ks = set.unwrap_or_else(|| SplitK::new(96, 48, [4, 12], 144).ks(chunks, base));
