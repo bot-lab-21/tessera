@@ -1,7 +1,7 @@
 # Tiled multi-buffer view copy: 0 = Slice, 1 = Concat, 2 = Expand.
 kernel ax_view
 
-param n_cores = 1 in [1, 4]
+param n_cores = 1 in 1..=4
 param mode = 0 in 0..=2
 # Pure copies use 0 = 2B (bf16) or 2 = 4B (s32). Conversions use 0 = bf16, 1 = fp32.
 param elem_a = 2 in 0..=2
@@ -15,6 +15,10 @@ param dst_w = 1
 param start_off = 0
 param tile_r = 64
 param tile_w = 512
+# Splits width across cores when outer is one.
+param split_w = 0 in [0, 1]
+# Splits expand stores across both SDMA ports.
+param dual_store = 0 in [0, 1]
 # Joins whole tiles in OCM and stores long lines.
 param join = 0 in [0, 1]
 # Rows from one aligned row to the next.
@@ -64,17 +68,30 @@ let pure = (elem_a == elem_out) && (mode != 1 || elem_b == elem_out)
 # Elements of a row that come from `x`.
 let x_w = dst_w * (mode == 0) + src_w * (mode == 1) + inner * (mode == 2)
 let groups = tile_r / period
-let pad = div_ceil(min(max(x_w, d0 * (mode == 1)), tile_w), 16) * 16
-let o_start = core * outer / cores
-let o_own = (core + 1) * outer / cores - o_start
+let raw_w = min(max(x_w, d0 * (mode == 1)), tile_w)
+let pad = (pure == 1 && mode == 0) * raw_w + (1 - (pure == 1 && mode == 0)) * div_ceil(raw_w, 16) * 16
+let o_start = (1 - split_w) * (core * outer / cores)
+let o_own = split_w * outer + (1 - split_w) * ((core + 1) * outer / cores - o_start)
+let w_units = div_ceil(x_w, 16)
+let w_start = split_w * min(x_w, core * w_units / cores * 16)
+let w_end = split_w * min(x_w, (core + 1) * w_units / cores * 16) + (1 - split_w) * x_w
+let b_units = div_ceil(d0, 16)
+let b_start = split_w * min(d0, core * b_units / cores * 16)
+let b_end = split_w * min(d0, (core + 1) * b_units / cores * 16) + (1 - split_w) * d0
 # Steps of `x`, and of all inputs, for one row tile.
-let x_blks = div_ceil(x_w, tile_w)
-let w_blks = join + (1 - join) * (x_blks + (mode == 1) * div_ceil(d0, tile_w))
+let x_blks = div_ceil(w_end - w_start, tile_w)
+let b_blks = (mode == 1) * div_ceil(b_end - b_start, tile_w)
+let w_blks = join + (1 - join) * (x_blks + b_blks)
 
-# Mode 2 stores `d0` copies.
-def put(os, buf, o0, r, off, len) {
+# Mode 2 balances `d0` stores across both SDMA ports.
+def put(os, buf, o0, r, off, len, k) {
+    let on_zero = dual_store * (mode == 2) * ((d0 - 1 + k % 2) / 2)
     for rep in 0..1 + (mode == 2) * (d0 - 1) {
-        os[o0..+r, rep * inner + off..+len] = store buf[..r, ..len] on sdma[1]
+        if rep >= d0 - on_zero {
+            os[o0..+r, rep * inner + off..+len] = store buf[..r, ..len] on sdma[0]
+        } else {
+            os[o0..+r, rep * inner + off..+len] = store buf[..r, ..len] on sdma[1]
+        }
     }
 }
 
@@ -82,7 +99,7 @@ def xfer(os, o0, dst_off, src, src_off, r, len, in_kind, k, same, lo, hi, one32)
     let from = src[o0..+r, src_off..+len]
     if pure == 1 {
         same[k][..r, ..len] = load from on sdma[0]
-        put(os, same[k], o0, r, dst_off, len)
+        put(os, same[k], o0, r, dst_off, len, k)
     } else {
         if in_kind == 0 {
             lo[k][..r, ..len] = load from on sdma[0]
@@ -96,9 +113,9 @@ def xfer(os, o0, dst_off, src, src_off, r, len, in_kind, k, same, lo, hi, one32)
             lo[k][..r, :] = teng.mul(hi[k][..r, :], one32) on teng[k % 4]
         }
         if elem_out == 0 {
-            put(os, lo[k], o0, r, dst_off, len)
+            put(os, lo[k], o0, r, dst_off, len, k)
         } else {
-            put(os, hi[k], o0, r, dst_off, len)
+            put(os, hi[k], o0, r, dst_off, len, k)
         }
     }
 }
@@ -187,13 +204,17 @@ def run_tiles(s0, n, xs, bs, os, same, lo, hi, one32) {
         let r = min(tile_r, o_start + o_own - o0)
         let sub = (s0 + k) % w_blks
         if sub < x_blks {
-            let off = sub * tile_w
-            let len = min(tile_w, x_w - off)
-            xfer(os, o0, off, xs, start_off + off, r, len, elem_a, k, same, lo, hi, one32)
+            let off = w_start + sub * tile_w
+            let len = min(tile_w, w_end - off)
+            if len > 0 {
+                xfer(os, o0, off, xs, start_off + off, r, len, elem_a, k, same, lo, hi, one32)
+            }
         } else {
-            let off = (sub - x_blks) * tile_w
-            let len = min(tile_w, d0 - off)
-            xfer(os, o0, src_w + off, bs, off, r, len, elem_b, k, same, lo, hi, one32)
+            let off = b_start + (sub - x_blks) * tile_w
+            let len = min(tile_w, b_end - off)
+            if len > 0 {
+                xfer(os, o0, src_w + off, bs, off, r, len, elem_b, k, same, lo, hi, one32)
+            }
         }
     }
 }
@@ -271,4 +292,4 @@ def run_pass(s0, n, pass) {
     }
 }
 
-run_steps(o_own / tile_r, w_blks, div_ceil(o_own, tile_r) * w_blks)
+run_steps((1 - split_w) * (o_own / tile_r), w_blks, div_ceil(o_own, tile_r) * w_blks)

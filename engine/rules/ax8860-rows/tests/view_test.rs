@@ -60,3 +60,76 @@ fn joins_narrow_parts() {
         copies(DType::F32, true, shape);
     }
 }
+
+#[test]
+fn folds_chained_concats() {
+    let narrow = bf16_pins();
+    let both = [Pins::default(), narrow.clone().outputs(narrow.weights)];
+    let port = |names: &[DimName]| Port {
+        role: Role::Logits,
+        ty: TensorType::new(
+            names.iter().map(|&d| DimExpr::Dim(d)).collect::<Vec<_>>(),
+            DType::F32,
+        ),
+    };
+    let check = |g: &tessera_graph::Graph, rows: &[u64], steps: usize| {
+        let rules = vec!["ax8860_view"; steps];
+        for pins in both.clone() {
+            let mut p = Parity::new(g, pins);
+            for &r in rows {
+                let x = p.inputs(&[(Rows, r)]);
+                assert!(p.step(&[(Rows, r)], &x, &rules) < 8e-3, "{r} rows");
+            }
+        }
+    };
+    // Non-last-axis 5-way join with odd wide width.
+    let m = Model::new(vec![
+        Dim::bounded(Rows, 16),
+        Dim::fixed(Heads, 1),
+        Dim::fixed(Hidden, 4103),
+    ]);
+    let xs = m.entry(
+        EntryKind::Forward,
+        [0; 5].map(|_| port(&[Rows, Heads, Hidden])),
+    );
+    let j = |a: &tessera_trace::Tensor, b: &tessera_trace::Tensor| {
+        a.permute(&[0, 2, 1])
+            .concat(&b.permute(&[0, 2, 1]))
+            .permute(&[0, 2, 1])
+    };
+    let out = xs.into_iter().reduce(|a, b| j(&a, &b)).unwrap();
+    check(&m.finish([(Role::Logits, &out)]), &[1, 5], 1);
+    // Shared intermediate root stays separate.
+    let ms = Model::new(vec![
+        Dim::bounded(Rows, 8),
+        Dim::fixed(Heads, 1),
+        Dim::fixed(Hidden, 128),
+    ]);
+    let [a, b, c, d] = ms.entry(
+        EntryKind::Forward,
+        [0; 4].map(|_| port(&[Rows, Heads, Hidden])),
+    );
+    let ab = j(&a, &b);
+    let abcd = j(&j(&ab, &c), &d);
+    check(
+        &ms.finish([(Role::Taps, &ab), (Role::Logits, &abcd)]),
+        &[3],
+        2,
+    );
+    // Two kernels join ten parts.
+    let mc = Model::new(vec![Dim::bounded(Rows, 160), Dim::fixed(Hidden, 19)]);
+    let ys = mc.entry(EntryKind::Forward, [0; 10].map(|_| port(&[Rows, Hidden])));
+    let cat = ys.into_iter().reduce(|a, b| a.concat(&b)).unwrap();
+    check(&mc.finish([(Role::Logits, &cat)]), &[1, 129], 2);
+    let me = Model::new(vec![
+        Dim::bounded(Rows, 65),
+        Dim::fixed(Heads, 1),
+        Dim::fixed(Hidden, 5120),
+    ]);
+    let [ex] = me.entry(EntryKind::Forward, [port(&[Rows, Heads, Hidden])]);
+    check(
+        &me.finish([(Role::Logits, &ex.expand(1, 4u64))]),
+        &[1, 65],
+        1,
+    );
+}

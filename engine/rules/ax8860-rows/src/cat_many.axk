@@ -1,0 +1,291 @@
+# Multi-input concat for 3 to 8 tensors.
+kernel ax_cat_many
+
+param n_cores = 1 in 1..=4
+param n_in = 3 in 3..=8
+# 0 = bf16, 1 = fp32, 2 = s32.
+param elem_out = 2 in 0..=2
+param elem0 = 2 in 0..=2
+param elem1 = 2 in 0..=2
+param elem2 = 2 in 0..=2
+param elem3 = 2 in 0..=2
+param elem4 = 2 in 0..=2
+param elem5 = 2 in 0..=2
+param elem6 = 2 in 0..=2
+param elem7 = 2 in 0..=2
+param outer = 1
+param dst_w = 3
+param w0 = 1
+param w1 = 1
+param w2 = 1
+param w3 = 1
+param w4 = 1
+param w5 = 1
+param w6 = 1
+param w7 = 1
+param tile_r = 64
+param tile_w = 512
+param split_w = 0 in [0, 1]
+param bufs = 16 in 1..=64
+param group = 1
+
+cores n_cores
+
+if elem0 == 0 {
+    input x0 bf16[outer, w0]
+}
+if elem0 == 1 {
+    input x0 fp32[outer, w0]
+}
+if elem0 == 2 {
+    input x0 s32[outer, w0]
+}
+if elem1 == 0 {
+    input x1 bf16[outer, w1]
+}
+if elem1 == 1 {
+    input x1 fp32[outer, w1]
+}
+if elem1 == 2 {
+    input x1 s32[outer, w1]
+}
+if elem2 == 0 {
+    input x2 bf16[outer, w2]
+}
+if elem2 == 1 {
+    input x2 fp32[outer, w2]
+}
+if elem2 == 2 {
+    input x2 s32[outer, w2]
+}
+if n_in > 3 {
+    if elem3 == 0 {
+        input x3 bf16[outer, w3]
+    }
+    if elem3 == 1 {
+        input x3 fp32[outer, w3]
+    }
+    if elem3 == 2 {
+        input x3 s32[outer, w3]
+    }
+}
+if n_in > 4 {
+    if elem4 == 0 {
+        input x4 bf16[outer, w4]
+    }
+    if elem4 == 1 {
+        input x4 fp32[outer, w4]
+    }
+    if elem4 == 2 {
+        input x4 s32[outer, w4]
+    }
+}
+if n_in > 5 {
+    if elem5 == 0 {
+        input x5 bf16[outer, w5]
+    }
+    if elem5 == 1 {
+        input x5 fp32[outer, w5]
+    }
+    if elem5 == 2 {
+        input x5 s32[outer, w5]
+    }
+}
+if n_in > 6 {
+    if elem6 == 0 {
+        input x6 bf16[outer, w6]
+    }
+    if elem6 == 1 {
+        input x6 fp32[outer, w6]
+    }
+    if elem6 == 2 {
+        input x6 s32[outer, w6]
+    }
+}
+if n_in > 7 {
+    if elem7 == 0 {
+        input x7 bf16[outer, w7]
+    }
+    if elem7 == 1 {
+        input x7 fp32[outer, w7]
+    }
+    if elem7 == 2 {
+        input x7 s32[outer, w7]
+    }
+}
+if elem_out == 0 {
+    output out bf16[outer, dst_w]
+}
+if elem_out == 1 {
+    output out fp32[outer, dst_w]
+}
+if elem_out == 2 {
+    output out s32[outer, dst_w]
+}
+
+include "constants"
+const unity32 = teng.fp32(1.0)
+let p03 = (elem0 == elem_out) && (elem1 == elem_out) && (elem2 == elem_out) && (n_in <= 3 || elem3 == elem_out)
+let p47 = (n_in <= 4 || elem4 == elem_out) && (n_in <= 5 || elem5 == elem_out) && (n_in <= 6 || elem6 == elem_out) && (n_in <= 7 || elem7 == elem_out)
+let pure = p03 && p47
+let o_start = (1 - split_w) * (core * outer / cores)
+let o_own = split_w * outer + (1 - split_w) * ((core + 1) * outer / cores - o_start)
+let off1 = w0
+let off2 = off1 + w1
+let off3 = off2 + w2
+let off4 = off3 + (n_in > 3) * w3
+let off5 = off4 + (n_in > 4) * w4
+let off6 = off5 + (n_in > 5) * w5
+let off7 = off6 + (n_in > 6) * w6
+let max_w0 = max(w0, max(w1, w2))
+let max_w1 = max((n_in > 3) * w3, max((n_in > 4) * w4, (n_in > 5) * w5))
+let max_w2 = max((n_in > 6) * w6, (n_in > 7) * w7)
+let max_w = max(max_w0, max(max_w1, max_w2))
+let pad = div_ceil(min(max_w, tile_w), 16) * 16
+# Width chunks per input on this core.
+let b0 = div_ceil(split_w * div_ceil(div_ceil(w0, 16), cores) * 16 + (1 - split_w) * w0, tile_w)
+let b1 = div_ceil(split_w * div_ceil(div_ceil(w1, 16), cores) * 16 + (1 - split_w) * w1, tile_w)
+let b2 = div_ceil(split_w * div_ceil(div_ceil(w2, 16), cores) * 16 + (1 - split_w) * w2, tile_w)
+let b3 = (n_in > 3) * div_ceil(split_w * div_ceil(div_ceil(w3, 16), cores) * 16 + (1 - split_w) * w3, tile_w)
+let b4 = (n_in > 4) * div_ceil(split_w * div_ceil(div_ceil(w4, 16), cores) * 16 + (1 - split_w) * w4, tile_w)
+let b5 = (n_in > 5) * div_ceil(split_w * div_ceil(div_ceil(w5, 16), cores) * 16 + (1 - split_w) * w5, tile_w)
+let b6 = (n_in > 6) * div_ceil(split_w * div_ceil(div_ceil(w6, 16), cores) * 16 + (1 - split_w) * w6, tile_w)
+let b7 = (n_in > 7) * div_ceil(split_w * div_ceil(div_ceil(w7, 16), cores) * 16 + (1 - split_w) * w7, tile_w)
+let c1 = b0
+let c2 = c1 + b1
+let c3 = c2 + b2
+let c4 = c3 + b3
+let c5 = c4 + b4
+let c6 = c5 + b5
+let c7 = c6 + b6
+let w_blks = c7 + b7
+
+def xfer(os, o0, dst_off, src, src_off, r, len, in_kind, k, same, lo, hi, one32) {
+    let from = src[o0..+r, src_off..+len]
+    if pure == 1 {
+        same[k][..r, ..len] = load from on sdma[0]
+        os[o0..+r, dst_off..+len] = store same[k][..r, ..len] on sdma[1]
+    } else {
+        if in_kind == 0 {
+            lo[k][..r, ..len] = load from on sdma[0]
+        } else {
+            hi[k][..r, ..len] = load from on sdma[0]
+        }
+        if in_kind == 0 && elem_out == 1 {
+            hi[k][..r, :] = teng.mul(lo[k][..r, :], one32) on teng[k % 4]
+        }
+        if in_kind == 1 && elem_out == 0 {
+            lo[k][..r, :] = teng.mul(hi[k][..r, :], one32) on teng[k % 4]
+        }
+        if elem_out == 0 {
+            os[o0..+r, dst_off..+len] = store lo[k][..r, ..len] on sdma[1]
+        } else {
+            os[o0..+r, dst_off..+len] = store hi[k][..r, ..len] on sdma[1]
+        }
+    }
+}
+
+def copy_one(use_pass, pass, slot, os, o0, r, sub, c_lo, c_hi, xs, w_in, dst_off, in_kind, k, same, lo, hi, one32) {
+    if sub >= c_lo && sub < c_hi {
+        let wu = div_ceil(w_in, 16)
+        let ws = split_w * min(w_in, core * wu / cores * 16)
+        let we = split_w * min(w_in, (core + 1) * wu / cores * 16) + (1 - split_w) * w_in
+        let off = ws + (sub - c_lo) * tile_w
+        let len = min(tile_w, we - off)
+        if len > 0 {
+            if use_pass == 1 {
+                if in_kind == 0 {
+                    xfer(os, o0, dst_off + off, bf16[outer, w_in] at xs + pass[slot], off, r, len, in_kind, k, same, lo, hi, one32)
+                }
+                if in_kind == 1 {
+                    xfer(os, o0, dst_off + off, fp32[outer, w_in] at xs + pass[slot], off, r, len, in_kind, k, same, lo, hi, one32)
+                }
+                if in_kind == 2 {
+                    xfer(os, o0, dst_off + off, s32[outer, w_in] at xs + pass[slot], off, r, len, in_kind, k, same, lo, hi, one32)
+                }
+            } else {
+                xfer(os, o0, dst_off + off, xs, off, r, len, in_kind, k, same, lo, hi, one32)
+            }
+        }
+    }
+}
+
+def run_tiles(use_pass, pass, s0, n, os, same, lo, hi, one32) {
+    for k in 0..n {
+        let o0 = o_start + (s0 + k) / w_blks * tile_r
+        let r = min(tile_r, o_start + o_own - o0)
+        let sub = (s0 + k) % w_blks
+        copy_one(use_pass, pass, 1, os, o0, r, sub, 0, c1, x0, w0, 0, elem0, k, same, lo, hi, one32)
+        copy_one(use_pass, pass, 2, os, o0, r, sub, c1, c2, x1, w1, off1, elem1, k, same, lo, hi, one32)
+        copy_one(use_pass, pass, 3, os, o0, r, sub, c2, c3, x2, w2, off2, elem2, k, same, lo, hi, one32)
+        if n_in > 3 {
+            copy_one(use_pass, pass, 4, os, o0, r, sub, c3, c4, x3, w3, off3, elem3, k, same, lo, hi, one32)
+        }
+        if n_in > 4 {
+            copy_one(use_pass, pass, 5, os, o0, r, sub, c4, c5, x4, w4, off4, elem4, k, same, lo, hi, one32)
+        }
+        if n_in > 5 {
+            copy_one(use_pass, pass, 6, os, o0, r, sub, c5, c6, x5, w5, off5, elem5, k, same, lo, hi, one32)
+        }
+        if n_in > 6 {
+            copy_one(use_pass, pass, 7, os, o0, r, sub, c6, c7, x6, w6, off6, elem6, k, same, lo, hi, one32)
+        }
+        if n_in > 7 {
+            copy_one(use_pass, pass, 8, os, o0, r, sub, c7, w_blks, x7, w7, off7, elem7, k, same, lo, hi, one32)
+        }
+    }
+}
+
+def with_bufs(use_pass, pass, s0, n, os) {
+    if pure == 1 {
+        if elem_out == 0 {
+            buffer same[n] bf16[tile_r, pad]
+            run_tiles(use_pass, pass, s0, n, os, same, same, same, same)
+        } else {
+            buffer same[n] s32[tile_r, pad]
+            run_tiles(use_pass, pass, s0, n, os, same, same, same, same)
+        }
+    } else {
+        one32 = load unity32
+        buffer lo[n] bf16[tile_r, pad]
+        buffer hi[n] fp32[tile_r, pad]
+        run_tiles(use_pass, pass, s0, n, os, lo, lo, hi, one32)
+    }
+}
+
+def run_pass(s0, n, pass) {
+    if elem_out == 0 {
+        with_bufs(1, pass, s0, n, bf16[outer, dst_w] at out + pass[0])
+    }
+    if elem_out == 1 {
+        with_bufs(1, pass, s0, n, fp32[outer, dst_w] at out + pass[0])
+    }
+    if elem_out == 2 {
+        with_bufs(1, pass, s0, n, s32[outer, dst_w] at out + pass[0])
+    }
+}
+
+let blocks = (1 - split_w) * (o_own / tile_r)
+let passes = blocks / group
+let loops = passes > 2
+let looped = loops * passes * group * w_blks
+let total = div_ceil(o_own, tile_r) * w_blks
+
+for part in 0..div_ceil(group * w_blks, bufs) * loops {
+    let s0 = part * bufs
+    segment {
+        keep buffer pass s32[16]
+        pass[:] = load step_tbl[..16] on sdma[0]
+    }
+    segment until pass[12 + core] {
+        run_pass(s0, min(bufs, group * w_blks - s0), pass)
+        let next = s32[16] at step_tbl + pass[9]
+        pass[:] = load next on sdma[0]
+    }
+}
+for part in 0..div_ceil(total - looped, bufs) {
+    let s0 = looped + part * bufs
+    segment {
+        with_bufs(0, out, s0, min(bufs, total - s0), out)
+    }
+}
