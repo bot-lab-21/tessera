@@ -306,3 +306,24 @@ fn cuda_hh_thread_parity() {
         }
     }
 }
+
+#[test]
+fn hh_co_sm121_defaults() {
+    let sm121 = Device::guess(&Settings::default())
+        .on(cuda_plat("sm_121", 48))
+        .with_compute(Compute::Bf16);
+    let sm120 = sm121.clone().on(cuda_plat("sm_120", 48));
+    let g = hh_graph(16, [24, 24, 128, 64], 3);
+    for dev in [&sm121, &sm120] {
+        for r in [1u64, 16, 128, 192] {
+            let p = lower(&g, 0, &[(Rows, r)], dev).unwrap();
+            assert_eq!(step_entry(&p.steps[0]), "cuda_delta_hh_co128");
+            assert!(step_text(&p.steps[0]).contains("#define CDH_CO_GROUPS 5\n"));
+        }
+        assert_eq!(row_entry(&g, 224, dev), "cuda_delta_hh_128");
+    }
+    let ovr = co_dev(&sm121, &["groups=4", "max_rows=64"]);
+    let p = lower(&g, 0, &[(Rows, 16)], &ovr).unwrap();
+    assert!(!step_text(&p.steps[0]).contains("#define CDH_CO_GROUPS 5\n"));
+    assert_eq!(row_entry(&g, 128, &ovr), "cuda_delta_hh_128");
+}

@@ -182,10 +182,12 @@ fn cuda_hh_wy_prefill() {
         .on(cuda_plat("sm_121", 99))
         .with_compute(Compute::Bf16);
     let (scan, prep) = ("cuda_delta_hh_wy_scan_v2", "cuda_delta_hh_wy_prep");
-    let (wy, wy8, wy32) = (
+    let (wy, wy8, wy32, wy_bf, wy_bf32) = (
         "cuda_delta_hh_wy_v16_v2",
         "cuda_delta_hh_wy_v8_v2",
         "cuda_delta_hh_wy_fused_v32",
+        "cuda_delta_hh_wy_bf16_v16",
+        "cuda_delta_hh_wy_bf16_v32",
     );
     let old = "cuda_delta_hh_128";
     let ents = |gr: &Graph, r: u64, d: &Device| {
@@ -242,7 +244,46 @@ fn cuda_hh_wy_prefill() {
         ),
         wy8,
     );
-    assert!(dev.knobs.clone().parse("cuda_delta_hh_wy:fused=3").is_err());
+    let f_bf = tuned(&dev_bf, &["cuda_delta_hh_wy:fused=3"]);
+    let p_bf = lower(&g_tp1_bf, 0, &[(Rows, 256)], &f_bf).unwrap();
+    assert_eq!(
+        Vec::from_iter(p_bf.steps.iter().map(step_entry)),
+        [scan, wy_bf]
+    );
+    let bf_ls = p_bf.steps[1].launches();
+    assert_eq!(bf_ls.len(), 4);
+    assert_eq!(bf_ls[0].shape, Shape::grid((16, 24), 256));
+    assert_eq!(bf_ls[1].shape, Shape::grid((4, 24), 256));
+    assert_eq!(p_bf.steps[1].kernel.needs().group_bytes, 47_104);
+    assert_eq!(p_bf.steps[1].kernel.needs().dynamic_shared, 0);
+    let p_bf_long = lower(&g_tp1_bf, 0, &[(Rows, 1024)], &f_bf).unwrap();
+    assert!(p_bf_long.steps[1].launches().len() >= 8);
+    assert_ne!(
+        p_bf.steps[1].kernel.load_key(),
+        lower(&g_tp1_bf, 0, &[(Rows, 256)], &f_on).unwrap().steps[1]
+            .kernel
+            .load_key()
+    );
+    let f_bf32 = tuned(&dev_bf, &["cuda_delta_hh_wy:fused=4"]);
+    let p_bf32 = lower(&g_tp1_bf, 0, &[(Rows, 1024)], &f_bf32).unwrap();
+    assert_eq!(
+        Vec::from_iter(p_bf32.steps.iter().map(step_entry)),
+        [scan, wy_bf32]
+    );
+    assert_eq!(p_bf32.steps[1].launches().len(), 1);
+    assert_eq!(grid(&p_bf32.steps[1]), (2, 24, 512));
+    assert_eq!(p_bf32.steps[1].kernel.needs().dynamic_shared, 98_304);
+    assert_ne!(
+        p_bf32.steps[1].kernel.load_key(),
+        p_bf.steps[1].kernel.load_key()
+    );
+    assert_ne!(
+        p_bf32.steps[1].kernel.load_key(),
+        lower(&g_tp1_bf, 0, &[(Rows, 256)], &f_on).unwrap().steps[1]
+            .kernel
+            .load_key()
+    );
+    assert!(dev.knobs.clone().parse("cuda_delta_hh_wy:fused=5").is_err());
     let lp256 = |gr: &Graph, dv: &Device| lower(gr, 0, &[(Rows, 256)], dv).unwrap();
     let p_g1 = lp256(&g, &tuned(&dev, &["cuda_delta_hh_wy:groups=1"]));
     assert!(step_text(&p_g1.steps[2]).contains("#define CDH_WY_GROUPS 1\n"));
@@ -526,45 +567,84 @@ fn cuda_hh_wy_prefill() {
     }
     // Fused 32-col GPU parity for H=24, dk=128, dv=64, hh=3.
     if d.platform.bf16_tile().is_some() {
-        let df = tuned(&dbf, &["cuda_delta_hh_wy:fused=2"]);
         let d_ref = tuned(&dbf, &off);
-        for (h, kh, dv, hh, rows, seed) in [
-            (24usize, 24usize, 64usize, 3u32, 257usize, 730u64),
-            (24, 24, 64, 3, 1024, 731),
-            (24, 8, 24, 3, 257, 732),
-            (4, 2, 64, 2, 257, 733),
-            (4, 2, 64, 16, 257, 734),
-        ] {
-            let g_t = retyped(
-                hh_graph(1, [h as u64, kh as u64, 128, dv as u64], hh),
-                Bf,
-                Bf,
-            );
-            let lp = |n, dv_: &Device| lower(&g_t, 0, &[(Rows, n)], dv_).unwrap();
-            let pf = lp(rows as u64, &df);
-            assert_eq!(
-                Vec::from_iter(pf.steps.iter().map(step_entry)),
-                [scan, wy32]
-            );
-            let mut rf = open(pf, &settings).unwrap();
-            let mut rr = open(lp(rows as u64, &d_ref), &settings).unwrap();
-            for pos in [(0..rows as u32).collect::<Vec<_>>(), vec![rows as u32]] {
-                let n = pos.len();
-                let (di, _) = delta_io(
-                    [h, kh, 128, dv, hh as usize],
-                    [&vec![0; n], &pos],
-                    true,
-                    seed,
+        for (mode, want_f) in [(2u32, wy32), (3u32, wy_bf), (4u32, wy_bf32)] {
+            let df = tuned(&dbf, &[format!("cuda_delta_hh_wy:fused={mode}")]);
+            for (h, kh, dv, hh, rows, seed) in [
+                (24usize, 24usize, 64usize, 3u32, 257usize, 730u64),
+                (24, 24, 64, 3, 1024, 731),
+                (24, 8, 24, 3, 257, 732),
+                (4, 2, 64, 2, 257, 733),
+                (4, 2, 64, 16, 257, 734),
+            ] {
+                let g_t = retyped(
+                    hh_graph(1, [h as u64, kh as u64, 128, dv as u64], hh),
+                    Bf,
+                    Bf,
                 );
+                let lp = |n, dv_: &Device| lower(&g_t, 0, &[(Rows, n)], dv_).unwrap();
+                let pf = lp(rows as u64, &df);
+                assert_eq!(
+                    Vec::from_iter(pf.steps.iter().map(step_entry)),
+                    [scan, want_f]
+                );
+                let mut rf = open(pf, &settings).unwrap();
+                let mut rr = open(lp(rows as u64, &d_ref), &settings).unwrap();
+                for pos in [(0..rows as u32).collect::<Vec<_>>(), vec![rows as u32]] {
+                    let n = pos.len();
+                    let (di, _) = delta_io(
+                        [h, kh, 128, dv, hh as usize],
+                        [&vec![0; n], &pos],
+                        true,
+                        seed,
+                    );
+                    let vs = di.each_ref().map(Tensor::view);
+                    rf.replan(&lp(n as u64, &df)).unwrap();
+                    rr.replan(&lp(n as u64, &d_ref)).unwrap();
+                    let a = to_f32(&rr.run(&vs).unwrap().remove(0));
+                    let b = to_f32(&rf.run(&vs).unwrap().remove(0));
+                    let (err, cos) = diff_cos(&a, &b);
+                    assert!(
+                        b.iter().all(|x| x.is_finite()) && err < 0.005 && cos > 0.999,
+                        "fused={mode} h={h} dv={dv} hh={hh} n={n}: {err:.6} {cos:.6}"
+                    );
+                }
+            }
+        }
+        // Multi-seq, reset, dup, and overflow checks (fused=3,4).
+        let g_ms = retyped(hh_graph(2, [24, 24, 128, 64], 3), Bf, Bf);
+        let lp_ms = |n, dv_: &Device| lower(&g_ms, 0, &[(Rows, n)], dv_).unwrap();
+        let mut rr = open(lp_ms(512, &d_ref), &settings).unwrap();
+        let s_ms: Vec<u32> = (0..512u32).map(|i| i & 1).collect();
+        let p_ms: Vec<u32> = (0..512u32)
+            .map(|i| {
+                let k = i >> 1;
+                if k == 120 {
+                    0
+                } else if k == 200 {
+                    199
+                } else if k > 120 {
+                    k - 120
+                } else {
+                    k
+                }
+            })
+            .collect();
+        let ov512: Vec<u32> = (0..512u32).map(|i| i & 1).collect();
+        for mode in [3u32, 4u32] {
+            let dfm = tuned(&dbf, &[format!("cuda_delta_hh_wy:fused={mode}")]);
+            let mut rm = open(lp_ms(512, &dfm), &settings).unwrap();
+            for (sl, po, sd) in [(&s_ms, &p_ms, 740u64), (&vec![0u32; 512], &ov512, 741)] {
+                let (di, _) = delta_io([24, 24, 128, 64, 3], [sl, po], true, sd);
                 let vs = di.each_ref().map(Tensor::view);
-                rf.replan(&lp(n as u64, &df)).unwrap();
-                rr.replan(&lp(n as u64, &d_ref)).unwrap();
+                rm.replan(&lp_ms(512, &dfm)).unwrap();
+                rr.replan(&lp_ms(512, &d_ref)).unwrap();
                 let a = to_f32(&rr.run(&vs).unwrap().remove(0));
-                let b = to_f32(&rf.run(&vs).unwrap().remove(0));
+                let b = to_f32(&rm.run(&vs).unwrap().remove(0));
                 let (err, cos) = diff_cos(&a, &b);
                 assert!(
                     b.iter().all(|x| x.is_finite()) && err < 0.005 && cos > 0.999,
-                    "fused h={h} dv={dv} hh={hh} n={n}: {err:.6} {cos:.6}"
+                    "fused={mode} edge seed={sd}: {err:.6} {cos:.6}"
                 );
             }
         }

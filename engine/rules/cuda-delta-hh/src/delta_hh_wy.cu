@@ -6,6 +6,9 @@
 #include "delta_hh_wy_fp32.cuh"
 #include "delta_hh_wy_v8.cuh"
 #include "delta_hh_wy_v32.cuh"
+#include "delta_hh_wy_blk.cuh"
+#include "delta_hh_wy_bf16.cuh"
+#include "delta_hh_wy_bf16_v32.cuh"
 
 using namespace tessera;
 

@@ -13,7 +13,7 @@ const CO_KERNEL: &str = include_str!("delta_hh_co.cu");
 const CO_TILE_W: usize = 32;
 const CO_MAX_GRID_X: usize = (1 << 31) - 1;
 
-tessera_device::device_module!(co_source_text = Cuda("delta_hh_co.cu", CO_KERNEL, &[]));
+tessera_device::device_module!(co_source_text = Cuda("delta_hh_co.cu", CO_KERNEL, crate::CO_LOCAL));
 
 tessera_lower::knob_table! {
     kernel "cuda_delta_hh_co" as CoTune;
@@ -21,8 +21,12 @@ tessera_lower::knob_table! {
     enabled = 1, chip "sm_120";
     enabled = 1, chip "sm_121";
     max_rows = 64, knob 0..=u32::MAX as u64;
+    max_rows = 192, chip "sm_120";
+    max_rows = 192, chip "sm_121";
     warps = 4, knob 2..=4;
     groups = 4, knob 1..=12;
+    groups = 5, chip "sm_120";
+    groups = 5, chip "sm_121";
     fast_exp = 0, knob 0..=1;
     fast_exp = 1, chip "sm_120";
     fast_exp = 1, chip "sm_121";
@@ -93,6 +97,7 @@ struct CudaDeltaHhCo {
     site: tessera_sites::Delta,
     keeping: Keeping,
     io_flags: u8,
+    state_fmt: u8,
     cfg: CoCfg,
 }
 
@@ -137,6 +142,10 @@ fn co_source(k: &CudaDeltaHhCo) -> Source {
             "CDH_CO_HH",
             Some(CoCfg::fixed_hh(k.site.householder)).filter(|&v| v != 0),
         ),
+        (
+            "CDH_CO_STATE_FMT",
+            (k.state_fmt != 0).then_some(usize::from(k.state_fmt)),
+        ),
     ]
     .into_iter()
     .filter_map(|(name, val)| val.map(|v| (name, v)));
@@ -144,7 +153,11 @@ fn co_source(k: &CudaDeltaHhCo) -> Source {
 }
 
 fn co_accepts(k: &CudaDeltaHhCo, input: usize, form: &dyn Stored) -> bool {
-    accepts_io(k.io_flags, input, form)
+    if input == 7 {
+        crate::accepts_state(k.state_fmt, form)
+    } else {
+        accepts_io(k.io_flags, input, form)
+    }
 }
 
 fn co_emits(k: &CudaDeltaHhCo, form: &dyn Stored) -> bool {
@@ -170,7 +183,15 @@ fn co_commit(k: &CudaDeltaHhCo) -> Option<KernelRef> {
 fn co_load_key(k: &CudaDeltaHhCo) -> u64 {
     let d = &k.site;
     let dims = (d.seqs, d.rows, d.heads, d.kv_heads, d.key_width, d.width);
-    load_key((4u8, dims, d.householder, k.keeping as u8, k.io_flags, k.cfg))
+    load_key((
+        4u8,
+        dims,
+        d.householder,
+        k.keeping as u8,
+        k.io_flags,
+        k.state_fmt,
+        k.cfg,
+    ))
 }
 
 /// Proposes the coalesced multi-Householder decode kernel when enabled.
@@ -215,6 +236,7 @@ pub(crate) fn propose_co(
         site,
         keeping: tree.keeping(),
         io_flags,
+        state_fmt: crate::state_fmt(tree, site.state),
         cfg: CoCfg::from_tune(tune),
     };
     Some(vec![Draft::new(kernel, reads.to_vec(), site.out())])

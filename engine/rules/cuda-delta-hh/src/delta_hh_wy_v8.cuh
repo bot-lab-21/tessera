@@ -22,6 +22,15 @@ TESSERA_FN void hh_dup_row(
     __syncthreads();
 }
 
+template <u32 VTILE>
+TESSERA_FN void hh_dup_chunk(
+    float* out, const u32* row_idx, u32 cnt, u32 prev_row, u32 heads, u32 head, u32 width,
+    u32 v_base, bool bf_o, u32 tid) {
+    for (u32 di = 0u; di < cnt; di++) {
+        hh_dup_row<VTILE>(out, row_idx[di], prev_row, heads, head, width, v_base, bf_o, tid);
+    }
+}
+
 template <u32 VTILE, u32 NT>
 TESSERA_FN void hh_seq_fallback(
     SeqSmem64T<VTILE>& seq_sm,
@@ -298,6 +307,62 @@ TESSERA_FN void hh_state_upd_v8(
 #endif
 }
 
+template <bool LDG_ROW>
+TESSERA_FN void hh_load_v_pair(
+    float2& v0, float2& v1, const u32* row_idx, const float* v,
+    u32 heads, u32 head, u32 width, u32 v_base, u32 hh, u32 L,
+    u32 r0, u32 vc, u32 ts_r01, bool bf_v) {
+    bool v_in0 = (v_base + vc < width), v_in1 = (v_base + vc + 1u < width);
+    if (r0 < L && v_in0) {
+        u32 ts0 = ts_r01 & 0xFFFFu, tk0 = ts0 >> 8u, mm0 = ts0 & 255u;
+        u32 row0 = LDG_ROW ? __ldg(&row_idx[tk0]) : row_idx[tk0];
+        u64 vr0 = ((u64(row0) * u64(heads) + u64(head)) * u64(hh) + u64(mm0))
+            * u64(width) + u64(v_base + vc);
+        v0 = v_in1 ? hh_ld2(v, vr0, bf_v) : make_float2(hh_ld1(v, vr0, bf_v), 0.0f);
+    }
+    if (r0 + 8u < L && v_in0) {
+        u32 ts1 = ts_r01 >> 16u, tk1 = ts1 >> 8u, mm1 = ts1 & 255u;
+        u32 row1 = LDG_ROW ? __ldg(&row_idx[tk1]) : row_idx[tk1];
+        u64 vr1 = ((u64(row1) * u64(heads) + u64(head)) * u64(hh) + u64(mm1))
+            * u64(width) + u64(v_base + vc);
+        v1 = v_in1 ? hh_ld2(v, vr1, bf_v) : make_float2(hh_ld1(v, vr1, bf_v), 0.0f);
+    }
+}
+
+template <bool LDG_PREP>
+TESSERA_FN bool hh_rhs_compute(
+    float rhs[4], float bv[4], u32& proj_exp,
+    const float pk[4], float2 v0, float2 v1,
+    const float* beta, const float* exp_g,
+    u32 r0, u32 ts_r01, u32 L, bool v_in0, bool v_in1) {
+    bool bad = false;
+#pragma unroll 1
+    for (u32 half = 0u; half < 2u; half++) {
+        u32 rr = r0 + (half << 3u);
+        u32 tk = ((half == 0u) ? (ts_r01 >> 8u) : (ts_r01 >> 24u)) & 255u;
+        float pk0 = (half == 0u) ? pk[0] : pk[2], pk1 = (half == 0u) ? pk[1] : pk[3];
+        float vx = (half == 0u) ? v0.x : v1.x, vy = (half == 0u) ? v0.y : v1.y;
+        float r_x = 0.0f, r_y = 0.0f, bvx = 0.0f, bvy = 0.0f;
+        if (rr < L && v_in0) {
+            float br = LDG_PREP ? __ldg(&beta[rr]) : beta[rr];
+            float eg = LDG_PREP ? __ldg(&exp_g[tk]) : exp_g[tk];
+            float be = -br * eg, px = be * pk0;
+            bvx = br * vx;
+            r_x = fmaf(be, pk0, bvx);
+            if (hh_rhs_bad(px, bvx, r_x, proj_exp, half << 1u)) bad = true;
+            if (v_in1) {
+                float py = be * pk1;
+                bvy = br * vy;
+                r_y = fmaf(be, pk1, bvy);
+                if (hh_rhs_bad(py, bvy, r_y, proj_exp, (half << 1u) | 1u)) bad = true;
+            }
+        }
+        if (half == 0u) { rhs[0] = r_x; rhs[1] = r_y; bv[0] = bvx; bv[1] = bvy; }
+        else { rhs[2] = r_x; rhs[3] = r_y; bv[2] = bvx; bv[3] = bvy; }
+    }
+    return bad;
+}
+
 }  // namespace
 
 // Narrow 8-column recurrence for single-stream small-head shapes.
@@ -314,9 +379,7 @@ extern "C" __global__ __launch_bounds__(CDH_WY_THREADS, CDH_WY_GROUPS) void cuda
     hh_divmod_small(pair, heads, seq, head);
     if (seq >= seqs || rows == 0u) return;
 
-    u32 kh, gqa_grp, tmp;
-    hh_divmod_small(heads, kv_heads, gqa_grp, tmp);
-    hh_divmod_small(head, gqa_grp, kh, tmp);
+    u32 kh = hh_decode_gqa_head(head, heads, kv_heads);
 
     __shared__ RecSmem64V8 sm;
 

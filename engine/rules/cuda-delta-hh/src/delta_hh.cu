@@ -1,6 +1,7 @@
 // Native CUDA/ROCm multi-Householder Gated DeltaProduct kernels.
 
 #include <tessera/1/core>
+#include "delta_hh_co_common.cuh"
 
 using namespace tessera;
 
@@ -19,6 +20,12 @@ using namespace tessera;
 #endif
 #if !defined(CDH_N16_GROUPS)
 #define CDH_N16_GROUPS 6
+#endif
+#ifndef CDH_STATE_FMT
+#define CDH_STATE_FMT 0
+#endif
+#ifndef CDH_C128_CO
+#define CDH_C128_CO 0
 #endif
 
 #if defined(TESSERA_HIP)
@@ -111,13 +118,56 @@ template <u32 I_PER, typename V> TESSERA_FN void cdh_zero(V st[I_PER]) {
 #pragma unroll
     for (u32 u = 0u; u < I_PER; u++) st[u] = V{};
 }
-template <u32 I_PER, typename V> TESSERA_FN void cdh_load(V st[I_PER], const float* base, u32 width) {
+template <u32 I_PER, u32 N>
+TESSERA_FN void cdh_load(CdhVec<N> st[I_PER], const float* state, u64 st_off, u32 width) {
+#if defined(TESSERA_CUDA) && CDH_STATE_FMT == 1
 #pragma unroll
-    for (u32 u = 0u; u < I_PER; u++) st[u] = *reinterpret_cast<const V*>(base + u64(u) * u64(width));
+    for (u32 u = 0u; u < I_PER; u++) st[u] = CdhVec<N>::load(state, st_off + u64(u) * u64(width), true);
+#elif defined(TESSERA_CUDA) && CDH_STATE_FMT == 2
+#pragma unroll
+    for (u32 u = 0u; u < I_PER; u++) {
+        const u16* h = reinterpret_cast<const u16*>(state) + st_off + u64(u) * u64(width);
+        if constexpr (N == 4u) {
+            uint2 pair = *reinterpret_cast<const uint2*>(h);
+            float2 a = co_unpack_f16x2(pair.x), b = co_unpack_f16x2(pair.y);
+            st[u].v[0] = a.x; st[u].v[1] = a.y; st[u].v[2] = b.x; st[u].v[3] = b.y;
+        } else {
+#pragma unroll
+            for (u32 i = 0u; i < N; i += 2u) {
+                float2 a = co_unpack_f16x2(*reinterpret_cast<const u32*>(h + i));
+                st[u].v[i] = a.x; st[u].v[i + 1u] = a.y;
+            }
+        }
+    }
+#else
+#pragma unroll
+    for (u32 u = 0u; u < I_PER; u++) st[u] = *reinterpret_cast<const CdhVec<N>*>(state + st_off + u64(u) * u64(width));
+#endif
 }
-template <u32 I_PER, typename V> TESSERA_FN void cdh_store(const V st[I_PER], float* base, u32 width) {
+template <u32 I_PER, u32 N>
+TESSERA_FN void cdh_store(const CdhVec<N> st[I_PER], float* keep, u64 st_off, u32 width) {
+#if defined(TESSERA_CUDA) && CDH_STATE_FMT == 1
 #pragma unroll
-    for (u32 u = 0u; u < I_PER; u++) *reinterpret_cast<V*>(base + u64(u) * u64(width)) = st[u];
+    for (u32 u = 0u; u < I_PER; u++) st[u].store(keep, st_off + u64(u) * u64(width), true);
+#elif defined(TESSERA_CUDA) && CDH_STATE_FMT == 2
+#pragma unroll
+    for (u32 u = 0u; u < I_PER; u++) {
+        u16* h = reinterpret_cast<u16*>(keep) + st_off + u64(u) * u64(width);
+        if constexpr (N == 4u) {
+            *reinterpret_cast<uint2*>(h) = make_uint2(
+                co_pack_f16x2(st[u].v[0], st[u].v[1]),
+                co_pack_f16x2(st[u].v[2], st[u].v[3]));
+        } else {
+#pragma unroll
+            for (u32 i = 0u; i < N; i += 2u) {
+                *reinterpret_cast<u32*>(h + i) = co_pack_f16x2(st[u].v[i], st[u].v[i + 1u]);
+            }
+        }
+    }
+#else
+#pragma unroll
+    for (u32 u = 0u; u < I_PER; u++) *reinterpret_cast<CdhVec<N>*>(keep + st_off + u64(u) * u64(width)) = st[u];
+#endif
 }
 
 // One Householder delta step over I_PER rows.
@@ -291,7 +341,7 @@ TESSERA_FN void cdh_run(
     if constexpr (ONE) {
         if (slots[0] != seq || !in_bounds) return;
         if (positions[0] == 0u) cdh_zero<I_PER>(st);
-        else cdh_load<I_PER>(st, state + st_off, width);
+        else cdh_load<I_PER>(st, state, st_off, width);
         float fade = expf(cdh_ld1(decay, u64(head), HAS_BF16 && bf_dec));
         u64 q_off = u64(kv_head) * u64(DK) + u64(i_base);
         last = cdh_token_hh<DK, VEC, HAS_BF16, J_WARP>(
@@ -299,7 +349,7 @@ TESSERA_FN void cdh_run(
             width, i_base, j_col, hh, fade, scale, io);
         DH_PDL_GO();
         if (i_slice == 0u) last.store(out, u64(head) * u64(width) + u64(j_col), bf_out);
-        if (commit) cdh_store<I_PER>(st, keep + st_off, width);
+        if (commit) cdh_store<I_PER>(st, keep, st_off, width);
         return;
     } else {
         bool ready = false, has_prev = false;
@@ -312,7 +362,7 @@ TESSERA_FN void cdh_run(
                 ready = true;
                 if (in_bounds) {
                     if (sm.pos[0] == 0u) cdh_zero<I_PER>(st);
-                    else cdh_load<I_PER>(st, state + st_off, width);
+                    else cdh_load<I_PER>(st, state, st_off, width);
                 }
             }
 #if defined(TESSERA_CUDA)
@@ -342,9 +392,51 @@ TESSERA_FN void cdh_run(
             if constexpr (!SINGLE_PASS) { if (cursor < rows) __syncthreads(); }
         }
         DH_PDL_GO();
-        if (commit && ready && in_bounds) cdh_store<I_PER>(st, keep + st_off, width);
+        if (commit && ready && in_bounds) cdh_store<I_PER>(st, keep, st_off, width);
     }
 }
+
+
+#if defined(TESSERA_CUDA) && CDH_C128_CO && CDH_THREADS == 128
+static_assert(sizeof(CoSmem<4u, 4u, false>) == 4096u, "CdhCoSmem size");
+
+template <bool HAS_BF16>
+TESSERA_FN void cdh_run_co128(
+    const float* q, const float* k, const float* v, const float* decay, const float* rate,
+    const u32* slots, const u32* positions, const float* state, float* out, float* keep,
+    float scale, u32 seqs, u32 heads, u32 kv_heads, u32 width, u32 rows, u32 store) {
+    u32 col_tiles = width >> 5u;
+    if (rows == 0u || col_tiles == 0u) return;
+    u32 col_tile = blockIdx.x % col_tiles, pair = blockIdx.x / col_tiles;
+    u32 seq = pair / heads, head = pair % heads;
+    if (seq >= seqs) return;
+    u32 tid = threadIdx.x, sg = tid >> 5u, lane = tid & 31u;
+    u32 j_sub = lane & 7u, i_sub = lane >> 3u, i_part = (sg << 2u) | i_sub;
+    u32 i_base = i_part * 8u, j_col = (col_tile << 5u) + (j_sub << 2u);
+    u32 kh = (heads == kv_heads) ? head : (head / (heads / kv_heads));
+    u32 io = HAS_BF16 ? ((store >> 1u) & 63u) : 0u, hh = store >> 8u;
+    CdhStateStream<CDH_STATE_FMT, 2> stream;
+    DH_PDL_WAIT();
+    u32 base = 0u, m = 0u, pos_lane = 0u;
+    for (; base < rows; base += 32u) {
+        u32 rl = base + lane;
+        m = __ballot_sync(0xFFFFFFFFu, rl < rows && slots[rl] == seq);
+        if (m != 0u) {
+            pos_lane = (rl < rows) ? positions[rl] : 0u;
+            break;
+        }
+    }
+    if (m == 0u) return;
+    co_run_slot<4u, 0u, false, true, false, CDH_STATE_FMT, 2>(
+        stream, q, k, v, decay, rate, slots, positions, state, out, keep,
+        scale, heads, kv_heads, width, rows, store,
+        seq, head, kh, hh, m, pos_lane, base,
+        tid, sg, lane, j_sub, i_sub, i_part, i_base, j_col,
+        HAS_BF16 && ((io & 1u) != 0u), HAS_BF16 && ((io & 2u) != 0u),
+        HAS_BF16 && ((io & 4u) != 0u), HAS_BF16 && ((io & 8u) != 0u),
+        HAS_BF16 && ((io & 16u) != 0u), HAS_BF16 && ((io & 32u) != 0u));
+}
+#endif
 
 }  // namespace
 
@@ -398,7 +490,19 @@ TESSERA_FN void cdh_run(
 DH_CTA(cuda_delta_hh_one128, __launch_bounds__(CDH_THREADS, CDH_DEC_GROUPS), 128u, 16u, 4u, true, true)
 DH_CTA(cuda_delta_hh_dec128, __launch_bounds__(CDH_THREADS, CDH_DEC_GROUPS), 128u, 16u, 4u, true, false)
 DH_CTA(cuda_delta_hh_wide128, __launch_bounds__(CDH_THREADS, CDH_DEC_GROUPS), 128u, 16u, 4u, false, false)
+#if CDH_C128_CO && CDH_THREADS == 128
+#define DH_CO128_KERNEL(SYM, BF)                                                                  \
+    extern "C" __global__ __launch_bounds__(CDH_THREADS, CDH_C128_RESIDENT) void SYM(             \
+        const float* q, const float* k, const float* v, const float* g, const float* b,           \
+        const u32* sl, const u32* pos, const float* st, float* y, float* keep,                    \
+        float sc, u32 nseq, u32 nh, u32 nkv, u32 dv, u32 nr, u32 flags) {                         \
+        cdh_run_co128<BF>(q, k, v, g, b, sl, pos, st, y, keep, sc, nseq, nh, nkv, dv, nr, flags); \
+    }
+DH_CO128_KERNEL(cuda_delta_hh_128, false)
+DH_CO128_KERNEL(cuda_delta_hh_128_bf16, true)
+#else
 DH_CTA(cuda_delta_hh_128, __launch_bounds__(CDH_THREADS, CDH_C128_RESIDENT), 128u, 8u, 2u, false, false)
+#endif
 DH_CTA(cuda_delta_hh_64, __launch_bounds__(CDH_THREADS, CDH_C64_RESIDENT), 64u, 8u, 2u, false, false)
 DH_NARROW(cuda_delta_hh_one128_n16, 128u, 16u, 4u, true, true)
 DH_NARROW(cuda_delta_hh_dec128_n16, 128u, 16u, 4u, true, false)

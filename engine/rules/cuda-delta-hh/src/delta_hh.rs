@@ -14,8 +14,9 @@ use tessera_lower::{
 const KERNEL: &str = include_str!("delta_hh.cu");
 const DEC_MAX_ROWS: usize = 16;
 const HH_SMEM: usize = 256;
+const HH_CO128_SMEM: usize = 4096;
 
-tessera_device::device_module!(rocm_hh_source = Rocm("delta_hh.kernel", KERNEL));
+tessera_device::device_module!(rocm_hh_source = Rocm("delta_hh.kernel", KERNEL, crate::CO_LOCAL));
 
 tessera_lower::knob_table! {
     kernel "rocm_delta_hh" as RocmTune;
@@ -213,7 +214,7 @@ fn match_site(tree: &Tree, at: T) -> Option<(tessera_sites::Delta, u8, Vec<Read>
     source = hh_source(self),
     launches = hh_launches,
     commit = hh_commit,
-    load_key = site_load_key(self.mode as u8, &self.site, self.keeping, self.io_flags, Some(self.threads)),
+    load_key = site_load_key(self.mode as u8, &self.site, self.keeping, self.io_flags, (self.threads, self.state_fmt, self.co_fast())),
     no_spare, pdl,
 )]
 struct CudaDeltaHh {
@@ -223,6 +224,13 @@ struct CudaDeltaHh {
     threads: usize,
     tune: base::Tune,
     io_flags: u8,
+    state_fmt: u8,
+}
+
+impl CudaDeltaHh {
+    fn co_fast(&self) -> bool {
+        self.mode == HhMode::Chunk128 && self.threads == 128 && self.site.width.is_multiple_of(32)
+    }
 }
 
 fn hh_source(k: &CudaDeltaHh) -> Source {
@@ -231,19 +239,30 @@ fn hh_source(k: &CudaDeltaHh) -> Source {
     } else {
         "CDH_THREADS"
     };
-    PORT.source(
+    let mut src = PORT.source(
         (k.tune, Some((name, k.threads))),
         k.mode.entry(k.io_flags != 0, k.threads),
-    )
+    );
+    if k.state_fmt != 0 {
+        src = tessera_device::with_cuda_define(src, "CDH_STATE_FMT", usize::from(k.state_fmt));
+    }
+    if k.co_fast() {
+        src = tessera_device::with_cuda_define(src, "CDH_C128_CO", 1);
+    }
+    src
 }
 
 fn hh_needs(k: &CudaDeltaHh) -> Needs {
-    let threads = k.threads;
-    needs(Backend::Cuda, HH_SMEM, threads)
+    let smem = if k.co_fast() { HH_CO128_SMEM } else { HH_SMEM };
+    needs(Backend::Cuda, smem, k.threads)
 }
 
 fn hh_accepts(k: &CudaDeltaHh, input: usize, form: &dyn Stored) -> bool {
-    accepts_io(k.io_flags, input, form)
+    if input == 7 {
+        crate::accepts_state(k.state_fmt, form)
+    } else {
+        accepts_io(k.io_flags, input, form)
+    }
 }
 
 fn hh_emits(k: &CudaDeltaHh, form: &dyn Stored) -> bool {
@@ -412,6 +431,7 @@ fn propose(tree: &Tree, at: T, port: &'static base::Port) -> Option<Result<Vec<D
         mode,
         tune: port.tune(&tree.knobs, &plan),
         io_flags,
+        state_fmt: crate::state_fmt(tree, site.state),
     };
     Some(Ok(vec![Draft::new(kernel, reads, site.out())]))
 }
