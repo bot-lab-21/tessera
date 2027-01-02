@@ -80,6 +80,10 @@ pub struct Rank<T: Transport> {
     any_integrated: Option<bool>,
     /// Whether `ranks:launch_times` is on.
     launch_times: bool,
+    /// Whether `ranks:sum_times` is on.
+    sum_times: bool,
+    /// Sum seconds read since the last waited launch.
+    sums: Option<[f64; 2]>,
     /// When the last timed launch ended.
     launch_ended: Option<Instant>,
 }
@@ -146,6 +150,8 @@ impl<T: Transport> Rank<T> {
             pdl: Launching::default().pdl,
             any_integrated: None,
             launch_times: false,
+            sum_times: false,
+            sums: None,
             launch_ended: None,
         }
     }
@@ -283,11 +289,23 @@ impl<T: Transport> Rank<T> {
         self.note(name, (now - from).as_secs_f64());
         now
     }
+    /// Sum seconds since the last read, kept for `submit`.
+    pub(super) fn spent(&mut self) -> Result<Option<[f64; 2]>, Error> {
+        let Some(grid) = grid_mut(&mut self.grid) else {
+            return Ok(None);
+        };
+        let spent = grid.spent()?;
+        if let (true, Some([wait, moved])) = (self.sum_times, spent) {
+            let [w, m] = self.sums.unwrap_or_default();
+            self.sums = Some([w + wait, m + moved]);
+        }
+        Ok(spent)
+    }
     /// Runs `steps`, omitting the trailing sync when `wait` is false.
     fn run_steps(&mut self, steps: Range<usize>, wait: bool) -> Result<(), Error> {
         let timed = self.base().profile.is_some();
         if let Some(grid) = grid_mut(&mut self.grid) {
-            grid.timing(timed);
+            grid.timing(timed || self.sum_times);
         }
         if grid_mut(&mut self.grid)
             .as_deref()
@@ -304,8 +322,7 @@ impl<T: Transport> Rank<T> {
             }
             if timed
                 && wait
-                && let Some(grid) = grid_mut(&mut self.grid)
-                && let Some([waited, moved]) = grid.spent()?
+                && let Some([waited, moved]) = self.spent()?
             {
                 self.note("all_reduce: wait", waited);
                 self.note("all_reduce: transfer", moved);
@@ -382,7 +399,7 @@ impl<T: Transport> Rank<T> {
             return Ok(());
         };
         grid.check()?;
-        if let Some([wait, moved]) = grid.spent()? {
+        if let Some([wait, moved]) = self.spent()? {
             self.note("all_reduce: wait", wait);
             self.note("all_reduce: transfer", moved);
             self.note("all_reduce", wait + moved);

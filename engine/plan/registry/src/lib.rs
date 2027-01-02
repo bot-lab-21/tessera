@@ -837,6 +837,11 @@ impl Knobs {
         RankKnobs::of(self).launch_times() != 0
     }
 
+    /// Whether `ranks:sum_times` times the sums of waited launches.
+    pub fn sum_times(&self) -> bool {
+        RankKnobs::of(self).sum_times() != 0
+    }
+
     /// `npu_stay` override `(most_ms, idle_ms, run_ms, spin_us)`, if any.
     pub fn npu_stay(&self, chip: &str) -> Option<[u64; 4]> {
         let tune = NpuStayKnobs::at(self, module::Target { rows: 0, chip });
@@ -874,6 +879,7 @@ knob_table! {
     phase_heavy = 0, knob 0..=64;
     phase_lane = 3, knob 1..=3;
     launch_times = 0, knob 0..=1;
+    sum_times = 0, knob 0..=1;
 }
 
 knob_table! {

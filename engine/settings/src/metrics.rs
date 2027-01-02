@@ -375,6 +375,46 @@ crate::declare_metric!(
         10_000_000,
     ]
 );
+crate::declare_metric!(
+    pub SUM_WAIT = "tessera:launch_sum_wait_seconds",
+    "Seconds sums waited for peers per waited launch, with `ranks:sum_times`.",
+    1_000_000,
+    [
+        100,
+        250,
+        500,
+        1_000,
+        2_500,
+        5_000,
+        10_000,
+        25_000,
+        50_000,
+        100_000,
+        250_000,
+        1_000_000,
+        10_000_000,
+    ]
+);
+crate::declare_metric!(
+    pub SUM_MOVE = "tessera:launch_sum_move_seconds",
+    "Seconds sums moved data per waited launch, with `ranks:sum_times`.",
+    1_000_000,
+    [
+        100,
+        250,
+        500,
+        1_000,
+        2_500,
+        5_000,
+        10_000,
+        25_000,
+        50_000,
+        100_000,
+        250_000,
+        1_000_000,
+        10_000_000,
+    ]
+);
 
 /// Per-instance contribution to one gauge, zeroed on drop.
 pub struct GaugeSlot {

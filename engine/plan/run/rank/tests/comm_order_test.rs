@@ -3,7 +3,7 @@
 use std::ops::Range;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
-use tessera_engine_settings::metrics::{LAUNCH, LAUNCH_GAP};
+use tessera_engine_settings::metrics::{LAUNCH, LAUNCH_GAP, SUM_MOVE, SUM_WAIT};
 use tessera_graph::NodeId;
 use tessera_interp::Tensor;
 use tessera_lower::kernels::{AllGather, GatherRows, Map, ReduceScatter};
@@ -367,6 +367,9 @@ impl Sum for DeclineGrid {
     fn check(&mut self) -> Result<(), RunError> {
         if self.0 { self.pause() } else { Ok(()) }
     }
+    fn spent(&mut self) -> Result<Option<[f64; 2]>, RunError> {
+        Ok(self.1.is_none().then_some([0.25, 0.5]))
+    }
 }
 
 fn two_step_cross(rank: u32, in_n: usize, out_n: usize, cross: KernelRef) -> Plan {
@@ -510,4 +513,16 @@ fn launch_times_knob() {
     r.knobs(&knobs, "");
     assert!(r.submit(0..2).is_ok() && r.queue(0..2).is_ok() && LAUNCH.count() == before + 1);
     assert!(LAUNCH_GAP.count() == gaps && r.submit(0..2).is_ok() && LAUNCH_GAP.count() == gaps + 1);
+}
+
+#[test]
+fn sum_times_knob() {
+    let (flags, (l, _peer, _)) = ([false, false, false, true], pair());
+    let mut r = fail_rank(two_step_cross(0, 8, 8, all_reduce(8)), l, flags, None);
+    let (waits, mut knobs) = (SUM_WAIT.count(), tessera_lower::Knobs::default());
+    assert!(r.submit(0..2).is_ok() && SUM_WAIT.count() == waits);
+    knobs.set("ranks:sum_times", 1).unwrap();
+    r.knobs(&knobs, "");
+    let moved = SUM_MOVE.sum();
+    assert!(r.submit(0..2).is_ok() && SUM_WAIT.count() == waits + 1 && SUM_MOVE.sum() > moved);
 }
