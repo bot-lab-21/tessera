@@ -80,6 +80,8 @@ pub struct Rank<T: Transport> {
     any_integrated: Option<bool>,
     /// Whether `ranks:launch_times` is on.
     launch_times: bool,
+    /// When the last timed launch ended.
+    launch_ended: Option<Instant>,
 }
 impl<T: Transport> Drop for Rank<T> {
     fn drop(&mut self) {
@@ -144,6 +146,7 @@ impl<T: Transport> Rank<T> {
             pdl: Launching::default().pdl,
             any_integrated: None,
             launch_times: false,
+            launch_ended: None,
         }
     }
     fn grid_ref(&self) -> Option<RefMut<'_, dyn Sum + 'static>> {

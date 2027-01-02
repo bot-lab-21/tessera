@@ -3,7 +3,7 @@
 use std::ops::Range;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
-use tessera_engine_settings::metrics::LAUNCH;
+use tessera_engine_settings::metrics::{LAUNCH, LAUNCH_GAP};
 use tessera_graph::NodeId;
 use tessera_interp::Tensor;
 use tessera_lower::kernels::{AllGather, GatherRows, Map, ReduceScatter};
@@ -504,8 +504,10 @@ fn launch_times_knob() {
     let spy = Box::new(FailRun(run, [false, false, false, true], None, None));
     let mut r = Rank::with_runner(spy, sc).unwrap();
     let (before, mut knobs) = (LAUNCH.count(), tessera_lower::Knobs::default());
+    let gaps = LAUNCH_GAP.count();
     assert!(r.submit(0..2).is_ok() && LAUNCH.count() == before);
     knobs.set("ranks:launch_times", 1).unwrap();
     r.knobs(&knobs, "");
     assert!(r.submit(0..2).is_ok() && r.queue(0..2).is_ok() && LAUNCH.count() == before + 1);
+    assert!(LAUNCH_GAP.count() == gaps && r.submit(0..2).is_ok() && LAUNCH_GAP.count() == gaps + 1);
 }

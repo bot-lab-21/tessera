@@ -2,7 +2,7 @@
 use super::{Inner, Rank, carried, gathered, gathered_rows, grid_mut, summed, summed_slice, wire};
 use std::{ops::Range, sync::Arc, time::Instant};
 use tessera_engine_comm::Transport;
-use tessera_engine_settings::metrics::LAUNCH;
+use tessera_engine_settings::metrics::{LAUNCH, LAUNCH_GAP};
 use tessera_gpukit::Platform;
 use tessera_lower::Precision;
 use tessera_lower::{
@@ -440,9 +440,14 @@ impl<T: Transport> Run for Rank<T> {
     /// Runs these steps. Sums wait for every rank.
     fn submit(&mut self, steps: Range<usize>) -> Result<(), Error> {
         let start = self.launch_times.then(Instant::now);
+        if let (Some(start), Some(ended)) = (start, self.launch_ended) {
+            LAUNCH_GAP.observe(start.duration_since(ended).as_micros() as u64);
+        }
         self.run_steps(steps, true)?;
         if let Some(start) = start {
-            LAUNCH.observe(start.elapsed().as_micros() as u64);
+            let ended = Instant::now();
+            LAUNCH.observe(ended.duration_since(start).as_micros() as u64);
+            self.launch_ended = Some(ended);
         }
         Ok(())
     }
@@ -562,6 +567,7 @@ impl<T: Transport> Run for Rank<T> {
     }
     fn knobs(&mut self, knobs: &tessera_lower::Knobs, chip: &str) {
         self.launch_times = knobs.launch_times();
+        self.launch_ended = None;
         self.runner.run_mut().knobs(knobs, chip)
     }
     fwd_run!(mut persist(grid: Box<dyn tessera_run::Grid>) -> Result<(), Error>);
