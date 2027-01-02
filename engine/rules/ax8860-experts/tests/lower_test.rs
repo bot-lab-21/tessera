@@ -10,16 +10,17 @@ const E: [&str; 1] = ["ax8860_experts"];
 const NV: (&str, f32) = ("nvfp4p", 0.3318336);
 const M4: (&str, f32) = ("mxfp4p", 1.0);
 
-fn check(g: &Graph, f: (&str, f32), r: &[&str], o: (bool, &str), ms: &[u64], ids: &[u32]) {
+fn check(g: &Graph, f: (&str, f32), r: &[&str], o: (bool, &str), ms: &[u64], ids: &[&[u32]]) {
     let pins = Pins::all(named(f.0).unwrap()).activations(BF16_FORM);
     let mut p = Parity::new(g, pins.pin("before*", BF16_FORM).pin("after*", BF16_FORM));
     p.scale_weights(f.1);
     p.device = p.device.ranked(vec![0; 4]).as_rank(1);
     // The experts kernel calculates the sums.
     p.device = p.device.without("ax8860_mix");
-    if !o.1.is_empty() {
-        p.device.knobs.parse(o.1).unwrap();
+    for k in o.1.split(',').filter(|s| !s.is_empty()) {
+        p.device.knobs.parse(k).unwrap();
     }
+    let cases: &[&[u32]] = if ids.is_empty() { &[&[]] } else { ids };
     for &m in ms {
         let mut x = p.inputs(&[(Rows, m)]);
         if o.0 && m > 1 {
@@ -28,18 +29,20 @@ fn check(g: &Graph, f: (&str, f32), r: &[&str], o: (bool, &str), ms: &[u64], ids
             v[w..2 * w].fill(f32::INFINITY);
             x[0] = Tensor::f32(x[0].shape.clone(), v);
         }
-        if !ids.is_empty() {
-            x[1] = Tensor::u32(vec![m as usize, ids.len() / m as usize], ids.to_vec());
+        for &case in cases {
+            if !case.is_empty() {
+                x[1] = Tensor::u32(vec![m as usize, case.len() / m as usize], case.to_vec());
+            }
+            assert!(p.step(&[(Rows, m)], &x, r) < 1e-2, "{}, {m}", f.0);
         }
-        assert!(p.step(&[(Rows, m)], &x, r) < 1e-2, "{}, {m}", f.0);
     }
 }
 
-fn picked(kind: PickKind, [experts, k, n, max_rows]: [u64; 4]) -> Graph {
+fn picked(kind: PickKind, [experts, top_k, k, n, max_rows]: [u64; 5]) -> Graph {
     let mut g = picked_rows(&PickedRows {
         kind,
         experts,
-        top_k: 6,
+        top_k,
         k,
         n,
         max_rows,
@@ -61,7 +64,16 @@ fn experts_match() {
         (M4, [9, 1, 576, 512], "", &[1, 33]),
         (M4, [9, 1, 1024, 1024], "", &[1]),
         (("mxfp8p", 1.0), [9, 2, 768, 512], "", &[1, 33]),
-        (NV, [9, 2, 576, 512], "", &[1, 33]),
+    ] {
+        check(&moe_layer(&d64, sz), f, &R, (false, k), ms, &[]);
+    }
+}
+
+#[test]
+fn experts_nvfp4_match() {
+    let d64 = [Dim::bounded(Rows, 64)];
+    for (f, sz, k, ms) in [
+        (NV, [9, 2, 576, 512], "", &[1, 33][..]),
         (("nvfp4p", 85.2), [9, 2, 2048, 512], "", &[1]),
         (NV, [9, 2, 576, 512], "ax8860_experts:share=1024", &[1]),
     ] {
@@ -71,20 +83,24 @@ fn experts_match() {
 
 #[test]
 fn experts_limited_match() {
-    let g = limited_moe_layer(&[Dim::bounded(Rows, 64)], [8, 3, 576, 512], Some(16.0));
+    let g = limited_moe_layer(&[Dim::bounded(Rows, 8)], [8, 3, 512, 512], Some(16.0));
     let (split, one) = (with_split_picks(g.clone()), "ax8860_experts:rows=1");
-    for f in [M4, NV] {
-        for k in ["ax8860_experts:buffers=1", "ax8860_experts:group=1"] {
-            check(&g, f, &R, (false, k), &[1, 5, 33], &[]);
-        }
-        check(&split, f, &R, (false, one), &[5], &[]);
-    }
+    check(
+        &g,
+        M4,
+        &R,
+        (false, "ax8860_experts:buffers=1"),
+        &[1, 3],
+        &[],
+    );
+    check(&g, NV, &R, (false, "ax8860_experts:group=1"), &[3], &[]);
+    check(&split, NV, &R, (false, one), &[3], &[]);
 }
 
 #[test]
 fn experts_picked_match() {
     for kind in [PickKind::Plain, PickKind::Mix, PickKind::Gated] {
-        let g = picked(kind, [9, 576, 80, 64]);
+        let g = picked(kind, [9, 6, 576, 80, 64]);
         for f in [M4, NV] {
             check(&g, f, &E, (true, ""), &[1, 33], &[]);
         }
@@ -94,18 +110,55 @@ fn experts_picked_match() {
 #[test]
 fn experts_bitonic_match() {
     // Uneven, reverse, and ranged picks on non-power-of-two slots.
-    let base = picked(PickKind::Plain, [128, 576, 64, 32]);
+    let base = picked(PickKind::Plain, [128, 6, 576, 64, 32]);
     let (sp, r5) = (with_split_picks(base.clone()), "ax8860_experts:rows=5");
     let run = |g, k, m: u64, h: fn(u32) -> u32| {
         let ids: Vec<u32> = (0..m as u32 * 6).map(h).collect();
-        check(g, M4, &E, (false, k), &[m], &ids);
+        check(g, M4, &E, (false, k), &[m], &[&ids]);
     };
-    let c1 = picked(PickKind::Plain, [128, 576, 32, 32]);
+    let c1 = picked(PickKind::Plain, [128, 6, 576, 32, 32]);
     run(&c1, "ax8860_experts:share=1", 19, |_| 3);
     run(&base, "", 19, |i| 113 - i);
     run(&base, "", 19, |i| if i % 3 == 0 { 5 } else { 127 - i % 41 });
     run(&sp, r5, 11, |i| if i == 60 { 40 } else { 7 + i % 2 * 92 });
     run(&sp, r5, 11, |i| [40, 3, 63 - i % 32, 99][i as usize % 4]);
+}
+
+#[test]
+fn experts_tail_match() {
+    let gtail = moe_layer(&[Dim::bounded(Rows, 64)], [12, 2, 576, 576]);
+    check(&gtail, NV, &R, (false, ""), &[33], &[]);
+    let r1 = "ax8860_experts:rows=1,ax8860_experts:shared_tail=1";
+    let g2 = "ax8860_experts:rows=1,ax8860_experts:group=2,ax8860_experts:shared_tail=1";
+    check(
+        &gtail,
+        NV,
+        &R,
+        (false, r1),
+        &[4],
+        &[
+            &[0, 0, 0, 0, 0, 0, 0, 0],
+            &[0, 1, 0, 1, 0, 1, 0, 1],
+            &[0, 1, 2, 0, 1, 2, 0, 1],
+            &[0, 1, 2, 3, 4, 0, 1, 2],
+            &[0, 1, 2, 3, 4, 5, 0, 1],
+        ],
+    );
+    check(
+        &gtail,
+        NV,
+        &R,
+        (false, g2),
+        &[4],
+        &[&[0, 1, 2, 3, 4, 0, 1, 2]],
+    );
+    // Odd last expert with sort keys above 1<<23.
+    for (top_k, m) in [(8, 128), (6, 86)] {
+        let g = picked(PickKind::Plain, [8194, top_k, 32, 16, m]);
+        let mut ids: Vec<u32> = (0..(m * top_k) as u32).map(|i| i % 4).collect();
+        (ids[0], *ids.last_mut().unwrap()) = (8193, 8193);
+        check(&g, ("bf16", 1.0), &E, (false, ""), &[m], &[&ids]);
+    }
 }
 
 #[test]

@@ -39,6 +39,8 @@ param load_bytes = 786432
 param ahead = 8
 # Loads before the segment that uses them
 param early = 2
+# 1: pack small gated tails across gate and up.
+param pack = 1 in [0, 1]
 # OCM bytes for the program of a segment. 0 is the default size.
 param program = 0
 
@@ -102,8 +104,10 @@ let last_size = (core + 1) * (outputs / 16) / cores * 16 - last_from
 # Bytes of one weight tensor and of its scales
 let first_width = middle_size + (middle_of - middle_size) * undivided
 let last_width = (last_size + (outputs - last_size) * undivided) * (inner > 0)
-let first_lines = 128 * min(joined, div_ceil(first_width, 128))
-let last_lines = 128 * min(joined, div_ceil(last_width, 128))
+let first_fits = max(1, load_bytes / (128 * inputs * code_bytes / block))
+let last_fits = max(1, load_bytes / (128 * (inner + (inner == 0) * block) * code_bytes / block))
+let first_lines = max(128, min(first_width, 128 * min(joined, first_fits)))
+let last_lines = max(128, min(last_width, 128 * min(joined, last_fits))) * (inner > 0)
 let weight_bytes = max(first_lines * inputs, last_lines * inner) / block * code_bytes
 let scale_bytes = max(first_lines * inputs, last_lines * inner) / block
 # The loads before a segment have buffers of their own.

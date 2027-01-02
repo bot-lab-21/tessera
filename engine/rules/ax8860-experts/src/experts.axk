@@ -26,18 +26,18 @@ def find_facts(facts, start, n) {
 }
 
 # The results of a part with visit p for pick p
-def results(x, each, facts, weights, scales, start, count, set, fact, stored, at, width, gate, one32) {
+def results(x, each, early_of, facts, weights, scales, start, count, set, fact, stored, at, width, gate, one32) {
     let n = count * picks
     let to = last_from..+last_size
     buffer g fp32[n]
     if mixed == 1 {
         load_gates(g, start * picks, n, one32)
         buffer sums fp32[count, last_size]
-        stage(fp32[count, 1, last_size] of sums, x, each, n, 1, facts, weights, scales, set, fact, stored, at + last_from, last_size, width, gate, one32, 1, g)
+        stage(fp32[count, 1, last_size] of sums, x, each, n, 1, early_of, facts, weights, scales, set, fact, stored, at + last_from, last_size, width, gate, one32, 1, g)
         put(out[start..+count, to], sums, count, last_size, one32)
     } else {
         buffer v fp32[n, last_size]
-        stage(fp32[n, 1, last_size] of v, x, each, n, 1, facts, weights, scales, set, fact, stored, at + last_from, last_size, width, gate, one32, 0, g)
+        stage(fp32[n, 1, last_size] of v, x, each, n, 1, early_of, facts, weights, scales, set, fact, stored, at + last_from, last_size, width, gate, one32, 0, g)
         put(out[start * picks..+n, to], v, n, last_size, one32)
     }
 }
@@ -55,19 +55,19 @@ for part in 0..div_ceil(batch, rows) {
         let from = start * picks / per..+n / per
         buffer xs bf16[n / per, inputs]
         if fp32_inputs == 1 {
-            wider = load x[from, :]
+            wider = load x[from, :] on sdma[1]
             xs[:] = teng.mul(wider, one32)
         } else {
-            xs[:] = load x[from, :]
+            xs[:] = load x[from, :] on sdma[1]
         }
         let lines_of = bf16[n / per, 1, inputs] of xs
-        load_range(weights, scales, 0, early, n, facts, first, 0, first_rows, first_at + middle_from, middle_size, inputs, gated)
+        load_range(weights, scales, 0, early, early, n, facts, first, 0, first_rows, first_at + middle_from, middle_size, inputs, gated)
         if inner == 0 {
-            results(lines_of, per, facts, weights, scales, start, count, first, 0, first_rows, first_at, inputs, gated, one32)
+            results(lines_of, per, early, facts, weights, scales, start, count, first, 0, first_rows, first_at, inputs, gated, one32)
         } else {
             buffer h bf16[n, middle_size]
-            stage(bf16[n, 1, middle_size] of h, lines_of, per, n, 1, facts, weights, scales, first, 0, first_rows, first_at + middle_from, middle_size, inputs, gated, one32, 0, h)
-            load_range(weights, scales, 0, early, n, facts, down, 4, down_rows, down_at + last_from, last_size, inner, 0)
+            stage(bf16[n, 1, middle_size] of h, lines_of, per, n, 1, early, facts, weights, scales, first, 0, first_rows, first_at + middle_from, middle_size, inputs, gated, one32, 0, h)
+            load_range(weights, scales, 0, early, early, n, facts, down, 4, down_rows, down_at + last_from, last_size, inner, 0)
             between[start * picks..+n, middle_from..+middle_size] = store h
         }
     }
@@ -77,8 +77,8 @@ for part in 0..div_ceil(batch, rows) {
             if cores > 1 {
                 exchange
             }
-            h = load between[start * picks..+n, :]
-            results(bf16[n, 1, inner] of h, 1, facts, weights, scales, start, count, down, 4, down_rows, down_at, inner, 0, one32)
+            h = load between[start * picks..+n, :] on sdma[1]
+            results(bf16[n, 1, inner] of h, 1, early, facts, weights, scales, start, count, down, 4, down_rows, down_at, inner, 0, one32)
         }
     }
 }

@@ -12,6 +12,8 @@ include "product.axk"
 param ranged = 0 in [0, 1]
 # Visits of one segment.
 param group = 4
+# 1: emit a half-size tail segment after bulk passes.
+param tail = 0 in [0, 1]
 let units = 4
 let most_rows = min(rows, batch)
 # Picks of one part, in full beats.
@@ -135,11 +137,33 @@ def find_experts(start, count, expert, g) {
     last[:, ..1] = teng.mul(number[slots - 1..+1, :], one) on teng[0]
     let far = fp32[lines, 1] of along[..lines]
     mine[:] = teng.add(far, one) on teng[0]
-    over[:, ..1] = teng.sub(mine, last[:, ..1]) on teng[1]
-    over[:, ..1] = teng.max(over[:, ..1], zero) on teng[1]
-    over[:, ..1] = teng.min(over[:, ..1], one) on teng[1]
-    over[:, 1..2] = teng.mul(far, zero) on teng[1]
-    over[:, 1..2] = teng.add(over[:, 1..2], last[:, ..1]) on teng[1]
+    if tail == 1 {
+        gp = load group_size
+        buffer next_end fp32[lines, 1]
+        next_end[:] = teng.add(far, gp) on teng[0]
+        if group >= 4 {
+            next_end[:] = teng.sub(next_end, one) on teng[0]
+        }
+        over[:, ..1] = teng.sub(next_end, last[:, ..1]) on teng[1]
+        over[:, ..1] = teng.max(over[:, ..1], zero) on teng[1]
+        over[:, ..1] = teng.min(over[:, ..1], one) on teng[1]
+        over[:, ..1] = teng.add(over[:, ..1], zero) on teng[1]
+        over[:, 1..2] = teng.mul(far, zero) on teng[1]
+        over[:, 1..2] = teng.add(over[:, 1..2], last[:, ..1]) on teng[1]
+        over[:, 3..4] = teng.sub(one, over[:, ..1]) on teng[1]
+        over[:, 3..4] = teng.add(over[:, 3..4], zero) on teng[1]
+        over[:, 4..5] = teng.sub(last[:, ..1], far) on teng[1]
+        over[:, 4..5] = teng.max(over[:, 4..5], zero) on teng[1]
+        over[:, 4..5] = teng.min(over[:, 4..5], one) on teng[1]
+        over[:, 4..5] = teng.add(over[:, 4..5], zero) on teng[1]
+    } else {
+        over[:, ..1] = teng.sub(mine, last[:, ..1]) on teng[1]
+        over[:, ..1] = teng.max(over[:, ..1], zero) on teng[1]
+        over[:, ..1] = teng.min(over[:, ..1], one) on teng[1]
+        over[:, ..1] = teng.add(over[:, ..1], zero) on teng[1]
+        over[:, 1..2] = teng.mul(far, zero) on teng[1]
+        over[:, 1..2] = teng.add(over[:, 1..2], last[:, ..1]) on teng[1]
+    }
     mine[:] = teng.min(mine, last[:, ..1]) on teng[0]
     # Picks that are not the first of their expert get a large number.
     starts[:] = teng.mul_sub(starts, big, big) on teng[0]
@@ -160,7 +184,16 @@ def find_experts(start, count, expert, g) {
         whose[:] = teng.min(whose, end) on teng[0]
     }
     # Visits after the last have no picks.
-    over[:, 2..3] = teng.mul_add(over[:, ..1], big, whose) on teng[0]
+    if tail == 1 {
+        buffer end_flag fp32[lines, 1]
+        end_flag[:] = teng.add(far, one) on teng[0]
+        end_flag[:] = teng.sub(end_flag, last[:, ..1]) on teng[0]
+        end_flag[:] = teng.max(end_flag, zero) on teng[0]
+        end_flag[:] = teng.min(end_flag, one) on teng[0]
+        over[:, 2..3] = teng.mul_add(end_flag, big, whose) on teng[0]
+    } else {
+        over[:, 2..3] = teng.mul_add(over[:, ..1], big, whose) on teng[0]
+    }
     plan_over[core, :, :] = store over
     buffer who s32[lines]
     to_s32(who, whose, lines)
@@ -177,12 +210,15 @@ def first_group(facts, over, pass) {
     pass[:] = load steps[..8] on sdma[1]
 }
 
-# Adds the last products of one group of visits to `sums`.
-def last_products(sums, x, each, set, fact, stored, at, width, gate, expert, g, facts, over, pass, weights, scales, one32) {
-    next = load (s32[group, 8] at plan_facts[core, :, :] + pass[..1]) on sdma[0]
-    buffer factors[group] fp32[most_rows, 1]
-    buffer same[group] fp32[1, slots]
-    for k in 0..group {
+# Adds the last products of `n` visits to `sums`.
+def last_products(sums, x, each, n, early_of, preload, step_col, set, fact, stored, at, width, gate, expert, g, facts, over, pass, weights, scales, one32) {
+    buffer next s32[n, 8]
+    if preload == 1 {
+        next[:] = load (s32[n, 8] at plan_facts[core, :, :] + pass[step_col..+1]) on sdma[0]
+    }
+    buffer factors[n] fp32[most_rows, 1]
+    buffer same[n] fp32[1, slots]
+    for k in 0..n {
         # The gate of each row for this expert
         differs(same[k], fp32[1, slots] of expert, over[k..+1, 2..3], one32, k % units)
         same[k] = teng.sub(one32, same[k]) on teng[k % units]
@@ -193,10 +229,12 @@ def last_products(sums, x, each, set, fact, stored, at, width, gate, expert, g, 
             factors[k] = teng.add(factors[k], by_row[:, i..+1]) on teng[k % units]
         }
     }
-    buffer v[group] fp32[most_rows, last_size]
-    stage(v, x, each, group, most_rows, facts, weights, scales, set, fact, stored, at + last_from, last_size, width, gate, one32, 0, x)
-    load_range(weights, scales, 0, early, group, next, set, fact, stored, at + last_from, last_size, width, gate)
-    for k in 0..group {
+    buffer v[n] fp32[most_rows, last_size]
+    stage(v, x, each, n, most_rows, early_of, facts[..n, :], weights, scales, set, fact, stored, at + last_from, last_size, width, gate, one32, 0, x)
+    if preload == 1 {
+        load_range(weights, scales, 0, early_of, early_of, n, next, set, fact, stored, at + last_from, last_size, width, gate)
+    }
+    for k in 0..n {
         for u in 0..units {
             let from = sum_width * u
             let size = min(sum_width, last_size - from)
@@ -205,45 +243,108 @@ def last_products(sums, x, each, set, fact, stored, at, width, gate, expert, g, 
             }
         }
     }
-    facts[:] = load (s32[group, 8] at plan_facts[core, :, :] + pass[..1]) on sdma[0]
-    over[:] = load (fp32[group, 8] at plan_over[core, :, :] + pass[..1]) on sdma[1]
-    pass[:] = load (s32[8] at steps + pass[1..2]) on sdma[1]
+    if preload == 1 {
+        facts[..n, :] = load (s32[n, 8] at plan_facts[core, :, :] + pass[step_col..+1]) on sdma[0]
+        over[..n, :] = load (fp32[n, 8] at plan_over[core, :, :] + pass[step_col..+1]) on sdma[1]
+        pass[:] = load (s32[8] at steps + pass[step_col..+1]) on sdma[1]
+    }
+}
+
+# Runs the first products of `n` visits and stores `h` to `between`.
+def first_products(xs, n, early_of, preload, step_col, facts, over, pass, weights, scales, one32) {
+    buffer next s32[n, 8]
+    if preload == 1 {
+        next[:] = load (s32[n, 8] at plan_facts[core, :, :] + pass[step_col..+1]) on sdma[0]
+    }
+    buffer h[n] bf16[most_rows, middle_size]
+    stage(h, bf16[1, most_rows, inputs] of xs, n, n, most_rows, early_of, facts[..n, :], weights, scales, first, 0, first_rows, first_at + middle_from, middle_size, inputs, gated, one32, 0, h)
+    if preload == 1 {
+        load_range(weights, scales, 0, early_of, early_of, n, next, first, 0, first_rows, first_at + middle_from, middle_size, inputs, gated)
+        facts[..n, :] = load (s32[n, 8] at plan_facts[core, :, :] + pass[step_col..+1]) on sdma[0]
+        over[..n, :] = load (fp32[n, 8] at plan_over[core, :, :] + pass[step_col..+1]) on sdma[1]
+    }
+    let here = bf16[n, most_rows, inner] at between + pass[2..3]
+    for k in 0..n {
+        here[k, :, middle_from..+middle_size] = store h[k] on sdma[k % 2]
+    }
+    if preload == 1 {
+        pass[:] = load (s32[8] at steps + pass[step_col..+1]) on sdma[1]
+    }
 }
 
 # All visits of a part
 def visit_all(sums, xs, expert, g, facts, over, pass, weights, scales) {
+    let early_first = early * (group > 1)
+    let early_down = min(early, max(1, group - 1)) * (group > 1)
+    let tail_n = (2 * (group >= 4) + (group == 2)) * tail
     if inner == 0 {
-        segment until (s32[8 * group] of over)[0] {
-            one32 = load unity32
-            last_products(sums, bf16[1, most_rows, inputs] of xs, group, first, 0, first_rows, first_at, inputs, gated, expert, g, facts, over, pass, weights, scales, one32)
+        if tail_n > 0 {
+            when (s32[8 * group] of over)[3] {
+                segment until (s32[8 * group] of over)[0] {
+                    one32 = load unity32
+                    last_products(sums, bf16[1, most_rows, inputs] of xs, group, group, early_first, 1, 0, first, 0, first_rows, first_at, inputs, gated, expert, g, facts, over, pass, weights, scales, one32)
+                }
+            }
+            when (s32[8 * group] of over)[4] {
+                segment {
+                    one32 = load unity32
+                    last_products(sums, bf16[1, most_rows, inputs] of xs, tail_n, tail_n, early_first, 0, 1, first, 0, first_rows, first_at, inputs, gated, expert, g, facts, over, pass, weights, scales, one32)
+                }
+            }
+        } else {
+            segment until (s32[8 * group] of over)[0] {
+                one32 = load unity32
+                last_products(sums, bf16[1, most_rows, inputs] of xs, group, group, early_first, 1, 0, first, 0, first_rows, first_at, inputs, gated, expert, g, facts, over, pass, weights, scales, one32)
+            }
         }
     } else {
-        segment until (s32[8 * group] of over)[0] {
-            one32 = load unity32
-            buffer h[group] bf16[most_rows, middle_size]
-            next = load (s32[group, 8] at plan_facts[core, :, :] + pass[..1]) on sdma[0]
-            stage(h, bf16[1, most_rows, inputs] of xs, group, group, most_rows, facts, weights, scales, first, 0, first_rows, first_at + middle_from, middle_size, inputs, gated, one32, 0, h)
-            load_range(weights, scales, 0, early, group, next, first, 0, first_rows, first_at + middle_from, middle_size, inputs, gated)
-            # The step goes to its next line after the store.
-            facts[:] = load (s32[group, 8] at plan_facts[core, :, :] + pass[..1]) on sdma[0]
-            over[:] = load (fp32[group, 8] at plan_over[core, :, :] + pass[..1]) on sdma[1]
-            let here = bf16[group, most_rows, inner] at between + pass[2..3]
-            for k in 0..group {
-                here[k, :, middle_from..+middle_size] = store h[k] on sdma[k % 2]
+        if tail_n > 0 {
+            when (s32[8 * group] of over)[3] {
+                segment until (s32[8 * group] of over)[0] {
+                    one32 = load unity32
+                    first_products(xs, group, early_first, 1, 0, facts, over, pass, weights, scales, one32)
+                }
             }
-            pass[:] = load (s32[8] at steps + pass[1..2]) on sdma[1]
+            when (s32[8 * group] of over)[4] {
+                segment {
+                    one32 = load unity32
+                    first_products(xs, tail_n, early_first, 0, 1, facts, over, pass, weights, scales, one32)
+                }
+            }
+        } else {
+            segment until (s32[8 * group] of over)[0] {
+                one32 = load unity32
+                first_products(xs, group, early_first, 1, 0, facts, over, pass, weights, scales, one32)
+            }
         }
         segment {
             if cores > 1 {
                 exchange
             }
             first_group(facts, over, pass)
-            load_range(weights, scales, 0, early, group, facts, down, 4, down_rows, down_at + last_from, last_size, inner, 0)
+            load_range(weights, scales, 0, early_down, early_down, group, facts, down, 4, down_rows, down_at + last_from, last_size, inner, 0)
         }
-        segment until (s32[8 * group] of over)[0] {
-            one32 = load unity32
-            h = load (bf16[group, most_rows, inner] at between + pass[2..3])
-            last_products(sums, h, 1, down, 4, down_rows, down_at, inner, 0, expert, g, facts, over, pass, weights, scales, one32)
+        if tail_n > 0 {
+            when (s32[8 * group] of over)[3] {
+                segment until (s32[8 * group] of over)[0] {
+                    one32 = load unity32
+                    h = load (bf16[group, most_rows, inner] at between + pass[2..3])
+                    last_products(sums, h, 1, group, early_down, 1, 0, down, 4, down_rows, down_at, inner, 0, expert, g, facts, over, pass, weights, scales, one32)
+                }
+            }
+            when (s32[8 * group] of over)[4] {
+                segment {
+                    one32 = load unity32
+                    h = load (bf16[tail_n, most_rows, inner] at between + pass[2..3])
+                    last_products(sums, h, 1, tail_n, early_down, 0, 1, down, 4, down_rows, down_at, inner, 0, expert, g, facts, over, pass, weights, scales, one32)
+                }
+            }
+        } else {
+            segment until (s32[8 * group] of over)[0] {
+                one32 = load unity32
+                h = load (bf16[group, most_rows, inner] at between + pass[2..3])
+                last_products(sums, h, 1, group, early_down, 1, 0, down, 4, down_rows, down_at, inner, 0, expert, g, facts, over, pass, weights, scales, one32)
+            }
         }
     }
 }
@@ -279,7 +380,7 @@ for part in 0..div_ceil(batch, rows) {
         keep buffer weights[buffers] u8[weight_bytes]
         keep buffer scales[buffers] u8[scale_bytes]
         first_group(facts, over, pass)
-        load_range(weights, scales, 0, early, group, facts, first, 0, first_rows, first_at + middle_from, middle_size, inputs, gated)
+        load_range(weights, scales, 0, early * (group > 1), early * (group > 1), group, facts, first, 0, first_rows, first_at + middle_from, middle_size, inputs, gated)
     }
     if ranged == 1 {
         when (s32[8 * group] of over)[1] {
