@@ -325,13 +325,20 @@ fn tm_pmcgx_sm121_direct() {
         (24, 2, 12_288),
         (32, 2, 16_384),
     ] {
+        let p = lower(&g, 0, &[(Rows, r)], &dev).unwrap();
+        let st = p.steps.iter().find(|s| s.rule == RULE).unwrap();
+        assert_eq!(st.kernel.launches(st)[0].shape, Shape::grid((144, 1), 256));
         let (h, b) = chk(r, &dev);
         assert!(!h.contains("TM_TMA") && !h.contains("TM_MIN_BLK"), "r={r}");
-        assert!(
-            h.contains(&format!("#define TM_CHUNK {ch}\n")) && b == bytes,
-            "r={r}"
-        );
+        assert!(h.contains(&format!("#define TM_CHUNK {ch}\n")) && b == bytes);
     }
+    let gs = graph(&[12288], 3072, true, 0.0).0;
+    let ps = lower(&gs, 0, &[(Rows, 16)], &dev).unwrap();
+    assert!(
+        ps.steps
+            .iter()
+            .any(|s| s.kernel.source().entry() == "tm_swiglu")
+    );
     let mut tma_on = dev.clone();
     tma_on.knobs.set(&format!("{RULE}:tma"), 1).unwrap();
     let (h, b) = chk(16, &tma_on);

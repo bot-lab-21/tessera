@@ -190,3 +190,57 @@ fn indexer_bf16_scores() {
     let ow = own_rows(&sh).unwrap();
     tessera_parity::check_indexer_bf16(&sh, &ow);
 }
+
+fn nano_pins(k4_name: &str) -> Pins {
+    use tessera_lower::form::named;
+    let k4 = named(k4_name).unwrap();
+    let mx8 = named("mxfp8").unwrap();
+    let mx4 = named("mxfp4").unwrap();
+    let overlay = "*.gdp.wq *.gdp.wk *.gdp.wv *.gdp.wo *.gdp.wo_gate *.dense.w* *shared.w*";
+    let mxfp8_ws = "*.mqa.wq *.mqa.wk *.mqa.wv *.mqa.wo *.indexer.wq *.indexer.wk *.down_proj *.up_proj *.router";
+    let mut pins = mxfp8_ws
+        .split_whitespace()
+        .fold(Pins::all(BF16_FORM), |p, k| p.pin(k, mx8));
+    pins = overlay
+        .split_whitespace()
+        .fold(pins, |p, k| p.pin(k, k4))
+        .pin("*experts.up", mx4)
+        .pin("*experts.down", mx4)
+        .pin("head", named("int4_g32").unwrap());
+    (pins.activations, pins.outputs) = (BF16_FORM, BF16_FORM);
+    pins
+}
+
+#[test]
+fn nano_decode_plan() {
+    use tessera_lower::Shape;
+    use tessera_lower::form::F32_FORM;
+    use tessera_models::mistral5::RotatedMoe;
+    let g = stepper::<RotatedMoe>(&Config::nano(1, 8192));
+    let pins = nano_pins("trellis_k4_pmcgx_rot")
+        .pin("*.suh", F32_FORM)
+        .pin("*.svh", F32_FORM);
+    let dev = sm_121(pins);
+    for rows in [1u64, 4, 8, 16] {
+        let p = lower(&g, 0, &[(Seqs, 1), (Rows, rows), (Context, 4096)], &dev).unwrap();
+        let tms: Vec<_> = p
+            .steps
+            .iter()
+            .filter(
+                |s| matches!(s.kernel.source(), Source::Fixed { entry, .. } if entry == "tm_multi"),
+            )
+            .collect();
+        assert_eq!(tms.len(), 32, "rows={rows}: every GDP layer fuses 4-way");
+        for s in &tms {
+            assert_eq!(
+                s.kernel.launches(s)[0].shape,
+                Shape::Grid {
+                    across: 144,
+                    down: 1,
+                    threads: 256,
+                },
+                "rows={rows}"
+            );
+        }
+    }
+}

@@ -296,12 +296,22 @@ fn tm_load(k: &TrellisMulti, _: usize) -> Option<Load> {
     let (xe, ye) = (elem(k.x_bf16), elem(k.y_bf16));
     let w_mult = if k.swiglu { 2 } else { 1 };
     let su_cnt = if k.swiglu { 2 } else { k.count as usize };
-    let reads = vec![
-        k.form.bytes(w_mult * total_n * k.k) as f64,
+    let mut reads = Vec::with_capacity(su_cnt + 3);
+    if k.swiglu {
+        let wb = k.form.bytes(k.ns[0] * k.k) as f64;
+        reads.extend([wb, wb]);
+    } else {
+        reads.extend(
+            k.ns[..k.count as usize]
+                .iter()
+                .map(|&n| k.form.bytes(n * k.k) as f64),
+        );
+    }
+    reads.extend([
         (xe * k.m * k.k) as f64,
         (4 * su_cnt * k.k) as f64,
         (4 * w_mult * total_n) as f64,
-    ];
+    ]);
     let written = (ye * k.ks * k.m * total_n) as f64;
     Some(Load {
         threads: groups * THREADS,
