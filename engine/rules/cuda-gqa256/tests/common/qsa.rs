@@ -79,6 +79,7 @@ pub fn has_fp8_mma(settings: &Settings) -> bool {
         .row
         .as_ref()
         .is_some_and(|r| r.mxfp8_tile.is_some())
+        || tessera_device::sm_arch(&dev.platform.arch) == Some(89)
 }
 
 fn port(role: Role, dims: &[DimName], dtype: DType) -> Port {

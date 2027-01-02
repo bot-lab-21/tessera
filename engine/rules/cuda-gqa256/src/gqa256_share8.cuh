@@ -25,14 +25,18 @@ constexpr float GQA_SHARE8_TOP = 8.0f; // log2 of the largest weight
 // Warp w owns row pair w, all heads and keys.
 struct alignas(256) gqa256_fp8_share8_smem {
     u8 kv[2][2][32][256]; // keys or values, tile parity
-    u64 blk[8][8];        // byte offset | host << 4 | attended keys
-    uint2 ent[32];
-    u32 pte[32];
-    u32 row_mask[8][8];
+    union {
+        u64 blk[4][8]; // byte offset | host << 4 | attended keys
+        uint2 ent[32];
+    } blk_ent[2];
+    union {
+        u32 row_mask[4][8];
+        u32 pte[32];
+    } mask_pte[2];
     u32 slot[8], r_base, h0, nh, kv_head, n_blks, t_begin, split_tiles;
 };
 
-static_assert(sizeof(gqa256_fp8_share8_smem) <= 34048u, "share8 smem exceeds budget");
+static_assert(sizeof(gqa256_fp8_share8_smem) <= 33792u, "share8 smem exceeds budget");
 
 struct share8_args {
     const u8 *k, *v, *k_host, *v_host;
@@ -135,11 +139,11 @@ static __device__ __forceinline__ void share8_place_batch(
     bool paged = share8_paged(a);
     u64 row = paged ? ((u64(pte & 0x3FFFFFFFu) << sh) | u64(pos & ((1u << sh) - 1u)))
                     : kv_row_at(a.page_table, sm.slot[e.x >> 29u], pos, a.context, sh);
-    u32 bi = lane & 7u, at = ((batch & 1u) << 2u) + (lane >> 3u), used = m | (m >> 16u);
+    u32 bi = lane & 7u, half = batch & 1u, at = lane >> 3u, used = m | (m >> 16u);
     used |= used >> 8u;
     used |= used >> 4u;
     u32 host = (paged && (pte >> 30u) != 0u) ? 16u : 0u;
-    sm.blk[at][bi] = ((row * a.kv_heads + sm.kv_head) << 8u) | u64((used & 15u) | host);
+    sm.blk_ent[half].blk[at][bi] = ((row * a.kv_heads + sm.kv_head) << 8u) | u64((used & 15u) | host);
     // Transposes 8x8 nibbles: lane = block becomes lane = row.
 #pragma unroll
     for (u32 o = 4u; o > 0u; o >>= 1u) {
@@ -147,7 +151,7 @@ static __device__ __forceinline__ void share8_place_batch(
         u32 x = __shfl_xor_sync(0xFFFFFFFFu, m, o);
         m = ((bi & o) != 0u) ? ((m & ~low) | ((x & ~low) >> (o << 2u))) : ((m & low) | ((x & low) << (o << 2u)));
     }
-    sm.row_mask[at][bi] = m;
+    sm.mask_pte[half].row_mask[at][bi] = m;
 }
 
 // Resolves tiles 4 * batch onwards at once, before the walk.
@@ -162,15 +166,19 @@ static __device__ __forceinline__ void share8_lookup(const share8_args& a, u32 b
 template <u32 STEP>
 static __device__ __forceinline__ void share8_lookup_step(
     const share8_args& a, u32 batch, gqa256_fp8_share8_smem& sm) {
-    u32 lane = threadIdx.x & 31u;
+    u32 lane = threadIdx.x & 31u, half = batch & 1u;
     if constexpr (STEP == 0u) {
         u32 i = ((sm.t_begin + (batch << 2u)) << 3u) + lane;
         bool ok = i < sm.n_blks;
-        share8_copy<8u>(share8_addr(&sm.ent[lane]), share8_entries(a, sm) + (ok ? i : 0u), ok ? 8u : 0u);
+        share8_copy<8u>(share8_addr(&sm.blk_ent[half].ent[lane]), share8_entries(a, sm) + (ok ? i : 0u), ok ? 8u : 0u);
     } else if constexpr (STEP == 1u) {
-        if (share8_paged(a)) share8_copy<4u>(share8_addr(&sm.pte[lane]), share8_pte(a, sm.ent[lane], sm), 4u);
+        if (share8_paged(a)) {
+            share8_copy<4u>(share8_addr(&sm.mask_pte[half].pte[lane]), share8_pte(a, sm.blk_ent[half].ent[lane], sm), 4u);
+        }
     } else {
-        share8_place_batch(a, batch, sm.ent[lane], share8_paged(a) ? sm.pte[lane] : 0u, sm);
+        uint2 e = sm.blk_ent[half].ent[lane];
+        u32 pte = share8_paged(a) ? sm.mask_pte[half].pte[lane] : 0u;
+        share8_place_batch(a, batch, e, pte, sm);
     }
 }
 
@@ -200,7 +208,7 @@ static __device__ __forceinline__ void share8_fetch_kv(
     u32 key = ((tid >> 5u) << 3u) + odd, stride = a.kv_heads << 8u;
     u32 to_k = share8_addr(sm.kv) + (par << 14u) + (key << 8u) + (share8_swizzle(key) ^ piece);
     u32 to_v = to_k + 8192u;
-    uint4 b = *reinterpret_cast<const uint4*>(&sm.blk[tile & 7u][(tid >> 5u) << 1u]);
+    uint4 b = *reinterpret_cast<const uint4*>(&sm.blk_ent[(tile >> 2u) & 1u].blk[tile & 3u][(tid >> 5u) << 1u]);
     u64 first = u64(odd * stride + piece);
     u64 x = ((u64(b.y) << 32u) | (b.x & ~255u)) + first, y = ((u64(b.w) << 32u) | (b.z & ~255u)) + first;
     if (__builtin_expect(((b.x | b.z) & 16u) != 0u, 0)) {
@@ -391,7 +399,7 @@ static __device__ __forceinline__ bool share8_step(
     }
     if (n + 1u < tiles) share8_fetch_kv(a, n + 1u, PAR ^ 1u, sm);
     attn_cp_commit();
-    uint2 on = *reinterpret_cast<const uint2*>(&sm.row_mask[n & 7u][warp << 1u]);
+    uint2 on = *reinterpret_cast<const uint2*>(&sm.mask_pte[(n >> 2u) & 1u].row_mask[n & 3u][warp << 1u]);
     if ((on.x | on.y) != 0u) {
         float s[4][4];
         u32 p[2][2];
@@ -440,7 +448,7 @@ static __device__ __forceinline__ void share8_walk(
             }
             if (n + 1u < tiles) share8_fetch_kv(a, n + 1u, (n + 1u) & 1u, sm);
             attn_cp_commit();
-            uint2 on = *reinterpret_cast<const uint2*>(&sm.row_mask[n & 7u][warp << 1u]);
+            uint2 on = *reinterpret_cast<const uint2*>(&sm.mask_pte[(n >> 2u) & 1u].row_mask[n & 3u][warp << 1u]);
             if ((on.x | on.y) != 0u) {
                 float s[4][4];
                 u32 p[2][2];

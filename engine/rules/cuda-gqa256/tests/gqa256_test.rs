@@ -77,7 +77,8 @@ fn gqa256_sm89_defaults() {
     let tf8 = run(&gl, 256, FP8_FORM).1;
     assert!(t1.contains("ATTN_CP_CA 1") && !t1.contains("GQA256_MIN_BLOCKS 4"));
     assert!(t256.contains("GQA256_MIN_BLOCKS 4") && t256.contains("ATTN_CP_CA 1"));
-    assert!(!tf8.contains("GQA256_FP8_MMA 1") && !tf8.contains("ATTN_CP_CA 1"));
+    assert!(tf8.contains("GQA256_FP8_MMA 1") && !tf8.contains("ATTN_CP_CA 1"));
+    assert!(!run(&gl, 32, FP8_FORM).1.contains("GQA256_FP8_MMA 1"));
     assert!(!run(&gl, 32, NVFP4_FORM).1.contains("NVFP4_MIN_BLOCKS 2"));
     let ex_pins = Pins::all(F32_FORM).kept(FP8_FORM);
     let ex = Device::default().on(plat).with_compute(Compute::Exact);

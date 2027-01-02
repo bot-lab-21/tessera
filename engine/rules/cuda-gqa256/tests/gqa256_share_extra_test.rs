@@ -4,18 +4,20 @@ mod common;
 
 use common::qsa::{
     QsaSpec, ShareRun, base_fp8_dev, has_fp8_mma, ones_idx, pack_qsa_feeds, qsa_gqa256_graph,
-    share_dev_splits, unit_kn,
+    share_dev, share_dev_splits, unit_kn,
 };
-use common::{assert_close, snap_fp8};
+use common::{SKIP, assert_close, snap_fp8};
+use std::collections::BTreeMap;
 use tessera_attention as _;
 use tessera_cuda_attention as _;
 use tessera_cuda_gqa256 as _;
 use tessera_cuda_rocm_qsa as _;
 use tessera_graph::DimName::{Context, Rows, Seqs};
 use tessera_interp::Tensor;
-use tessera_lower::form::{BF16_FORM, F32_FORM, FP8_FORM};
-use tessera_lower::{Pins, kept};
-use tessera_rule_cases::testing::cuda::cuda_runs;
+use tessera_lower::form::{BF16_FORM, F32_FORM, FP8_FORM, U32_FORM};
+use tessera_lower::{Compute, Output, Pins, Plan, kept, lower};
+use tessera_rule_cases::testing::cuda::{cuda_dev, cuda_runs, find_step, with_knobs};
+use tessera_run::open;
 use tessera_testkit::{Noise, fill};
 
 #[test]
@@ -185,6 +187,96 @@ fn gqa256_share_splitk() {
             let out = got[0].view().to_f32().unwrap();
             let want = want_short[0].floats().unwrap();
             assert_close(&format!("splitk_empty share{sr}"), &out, want, 3.5e-2);
+        }
+    }
+}
+
+fn prep_ref(ins: [&[u32]; 3], p: usize, keys: u32, r: usize) -> Vec<Vec<(u32, u32)>> {
+    let ([ids, sl, pos], sh, mut out) = (ins, if r <= 4 { 30u32 } else { 29u32 }, Vec::new());
+    for g in 0..sl.len().div_ceil(r) {
+        let (mut ls, mut m) = (Vec::new(), BTreeMap::<(u32, u32), u32>::new());
+        for ri in 0..r {
+            let row = g * r + ri;
+            let Some(&s) = sl.get(row) else { break };
+            if !ls.contains(&s) {
+                ls.push(s);
+            }
+            let li = ls.iter().position(|&x| x == s).unwrap() as u32;
+            let lim = pos[row].saturating_add(1).min(keys);
+            for &c in &ids[row * p..(row + 1) * p] {
+                if c < lim {
+                    *m.entry((li, c >> 2)).or_insert(0) |= 1u32 << (ri * 4 + (c & 3) as usize);
+                }
+            }
+        }
+        let grp = m.into_iter().map(|((l, b), v)| ((l << sh) | b, v));
+        out.push(grp.collect());
+    }
+    out
+}
+
+fn isolate_prep(plan: &Plan) -> (Plan, usize, usize) {
+    let mut st = find_step(plan, "fast_gqa256_share_prep").clone();
+    let sz = st.kernel.sizes();
+    let (off, cap, mut bufs) = (sz[0].div_ceil(sz[2]).next_multiple_of(4), sz[3], Vec::new());
+    for (i, s) in st.reads.iter_mut().chain(Some(&mut st.write)).enumerate() {
+        (s.buffer, s.offset, s.form) = (i as u32, 0, U32_FORM);
+        bufs.push(s.bytes());
+    }
+    let (slot, shape, mut iso) = (st.write, vec![st.write.len], Plan::default());
+    (iso.id, iso.buffers, iso.inputs) = (Plan::fresh(), bufs, st.reads.clone());
+    (iso.outputs, iso.steps) = (vec![Output { slot, shape }], vec![st]);
+    (iso, off, cap)
+}
+
+#[test]
+fn gqa256_share_256k_prep() {
+    // Multi-window 256K and >1M prep parity with edge cases.
+    let (rows, budget, picks) = (11usize, 128u32, 131usize);
+    let slots = vec![0u32, 0, 1, 0, 1, 0, 0, 0, 1, 1, 0];
+    let pins = Pins::default().kept(FP8_FORM).outputs(BF16_FORM);
+    for ctx in [270_000u32, 1_200_000u32] {
+        let mut pos = vec![ctx - 1; rows];
+        (pos[1], pos[3], pos[4], pos[5]) = (ctx - 5, 0, 10, ctx - 9);
+        let mut ids = vec![SKIP; rows * picks];
+        (ids[3 * picks], ids[4 * picks], ids[4 * picks + 1]) = (0, 0x8000_0000, 11);
+        for r in [0usize, 1, 2, 5, 6, 7, 8, 9, 10] {
+            let row = &mut ids[r * picks..(r + 1) * picks];
+            for w in 0..20u32 {
+                let (b, at) = (((19 - w) * ((ctx - 32) / 20)) & !3u32, (w as usize) * 4);
+                row[at..at + 4].copy_from_slice(&[b, b + 1, b + 2, b + 3]);
+            }
+            let (d0, d1, hi) = (row[0], row[4], (ctx - 12) & !3);
+            row[80..86].copy_from_slice(&[d0, d1, 0x8000_0000, ctx + 17, pos[r] + 1, hi]);
+        }
+        let g = qsa_gqa256_graph(QsaSpec::basic(2, ctx as u64, rows as u64, 16, budget));
+        let sz = [(Seqs, 2), (Context, ctx as u64), (Rows, rows as u64)];
+        let (t0, t1, t2) = (
+            Tensor::u32(vec![rows, picks], ids.clone()),
+            Tensor::u32(vec![rows], slots.clone()),
+            Tensor::u32(vec![rows], pos.clone()),
+        );
+        let vs = [t0.view(), t1.view(), t2.view()];
+        for (sr, mode) in [(2usize, 1), (4, 2), (8, 3)] {
+            let want = prep_ref([&ids, &slots, &pos], picks, ctx, sr);
+            let k = ["splits=1", &format!("share_mode={mode}")];
+            let d = cuda_dev("sm_121", Compute::Bf16).pinned(pins.clone());
+            let p = lower(&g, 0, &sz, &with_knobs(d, "fast_gqa256_attend", &k)).unwrap();
+            assert!(want[0].len() >= 20 && isolate_prep(&p).0.steps.len() == 1);
+            for s in cuda_runs().into_iter().filter(has_fp8_mma) {
+                let p = lower(&g, 0, &sz, &share_dev(&s, pins.clone(), sr)).unwrap();
+                let (iso, off, cap) = isolate_prep(&p);
+                let out = open(iso, &s).unwrap().run(&vs).unwrap();
+                let raw = out[0].indices().unwrap();
+                for (grp, exp) in want.iter().enumerate() {
+                    let sl = &raw[off + grp * cap * 2..];
+                    let ok = exp
+                        .iter()
+                        .enumerate()
+                        .all(|(i, &(k, m))| (sl[i * 2] as u32, sl[i * 2 + 1] as u32) == (k, m));
+                    assert!(raw[grp] == exp.len() && ok, "ctx={ctx} sr={sr} g={grp}");
+                }
+            }
         }
     }
 }

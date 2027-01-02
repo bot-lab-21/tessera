@@ -11,10 +11,10 @@ use tessera_lower::{
     load_key,
 };
 
-const SHARE_PREP_SMEM: usize = 16_656;
+const SHARE_PREP_SMEM: usize = 33_024;
 const SHARE2_ATTEND_SMEM: usize = 18_432;
 const SHARE4_ATTEND_SMEM: usize = 31_488;
-const SHARE8_ATTEND_SMEM: usize = 34_048;
+const SHARE8_ATTEND_SMEM: usize = 33_792;
 const SHARE8_THREADS: usize = 128;
 /// The 8-row prep keeps 29 bits of block index.
 const SHARE8_MAX_KEYS: usize = 4 << 29;
@@ -170,6 +170,7 @@ struct FastGqa256ShareAttend {
     entries_off: usize,
     group_cap: usize,
     min_blocks: Option<u32>,
+    need_mxfp8: bool,
     x_bf16: bool,
     y_bf16: bool,
     entry: &'static str,
@@ -214,7 +215,7 @@ fn attend_emits(k: &FastGqa256ShareAttend, form: &dyn Stored) -> bool {
 fn attend_needs(k: &FastGqa256ShareAttend) -> Needs {
     Needs {
         fp16_tile: true,
-        mxfp8_tile: true,
+        mxfp8_tile: k.need_mxfp8,
         ..needs(Backend::Cuda, k.smem(), k.threads())
     }
 }
@@ -322,6 +323,7 @@ pub(super) struct SharePlan {
     pub(super) splits: usize,
     pub(super) min_blocks: Option<u32>,
     pub(super) reduce_min_blocks: Option<u32>,
+    pub(super) need_mxfp8: bool,
     pub(super) x_bf16: bool,
     pub(super) y_bf16: bool,
 }
@@ -400,6 +402,7 @@ pub(super) fn plan_share(p: SharePlan) -> Option<Vec<Draft>> {
         entries_off,
         group_cap,
         min_blocks: p.min_blocks,
+        need_mxfp8: p.need_mxfp8,
         x_bf16: p.x_bf16,
         y_bf16: attend_y_bf16,
         entry: attend_entry,

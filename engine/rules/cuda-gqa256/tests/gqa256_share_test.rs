@@ -18,7 +18,7 @@ use tessera_graph::DimName::{Context, Rows, Seqs};
 use tessera_interp::{Store, Tensor, run_kept};
 use tessera_lower::form::{BF16_FORM, F32_FORM, FP8_FORM};
 use tessera_lower::{Compute, Pins, kept, lower};
-use tessera_rule_cases::testing::cuda::{cuda_dev, cuda_runs, find_step, with_knobs};
+use tessera_rule_cases::testing::cuda::{cuda_dev, cuda_runs, find_step, step_text, with_knobs};
 use tessera_rule_cases::testing::has_step;
 use tessera_run::{Backed, HostPool, open};
 use tessera_testkit::{Noise, fill, x_pair_of};
@@ -61,10 +61,10 @@ fn gqa256_share_lowering_gates() {
     let bad = dev_bad.knobs.parse("fast_gqa256_attend:share_mode=4");
     assert!(bad.is_err());
 
-    // Blackwell defaults: share2 from 64 rows, share8 from 512.
+    // Ada/Blackwell defaults: share2 from 64 rows, share8 from 512.
     let mut g_gqa16 = qsa_gqa256_graph(QsaSpec::basic(1, 128, 64, 32, 64));
     set_q_dtype(&mut g_gqa16, DType::Bf16);
-    for chip in ["sm_120", "sm_121"] {
+    for chip in ["sm_89", "sm_120", "sm_121"] {
         let dev_def = dev_on(chip, &["splits=1"]);
         assert_shared(&lower(&g, 0, &sizes64, &dev_def).unwrap(), 2);
         assert_unshared(&lower(&g, 0, &sizes, &dev_def).unwrap());
@@ -82,11 +82,15 @@ fn gqa256_share_lowering_gates() {
         assert_unshared(&lower(&g, 0, &sizes64, &dev_off).unwrap());
     }
 
-    // Non-Blackwell chips stay unshared by default.
-    for chip in ["sm_89", "sm_90"] {
-        let dev_other = dev_on(chip, &["splits=1"]);
-        assert_unshared(&lower(&g, 0, &sizes64, &dev_other).unwrap());
-    }
+    // Hopper stays unshared by default.
+    assert_unshared(&lower(&g, 0, &sizes64, &dev_on("sm_90", &["splits=1"])).unwrap());
+    let d89 = dev_on("sm_89", &["splits=1", "share_mode=0", "fp8_mma=1"]);
+    let p89 = lower(&g, 0, &sizes64, &d89).unwrap();
+    let st89 = find_step(&p89, "fast_gqa256_attend");
+    assert!(step_text(st89).contains("GQA256_FP8_MMA 1") && !st89.kernel.needs().mxfp8_tile);
+    let d90 = dev_on("sm_90", &["splits=1", "share_mode=1"]);
+    let p90 = lower(&g, 0, &sizes, &d90).unwrap();
+    assert!(!has_step(&p90, "fast_gqa256_share_prep"));
 
     // Non-QSA input ids stay on the unshared path.
     let mut g_plain = ragged_gqa256_graph(1, 128, 16, 16, 2, 64, false);
@@ -99,17 +103,23 @@ fn gqa256_share_lowering_gates() {
         assert_unshared(&lower(&g_plain, 0, &sizes, &dev_sr).unwrap());
         let p_sr = lower(&g, 0, &sizes, &dev_sr).unwrap();
         assert_shared(&p_sr, r);
+        let pn = find_step(&p_sr, "fast_gqa256_share_prep").kernel.needs();
         let needs = find_step(&p_sr, "fast_gqa256_attend").kernel.needs();
-        assert!(needs.mxfp8_tile);
+        let ok = pn.group_bytes == 33_024 && (r != 8 || needs.group_bytes == 33_792);
+        assert!(ok && needs.mxfp8_tile);
+        let dev89 = dev_on("sm_89", &["splits=1", &mode_knob]);
+        let p89 = lower(&g, 0, &sizes, &dev89).unwrap();
+        assert_shared(&p89, r);
+        let n89 = find_step(&p89, "fast_gqa256_attend").kernel.needs();
+        assert!(n89.fp16_tile && !n89.mxfp8_tile);
 
-        // 1M and 16M contexts lower on the shared path.
-        for ctx in [1_048_576u64, 16_777_216u64] {
+        // 256K, 1M, and 16M contexts lower on sm_121 and sm_89.
+        for ctx in [262_144u64, 1_048_576u64, 16_777_216u64] {
             let mut g_big = qsa_gqa256_graph(QsaSpec { ctx, ..base_spec });
             set_q_dtype(&mut g_big, DType::Bf16);
-            assert_shared(
-                &lower(&g_big, 0, &[(Seqs, 1), (Context, ctx), (Rows, 16)], &dev_sr).unwrap(),
-                r,
-            );
+            let sz_big = [(Seqs, 1), (Context, ctx), (Rows, 16)];
+            assert_shared(&lower(&g_big, 0, &sz_big, &dev_sr).unwrap(), r);
+            assert_shared(&lower(&g_big, 0, &sz_big, &dev89).unwrap(), r);
         }
 
         // Context past u32::MAX hits the u32 launch bound.

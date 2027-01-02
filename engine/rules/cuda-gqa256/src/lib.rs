@@ -26,6 +26,10 @@ const LOCAL: &[(&str, &str)] = &[
         "gqa256_share_group.cuh",
         include_str!("gqa256_share_group.cuh"),
     ),
+    (
+        "gqa256_share_prep.cuh",
+        include_str!("gqa256_share_prep.cuh"),
+    ),
     ("gqa256_share8.cuh", include_str!("gqa256_share8.cuh")),
 ];
 const GQA256_WIDTH: usize = 256;
@@ -72,10 +76,13 @@ mod bf16_tune {
         bf16_min_blocks = 3, chip "sm_121";
         nvfp4_min_blocks = 2, rows 1..=8, chip "sm_121";
         bf16_kv_l1 = 1, chip "sm_121";
+        fp8_mma = 1, rows 64..=u64::MAX, chip "sm_89";
         fp8_mma = 1, rows 64..=u64::MAX, chip "sm_120";
         fp8_mma = 1, rows 64..=u64::MAX, chip "sm_121";
+        share_mode = 1, rows 64..=511, chip "sm_89";
         share_mode = 1, rows 64..=511, chip "sm_120";
         share_mode = 1, rows 64..=511, chip "sm_121";
+        share_mode = 3, rows 512..=u64::MAX, chip "sm_89";
         share_mode = 3, rows 512..=u64::MAX, chip "sm_120";
         share_mode = 3, rows 512..=u64::MAX, chip "sm_121";
         split_wave = 384, rows 16..=128, chip "sm_89";
@@ -247,6 +254,7 @@ struct FastGqa256 {
     splits: usize,
     min_blocks: Option<u32>,
     fp8_mma: bool,
+    need_mxfp8: bool,
     fp8_predecode: bool,
     kv_l1: bool,
     x_bf16: bool,
@@ -303,7 +311,7 @@ fn gqa256_emits(k: &FastGqa256, form: &dyn Stored) -> bool {
 fn gqa256_needs(k: &FastGqa256) -> Needs {
     Needs {
         fp16_tile: !k.exact,
-        mxfp8_tile: k.fp8_mma,
+        mxfp8_tile: k.need_mxfp8,
         ..needs(Backend::Cuda, k.smem(), GQA256_THREADS)
     }
 }
@@ -629,6 +637,7 @@ fn check_gqa256_mode(tree: &Tree, at: T, exact: bool) -> Option<Result<Vec<Draft
         .or_else(|| is_bf16.then_some(tune.bf16_min_blocks).flatten())
         .or_else(|| is_nvfp4.then_some(tune.nvfp4_min_blocks).flatten())
         .map(|v| v as u32);
+    let sm89_fp8 = tessera_device::sm_arch(&tree.chip) == Some(89);
     if !exact
         && kv_form.name() == "fp8"
         && !a.sinks
@@ -667,6 +676,7 @@ fn check_gqa256_mode(tree: &Tree, at: T, exact: bool) -> Option<Result<Vec<Draft
                 splits: share_splits,
                 min_blocks: tune.min_blocks.map(|v| v as u32),
                 reduce_min_blocks: tune.reduce_min_blocks.map(|v| v as u32),
+                need_mxfp8: !sm89_fp8,
                 x_bf16,
                 y_bf16,
             }) {
@@ -674,6 +684,7 @@ fn check_gqa256_mode(tree: &Tree, at: T, exact: bool) -> Option<Result<Vec<Draft
             }
         }
     }
+    let fp8_mma = !exact && kv_form.name() == "fp8" && tune.fp8_mma;
     let attend = FastGqa256 {
         exact,
         rows: rows_ext,
@@ -691,7 +702,8 @@ fn check_gqa256_mode(tree: &Tree, at: T, exact: bool) -> Option<Result<Vec<Draft
         window,
         splits,
         min_blocks,
-        fp8_mma: !exact && kv_form.name() == "fp8" && tune.fp8_mma,
+        fp8_mma,
+        need_mxfp8: fp8_mma && !sm89_fp8,
         fp8_predecode: exact && kv_form.name() == "fp8" && tune.fp8_predecode,
         kv_l1: is_bf16 && tune.bf16_kv_l1,
         x_bf16,
