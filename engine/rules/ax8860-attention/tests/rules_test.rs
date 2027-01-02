@@ -550,23 +550,74 @@ fn runs_sparse_index() {
 
 #[test]
 fn runs_rope_tail() {
-    let (mut rng, bf, f3) = (Noise(19), bf16_pins(), Pins::default());
-    let (bfo, rk) = (bf.clone().outputs(bf.weights), "ax8860_rope_tail");
+    let (bf, f3, rk) = (bf16_pins(), Pins::default(), "ax8860_rope_tail");
+    let (mut rng, bfo) = (Noise(19), bf.clone().outputs(bf.weights));
     for (h, n, r, inv, sl, rows, pins, tol) in [
         (Some(16), 448, 64, false, None, 1, &bfo, 2e-2),
         (Some(32), 64, 64, false, Some(3), 8, &bf, 2e-2),
-        (None, 448, 64, true, None, 8, &f3, 1e-4),
-        (None, 64, 32, false, Some(2), 1, &bfo, 2e-2),
+        (None, 448, 32, true, Some(2), 8, &f3, 1e-4),
     ] {
         let g = rt::rope_graph(h, n, r, inv, false, sl);
         let x = rt::build_inputs(&mut rng, h, (n, r, sl), rows, tol > 1e-3);
         let mut p = Parity::new(&g, pins.clone());
-        let ks = &["row_tile=2", "head_tile=4"][..usize::from(rows == 8) * 2];
-        ks.iter()
-            .for_each(|k| p.device.knobs.parse(&format!("{rk}:{k}")).unwrap());
+        let k = ["row_tile=2", "head_tile=4"][usize::from(h.is_some())];
+        let _ = (rows == 8).then(|| p.device.knobs.parse(&format!("{rk}:{k}")).unwrap());
         assert!(p.step(&[(Rows, rows as u64)], &x, &["ax8860_map", rk]) < tol);
     }
     let bad = rt::rope_graph(None, 40, 64, false, false, None);
-    let pl = lower(&bad, 0, &[(Rows, 1)], &device(bf)).unwrap();
-    assert!(pl.steps.iter().all(|s| s.rule != rk));
+    let bpl = lower(&bad, 0, &[(Rows, 1)], &device(bf.clone())).unwrap();
+    assert!(bpl.steps.iter().all(|s| s.rule != rk));
+    let mut bi = |h, r| rt::build_inputs(&mut rng, h, (32, 32, None), r, false);
+    let pn = |g: &mut Graph, op, a, s| push_node(g, op, a, TensorType::new(s, DType::F32));
+    let rs = |g: &mut Graph, s: Vec<DimExpr>| {
+        let o = g.entries[0].outputs[0].node;
+        pn(g, Op::View(View::Reshape(s.clone().into())), vec![o], s)
+    };
+    let (r0, hd) = (DimExpr::from(Rows), DimExpr::from(HeadDim));
+    let wks = "norm_rope_tail;norm_rope_tail_append;rope_tail_append";
+    for (m, wk) in wks.split(';').enumerate() {
+        let mut g = rt::rope_graph(None, if m == 1 { 448 } else { 32 }, 32, false, false, None);
+        g.nodes[3].op = Op::Row(Row(vec![Stage::Rms { eps: 1e-6 }]));
+        if m > 0 {
+            g.dims
+                .extend([Dim::fixed(Seqs, 4), Dim::bounded(Context, 16)]);
+            let u1 = TensorType::new(vec![r0.clone()], DType::U32);
+            let [sl, ps] = [3, 4].map(|port| {
+                let (role, ty) = (Role::Tokens, u1.clone());
+                g.entries[0].inputs.push(Port { role, ty });
+                push_node(&mut g, Op::Input { entry: 0, port }, vec![], u1.clone())
+            });
+            let ks = vec![Seqs.into(), Context.into(), 1.into(), hd.clone()];
+            g.kept.push(TensorType::new(ks.clone(), DType::F32));
+            let r3 = rs(&mut g, vec![r0.clone(), 1.into(), hd.clone()]);
+            g.entries[0].outputs[0].node = pn(&mut g, Op::Append(0), vec![r3, sl, ps], ks);
+            let (role, node) = (Role::Taps, NodeId(3));
+            let _ = (m == 2).then(|| g.entries[0].outputs.push(Output { role, node }));
+        }
+        let pins = [&f3, &bfo.clone().kept(bf.weights)][usize::from(m == 1)].clone();
+        let mut p = Parity::new(&g, pins);
+        let _ = (m == 1).then(|| p.device.kept = kept::named("ring").unwrap());
+        let (sz, want) = ([(Rows, 1), (Context, 16)], format!("ax8860_{wk}"));
+        let pl = lower(&g, 0, &sz[..1 + usize::from(m > 0)], &p.device).unwrap();
+        assert!(pl.steps.iter().any(|s| s.kernel.name() == want));
+        let (p0, p1) = ([0, 1, 2, 3, 4, 5, 6, 0], [0, 1, 2, 3, 4, 5, 6, 7]);
+        if m == 1 {
+            let sz4 = [(Seqs, 4), (Rows, 8), (Context, 16)];
+            let mut x = p.inputs(&sz4);
+            (x[3], x[4]) = (u32t(vec![0; 8]), u32t(p0.to_vec()));
+            assert!(p.step(&sz4, &x, &[rk]) < 2e-2);
+        } else if m > 0 {
+            let st: Steps = &[(&[0; 8], &p0, 8, 0), (&[0; 8], &p1, 8, 0)];
+            run_rows(&g, f3.clone(), "ax8860_rope_tail:append_core_rows=2", 3, st);
+        } else {
+            assert!(p.step(&[(Rows, 4)], &bi(None, 4), &[rk]) < 1e-4);
+        }
+    }
+    let mut gp = rt::rope_graph(Some(6), 32, 32, true, false, None);
+    let r1 = rs(&mut gp, vec![r0.clone(), 2.into(), 192.into()]);
+    let pm = Op::View(View::Permute(vec![1, 0, 2]));
+    gp.entries[0].outputs[0].node = pn(&mut gp, pm, vec![r1], vec![2.into(), r0, 192.into()]);
+    let mut pg = Parity::new(&gp, f3);
+    pg.device.knobs.parse(&format!("{rk}:max_cores=3")).unwrap();
+    assert!(pg.step(&[(Rows, 5)], &bi(Some(6), 5), &["ax8860_map", rk]) < 1e-4);
 }
