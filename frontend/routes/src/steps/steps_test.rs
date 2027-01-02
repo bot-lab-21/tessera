@@ -1,6 +1,7 @@
 use crate::mocks::{MockChat, MockGenerator, json, loaded, on_chat, stream};
 use crate::{
-    API_ERRORS, FINISHED_ABORTED, FINISHED_LENGTH, FINISHED_STOP, Model, Slot, TPOT, TTFT,
+    API_ERRORS, CACHED_SIZE, FINISHED_ABORTED, FINISHED_LENGTH, FINISHED_STOP, MADE_SIZE, Model,
+    PROMPT_SIZE, Slot, TPOT, TTFT,
 };
 use serde_json::json;
 use std::sync::{Arc, OnceLock};
@@ -13,12 +14,17 @@ fn steps_count_finishes() {
     let (errors, ttft, tpot) = (API_ERRORS.get(), TTFT.count(), TPOT.count());
     let finishes = || [&FINISHED_STOP, &FINISHED_LENGTH, &FINISHED_ABORTED].map(|c| c.get());
     let before = finishes();
+    let sizes = || [&PROMPT_SIZE, &CACHED_SIZE, &MADE_SIZE].map(|h| (h.count(), h.sum()));
+    let small = sizes();
     assert_eq!(ask(&Slot::default()).0, 503);
     assert!(API_ERRORS.get() > errors);
     let (status, got) = ask(&loaded(&Arc::default(), false));
     assert_eq!(status, 200);
     let t = &got["timings"];
     assert!(t["prompt_n"] == 1 && t["cache_n"] == 3 && t["predicted_n"] == 2);
+    for ((now, was), n) in sizes().into_iter().zip(small).zip([4, 3, 2]) {
+        assert!(now.0 > was.0 && now.1 >= was.1 + n);
+    }
     let n = t["predicted_per_second"].as_f64().unwrap() * t["predicted_ms"].as_f64().unwrap();
     assert!((n - 1000.).abs() < 1e-6);
     let capped = MockGenerator {
