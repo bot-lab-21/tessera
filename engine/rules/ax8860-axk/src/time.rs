@@ -9,20 +9,33 @@ use tessera_lower::{Load, Ops};
 /// Cycles of each kernel text and number of passes.
 static CYCLES: Mutex<BTreeMap<(&'static str, usize), f64>> = Mutex::new(BTreeMap::new());
 
+/// Passes to simulate before each pass adds the same time.
+const PASSES: usize = 3;
+
 /// Cycles from the start of `text` to its completion.
 fn cycles(text: &'static str, passes: usize) -> f64 {
     let mut known = CYCLES.lock().unwrap_or_else(|e| e.into_inner());
-    *known.entry((text, passes)).or_insert_with(|| {
+    if let Some(&cycles) = known.get(&(text, passes)) {
+        return cycles;
+    }
+    let program = Source::parse(text)
+        .and_then(|source| source.module(&[]))
+        .and_then(|module| write_axmodel(&module))
+        .expect("a rule's kernel compiles");
+    let run = |passes: usize| {
         let costs = Costs {
             until_passes: passes as f64,
             ..Costs::MAIX2027
         };
-        let module = Source::parse(text).and_then(|source| source.module(&[]));
-        let program = module.and_then(|module| write_axmodel(&module));
-        let report = program.and_then(|program| simulate(&program, &costs));
-        let report = report.expect("a rule's kernel has a time");
+        let report = simulate(&program, &costs).expect("a rule's kernel has a time");
         report.total - report.launch
-    })
+    };
+    let mut cycles = run(passes.min(PASSES));
+    if passes > PASSES {
+        cycles += (cycles - run(PASSES - 1)) * (passes - PASSES) as f64;
+    }
+    known.insert((text, passes), cycles);
+    cycles
 }
 
 /// One thread with a step for each cycle of `text`.
