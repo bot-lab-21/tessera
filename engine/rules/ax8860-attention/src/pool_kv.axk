@@ -7,6 +7,7 @@ param fast_cores = 1 in 1..=4
 param ragged = 1 in [0, 1]
 param single_row = 0 in [0, 1]
 param use_fast = 0 in [0, 1]
+param use_unaligned = 0 in [0, 1]
 param slots = 1
 param batch = 1
 param dim = 64
@@ -17,10 +18,14 @@ param fp32_out = 1 in [0, 1]
 param copy_state = 0 in [0, 1]
 param row_tile = 64
 param chunk_rows = 8 in 1..=8
-param group_batch = 32 in 1..=32
+param group_batch = 64 in 1..=128
 param ramp_n = 64
 param max_blks = 1
-param step_stride = 1
+param step_rows = 1
+param n_prefs = 1
+param chk_len = 8
+param slot_loop = 0 in [0, 1]
+param slot_rows = 1
 
 cores n_cores
 
@@ -64,14 +69,16 @@ include "int_math.axk"
 
 let ramp_tbl = s32[ramp_n, 8] of ramp_words
 let slot_tbl = s32[slots, 8] of slot_offs
-let steps_f = s32[fast_cores * step_stride, 16] of fast_steps
+let steps_f = s32[step_rows, 16] of fast_steps
+let pref_tbl = s32[n_prefs, 16] of pref_words
+let steps_s = s32[slot_rows, 16] of slot_steps
 
 const slots_f = teng.fp32(1.0 * slots)
 const ratio_f = teng.fp32(1.0 * ratio)
 const ratio_m1 = teng.fp32(1.0 * (ratio - 1))
 const inv_ratio = teng.fp32(1.0 / ratio)
 const div_shift = teng.fp32(0.5 - 0.5 / ratio)
-const pos_lim = teng.fp32(1.0 * (8388608 - batch))
+const pos_lim = teng.fp32(1.0 * (8388608 - ratio))
 const two32 = teng.fp32(2.0)
 const four32 = teng.fp32(4.0)
 const huge32 = teng.fp32(100000000000000000000000000000000000000.0)
@@ -88,6 +95,14 @@ def keep_bounds(hi, lo, mask, one32, zero, m_one, two, four, huge, u) {
     lo[:] = teng.mul(hi, m_one) on teng[u]
     hi[:] = teng.max(hi, zero) on teng[u]
     lo[:] = teng.min(lo, zero) on teng[u]
+}
+
+# Builds [hi_a, hi_b]: [+inf, -inf] for 1 and [-inf, +inf] for 0.
+def switch_bounds(hi_a, hi_b, mask, one32, m_one, two, four, huge, u) {
+    hi_a[:] = teng.mul_sub(mask, two, one32) on teng[u]
+    hi_a[:] = teng.mul(hi_a, huge) on teng[u]
+    hi_a[:] = teng.mul(hi_a, four) on teng[u]
+    hi_b[:] = teng.mul(hi_a, m_one) on teng[u]
 }
 
 # Keeps rows with bounds [-inf, +inf] and zeroes rows with [0, 0].
@@ -126,6 +141,18 @@ def load_rows_fp32_u(dst, src, from_row, count, is_fp32, one32, s_u, t_u) {
     }
 }
 
+def load_rows_off_fp32(dst, src, byte_off, count, is_fp32, one32, s_u, t_u) {
+    if is_fp32 == 1 {
+        let view = fp32[count, dim] at src + byte_off
+        dst[..count, :] = load view on sdma[s_u]
+    } else {
+        let view = bf16[count, dim] at src + byte_off
+        buffer narrow bf16[count, d_pad]
+        narrow[:] = load view on sdma[s_u]
+        dst[..count, :] = teng.mul(narrow, one32) on teng[t_u]
+    }
+}
+
 def store_rows_u(dst, from_row, src, count, is_fp32, one32, s_u, t_u) {
     if is_fp32 == 1 {
         dst[from_row..+count, :] = store src on sdma[s_u]
@@ -133,6 +160,18 @@ def store_rows_u(dst, from_row, src, count, is_fp32, one32, s_u, t_u) {
         buffer narrow bf16[count, d_pad]
         narrow[:] = teng.mul(src, one32) on teng[t_u]
         dst[from_row..+count, :] = store narrow on sdma[s_u]
+    }
+}
+
+def store_rows_off_u(dst, byte_off, src, count, is_fp32, one32, s_u, t_u) {
+    if is_fp32 == 1 {
+        let view = fp32[count, dim] at dst + byte_off
+        view[:] = store src on sdma[s_u]
+    } else {
+        let view = bf16[count, dim] at dst + byte_off
+        buffer narrow bf16[count, d_pad]
+        narrow[:] = teng.mul(src, one32) on teng[t_u]
+        view[:] = store narrow on sdma[s_u]
     }
 }
 
@@ -176,30 +215,36 @@ def load_ids_pad(ids, from_row, count, all) {
 
 def load_one_id(at_row, sl_src, ps_src) {
     buffer ids s32[2, 8]
-    for k in 0..8 {
-        ids[0, k..+1] = load sl_src[:] on sdma[0]
-        ids[1, k..+1] = load ps_src[:] on sdma[1]
-    }
+    ids[0, 0..1] = load sl_src[:] on sdma[0]
+    ids[1, 0..1] = load ps_src[:] on sdma[1]
     to_values_u32(at_row, ids, 16)
 }
 
 # Exact remainder `safe_p % ratio` in fp32 for non-negative integers < 2^23.
 def mod_ratio(rem_out, safe_p, len, rf, rm1, inv_r, sh_r, base_w, one32, zero, m_one, u) {
     buffer q_v fp32[len, 1]
-    buffer corr fp32[len, 1]
-    q_v[:] = teng.mul_sub(safe_p, inv_r, sh_r) on teng[u]
-    q_v[:] = teng.add(q_v, base_w) on teng[u]
-    q_v[:] = teng.sub(q_v, base_w) on teng[u]
-    rem_out[:] = teng.mul_sub(q_v, rf, safe_p) on teng[u]
-    rem_out[:] = teng.sub(zero, rem_out) on teng[u]
-    corr[:] = teng.max(rem_out, m_one) on teng[u]
-    corr[:] = teng.min(corr, zero) on teng[u]
-    q_v[:] = teng.add(q_v, corr) on teng[u]
-    rem_out[:] = teng.sub(rem_out, rm1) on teng[u]
-    clamp01(corr, rem_out, one32, zero, u)
-    q_v[:] = teng.add(q_v, corr) on teng[u]
-    rem_out[:] = teng.mul_sub(q_v, rf, safe_p) on teng[u]
-    rem_out[:] = teng.sub(zero, rem_out) on teng[u]
+    if ratio == 2 {
+        q_v[:] = teng.mul_sub(safe_p, inv_r, sh_r) on teng[u]
+        q_v[:] = teng.add(q_v, base_w) on teng[u]
+        q_v[:] = teng.sub(q_v, base_w) on teng[u]
+        rem_out[:] = teng.mul_sub(q_v, rf, safe_p) on teng[u]
+        rem_out[:] = teng.sub(zero, rem_out) on teng[u]
+    } else {
+        buffer corr fp32[len, 1]
+        q_v[:] = teng.mul_sub(safe_p, inv_r, sh_r) on teng[u]
+        q_v[:] = teng.add(q_v, base_w) on teng[u]
+        q_v[:] = teng.sub(q_v, base_w) on teng[u]
+        rem_out[:] = teng.mul_sub(q_v, rf, safe_p) on teng[u]
+        rem_out[:] = teng.sub(zero, rem_out) on teng[u]
+        corr[:] = teng.max(rem_out, m_one) on teng[u]
+        corr[:] = teng.min(corr, zero) on teng[u]
+        q_v[:] = teng.add(q_v, corr) on teng[u]
+        rem_out[:] = teng.sub(rem_out, rm1) on teng[u]
+        clamp01(corr, rem_out, one32, zero, u)
+        q_v[:] = teng.add(q_v, corr) on teng[u]
+        rem_out[:] = teng.mul_sub(q_v, rf, safe_p) on teng[u]
+        rem_out[:] = teng.sub(zero, rem_out) on teng[u]
+    }
 }
 
 # Computes row-max across a packed [all, 1] mask into a [2, 1] flag.
@@ -240,8 +285,10 @@ def row_max_chunks(dst, src, s_pad, s_own, zero) {
 def decode_one_row(sl_src, ps_src, ok_s, s_off, rem_s, fire_s, sf, rf, rm1, inv_r, sh_r, base_w, one32, zero, m_one) {
     buffer at_row fp32[16, 1]
     load_one_id(at_row, sl_src, ps_src)
-    let sl_v = at_row[..8, :]
-    let ps_v = at_row[8..16, :]
+    buffer sl_v fp32[8, 1]
+    buffer ps_v fp32[8, 1]
+    sl_v[:] = teng.mul(at_row[..1, :], one32) on teng[0]
+    ps_v[:] = teng.mul(at_row[8..9, :], one32) on teng[1]
     buffer safe_s fp32[8, 1]
     buffer safe_si s32[8]
     ok_s[:] = teng.sub(sf, sl_v) on teng[0]
@@ -259,34 +306,52 @@ def decode_one_row(sl_src, ps_src, ok_s, s_off, rem_s, fire_s, sf, rf, rm1, inv_
     fire_s[:] = teng.mul(fire_s, ok_s) on teng[1]
 }
 
-# Batched softmax-gated pooling and RMSNorm on n_rows rows (1..=8).
-def pool_and_norm_batch(dst, snap_k, snap_g, norm_v, n_rows, exp2, to_exp2, inv_d, eps_v, one32, zero, u) {
-    buffer mg fp32[n_rows, d_pad]
-    buffer sw fp32[n_rows, d_pad]
-    buffer acc fp32[n_rows, d_pad]
-    buffer diff fp32[n_rows, d_pad]
-    buffer ex fp32[n_rows, d_pad]
-    mg[:] = teng.mul(snap_g[0], one32) on teng[u]
-    for k in 1..ratio {
-        mg[:] = teng.max(mg, snap_g[k]) on teng[u]
-    }
-    clear_u(sw, zero, u)
-    clear_u(acc, zero, u)
-    for k in 0..ratio {
-        diff[:] = teng.sub(snap_g[k], mg) on teng[u]
-        ex[:] = teng.exp2(exp2, diff, to_exp2) on teng[u]
-        sw[:] = teng.add(sw, ex) on teng[u]
-        acc[:] = teng.mul_add(ex, snap_k[k], acc) on teng[u]
-    }
-    sw[:] = teng.reciprocal(sw) on teng[u]
-    acc[:] = teng.mul(acc, sw) on teng[u]
-    buffer root fp32[n_rows, 1]
-    if n_rows >= 2 {
-        root[:] = teng.sum_squares(acc) on teng[u]
+# Recursively halves `sq` via elementwise add before horizontal sum.
+def fold_sum_sq(dst, sq, n, cur, u) {
+    let can_halve = (n > 1 && cur % 16 == 0) || (n == 1 && cur % 32 == 0)
+    if cur >= 64 && can_halve && n * cur > 256 {
+        let half = cur / 2
+        sq[:, ..half] = teng.add(sq[:, ..half], sq[:, half..cur]) on teng[u]
+        fold_sum_sq(dst, sq[:, ..half], n, half, u)
     } else {
-        buffer parts fp32[2, 1]
-        parts[:] = teng.sum_squares(fp32[2, d_pad / 2] of acc) on teng[u]
-        root[:] = teng.add(parts[..1, :], parts[1.., :]) on teng[u]
+        if n >= 2 {
+            dst[:] = teng.sum(sq) on teng[u]
+        } else {
+            buffer parts fp32[2, 1]
+            parts[:] = teng.sum(fp32[2, cur / 2] of sq) on teng[u]
+            dst[:] = teng.add(parts[..1, :], parts[1.., :]) on teng[u]
+        }
+    }
+}
+
+# Applies RMSNorm to `acc` and writes `dst`.
+def rms_norm_u(dst, acc, norm_v, n_rows, inv_d, eps_v, u) {
+    buffer root fp32[n_rows, 1]
+    if n_rows * d_pad >= 2048 && d_pad >= 128 && d_pad % 64 == 0 {
+        let cw = d_pad / 4
+        buffer sq fp32[n_rows, cw]
+        sq[:] = teng.mul(acc[:, ..cw], acc[:, ..cw]) on teng[u]
+        for f in 1..4 {
+            let off = f * cw
+            sq[:] = teng.mul_add(acc[:, off..+cw], acc[:, off..+cw], sq) on teng[u]
+        }
+        for c in 0..div_ceil(n_rows, 8) {
+            let r0 = c * 8
+            let rn = min(8, n_rows - r0)
+            fold_sum_sq(root[r0..+rn, :], sq[r0..+rn, :], rn, cw, u)
+        }
+    } else {
+        for c in 0..div_ceil(n_rows, 8) {
+            let r0 = c * 8
+            let rn = min(8, n_rows - r0)
+            if rn >= 2 {
+                root[r0..+rn, :] = teng.sum_squares(acc[r0..+rn, :]) on teng[u]
+            } else {
+                buffer parts fp32[2, 1]
+                parts[:] = teng.sum_squares(fp32[2, d_pad / 2] of acc[r0..+1, :]) on teng[u]
+                root[r0..+1, :] = teng.add(parts[..1, :], parts[1.., :]) on teng[u]
+            }
+        }
     }
     root[:] = teng.mul_add(root, inv_d, eps_v) on teng[u]
     root[:] = teng.sqrt(root) on teng[u]
@@ -295,97 +360,242 @@ def pool_and_norm_batch(dst, snap_k, snap_g, norm_v, n_rows, exp2, to_exp2, inv_
     dst[:] = teng.mul(acc, norm_v) on teng[u]
 }
 
-# De-interleaves loaded `rk`/`rg` and runs parallel 4-unit pooling into `pooled`.
-def pool_loaded(bn, rk, rg, pooled, norm_v, exp2, to_exp2, inv_d, eps_v, one32, zero) {
-    let split4 = (bn >= 4) * (bn % 4 == 0)
-    let lanes = 4 * split4 + (1 - split4)
-    let qn = bn / lanes
+# Pools 2-way softmax via exact fp32 exp2.
+def softmax2_exp_u(acc, k0, k1, g0, g1, n_rows, exp2, to_exp2, u) {
+    buffer mg fp32[n_rows, d_pad]
+    buffer sw fp32[n_rows, d_pad]
+    buffer diff fp32[n_rows, d_pad]
+    buffer ex fp32[n_rows, d_pad]
+    mg[:] = teng.max(g0, g1) on teng[u]
+    diff[:] = teng.sub(g0, mg) on teng[u]
+    sw[:] = teng.exp2(exp2, diff, to_exp2) on teng[u]
+    acc[:] = teng.mul(sw, k0) on teng[u]
+    diff[:] = teng.sub(g1, mg) on teng[u]
+    ex[:] = teng.exp2(exp2, diff, to_exp2) on teng[u]
+    sw[:] = teng.add(sw, ex) on teng[u]
+    acc[:] = teng.mul_add(ex, k1, acc) on teng[u]
+    sw[:] = teng.reciprocal(sw) on teng[u]
+    acc[:] = teng.mul(acc, sw) on teng[u]
+}
+
+def softmax2_pool_u(acc, k0, k1, g0, g1, n_rows, u) {
+    exp2 = load exp2_table
+    to_exp2 = load log2e
+    softmax2_exp_u(acc, k0, k1, g0, g1, n_rows, exp2, to_exp2, u)
+}
+
+# Batched softmax-gated pooling and RMSNorm on n_rows rows (1..=8).
+def pool_and_norm_batch(dst, snap_k, snap_g, norm_v, n_rows, inv_d, eps_v, one32, zero, u) {
+    buffer acc fp32[n_rows, d_pad]
+    if ratio == 2 {
+        softmax2_pool_u(acc, snap_k[0], snap_k[1], snap_g[0], snap_g[1], n_rows, u)
+    } else {
+        exp2 = load exp2_table
+        to_exp2 = load log2e
+        buffer mg fp32[n_rows, d_pad]
+        buffer sw fp32[n_rows, d_pad]
+        buffer diff fp32[n_rows, d_pad]
+        buffer ex fp32[n_rows, d_pad]
+        mg[:] = teng.max(snap_g[0], snap_g[1]) on teng[u]
+        for k in 2..ratio {
+            mg[:] = teng.max(mg, snap_g[k]) on teng[u]
+        }
+        diff[:] = teng.sub(snap_g[0], mg) on teng[u]
+        sw[:] = teng.exp2(exp2, diff, to_exp2) on teng[u]
+        acc[:] = teng.mul(sw, snap_k[0]) on teng[u]
+        for k in 1..ratio {
+            diff[:] = teng.sub(snap_g[k], mg) on teng[u]
+            ex[:] = teng.exp2(exp2, diff, to_exp2) on teng[u]
+            sw[:] = teng.add(sw, ex) on teng[u]
+            acc[:] = teng.mul_add(ex, snap_k[k], acc) on teng[u]
+        }
+        sw[:] = teng.reciprocal(sw) on teng[u]
+        acc[:] = teng.mul(acc, sw) on teng[u]
+    }
+    rms_norm_u(dst, acc, norm_v, n_rows, inv_d, eps_v, u)
+}
+
+# Softmax-gated pooling and RMSNorm directly on contiguous raw OCM buffers.
+def pool_slice_exp(ov, sk, sg, norm_v, bn, exp2, to_exp2, inv_d, eps_v, zero) {
+    let lanes = min(4, bn)
     for q in 0..lanes {
-        buffer sk[ratio] fp32[qn, d_pad]
-        buffer sg[ratio] fp32[qn, d_pad]
-        for i in 0..qn {
-            let gi = q * qn + i
-            for k in 0..ratio {
-                sk[k][i..+1, :] = teng.mul(rk[gi * ratio + k..+1, :], one32) on teng[q]
-                sg[k][i..+1, :] = teng.mul(rg[gi * ratio + k..+1, :], one32) on teng[q]
+        let lo = q * bn / lanes
+        let qn = (q + 1) * bn / lanes - lo
+        for k in 0..ratio - 1 {
+            clear_u(ov[lo..+qn, k, :], zero, q)
+        }
+        buffer acc fp32[qn, d_pad]
+        if ratio == 2 {
+            softmax2_exp_u(acc, sk[lo..+qn, 0, :], sk[lo..+qn, 1, :], sg[lo..+qn, 0, :], sg[lo..+qn, 1, :], qn, exp2, to_exp2, q)
+        } else {
+            buffer mg fp32[qn, d_pad]
+            buffer sw fp32[qn, d_pad]
+            buffer diff fp32[qn, d_pad]
+            buffer ex fp32[qn, d_pad]
+            mg[:] = teng.max(sg[lo..+qn, 0, :], sg[lo..+qn, 1, :]) on teng[q]
+            for k in 2..ratio {
+                mg[:] = teng.max(mg, sg[lo..+qn, k, :]) on teng[q]
+            }
+            diff[:] = teng.sub(sg[lo..+qn, 0, :], mg) on teng[q]
+            sw[:] = teng.exp2(exp2, diff, to_exp2) on teng[q]
+            acc[:] = teng.mul(sw, sk[lo..+qn, 0, :]) on teng[q]
+            for k in 1..ratio {
+                diff[:] = teng.sub(sg[lo..+qn, k, :], mg) on teng[q]
+                ex[:] = teng.exp2(exp2, diff, to_exp2) on teng[q]
+                sw[:] = teng.add(sw, ex) on teng[q]
+                acc[:] = teng.mul_add(ex, sk[lo..+qn, k, :], acc) on teng[q]
+            }
+            sw[:] = teng.reciprocal(sw) on teng[q]
+            acc[:] = teng.mul(acc, sw) on teng[q]
+        }
+        rms_norm_u(ov[lo..+qn, ratio - 1, :], acc, norm_v, qn, inv_d, eps_v, q)
+    }
+}
+
+# Loads `sub * ratio` contiguous rows from `kv` and `gate` at offset.
+def load_contig_pair(raw_k, raw_g, bn, sub, r_off, off_in) {
+    let rows = sub * ratio
+    if fp32_val == 1 {
+        let kv_2d = fp32[bn * ratio, dim] at kv + off_in
+        let gt_2d = fp32[bn * ratio, dim] at gate + off_in
+        raw_k[:] = load kv_2d[r_off..+rows, :] on sdma[0]
+        raw_g[:] = load gt_2d[r_off..+rows, :] on sdma[1]
+    } else {
+        let kv_2d = bf16[bn * ratio, dim] at kv + off_in
+        let gt_2d = bf16[bn * ratio, dim] at gate + off_in
+        raw_k[:] = load kv_2d[r_off..+rows, :] on sdma[0]
+        raw_g[:] = load gt_2d[r_off..+rows, :] on sdma[1]
+    }
+}
+
+# Stores `sub * ratio` contiguous output rows at offset.
+def store_contig_out(out_raw, bn, sub, r_off, off_out, s_u) {
+    let rows = sub * ratio
+    if fp32_out == 1 {
+        let ov_2d = fp32[bn * ratio, dim] at out + off_out
+        ov_2d[r_off..+rows, :] = store out_raw on sdma[s_u]
+    } else {
+        let ov_2d = bf16[bn * ratio, dim] at out + off_out
+        ov_2d[r_off..+rows, :] = store out_raw on sdma[s_u]
+    }
+}
+
+# Runs one contiguous slice of `sub` groups using 3D OCM views.
+def pool_raw_block(raw_k, raw_g, out_raw, sub, norm_v, tbl, to_e, inv_d, eps_v, zero) {
+    if fp32_val == 1 {
+        let sk = fp32[sub, ratio, d_pad] of raw_k
+        let sg = fp32[sub, ratio, d_pad] of raw_g
+        if fp32_out == 1 {
+            let ov = fp32[sub, ratio, d_pad] of out_raw
+            pool_slice_exp(ov, sk, sg, norm_v, sub, tbl, to_e, inv_d, eps_v, zero)
+        } else {
+            let ov = bf16[sub, ratio, d_pad] of out_raw
+            pool_slice_exp(ov, sk, sg, norm_v, sub, tbl, to_e, inv_d, eps_v, zero)
+        }
+    } else {
+        let sk = bf16[sub, ratio, d_pad] of raw_k
+        let sg = bf16[sub, ratio, d_pad] of raw_g
+        if fp32_out == 1 {
+            let ov = fp32[sub, ratio, d_pad] of out_raw
+            pool_slice_exp(ov, sk, sg, norm_v, sub, tbl, to_e, inv_d, eps_v, zero)
+        } else {
+            let ov = bf16[sub, ratio, d_pad] of out_raw
+            pool_slice_exp(ov, sk, sg, norm_v, sub, tbl, to_e, inv_d, eps_v, zero)
+        }
+    }
+}
+
+# Runs 2x ping-pong double-buffered contiguous pooling over `bn` groups.
+def pool_pingpong_out(raw_k0, raw_g0, raw_k1, raw_g1, bn, half, off_in, off_out, norm_v, tbl, to_e, inv_d, eps_v, zero) {
+    let hr = half * ratio
+    if fp32_out == 1 {
+        buffer out0 fp32[hr, d_pad]
+        buffer out1 fp32[hr, d_pad]
+        load_contig_pair(raw_k0, raw_g0, bn, half, 0, off_in)
+        load_contig_pair(raw_k1, raw_g1, bn, half, hr, off_in)
+        pool_raw_block(raw_k0, raw_g0, out0, half, norm_v, tbl, to_e, inv_d, eps_v, zero)
+        store_contig_out(out0, bn, half, 0, off_out, 0)
+        pool_raw_block(raw_k1, raw_g1, out1, half, norm_v, tbl, to_e, inv_d, eps_v, zero)
+        store_contig_out(out1, bn, half, hr, off_out, 1)
+    } else {
+        buffer out0 bf16[hr, d_pad]
+        buffer out1 bf16[hr, d_pad]
+        load_contig_pair(raw_k0, raw_g0, bn, half, 0, off_in)
+        load_contig_pair(raw_k1, raw_g1, bn, half, hr, off_in)
+        pool_raw_block(raw_k0, raw_g0, out0, half, norm_v, tbl, to_e, inv_d, eps_v, zero)
+        store_contig_out(out0, bn, half, 0, off_out, 0)
+        pool_raw_block(raw_k1, raw_g1, out1, half, norm_v, tbl, to_e, inv_d, eps_v, zero)
+        store_contig_out(out1, bn, half, hr, off_out, 1)
+    }
+}
+
+# Loads, pools, and stores `bn` contiguous groups with full 8-channel IO.
+def pool_contiguous(bn, off_in, off_out, norm_v, inv_d, eps_v, zero) {
+    exp2 = load exp2_table
+    to_exp2 = load log2e
+    if bn >= 16 && bn % 8 == 0 {
+        let half = bn / 2
+        let hr = half * ratio
+        if fp32_val == 1 {
+            buffer raw_k0 fp32[hr, d_pad]
+            buffer raw_g0 fp32[hr, d_pad]
+            buffer raw_k1 fp32[hr, d_pad]
+            buffer raw_g1 fp32[hr, d_pad]
+            pool_pingpong_out(raw_k0, raw_g0, raw_k1, raw_g1, bn, half, off_in, off_out, norm_v, exp2, to_exp2, inv_d, eps_v, zero)
+        } else {
+            buffer raw_k0 bf16[hr, d_pad]
+            buffer raw_g0 bf16[hr, d_pad]
+            buffer raw_k1 bf16[hr, d_pad]
+            buffer raw_g1 bf16[hr, d_pad]
+            pool_pingpong_out(raw_k0, raw_g0, raw_k1, raw_g1, bn, half, off_in, off_out, norm_v, exp2, to_exp2, inv_d, eps_v, zero)
+        }
+    } else {
+        let br = bn * ratio
+        if fp32_val == 1 {
+            buffer raw_k fp32[br, d_pad]
+            buffer raw_g fp32[br, d_pad]
+            load_contig_pair(raw_k, raw_g, bn, bn, 0, off_in)
+            if fp32_out == 1 {
+                buffer out_raw fp32[br, d_pad]
+                pool_raw_block(raw_k, raw_g, out_raw, bn, norm_v, exp2, to_exp2, inv_d, eps_v, zero)
+                store_contig_out(out_raw, bn, bn, 0, off_out, 0)
+            } else {
+                buffer out_raw bf16[br, d_pad]
+                pool_raw_block(raw_k, raw_g, out_raw, bn, norm_v, exp2, to_exp2, inv_d, eps_v, zero)
+                store_contig_out(out_raw, bn, bn, 0, off_out, 0)
+            }
+        } else {
+            buffer raw_k bf16[br, d_pad]
+            buffer raw_g bf16[br, d_pad]
+            load_contig_pair(raw_k, raw_g, bn, bn, 0, off_in)
+            if fp32_out == 1 {
+                buffer out_raw fp32[br, d_pad]
+                pool_raw_block(raw_k, raw_g, out_raw, bn, norm_v, exp2, to_exp2, inv_d, eps_v, zero)
+                store_contig_out(out_raw, bn, bn, 0, off_out, 0)
+            } else {
+                buffer out_raw bf16[br, d_pad]
+                pool_raw_block(raw_k, raw_g, out_raw, bn, norm_v, exp2, to_exp2, inv_d, eps_v, zero)
+                store_contig_out(out_raw, bn, bn, 0, off_out, 0)
             }
         }
-        pool_and_norm_batch(pooled[q * qn..+qn, :], sk, sg, norm_v, qn, exp2, to_exp2, inv_d, eps_v, one32, zero, q)
     }
 }
 
-# Zero-fills `zo` in parallel and scatters `pooled` to each group's last row.
-def scatter_pooled_out(bn, pooled, zo, one32, zero) {
-    let n_rows = bn * ratio
-    if n_rows >= 4 && n_rows % 4 == 0 {
-        let q = n_rows / 4
-        for u in 0..4 {
-            clear_u(zo[u * q..+q, :], zero, u)
-        }
-    } else {
-        clear_u(zo, zero, 0)
-    }
-    for i in 0..bn {
-        zo[i * ratio + ratio - 1..+1, :] = teng.mul(pooled[i..+1, :], one32) on teng[i % 4]
-    }
-}
-
-# Loads, pools, and stores `bn` contiguous groups via byte offsets or static slice.
-def pool_contiguous(bn, by_off, off_in, off_out, p0, norm_v, exp2, to_exp2, inv_d, eps_v, one32, zero) {
-    let n_rows = bn * ratio
-    buffer pooled fp32[bn, d_pad]
-    if fp32_val == 1 {
-        buffer rk fp32[n_rows, d_pad]
-        buffer rg fp32[n_rows, d_pad]
-        if by_off == 1 {
-            let kv_v = fp32[n_rows, dim] at kv + off_in
-            let gt_v = fp32[n_rows, dim] at gate + off_in
-            rk[:] = load kv_v[:] on sdma[0]
-            rg[:] = load gt_v[:] on sdma[1]
-        } else {
-            rk[:] = load kv[p0..+n_rows, :] on sdma[0]
-            rg[:] = load gate[p0..+n_rows, :] on sdma[1]
-        }
-        pool_loaded(bn, rk, rg, pooled, norm_v, exp2, to_exp2, inv_d, eps_v, one32, zero)
-    } else {
-        buffer rk bf16[n_rows, d_pad]
-        buffer rg bf16[n_rows, d_pad]
-        if by_off == 1 {
-            let kv_v = bf16[n_rows, dim] at kv + off_in
-            let gt_v = bf16[n_rows, dim] at gate + off_in
-            rk[:] = load kv_v[:] on sdma[0]
-            rg[:] = load gt_v[:] on sdma[1]
-        } else {
-            rk[:] = load kv[p0..+n_rows, :] on sdma[0]
-            rg[:] = load gate[p0..+n_rows, :] on sdma[1]
-        }
-        pool_loaded(bn, rk, rg, pooled, norm_v, exp2, to_exp2, inv_d, eps_v, one32, zero)
-    }
-    if fp32_out == 1 {
-        buffer zo fp32[n_rows, d_pad]
-        scatter_pooled_out(bn, pooled, zo, one32, zero)
-        if by_off == 1 {
-            let ov = fp32[n_rows, dim] at out + off_out
-            ov[:] = store zo on sdma[0]
-        } else {
-            out[p0..+n_rows, :] = store zo on sdma[0]
-        }
-    } else {
-        buffer zo bf16[n_rows, d_pad]
-        scatter_pooled_out(bn, pooled, zo, one32, zero)
-        if by_off == 1 {
-            let ov = bf16[n_rows, dim] at out + off_out
-            ov[:] = store zo on sdma[0]
-        } else {
-            out[p0..+n_rows, :] = store zo on sdma[0]
-        }
+# Pools one block of groups in its own segment.
+def pool_block(bn, off_in, off_out, norm_k) {
+    segment {
+        inv_d = load inv_dim
+        eps_v = load eps_val
+        one32 = load unity32
+        zero = load zero32
+        pool_contiguous(bn, off_in, off_out, norm_k, inv_d, eps_v, zero)
     }
 }
 
 # Updates one slot state from a single row and writes the masked pooled row.
 def apply_single_row_buf(
-    st_src, st_dst, kv_f, gt_f, out_buf, norm_v, num_col,
-    rem_s, ok_s, fire_s, exp2, to_exp2, inv_d, eps_v, one32, zero, m_one, two, four, huge
+    st_src, st_dst, kv_f, gt_f, out_buf, norm_v,
+    rem_s, fire_s, inv_d, eps_v, one32, zero, m_one, two, four, huge
 ) {
     buffer st_k fp32[ratio, d_pad]
     buffer st_g fp32[ratio, d_pad]
@@ -393,38 +603,67 @@ def apply_single_row_buf(
     st_g[:] = load st_src[ratio.., :] on sdma[1]
 
     buffer wk fp32[ratio, 1]
-    buffer not_wk fp32[ratio, 1]
+    buffer hi_w fp32[ratio, 1]
     buffer hi_nk fp32[ratio, 1]
-    buffer lo_nk fp32[ratio, 1]
     buffer hi_f fp32[1, 1]
     buffer lo_f fp32[1, 1]
-    eq_mask(wk, num_col[..ratio, :], rem_s, one32, zero, 2)
-    wk[:] = teng.mul(wk, ok_s) on teng[2]
-    not_wk[:] = teng.sub(one32, wk) on teng[2]
-    keep_bounds(hi_nk, lo_nk, not_wk, one32, zero, m_one, two, four, huge, 2)
-    keep_bounds(hi_f, lo_f, fire_s, one32, zero, m_one, two, four, huge, 2)
+    if ratio == 2 {
+        wk[..1, :] = teng.sub(one32, rem_s) on teng[2]
+        wk[1..2, :] = teng.mul(rem_s, one32) on teng[2]
+    } else {
+        buffer r_raw s32[ramp_n, 8]
+        r_raw[:] = load ramp_tbl[..ramp_n, :] on sdma[1]
+        let num_col = (fp32[ramp_n, 8] of r_raw)[:, ..1]
+        eq_mask(wk, num_col[..ratio, :], rem_s, one32, zero, 2)
+    }
+    switch_bounds(hi_w, hi_nk, wk, one32, m_one, two, four, huge, 2)
 
-    apply_bounds(st_k, hi_nk, lo_nk, 0)
-    st_k[:] = teng.mul_add(kv_f, wk, st_k) on teng[0]
-    apply_bounds(st_g, hi_nk, lo_nk, 1)
-    st_g[:] = teng.mul_add(gt_f, wk, st_g) on teng[1]
+    buffer cand_k fp32[ratio, d_pad]
+    buffer cand_g fp32[ratio, d_pad]
+    cand_k[:] = teng.min(kv_f, hi_w) on teng[2]
+    cand_g[:] = teng.min(gt_f, hi_w) on teng[3]
+    keep_bounds(hi_f, lo_f, fire_s, one32, zero, m_one, two, four, huge, 3)
+    st_k[:] = teng.min(st_k, hi_nk) on teng[0]
+    st_k[:] = teng.max(st_k, cand_k) on teng[0]
+    st_g[:] = teng.min(st_g, hi_nk) on teng[1]
+    st_g[:] = teng.max(st_g, cand_g) on teng[1]
     st_dst[..ratio, :] = store st_k on sdma[0]
     st_dst[ratio.., :] = store st_g on sdma[1]
 
-    buffer sk[ratio] fp32[1, d_pad]
-    buffer sg[ratio] fp32[1, d_pad]
-    for k in 0..ratio {
-        sk[k][:] = teng.mul(st_k[k..+1, :], one32) on teng[0]
-        sg[k][:] = teng.mul(st_g[k..+1, :], one32) on teng[1]
+    buffer acc fp32[1, d_pad]
+    if ratio == 2 {
+        softmax2_pool_u(acc, st_k[0..1, :], st_k[1..2, :], st_g[0..1, :], st_g[1..2, :], 1, 2)
+    } else {
+        exp2 = load exp2_table
+        to_exp2 = load log2e
+        buffer mg fp32[1, d_pad]
+        buffer sw fp32[1, d_pad]
+        buffer diff fp32[1, d_pad]
+        buffer ex fp32[1, d_pad]
+        mg[:] = teng.max(st_g[0..1, :], st_g[1..2, :]) on teng[2]
+        for k in 2..ratio {
+            mg[:] = teng.max(mg, st_g[k..+1, :]) on teng[2]
+        }
+        diff[:] = teng.sub(st_g[0..1, :], mg) on teng[2]
+        sw[:] = teng.exp2(exp2, diff, to_exp2) on teng[2]
+        acc[:] = teng.mul(sw, st_k[0..1, :]) on teng[2]
+        for k in 1..ratio {
+            diff[:] = teng.sub(st_g[k..+1, :], mg) on teng[2]
+            ex[:] = teng.exp2(exp2, diff, to_exp2) on teng[2]
+            sw[:] = teng.add(sw, ex) on teng[2]
+            acc[:] = teng.mul_add(ex, st_k[k..+1, :], acc) on teng[2]
+        }
+        sw[:] = teng.reciprocal(sw) on teng[2]
+        acc[:] = teng.mul(acc, sw) on teng[2]
     }
-    pool_and_norm_batch(out_buf, sk, sg, norm_v, 1, exp2, to_exp2, inv_d, eps_v, one32, zero, 2)
+    rms_norm_u(out_buf, acc, norm_v, 1, inv_d, eps_v, 2)
     apply_bounds(out_buf, hi_f, lo_f, 2)
 }
 
 # Updates one chunk of rows inside `update_slot_rows`.
 def update_slot_chunk(
-    st_k, st_g, sk, sg, pool_b, ys, s_kvs, s_gates, wk, hi_nk, lo_nk, hi_f, lo_f,
-    norm_v, c0, cn, ch_sz, exp2, to_exp2, inv_d, eps_v, one32, zero, u
+    st_k, st_g, sk, sg, pool_b, ys, s_kvs, s_gates, hi_w, hi_nk, hi_f, lo_f,
+    norm_v, c0, cn, ch_sz, inv_d, eps_v, one32, zero, u
 ) {
     if cn < ch_sz {
         for k in 0..ratio {
@@ -432,26 +671,31 @@ def update_slot_chunk(
             clear_u(sg[k][cn..ch_sz, :], zero, 1)
         }
     }
+    buffer cand_k fp32[ratio, d_pad]
+    buffer cand_g fp32[ratio, d_pad]
     for j in 0..cn {
         let r = c0 + j
-        apply_bounds(st_k, hi_nk[r], lo_nk[r], 0)
-        st_k[:] = teng.mul_add(s_kvs[r..+1, :], wk[r], st_k) on teng[0]
-        apply_bounds(st_g, hi_nk[r], lo_nk[r], 1)
-        st_g[:] = teng.mul_add(s_gates[r..+1, :], wk[r], st_g) on teng[1]
+        let own = r * ratio..+ratio
+        cand_k[:] = teng.min(s_kvs[r..+1, :], hi_w[own, :]) on teng[0]
+        st_k[:] = teng.min(st_k, hi_nk[own, :]) on teng[0]
+        st_k[:] = teng.max(st_k, cand_k) on teng[0]
+        cand_g[:] = teng.min(s_gates[r..+1, :], hi_w[own, :]) on teng[1]
+        st_g[:] = teng.min(st_g, hi_nk[own, :]) on teng[1]
+        st_g[:] = teng.max(st_g, cand_g) on teng[1]
         for k in 0..ratio {
             sk[k][j..+1, :] = teng.mul(st_k[k..+1, :], one32) on teng[0]
             sg[k][j..+1, :] = teng.mul(st_g[k..+1, :], one32) on teng[1]
         }
     }
-    pool_and_norm_batch(pool_b, sk, sg, norm_v, ch_sz, exp2, to_exp2, inv_d, eps_v, one32, zero, u)
-    apply_bounds(pool_b[..cn, :], hi_f[c0..+cn, :], lo_f[c0..+cn, :], u)
-    ys[c0..+cn, :] = teng.mul(pool_b[..cn, :], one32) on teng[u]
+    pool_and_norm_batch(pool_b, sk, sg, norm_v, ch_sz, inv_d, eps_v, one32, zero, u)
+    ys[c0..+cn, :] = teng.min(pool_b[..cn, :], hi_f[c0..+cn, :]) on teng[u]
+    ys[c0..+cn, :] = teng.max(ys[c0..+cn, :], lo_f[c0..+cn, :]) on teng[u]
 }
 
 # Updates one isolated slot state and fills its private output rows.
 def update_slot_rows(
     st_all, ys, s_kvs, s_gates, hit_s, rem_v, is_fire, num_col, norm_v,
-    ls, count, all, exp2, to_exp2, inv_d, eps_v, one32, zero, m_one, two, four, huge
+    ls, count, all, inv_d, eps_v, one32, zero, m_one, two, four, huge
 ) {
     buffer st_k fp32[ratio, d_pad]
     buffer st_g fp32[ratio, d_pad]
@@ -460,19 +704,18 @@ def update_slot_rows(
 
     buffer neg_hit fp32[all, 1]
     neg_hit[:] = teng.sub(zero, hit_s) on teng[0]
-    buffer wk[count] fp32[ratio, 1]
-    buffer not_wk[count] fp32[ratio, 1]
-    buffer hi_nk[count] fp32[ratio, 1]
-    buffer lo_nk[count] fp32[ratio, 1]
+    buffer wk fp32[count * ratio, 1]
+    buffer hi_w fp32[count * ratio, 1]
+    buffer hi_nk fp32[count * ratio, 1]
     for r in 0..count {
         let u = r % 4
-        wk[r][:] = teng.sub(num_col[..ratio, :], rem_v[r..+1, :]) on teng[u]
-        wk[r][:] = teng.mul(wk[r], wk[r]) on teng[u]
-        wk[r][:] = teng.mul_add(neg_hit[r..+1, :], wk[r], hit_s[r..+1, :]) on teng[u]
-        wk[r][:] = teng.max(wk[r], zero) on teng[u]
-        not_wk[r][:] = teng.sub(one32, wk[r]) on teng[u]
-        keep_bounds(hi_nk[r], lo_nk[r], not_wk[r], one32, zero, m_one, two, four, huge, u)
+        let own = r * ratio..+ratio
+        wk[own, :] = teng.sub(num_col[..ratio, :], rem_v[r..+1, :]) on teng[u]
+        wk[own, :] = teng.mul(wk[own, :], wk[own, :]) on teng[u]
+        wk[own, :] = teng.mul_add(neg_hit[r..+1, :], wk[own, :], hit_s[r..+1, :]) on teng[u]
     }
+    wk[:] = teng.max(wk, zero) on teng[0]
+    switch_bounds(hi_w, hi_nk, wk, one32, m_one, two, four, huge, 0)
     buffer fire_s fp32[all, 1]
     buffer hi_f fp32[all, 1]
     buffer lo_f fp32[all, 1]
@@ -485,7 +728,7 @@ def update_slot_rows(
     buffer sg0[ratio] fp32[ch_sz, d_pad]
     buffer pool0 fp32[ch_sz, d_pad]
     if n_ch == 1 {
-        update_slot_chunk(st_k, st_g, sk0, sg0, pool0, ys, s_kvs, s_gates, wk, hi_nk, lo_nk, hi_f, lo_f, norm_v, 0, count, ch_sz, exp2, to_exp2, inv_d, eps_v, one32, zero, 2)
+        update_slot_chunk(st_k, st_g, sk0, sg0, pool0, ys, s_kvs, s_gates, hi_w, hi_nk, hi_f, lo_f, norm_v, 0, count, ch_sz, inv_d, eps_v, one32, zero, 2)
     } else {
         buffer sk1[ratio] fp32[ch_sz, d_pad]
         buffer sg1[ratio] fp32[ch_sz, d_pad]
@@ -494,9 +737,9 @@ def update_slot_rows(
             let c0 = ch * ch_sz
             let cn = min(ch_sz, count - c0)
             if ch % 2 == 0 {
-                update_slot_chunk(st_k, st_g, sk0, sg0, pool0, ys, s_kvs, s_gates, wk, hi_nk, lo_nk, hi_f, lo_f, norm_v, c0, cn, ch_sz, exp2, to_exp2, inv_d, eps_v, one32, zero, 2)
+                update_slot_chunk(st_k, st_g, sk0, sg0, pool0, ys, s_kvs, s_gates, hi_w, hi_nk, hi_f, lo_f, norm_v, c0, cn, ch_sz, inv_d, eps_v, one32, zero, 2)
             } else {
-                update_slot_chunk(st_k, st_g, sk1, sg1, pool1, ys, s_kvs, s_gates, wk, hi_nk, lo_nk, hi_f, lo_f, norm_v, c0, cn, ch_sz, exp2, to_exp2, inv_d, eps_v, one32, zero, 3)
+                update_slot_chunk(st_k, st_g, sk1, sg1, pool1, ys, s_kvs, s_gates, hi_w, hi_nk, hi_f, lo_f, norm_v, c0, cn, ch_sz, inv_d, eps_v, one32, zero, 3)
             }
         }
     }
@@ -504,18 +747,248 @@ def update_slot_rows(
     st_all[ls, ratio.., :] = teng.mul(st_g, one32) on teng[1]
 }
 
+# Scatters rows on sdma[0] to keep duplicate stores ordered.
 def scatter_out_rows(idx, src, all, sc_groups, one32) {
     if fp32_out == 1 {
         for g in 0..sc_groups {
             let sl = g * 8..+8
-            out[idx[sl], :] = store src[sl, :] on sdma[g % 2]
+            out[idx[sl], :] = store src[sl, :] on sdma[0]
         }
     } else {
         buffer narrow bf16[all, d_pad]
         for g in 0..sc_groups {
             let sl = g * 8..+8
             narrow[sl, :] = teng.mul(src[sl, :], one32) on teng[g % 4]
-            out[idx[sl], :] = store narrow[sl, :] on sdma[g % 2]
+            out[idx[sl], :] = store narrow[sl, :] on sdma[0]
+        }
+    }
+}
+
+# Replaces non-hit rows in ys with ys[last_r] without zero-multiply.
+def scatter_masked_rows(idx, ys, hit_m, r_idx, last_r, all, sc_groups, one32, zero, m_one, two, four, huge) {
+    buffer is_last fp32[all, 1]
+    buffer hi_l fp32[all, 1]
+    buffer lo_l fp32[all, 1]
+    buffer w_last fp32[all, d_pad]
+    eq_mask(is_last, r_idx, last_r, one32, zero, 0)
+    keep_bounds(hi_l, lo_l, is_last, one32, zero, m_one, two, four, huge, 0)
+    w_last[:] = teng.min(ys, hi_l) on teng[0]
+    w_last[:] = teng.max(w_last, lo_l) on teng[0]
+    fold_sum_rows_u(w_last, all, 0)
+
+    buffer hi_h fp32[all, 1]
+    buffer hi_nh fp32[all, 1]
+    buffer cand_y fp32[all, d_pad]
+    buffer safe_y fp32[all, d_pad]
+    switch_bounds(hi_h, hi_nh, hit_m, one32, m_one, two, four, huge, 1)
+    cand_y[:] = teng.min(w_last[..1, :], hi_nh) on teng[1]
+    safe_y[:] = teng.min(ys, hi_h) on teng[1]
+    safe_y[:] = teng.max(safe_y, cand_y) on teng[1]
+    scatter_out_rows(idx, safe_y, all, sc_groups, one32)
+}
+
+# Runs one contiguous single-slot ragged pass on `st_all[0]`.
+def solo_slot_tile(
+    st_all, norm_v, r_raw, count, all, by_off, id_off, in_off, out_off, from_row,
+    inv_d, eps_v, one32, zero, m_one, two, four, huge,
+    sf, rf, rm1, inv_r, sh_r, base_w, cnt_lim
+) {
+    let num_col = (fp32[ramp_n, 8] of r_raw)[:, ..1]
+    buffer ids s32[2, all]
+    if by_off == 1 {
+        let sl_v0 = s32[all] at slot + id_off
+        let ps_v0 = s32[all] at position + id_off
+        ids[0, :] = load sl_v0 on sdma[0]
+        ids[1, :] = load ps_v0 on sdma[1]
+    } else {
+        load_ids_pad(ids, from_row, count, all)
+    }
+    buffer s_kvs fp32[all, d_pad]
+    buffer s_gates fp32[all, d_pad]
+    if by_off == 1 {
+        load_rows_off_fp32(s_kvs, kv, in_off, count, fp32_val, one32, 0, 2)
+        load_rows_off_fp32(s_gates, gate, in_off, count, fp32_val, one32, 1, 3)
+    } else {
+        load_rows_fp32_u(s_kvs, kv, from_row, count, fp32_val, one32, 0, 2)
+        load_rows_fp32_u(s_gates, gate, from_row, count, fp32_val, one32, 1, 3)
+    }
+    buffer at_row fp32[2 * all, 1]
+    to_values_u32(at_row, ids, 2 * all)
+    buffer ok_s fp32[all, 1]
+    buffer safe_p fp32[all, 1]
+    buffer rem_v fp32[all, 1]
+    buffer is_fire fp32[all, 1]
+    ok_s[:] = teng.sub(sf, at_row[..all, :]) on teng[0]
+    clamp01(ok_s, ok_s, one32, zero, 0)
+    if count < all {
+        buffer in_cnt fp32[all, 1]
+        in_cnt[:] = teng.sub(cnt_lim, num_col[..all, :]) on teng[0]
+        clamp01(in_cnt, in_cnt, one32, zero, 0)
+        ok_s[:] = teng.mul(ok_s, in_cnt) on teng[0]
+    }
+    safe_p[:] = teng.mul(at_row[all..2 * all, :], ok_s) on teng[1]
+    mod_ratio(rem_v, safe_p, all, rf, rm1, inv_r, sh_r, base_w, one32, zero, m_one, 1)
+    eq_mask(is_fire, rem_v, rm1, one32, zero, 1)
+    buffer ys fp32[all, d_pad]
+    clear_u(ys, zero, 2)
+    update_slot_rows(st_all, ys, s_kvs, s_gates, ok_s, rem_v, is_fire, num_col, norm_v, 0, count, all, inv_d, eps_v, one32, zero, m_one, two, four, huge)
+    if by_off == 1 {
+        store_rows_off_u(out, out_off, ys[..count, :], count, fp32_out, one32, 0, 2)
+    } else {
+        store_rows_u(out, from_row, ys[..count, :], count, fp32_out, one32, 0, 2)
+    }
+}
+
+# Runs single-pass contiguous single-slot ragged pooling without prior init.
+def run_solo_fresh() {
+    let all = div_ceil(batch, 8) * 8
+    const b_cnt_f = teng.fp32(1.0 * batch)
+    segment {
+        inv_d = load inv_dim
+        eps_v = load eps_val
+        one32 = load unity32
+        zero = load zero32
+        m_one = load minus_one
+        two = load two32
+        four = load four32
+        huge = load huge32
+        sf = load slots_f
+        rf = load ratio_f
+        rm1 = load ratio_m1
+        inv_r = load inv_ratio
+        sh_r = load div_shift
+        base_w = load whole
+        cnt_lim = load b_cnt_f
+        buffer st_all fp32[1, 2 * ratio, d_pad]
+        buffer nv fp32[1, d_pad]
+        buffer rr s32[ramp_n, 8]
+        st_all[0, :, :] = load state_in[0, :, :] on sdma[0]
+        load_norm_fp32(nv, one32)
+        rr[:] = load ramp_tbl[..ramp_n, :] on sdma[1]
+        solo_slot_tile(st_all, nv, rr, batch, all, 0, 0, 0, 0, 0, inv_d, eps_v, one32, zero, m_one, two, four, huge, sf, rf, rm1, inv_r, sh_r, base_w, cnt_lim)
+        state_out[0, :, :] = store st_all[0, :, :] on sdma[1]
+    }
+}
+
+# Runs direct contiguous single-slot ragged pooling without scatter/gather.
+def run_solo_slow(norm_v, r_raw) {
+    let n_passes = div_ceil(batch, row_tile)
+    if slot_loop == 1 {
+        let full_passes = batch / row_tile
+        let rem_rows = batch - full_passes * row_tile
+        const rt_cnt_f = teng.fp32(1.0 * row_tile)
+        segment {
+            one32 = load unity32
+            keep buffer st_all fp32[1, 2 * ratio, d_pad]
+            keep buffer spass s32[16]
+            st_all[0, :, :] = load state_in[0, :, :] on sdma[0]
+            spass[:] = load steps_s[0, :] on sdma[1]
+        }
+        segment until spass[15] {
+            inv_d = load inv_dim
+            eps_v = load eps_val
+            one32 = load unity32
+            zero = load zero32
+            m_one = load minus_one
+            two = load two32
+            four = load four32
+            huge = load huge32
+            sf = load slots_f
+            rf = load ratio_f
+            rm1 = load ratio_m1
+            inv_r = load inv_ratio
+            sh_r = load div_shift
+            base_w = load whole
+            cnt_lim = load rt_cnt_f
+            solo_slot_tile(st_all, norm_v, r_raw, row_tile, row_tile, 1, spass[0], spass[1], spass[2], 0, inv_d, eps_v, one32, zero, m_one, two, four, huge, sf, rf, rm1, inv_r, sh_r, base_w, cnt_lim)
+            let next = s32[16] at steps_s + spass[7]
+            spass[:] = load next on sdma[0]
+        }
+        if rem_rows > 0 {
+            let from_row = full_passes * row_tile
+            let all = div_ceil(rem_rows, 8) * 8
+            const rem_cnt_f = teng.fp32(1.0 * rem_rows)
+            segment {
+                inv_d = load inv_dim
+                eps_v = load eps_val
+                one32 = load unity32
+                zero = load zero32
+                m_one = load minus_one
+                two = load two32
+                four = load four32
+                huge = load huge32
+                sf = load slots_f
+                rf = load ratio_f
+                rm1 = load ratio_m1
+                inv_r = load inv_ratio
+                sh_r = load div_shift
+                base_w = load whole
+                cnt_lim = load rem_cnt_f
+                solo_slot_tile(st_all, norm_v, r_raw, rem_rows, all, 0, spass[0], spass[1], spass[2], from_row, inv_d, eps_v, one32, zero, m_one, two, four, huge, sf, rf, rm1, inv_r, sh_r, base_w, cnt_lim)
+                state_out[0, :, :] = store st_all[0, :, :] on sdma[1]
+            }
+        } else {
+            segment {
+                state_out[0, :, :] = store st_all[0, :, :] on sdma[1]
+            }
+        }
+    } else {
+        if n_passes == 1 {
+            let all = div_ceil(batch, 8) * 8
+            const s1_cnt_f = teng.fp32(1.0 * batch)
+            segment {
+                inv_d = load inv_dim
+                eps_v = load eps_val
+                one32 = load unity32
+                zero = load zero32
+                m_one = load minus_one
+                two = load two32
+                four = load four32
+                huge = load huge32
+                sf = load slots_f
+                rf = load ratio_f
+                rm1 = load ratio_m1
+                inv_r = load inv_ratio
+                sh_r = load div_shift
+                base_w = load whole
+                cnt_lim = load s1_cnt_f
+                buffer st_all fp32[1, 2 * ratio, d_pad]
+                st_all[0, :, :] = load state_in[0, :, :] on sdma[0]
+                solo_slot_tile(st_all, norm_v, r_raw, batch, all, 0, 0, 0, 0, 0, inv_d, eps_v, one32, zero, m_one, two, four, huge, sf, rf, rm1, inv_r, sh_r, base_w, cnt_lim)
+                state_out[0, :, :] = store st_all[0, :, :] on sdma[1]
+            }
+        } else {
+            segment {
+                keep buffer st_all fp32[1, 2 * ratio, d_pad]
+                st_all[0, :, :] = load state_in[0, :, :] on sdma[0]
+            }
+            for pass in 0..n_passes {
+                let from_row = pass * row_tile
+                let count = min(row_tile, batch - from_row)
+                let all = div_ceil(count, 8) * 8
+                const p_cnt_f = teng.fp32(1.0 * count)
+                segment {
+                    inv_d = load inv_dim
+                    eps_v = load eps_val
+                    one32 = load unity32
+                    zero = load zero32
+                    m_one = load minus_one
+                    two = load two32
+                    four = load four32
+                    huge = load huge32
+                    sf = load slots_f
+                    rf = load ratio_f
+                    rm1 = load ratio_m1
+                    inv_r = load inv_ratio
+                    sh_r = load div_shift
+                    base_w = load whole
+                    cnt_lim = load p_cnt_f
+                    solo_slot_tile(st_all, norm_v, r_raw, count, all, 0, 0, 0, 0, from_row, inv_d, eps_v, one32, zero, m_one, two, four, huge, sf, rf, rm1, inv_r, sh_r, base_w, cnt_lim)
+                    if pass == n_passes - 1 {
+                        state_out[0, :, :] = store st_all[0, :, :] on sdma[1]
+                    }
+                }
+            }
         }
     }
 }
@@ -606,8 +1079,6 @@ def run_slot_passes(norm_v, r_raw, st_all, dirty, s_start, s_own, n_passes, inli
         for ls in 0..s_own {
             when s32[1] of used[ls, :] {
                 segment {
-                    exp2 = load exp2_table
-                    to_exp2 = load log2e
                     inv_d = load inv_dim
                     eps_v = load eps_val
                     one32 = load unity32
@@ -651,18 +1122,8 @@ def run_slot_passes(norm_v, r_raw, st_all, dirty, s_start, s_own, n_passes, inli
 
                     buffer ys fp32[all, d_pad]
                     clear_u(ys, zero, 2)
-                    update_slot_rows(st_all, ys, s_kvs, s_gates, hit_s, rem_v, is_fire, num_col, norm_v, ls, count, all, exp2, to_exp2, inv_d, eps_v, one32, zero, m_one, two, four, huge)
-
-                    buffer is_last fp32[all, 1]
-                    buffer w_last fp32[all, d_pad]
-                    eq_mask(is_last, r_idx, last_h[..1, :], one32, zero, 0)
-                    w_last[:] = teng.mul(ys, is_last) on teng[0]
-                    fold_sum_rows_u(w_last, all, 0)
-
-                    buffer safe_y fp32[all, d_pad]
-                    safe_y[:] = teng.mul(ys, hit_s) on teng[1]
-                    safe_y[:] = teng.mul_add(w_last[..1, :], not_hit, safe_y) on teng[1]
-                    scatter_out_rows(s_idx, safe_y, all, sc_groups, one32)
+                    update_slot_rows(st_all, ys, s_kvs, s_gates, hit_s, rem_v, is_fire, num_col, norm_v, ls, count, all, inv_d, eps_v, one32, zero, m_one, two, four, huge)
+                    scatter_masked_rows(s_idx, ys, hit_s, r_idx, last_h[..1, :], all, sc_groups, one32, zero, m_one, two, four, huge)
                     if inline_store == 1 {
                         state_out[s_start + ls, :, :] = store st_all[ls, :, :] on sdma[1]
                     }
@@ -725,16 +1186,10 @@ if ragged == 0 {
             let b0 = g_start + blk * blk_g
             let bn = min(blk_g, g_end - b0)
             segment {
-                exp2 = load exp2_table
-                to_exp2 = load log2e
                 inv_d = load inv_dim
                 eps_v = load eps_val
                 one32 = load unity32
                 zero = load zero32
-                m_one = load minus_one
-                two = load two32
-                four = load four32
-                huge = load huge32
                 buffer norm_v fp32[1, d_pad]
                 if n_blks > 1 {
                     norm_v[:] = teng.mul(norm_k, one32) on teng[0]
@@ -756,7 +1211,7 @@ if ragged == 0 {
                     }
                 }
                 buffer pooled fp32[bn, d_pad]
-                pool_and_norm_batch(pooled, sk, sg, norm_v, bn, exp2, to_exp2, inv_d, eps_v, one32, zero, 0)
+                pool_and_norm_batch(pooled, sk, sg, norm_v, bn, inv_d, eps_v, one32, zero, 0)
                 buffer z_out fp32[ratio, d_pad]
                 clear_u(z_out, zero, 1)
                 for i in 0..bn {
@@ -807,8 +1262,6 @@ if ragged == 0 {
         }
         when s32[1] of ok_f[..1, :] {
             segment {
-                exp2 = load exp2_table
-                to_exp2 = load log2e
                 inv_d = load inv_dim
                 eps_v = load eps_val
                 one32 = load unity32
@@ -819,9 +1272,6 @@ if ragged == 0 {
                 huge = load huge32
                 buffer norm_v fp32[1, d_pad]
                 load_norm_fp32(norm_v, one32)
-                buffer r_raw s32[ramp_n, 8]
-                r_raw[:] = load ramp_tbl[..ramp_n, :] on sdma[1]
-                let num_col = (fp32[ramp_n, 8] of r_raw)[:, ..1]
                 buffer kv_f fp32[1, d_pad]
                 buffer gt_f fp32[1, d_pad]
                 load_rows_fp32_u(kv_f, kv, 0, 1, fp32_val, one32, 0, 2)
@@ -829,7 +1279,7 @@ if ragged == 0 {
                 let st_src = fp32[2 * ratio, dim] at state_in + s_off[0, 0]
                 let st_dst = fp32[2 * ratio, dim] at state_out + s_off[0, 0]
                 buffer pooled fp32[1, d_pad]
-                apply_single_row_buf(st_src, st_dst, kv_f, gt_f, pooled, norm_v, num_col, rem_f[..1, :], one32, fire_f[..1, :], exp2, to_exp2, inv_d, eps_v, one32, zero, m_one, two, four, huge)
+                apply_single_row_buf(st_src, st_dst, kv_f, gt_f, pooled, norm_v, rem_f[..1, :], fire_f[..1, :], inv_d, eps_v, one32, zero, m_one, two, four, huge)
                 store_rows_u(out, 0, pooled, 1, fp32_out, one32, 0, 2)
             }
         }
@@ -848,22 +1298,23 @@ if ragged == 0 {
         let inline_store = (n_passes == 1) * (copy_state == 0)
 
         if use_fast == 1 {
-            # Prefill fast path: detect one contiguous aligned slot across `batch`.
-            let chk = min(ramp_n, 256)
+            # Fast path for aligned tuples and unaligned single-sequence runs.
+            let chk = chk_len
             let n_chk = div_ceil(batch, chk)
             let last_cn = batch - (n_chk - 1) * chk
             const chk_f = teng.fp32(1.0 * chk)
             const last_cn_f = teng.fp32(1.0 * last_cn)
             let groups = batch / ratio
+            let groups_use = (batch - (ratio - 1)) / ratio * (use_unaligned == 1) + groups * (use_unaligned == 0)
+            let extra_g = groups - groups_use
             let tail = batch - groups * ratio
             let is_fast_c = core < fast_cores
-            let g_start = (core * groups / fast_cores) * is_fast_c
-            let g_end = ((core + 1) * groups / fast_cores) * is_fast_c
+            let g_start = (core * groups_use / fast_cores) * is_fast_c
+            let g_end = ((core + 1) * groups_use / fast_cores) * is_fast_c
             let g_own = g_end - g_start
             let full_blks = g_own / group_batch
             let rem_g = g_own % group_batch
-            let step_base = core * step_stride
-            let has_fast_work = (full_blks > 0) + (rem_g > 0) + (core == fast_cores - 1)
+            let has_fast_work = (full_blks > 0) + (rem_g > 0) + (core == fast_cores - 1) + (extra_g > 0 && core == 0)
             let need_detect = (has_fast_work > 0) + (is_active == 1)
 
             if need_detect > 0 {
@@ -871,6 +1322,7 @@ if ragged == 0 {
                     one32 = load unity32
                     zero = load zero32
                     m_one = load minus_one
+                    two = load two32
                     sf = load slots_f
                     rf = load ratio_f
                     rm1 = load ratio_m1
@@ -882,47 +1334,49 @@ if ragged == 0 {
                     last_v = load last_cn_f
 
                     keep buffer fast_ok fp32[2, 1]
+                    keep buffer unal_ok fp32[2, 1]
+                    keep buffer any_fast fp32[2, 1]
+                    keep buffer solo_ok fp32[2, 1]
+                    keep buffer multi_ok fp32[2, 1]
                     keep buffer slow_ok fp32[2, 1]
                     keep buffer s_off s32[8, 8]
+                    keep buffer p_info s32[8, 16]
                     keep buffer pass s32[16]
                     keep buffer norm_k fp32[1, d_pad]
                     keep buffer r_raw s32[ramp_n, 8]
                     load_norm_fp32(norm_k, one32)
                     r_raw[:] = load ramp_tbl[..ramp_n, :] on sdma[1]
-                    let num_col = (fp32[ramp_n, 8] of r_raw)[:, ..1]
+                    let r_f = fp32[ramp_n, 8] of r_raw
+                    let num_col = r_f[:, ..1]
+                    let is_head = r_f[..chk, 1..2]
+                    let not_head = r_f[..chk, 2..3]
 
                     buffer at0 fp32[16, 1]
                     load_one_id(at0, slot[0..1], position[0..1])
-                    let s0_v = at0[..8, :]
-                    let p0_v = at0[8..16, :]
+                    buffer s0_v fp32[8, 1]
+                    buffer p0_v fp32[8, 1]
+                    s0_v[:] = teng.mul(at0[..1, :], one32) on teng[0]
+                    p0_v[:] = teng.mul(at0[8..9, :], one32) on teng[1]
 
-                    buffer ok_s0 fp32[8, 1]
-                    buffer ok_p0 fp32[8, 1]
-                    buffer safe_s0 fp32[8, 1]
-                    buffer safe_s0i s32[8]
-                    ok_s0[:] = teng.sub(sf, s0_v) on teng[0]
-                    clamp01(ok_s0, ok_s0, one32, zero, 0)
-                    safe_s0[:] = teng.mul(s0_v, ok_s0) on teng[0]
-                    to_s32(safe_s0i, safe_s0, 8)
-                    s_off[:] = load slot_tbl[safe_s0i, :] on sdma[0]
-
-                    ok_p0[:] = teng.sub(p_lim, p0_v) on teng[1]
-                    clamp01(ok_p0, ok_p0, one32, zero, 1)
-                    buffer sp0 fp32[8, 1]
-                    buffer rem0 fp32[8, 1]
-                    buffer ok_al fp32[8, 1]
-                    sp0[:] = teng.mul(p0_v, ok_p0) on teng[1]
-                    mod_ratio(rem0, sp0, 8, rf, rm1, inv_r, sh_r, base_w, one32, zero, m_one, 1)
-                    eq_mask(ok_al, rem0, zero, one32, zero, 1)
-
-                    buffer ok0 fp32[2, 1]
-                    ok0[:] = teng.mul(ok_s0[..2, :], ok_p0[..2, :]) on teng[0]
-                    ok0[:] = teng.mul(ok0, ok_al[..2, :]) on teng[0]
+                    if core == fast_cores - 1 {
+                        buffer ok_s0 fp32[8, 1]
+                        buffer safe_s0 fp32[8, 1]
+                        buffer safe_s0i s32[8]
+                        ok_s0[:] = teng.sub(sf, s0_v) on teng[0]
+                        clamp01(ok_s0, ok_s0, one32, zero, 0)
+                        safe_s0[:] = teng.mul(s0_v, ok_s0) on teng[0]
+                        to_s32(safe_s0i, safe_s0, 8)
+                        s_off[:] = load slot_tbl[safe_s0i, :] on sdma[0]
+                    }
 
                     buffer bad_acc fp32[2, 1]
+                    buffer diff_s fp32[2, 1]
+                    buffer seq_bad fp32[2, 1]
                     buffer c0_acc fp32[1, 1]
                     clear_u(bad_acc, zero, 2)
-                    clear_u(c0_acc, zero, 1)
+                    clear_u(diff_s, zero, 3)
+                    clear_u(seq_bad, zero, 1)
+                    clear_u(c0_acc, zero, 0)
                     for c in 0..n_chk {
                         let c0 = c * chk
                         let cn = min(chk, batch - c0)
@@ -931,69 +1385,248 @@ if ragged == 0 {
                         load_ids_pad(idc, c0, cn, ca)
                         buffer atc fp32[2 * ca, 1]
                         to_values_u32(atc, idc, 2 * ca)
+                        let sl_c = atc[..ca, :]
+                        let ps_c = atc[ca..2 * ca, :]
+
                         buffer in_c fp32[ca, 1]
-                        buffer ds fp32[ca, 1]
+                        buffer ok_s fp32[ca, 1]
+                        buffer ok_p fp32[ca, 1]
+                        buffer rem_c fp32[ca, 1]
                         buffer dp fp32[ca, 1]
+                        buffer ds_a fp32[ca, 1]
+                        buffer ds0 fp32[ca, 1]
+                        buffer bad_sp fp32[ca, 1]
                         buffer err_c fp32[ca, 1]
                         buffer emax fp32[2, 1]
+                        buffer smax fp32[2, 1]
                         if c == n_chk - 1 {
-                            in_c[:] = teng.sub(last_v, num_col[..ca, :]) on teng[0]
+                            in_c[:] = teng.sub(last_v, num_col[..ca, :]) on teng[3]
                         } else {
-                            in_c[:] = teng.sub(chk_v, num_col[..ca, :]) on teng[0]
+                            in_c[:] = teng.sub(chk_v, num_col[..ca, :]) on teng[3]
                         }
-                        clamp01(in_c, in_c, one32, zero, 0)
-                        ds[:] = teng.sub(atc[..ca, :], s0_v[..1, :]) on teng[0]
-                        ds[:] = teng.mul(ds, ds) on teng[0]
-                        dp[:] = teng.sub(atc[ca..2 * ca, :], p0_v[..1, :]) on teng[1]
-                        dp[:] = teng.sub(dp, num_col[..ca, :]) on teng[1]
-                        dp[:] = teng.sub(dp, c0_acc) on teng[1]
-                        dp[:] = teng.mul(dp, dp) on teng[1]
-                        err_c[:] = teng.add(ds, dp) on teng[0]
+                        clamp01(in_c, in_c, one32, zero, 3)
+
+                        ok_s[:] = teng.sub(sf, sl_c) on teng[2]
+                        clamp01(ok_s, ok_s, one32, zero, 2)
+                        ok_p[:] = teng.sub(p_lim, ps_c) on teng[3]
+                        clamp01(ok_p, ok_p, one32, zero, 3)
+
+                        rem_c[:] = teng.mul(ps_c, inv_r) on teng[1]
+                        rem_c[:] = teng.add(rem_c, base_w) on teng[1]
+                        rem_c[:] = teng.sub(rem_c, base_w) on teng[1]
+                        rem_c[:] = teng.mul_sub(rem_c, rf, ps_c) on teng[1]
+                        rem_c[:] = teng.mul(rem_c, rem_c) on teng[1]
+                        rem_c[:] = teng.mul(rem_c, is_head[..ca, :]) on teng[1]
+
+                        clear_u(dp[..1, :], zero, 0)
+                        dp[1..ca, :] = teng.sub(ps_c[1..ca, :], ps_c[..ca - 1, :]) on teng[0]
+                        dp[1..ca, :] = teng.sub(dp[1..ca, :], one32) on teng[0]
+                        dp[:] = teng.mul(dp, dp) on teng[0]
+                        clear_u(ds_a[..1, :], zero, 2)
+                        ds_a[1..ca, :] = teng.sub(sl_c[1..ca, :], sl_c[..ca - 1, :]) on teng[2]
+                        ds_a[:] = teng.mul(ds_a, ds_a) on teng[2]
+                        bad_sp[:] = teng.add(ok_s, ok_p) on teng[2]
+                        bad_sp[:] = teng.sub(two, bad_sp) on teng[2]
+
+                        ds0[:] = teng.sub(sl_c, s0_v[..1, :]) on teng[3]
+                        ds0[:] = teng.mul(ds0, ds0) on teng[3]
+                        ds0[:] = teng.min(ds0, one32) on teng[3]
+                        ds0[:] = teng.mul(ds0, in_c) on teng[3]
+                        row_any(smax, ds0, ca, one32, 3)
+                        diff_s[:] = teng.max(diff_s, smax) on teng[3]
+
+                        if use_unaligned == 1 {
+                            buffer pbase fp32[1, 1]
+                            buffer exp_p fp32[ca, 1]
+                            buffer qmax fp32[2, 1]
+                            pbase[:] = teng.add(p0_v[..1, :], c0_acc) on teng[1]
+                            exp_p[:] = teng.add(num_col[..ca, :], pbase) on teng[1]
+                            exp_p[:] = teng.sub(ps_c, exp_p) on teng[1]
+                            exp_p[:] = teng.mul(exp_p, exp_p) on teng[1]
+                            exp_p[:] = teng.add(exp_p, bad_sp) on teng[1]
+                            exp_p[:] = teng.min(exp_p, one32) on teng[1]
+                            exp_p[:] = teng.mul(exp_p, in_c) on teng[1]
+                            row_any(qmax, exp_p, ca, one32, 1)
+                            seq_bad[:] = teng.max(seq_bad, qmax) on teng[1]
+                            c0_acc[:] = teng.add(c0_acc, chk_v) on teng[1]
+                        }
+
+                        err_c[:] = teng.add(dp, ds_a) on teng[0]
+                        err_c[:] = teng.mul_add(err_c, not_head[..ca, :], rem_c) on teng[0]
+                        err_c[:] = teng.add(err_c, bad_sp) on teng[0]
                         err_c[:] = teng.min(err_c, one32) on teng[0]
                         err_c[:] = teng.mul(err_c, in_c) on teng[0]
                         row_any(emax, err_c, ca, one32, 0)
                         bad_acc[:] = teng.max(bad_acc, emax) on teng[2]
-                        c0_acc[:] = teng.add(c0_acc, chk_v) on teng[1]
                     }
 
-                    fast_ok[:] = teng.sub(ok0, bad_acc) on teng[0]
+                    if tail > 0 {
+                        bad_acc[:] = teng.max(bad_acc, diff_s) on teng[2]
+                    }
+                    fast_ok[:] = teng.sub(one32, bad_acc) on teng[0]
                     fast_ok[:] = teng.max(fast_ok, zero) on teng[0]
-                    fast_ok[:] = teng.add(fast_ok, zero) on teng[0]
-                    slow_ok[:] = teng.sub(one32, fast_ok) on teng[0]
-                    slow_ok[:] = teng.add(slow_ok, zero) on teng[0]
+                    buffer same_s fp32[2, 1]
+                    same_s[:] = teng.sub(one32, diff_s) on teng[3]
+                    same_s[:] = teng.max(same_s, zero) on teng[3]
+                    if use_unaligned == 1 {
+                        buffer ok_p0 fp32[8, 1]
+                        buffer safe_p0 fp32[8, 1]
+                        buffer rem0 fp32[8, 1]
+                        buffer has_r0 fp32[2, 1]
+                        buffer seq_ok fp32[2, 1]
+                        buffer pref_f fp32[8, 1]
+                        buffer pref_i s32[8]
+                        ok_p0[:] = teng.sub(p_lim, p0_v) on teng[1]
+                        clamp01(ok_p0, ok_p0, one32, zero, 1)
+                        safe_p0[:] = teng.mul(p0_v, ok_p0) on teng[1]
+                        mod_ratio(rem0, safe_p0, 8, rf, rm1, inv_r, sh_r, base_w, one32, zero, m_one, 1)
+                        clamp01(has_r0, rem0[..2, :], one32, zero, 1)
+                        seq_bad[:] = teng.max(seq_bad, diff_s) on teng[1]
+                        seq_ok[:] = teng.sub(one32, seq_bad) on teng[1]
+                        seq_ok[:] = teng.max(seq_ok, zero) on teng[1]
+                        unal_ok[:] = teng.mul(seq_ok, has_r0) on teng[1]
+                        any_fast[:] = teng.max(fast_ok, unal_ok) on teng[0]
+                        pref_f[:] = teng.sub(rf, rem0) on teng[1]
+                        pref_f[:] = teng.mul(pref_f, unal_ok[..1, :]) on teng[1]
+                        to_s32(pref_i, pref_f, 8)
+                        p_info[:] = load pref_tbl[pref_i, :] on sdma[0]
+                    } else {
+                        clear_u(unal_ok, zero, 1)
+                        any_fast[:] = teng.add(fast_ok, zero) on teng[0]
+                        for dup in 0..8 {
+                            p_info[dup..+1, :] = load pref_tbl[0..1, :] on sdma[0]
+                        }
+                    }
+                    if core == fast_cores - 1 {
+                        solo_ok[:] = teng.mul(fast_ok, same_s) on teng[1]
+                    }
+                    if is_active == 1 && tail == 0 {
+                        multi_ok[:] = teng.mul(fast_ok, diff_s) on teng[2]
+                    }
+                    if is_active == 1 {
+                        slow_ok[:] = teng.sub(one32, any_fast) on teng[3]
+                    }
                 }
 
                 if has_fast_work > 0 {
-                    when s32[1] of fast_ok[..1, :] {
-                        if full_blks > 0 {
+                    if use_unaligned == 1 && core == fast_cores - 1 {
+                        when s32[1] of unal_ok[..1, :] {
                             segment {
-                                pass[:] = load steps_f[step_base, :] on sdma[0]
-                            }
-                            segment until pass[15] {
-                                exp2 = load exp2_table
-                                to_exp2 = load log2e
                                 inv_d = load inv_dim
                                 eps_v = load eps_val
                                 one32 = load unity32
                                 zero = load zero32
-                                pool_contiguous(group_batch, 1, pass[0], pass[1], 0, norm_k, exp2, to_exp2, inv_d, eps_v, one32, zero)
+                                m_one = load minus_one
+                                two = load two32
+                                four = load four32
+                                huge = load huge32
+                                rf = load ratio_f
+                                rm1 = load ratio_m1
+                                let st_src = fp32[2 * ratio, dim] at state_in + s_off[0, 0]
+                                if ratio == 2 {
+                                    buffer k0 fp32[1, d_pad]
+                                    buffer g0 fp32[1, d_pad]
+                                    buffer k1 fp32[1, d_pad]
+                                    buffer g1 fp32[1, d_pad]
+                                    k0[:] = load st_src[0..1, :] on sdma[0]
+                                    g0[:] = load st_src[2..3, :] on sdma[1]
+                                    load_rows_fp32_u(k1, kv, 0, 1, fp32_val, one32, 0, 2)
+                                    load_rows_fp32_u(g1, gate, 0, 1, fp32_val, one32, 1, 3)
+                                    buffer acc fp32[1, d_pad]
+                                    buffer pooled fp32[1, d_pad]
+                                    softmax2_pool_u(acc, k0, k1, g0, g1, 1, 2)
+                                    rms_norm_u(pooled, acc, norm_k, 1, inv_d, eps_v, 2)
+                                    store_rows_u(out, 0, pooled, 1, fp32_out, one32, 0, 2)
+                                } else {
+                                    let p_cnt = ratio - 1
+                                    let p_all = div_ceil(p_cnt, 8) * 8
+                                    let num_col = (fp32[ramp_n, 8] of r_raw)[:, ..1]
+                                    let r_idx = num_col[..p_all, :]
+                                    let p_f = fp32[8, 16] of p_info
+                                    let pref_v = p_f[..1, 5..6]
+                                    buffer st_all fp32[1, 2 * ratio, d_pad]
+                                    st_all[0, :, :] = load st_src on sdma[0]
+                                    buffer s_kvs fp32[p_all, d_pad]
+                                    buffer s_gates fp32[p_all, d_pad]
+                                    load_rows_fp32_u(s_kvs, kv, 0, p_cnt, fp32_val, one32, 0, 2)
+                                    load_rows_fp32_u(s_gates, gate, 0, p_cnt, fp32_val, one32, 1, 3)
+                                    buffer hit_p fp32[p_all, 1]
+                                    buffer rem0_v fp32[1, 1]
+                                    buffer rem_p fp32[p_all, 1]
+                                    buffer fire_p fp32[p_all, 1]
+                                    hit_p[:] = teng.sub(pref_v, r_idx) on teng[0]
+                                    clamp01(hit_p, hit_p, one32, zero, 0)
+                                    rem0_v[:] = teng.sub(rf, pref_v) on teng[1]
+                                    rem_p[:] = teng.add(rem0_v, r_idx) on teng[1]
+                                    eq_mask(fire_p, rem_p, rm1, one32, zero, 1)
+                                    fire_p[:] = teng.mul(fire_p, hit_p) on teng[1]
+                                    buffer ys fp32[p_all, d_pad]
+                                    clear_u(ys, zero, 2)
+                                    update_slot_rows(st_all, ys, s_kvs, s_gates, hit_p, rem_p, fire_p, num_col, norm_k, 0, p_cnt, p_all, inv_d, eps_v, one32, zero, m_one, two, four, huge)
+                                    buffer last_p fp32[1, 1]
+                                    buffer p_idx_f fp32[p_all, 1]
+                                    buffer p_idx s32[p_all]
+                                    last_p[:] = teng.sub(pref_v, one32) on teng[0]
+                                    p_idx_f[:] = teng.min(r_idx, last_p) on teng[0]
+                                    to_s32(p_idx, p_idx_f, p_all)
+                                    scatter_masked_rows(p_idx, ys, hit_p, r_idx, last_p, p_all, p_all / 8, one32, zero, m_one, two, four, huge)
+                                }
+                            }
+                        }
+                    }
+
+                    let g_most = g_own + extra_g * (core == 0)
+                    if g_most > group_batch {
+                        when s32[1] of any_fast[..1, :] {
+                            segment {
+                                let s_row = s32[16] at steps_f + p_info[0, core]
+                                pass[:] = load s_row on sdma[0]
+                            }
+                            segment until pass[15] {
+                                inv_d = load inv_dim
+                                eps_v = load eps_val
+                                one32 = load unity32
+                                zero = load zero32
+                                pool_contiguous(group_batch, pass[0], pass[1], norm_k, inv_d, eps_v, zero)
                                 let next = s32[16] at steps_f + pass[7]
                                 pass[:] = load next on sdma[0]
                             }
-                        }
-                        if rem_g > 0 {
-                            segment {
-                                exp2 = load exp2_table
-                                to_exp2 = load log2e
-                                inv_d = load inv_dim
-                                eps_v = load eps_val
-                                one32 = load unity32
-                                zero = load zero32
-                                let p0 = (g_start + full_blks * group_batch) * ratio
-                                pool_contiguous(rem_g, 0, pass[0], pass[1], p0, norm_k, exp2, to_exp2, inv_d, eps_v, one32, zero)
+                            if rem_g > 0 && g_most == g_own {
+                                pool_block(rem_g, pass[0], pass[1], norm_k)
                             }
                         }
-                        if core == fast_cores - 1 {
+                        if g_most > g_own {
+                            when s32[1] of fast_ok[..1, :] {
+                                pool_block(rem_g + extra_g, pass[0], pass[1], norm_k)
+                            }
+                            if rem_g > 0 {
+                                when s32[1] of unal_ok[..1, :] {
+                                    pool_block(rem_g, pass[0], pass[1], norm_k)
+                                }
+                            }
+                        }
+                    } else {
+                        # One block needs no table of steps.
+                        if g_most > g_own {
+                            when s32[1] of fast_ok[..1, :] {
+                                pool_block(g_most, p_info[0, 8 + core], p_info[0, 12 + core], norm_k)
+                            }
+                            if g_own > 0 {
+                                when s32[1] of unal_ok[..1, :] {
+                                    pool_block(g_own, p_info[0, 8 + core], p_info[0, 12 + core], norm_k)
+                                }
+                            }
+                        } else {
+                            if g_own > 0 {
+                                when s32[1] of any_fast[..1, :] {
+                                    pool_block(g_own, p_info[0, 8 + core], p_info[0, 12 + core], norm_k)
+                                }
+                            }
+                        }
+                    }
+
+                    if core == fast_cores - 1 {
+                        when s32[1] of solo_ok[..1, :] {
                             if copy_state == 1 {
                                 segment {
                                     copy_all_state()
@@ -1019,26 +1652,251 @@ if ragged == 0 {
                                 st_dst[ratio.., :] = store st_g on sdma[1]
                             }
                         }
+
+                        if use_unaligned == 1 {
+                            when s32[1] of unal_ok[..1, :] {
+                                if copy_state == 1 {
+                                    segment {
+                                        copy_all_state()
+                                    }
+                                }
+                                if ratio == 2 {
+                                    let t_start = 1 + groups_use * 2
+                                    let tail_u = batch - t_start
+                                    segment {
+                                        one32 = load unity32
+                                        zero = load zero32
+                                        if tail_u > 0 {
+                                            zero_out_slice(t_start, tail_u, zero)
+                                        }
+                                        buffer st_k fp32[ratio, d_pad]
+                                        buffer st_g fp32[ratio, d_pad]
+                                        let last_g = 1 + (groups_use - 1) * 2
+                                        load_rows_fp32_u(st_k, kv, last_g, ratio, fp32_val, one32, 0, 0)
+                                        load_rows_fp32_u(st_g, gate, last_g, ratio, fp32_val, one32, 1, 1)
+                                        if tail_u > 0 {
+                                            load_rows_fp32_u(st_k, kv, t_start, tail_u, fp32_val, one32, 0, 0)
+                                            load_rows_fp32_u(st_g, gate, t_start, tail_u, fp32_val, one32, 1, 1)
+                                        }
+                                        let st_dst = fp32[2 * ratio, dim] at state_out + s_off[0, 0]
+                                        st_dst[..ratio, :] = store st_k on sdma[0]
+                                        st_dst[ratio.., :] = store st_g on sdma[1]
+                                    }
+                                } else {
+                                    let t_max = 2 * ratio - 2
+                                    let t_all = div_ceil(t_max, 8) * 8
+                                    let t_grps = t_all / 8
+                                    segment {
+                                        one32 = load unity32
+                                        zero = load zero32
+                                        keep buffer st_u fp32[1, 2 * ratio, d_pad]
+                                        keep buffer has_t fp32[2, 1]
+                                        load_rows_off_fp32(st_u[0, ..ratio, :], kv, p_info[0, 4], ratio, fp32_val, one32, 0, 0)
+                                        load_rows_off_fp32(st_u[0, ratio.., :], gate, p_info[0, 4], ratio, fp32_val, one32, 1, 1)
+                                        let p_f = fp32[8, 16] of p_info
+                                        clamp01(has_t, p_f[..2, 7..8], one32, zero, 0)
+                                    }
+                                    when s32[1] of has_t[..1, :] {
+                                        segment {
+                                            inv_d = load inv_dim
+                                            eps_v = load eps_val
+                                            one32 = load unity32
+                                            zero = load zero32
+                                            m_one = load minus_one
+                                            two = load two32
+                                            four = load four32
+                                            huge = load huge32
+                                            rf = load ratio_f
+                                            rm1 = load ratio_m1
+                                            inv_r = load inv_ratio
+                                            sh_r = load div_shift
+                                            base_w = load whole
+                                            let num_col = (fp32[ramp_n, 8] of r_raw)[:, ..1]
+                                            let r_idx = num_col[..t_all, :]
+                                            let p_f = fp32[8, 16] of p_info
+                                            let ts_v = p_f[..1, 6..7]
+                                            let rt_v = p_f[..1, 7..8]
+                                            buffer hit_t fp32[t_all, 1]
+                                            buffer last_t fp32[1, 1]
+                                            buffer t_idx_f fp32[t_all, 1]
+                                            buffer t_idx s32[t_all]
+                                            hit_t[:] = teng.sub(rt_v, r_idx) on teng[0]
+                                            clamp01(hit_t, hit_t, one32, zero, 0)
+                                            last_t[:] = teng.sub(rt_v, one32) on teng[0]
+                                            t_idx_f[:] = teng.min(r_idx, last_t) on teng[0]
+                                            t_idx_f[:] = teng.add(t_idx_f, ts_v) on teng[0]
+                                            to_s32(t_idx, t_idx_f, t_all)
+                                            buffer t_kvs fp32[t_all, d_pad]
+                                            buffer t_gates fp32[t_all, d_pad]
+                                            if fp32_val == 1 {
+                                                for g in 0..t_grps {
+                                                    let sl = g * 8..+8
+                                                    t_kvs[sl, :] = load kv[t_idx[sl], :] on sdma[0]
+                                                    t_gates[sl, :] = load gate[t_idx[sl], :] on sdma[1]
+                                                }
+                                            } else {
+                                                buffer rk bf16[t_all, d_pad]
+                                                buffer rg bf16[t_all, d_pad]
+                                                for g in 0..t_grps {
+                                                    let sl = g * 8..+8
+                                                    rk[sl, :] = load kv[t_idx[sl], :] on sdma[0]
+                                                    rg[sl, :] = load gate[t_idx[sl], :] on sdma[1]
+                                                }
+                                                t_kvs[:] = teng.mul(rk, one32) on teng[2]
+                                                t_gates[:] = teng.mul(rg, one32) on teng[3]
+                                            }
+                                            buffer rem_t fp32[t_all, 1]
+                                            buffer fire_t fp32[t_all, 1]
+                                            mod_ratio(rem_t, r_idx, t_all, rf, rm1, inv_r, sh_r, base_w, one32, zero, m_one, 1)
+                                            eq_mask(fire_t, rem_t, rm1, one32, zero, 1)
+                                            fire_t[:] = teng.mul(fire_t, hit_t) on teng[1]
+                                            buffer ys fp32[t_all, d_pad]
+                                            clear_u(ys, zero, 2)
+                                            update_slot_rows(st_u, ys, t_kvs, t_gates, hit_t, rem_t, fire_t, num_col, norm_k, 0, t_max, t_all, inv_d, eps_v, one32, zero, m_one, two, four, huge)
+                                            scatter_masked_rows(t_idx, ys, hit_t, r_idx, last_t, t_all, t_grps, one32, zero, m_one, two, four, huge)
+                                        }
+                                    }
+                                    segment {
+                                        let st_dst = fp32[2 * ratio, dim] at state_out + s_off[0, 0]
+                                        st_dst[:] = store st_u[0, :, :] on sdma[0]
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if is_active == 1 && tail == 0 {
+                    when s32[1] of multi_ok[..1, :] {
+                        if copy_state == 1 {
+                            segment {
+                                buffer cp_st fp32[2 * ratio, d_pad]
+                                for ls in 0..s_own {
+                                    cp_st[:] = load state_in[s_start + ls, :, :] on sdma[0]
+                                    state_out[s_start + ls, :, :] = store cp_st on sdma[1]
+                                }
+                            }
+                        }
+                        segment {
+                            one32 = load unity32
+                            zero = load zero32
+                            chk_v = load chk_f
+                            last_v = load last_cn_f
+                            let r_f = fp32[ramp_n, 8] of r_raw
+                            let num_col = r_f[:, ..1]
+                            let is_head = r_f[..chk, 1..2]
+                            keep buffer m_seen fp32[s_own, 1]
+                            keep buffer m_last fp32[s_own, 1]
+                            clear_u(m_seen, zero, 0)
+                            clear_u(m_last, zero, 1)
+                            buffer c0_acc fp32[1, 1]
+                            clear_u(c0_acc, zero, 2)
+                            let s_pad = max(s_own, 2)
+                            for c in 0..n_chk {
+                                let c0 = c * chk
+                                let cn = min(chk, batch - c0)
+                                let ca = div_ceil(cn, 8) * 8
+                                buffer idc s32[2, ca]
+                                load_ids_pad(idc, c0, cn, ca)
+                                buffer atc fp32[2 * ca, 1]
+                                to_values_u32(atc, idc, 2 * ca)
+                                buffer in_c fp32[ca, 1]
+                                if c == n_chk - 1 {
+                                    in_c[:] = teng.sub(last_v, num_col[..ca, :]) on teng[0]
+                                } else {
+                                    in_c[:] = teng.sub(chk_v, num_col[..ca, :]) on teng[0]
+                                }
+                                clamp01(in_c, in_c, one32, zero, 0)
+                                in_c[:] = teng.mul(in_c, is_head[..ca, :]) on teng[0]
+                                buffer sl_1d fp32[ca]
+                                buffer hd_1d fp32[ca]
+                                buffer rn_c fp32[ca, 1]
+                                buffer rn_1d fp32[ca]
+                                sl_1d[:] = dau.pack(atc[..ca, :]) on dau[0]
+                                hd_1d[:] = dau.pack(in_c) on dau[1]
+                                rn_c[:] = teng.add(num_col[..ca, :], c0_acc) on teng[1]
+                                rn_1d[:] = dau.pack(rn_c) on dau[2]
+                                buffer hits fp32[s_pad, ca]
+                                buffer sc fp32[s_own, 1]
+                                buffer lc fp32[s_own, 1]
+                                clear_u(hits, zero, 0)
+                                for ls in 0..s_own {
+                                    eq_mask(hits[ls..+1, :], fp32[1, ca] of sl_1d, num_col[s_start + ls..+1, :], one32, zero, 0)
+                                    hits[ls..+1, :] = teng.mul(hits[ls..+1, :], fp32[1, ca] of hd_1d) on teng[0]
+                                }
+                                row_max_chunks(sc, hits, s_pad, s_own, zero)
+                                m_seen[:] = teng.max(m_seen, sc) on teng[0]
+                                hits[:] = teng.mul(hits, fp32[1, ca] of rn_1d) on teng[0]
+                                row_max_chunks(lc, hits, s_pad, s_own, zero)
+                                m_last[:] = teng.max(m_last, lc) on teng[1]
+                                c0_acc[:] = teng.add(c0_acc, chk_v) on teng[2]
+                            }
+                            m_seen[:] = teng.add(m_seen, zero) on teng[0]
+                        }
+                        for ls in 0..s_own {
+                            when s32[1] of m_seen[ls, :] {
+                                segment {
+                                    one32 = load unity32
+                                    zero = load zero32
+                                    let num_col = (fp32[ramp_n, 8] of r_raw)[:, ..1]
+                                    let r_pad = div_ceil(ratio, 8) * 8
+                                    buffer r_idx_f fp32[r_pad, 1]
+                                    buffer r_idx s32[r_pad]
+                                    buffer st_k fp32[r_pad, d_pad]
+                                    buffer st_g fp32[r_pad, d_pad]
+                                    buffer in_r fp32[r_pad, 1]
+                                    rf = load ratio_f
+                                    in_r[:] = teng.sub(rf, num_col[..r_pad, :]) on teng[0]
+                                    clamp01(in_r, in_r, one32, zero, 0)
+                                    r_idx_f[:] = teng.mul(num_col[..r_pad, :], in_r) on teng[0]
+                                    r_idx_f[:] = teng.add(r_idx_f, m_last[ls..+1, :]) on teng[0]
+                                    to_s32(r_idx, r_idx_f, r_pad)
+                                    if fp32_val == 1 {
+                                        for g in 0..r_pad / 8 {
+                                            let sl = g * 8..+8
+                                            st_k[sl, :] = load kv[r_idx[sl], :] on sdma[0]
+                                            st_g[sl, :] = load gate[r_idx[sl], :] on sdma[1]
+                                        }
+                                    } else {
+                                        buffer rk bf16[r_pad, d_pad]
+                                        buffer rg bf16[r_pad, d_pad]
+                                        for g in 0..r_pad / 8 {
+                                            let sl = g * 8..+8
+                                            rk[sl, :] = load kv[r_idx[sl], :] on sdma[0]
+                                            rg[sl, :] = load gate[r_idx[sl], :] on sdma[1]
+                                        }
+                                        st_k[:] = teng.mul(rk, one32) on teng[0]
+                                        st_g[:] = teng.mul(rg, one32) on teng[1]
+                                    }
+                                    state_out[s_start + ls, ..ratio, :] = store st_k[..ratio, :] on sdma[0]
+                                    state_out[s_start + ls, ratio.., :] = store st_g[..ratio, :] on sdma[1]
+                                }
+                            }
+                        }
                     }
                 }
 
                 if is_active == 1 {
                     when s32[1] of slow_ok[..1, :] {
-                        segment {
-                            one32 = load unity32
-                            zero = load zero32
-                            keep buffer st_all fp32[s_own, 2 * ratio, d_pad]
-                            keep buffer dirty fp32[s_own, 1]
-                            if copy_state == 1 {
-                                clear_u(dirty, one32, 0)
-                            } else {
-                                clear_u(dirty, zero, 0)
+                        if slots == 1 {
+                            run_solo_slow(norm_k, r_raw)
+                        } else {
+                            segment {
+                                one32 = load unity32
+                                zero = load zero32
+                                keep buffer st_all fp32[s_own, 2 * ratio, d_pad]
+                                keep buffer dirty fp32[s_own, 1]
+                                if copy_state == 1 {
+                                    clear_u(dirty, one32, 0)
+                                } else {
+                                    clear_u(dirty, zero, 0)
+                                }
+                                for ls in 0..s_own {
+                                    st_all[ls, :, :] = load state_in[s_start + ls, :, :] on sdma[ls % 2]
+                                }
                             }
-                            for ls in 0..s_own {
-                                st_all[ls, :, :] = load state_in[s_start + ls, :, :] on sdma[ls % 2]
-                            }
+                            run_slot_passes(norm_k, r_raw, st_all, dirty, s_start, s_own, n_passes, inline_store)
                         }
-                        run_slot_passes(norm_k, r_raw, st_all, dirty, s_start, s_own, n_passes, inline_store)
                     }
                 }
             } else {
@@ -1048,25 +1906,40 @@ if ragged == 0 {
             }
         } else {
             if is_active == 1 {
-                segment {
-                    one32 = load unity32
-                    zero = load zero32
-                    keep buffer norm_v fp32[1, d_pad]
-                    keep buffer r_raw s32[ramp_n, 8]
-                    keep buffer st_all fp32[s_own, 2 * ratio, d_pad]
-                    keep buffer dirty fp32[s_own, 1]
-                    load_norm_fp32(norm_v, one32)
-                    r_raw[:] = load ramp_tbl[..ramp_n, :] on sdma[1]
-                    if copy_state == 1 {
-                        clear_u(dirty, one32, 0)
+                if slots == 1 {
+                    if n_passes == 1 {
+                        run_solo_fresh()
                     } else {
-                        clear_u(dirty, zero, 0)
+                        segment {
+                            one32 = load unity32
+                            keep buffer norm_v fp32[1, d_pad]
+                            keep buffer r_raw s32[ramp_n, 8]
+                            load_norm_fp32(norm_v, one32)
+                            r_raw[:] = load ramp_tbl[..ramp_n, :] on sdma[1]
+                        }
+                        run_solo_slow(norm_v, r_raw)
                     }
-                    for ls in 0..s_own {
-                        st_all[ls, :, :] = load state_in[s_start + ls, :, :] on sdma[ls % 2]
+                } else {
+                    segment {
+                        one32 = load unity32
+                        zero = load zero32
+                        keep buffer norm_v fp32[1, d_pad]
+                        keep buffer r_raw s32[ramp_n, 8]
+                        keep buffer st_all fp32[s_own, 2 * ratio, d_pad]
+                        keep buffer dirty fp32[s_own, 1]
+                        load_norm_fp32(norm_v, one32)
+                        r_raw[:] = load ramp_tbl[..ramp_n, :] on sdma[1]
+                        if copy_state == 1 {
+                            clear_u(dirty, one32, 0)
+                        } else {
+                            clear_u(dirty, zero, 0)
+                        }
+                        for ls in 0..s_own {
+                            st_all[ls, :, :] = load state_in[s_start + ls, :, :] on sdma[ls % 2]
+                        }
                     }
+                    run_slot_passes(norm_v, r_raw, st_all, dirty, s_start, s_own, n_passes, inline_store)
                 }
-                run_slot_passes(norm_v, r_raw, st_all, dirty, s_start, s_own, n_passes, inline_store)
             } else {
                 segment {
                     zero = load zero32

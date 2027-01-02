@@ -296,7 +296,8 @@ fn run_rows(g: &Graph, pins: Pins, knob: &str, at: usize, steps: Steps) {
 }
 
 fn dual_graph(seqs: u64, ctx: u64, d: u64, mode: u8) -> Graph {
-    let mut ds = vec![Dim::bounded(Rows, 4), Dim::bounded(Context, ctx)];
+    let rows = [4, ctx][usize::from(mode == 3)];
+    let mut ds = vec![Dim::bounded(Rows, rows), Dim::bounded(Context, ctx)];
     ds.extend([(Seqs, seqs), (Heads, 4), (HeadDim, d), (Picks, 2)].map(|(n, v)| Dim::fixed(n, v)));
     let m = Model::new(ds);
     let pk = PoolKv {
@@ -410,23 +411,89 @@ fn runs_dual_pool_comp() {
         (&[2], &[3], 1, 0),
         (&[m], &[0], 1, 0),
         (&[1; 4], &[0, 1, 2, 3], 4, 1),
+        (&[1; 4], &[4, 5, 0, 1], 4, 0),
+        (&[1; 4], &[4, 0, 1, 2], 4, 0),
+        (&[0, 0, 2, 2], &[4, 5, 0, 1], 4, 1),
+        (&[2, 2, 0, 0], &[2, 3, 6, 7], 4, 0),
+        (&[0; 4], &[1, 2, 3, 4], 4, 0),
+        (&[0; 4], &[0, 1, 3, 4], 4, 0),
+        (&[0, 1, 2, 3], &[2, 0, 0, 0], 4, 0),
+        (&[3; 4], &[14, 15, 0, 1], 4, 0),
+        (&[3; 4], &[8_388_606, 8_388_607, 8_388_608, 8_388_609], 4, 0),
         (&[2, 0, 1, 2], &[4, 0, 4, 5], 2, 1),
         (&[m; 4], &[0; 4], 4, 0),
         (&[2, 1, 2, 1], &[5, 4, 6, 5], 4, 0),
     ];
     run_rows(&gp, Pins::default(), "ax8860_pool_kv:fast_batch=3", 2, fast);
     let mut pb = Parity::new(&gp, bf16_pins());
-    for k in [
-        "ax8860_pool_kv:fast_batch=4",
-        "ax8860_pool_kv:group_batch=1",
-        "ax8860_pool_kv:max_cores=1",
-    ] {
-        pb.device.knobs.parse(k).unwrap();
+    for k in ["fast_batch=4", "group_batch=1", "max_cores=1"] {
+        pb.device
+            .knobs
+            .parse(&format!("ax8860_pool_kv:{k}"))
+            .unwrap();
     }
     let (mut dev, sz) = (device(Pins::default()), [(Rows, 4), (Context, 16)]);
     let mut xb = pb.inputs(&sz);
     (xb[2], xb[3]) = (u32t(vec![1; 4]), u32t(vec![0, 1, 2, 3]));
     assert!(pb.step(&sz, &xb, &[r2[0]]) < 0.005);
+    type NfStep<'a> = (&'a [u32], &'a [u32], Option<(usize, f32)>, u32);
+    let w32 = [Tensor::f32(vec![32], vec![0.25; 32])];
+    let check_nf = |g: &Graph, sz: &[(DimName, u64)], kb: &str, steps: &[NfStep<'_>]| {
+        let mut p = Parity::new(g, Pins::default());
+        let (mut st, mut bd) = (Store::default(), Board::default());
+        let _ = (!kb.is_empty()).then(|| p.device.knobs.parse(kb).unwrap());
+        let pl = lower(g, 0, sz, &p.device).unwrap();
+        for &(sl, ps, bad, ok) in steps {
+            let mut x = p.inputs(sz);
+            (x[2], x[3]) = (u32t(sl.to_vec()), u32t(ps.to_vec()));
+            if let Some((at, val)) = bad {
+                for t in x.iter_mut().take(2) {
+                    let mut v = t.floats().unwrap().to_vec();
+                    v[at * 32..(at + 1) * 32].fill(val);
+                    *t = Tensor::f32(vec![sl.len(), 32], v);
+                }
+            }
+            let (raw, rw) = (bd.run(&pl, &w32, &x), rk(g, &w32, &mut st, 0, &x).unwrap());
+            let (got, want) = (
+                pl.outputs[0].slot.form.unpack_all(&raw[0]),
+                rw[0].floats().unwrap(),
+            );
+            for (i, &s) in sl.iter().enumerate() {
+                if s == ok && bad.is_none_or(|(a, _)| sl[a] != ok) {
+                    let (a, b) = (&got[i * 32..(i + 1) * 32], &want[i * 32..(i + 1) * 32]);
+                    assert!(a.iter().all(|v| v.is_finite()) && diff(a, b) < 1e-4);
+                }
+            }
+        }
+    };
+    // Non-finite rows must not pollute other slots or state.
+    let fb4 = "ax8860_pool_kv:fast_batch=4";
+    for (sl, ps) in [([0, 0, 1, 1], [0, 1, 0, 1]), ([0, 1, 0, 1], [0, 0, 1, 1])] {
+        check_nf(&gp, &sz, fb4, &[(&sl, &ps, Some((0, f32::INFINITY)), 1)]);
+    }
+    let (gs, sz2) = (dual_graph(1, 20, 32, 3), [(Rows, 2), (Context, 20)]);
+    for bad in [f32::NEG_INFINITY, f32::NAN] {
+        let a: NfStep = (&[0, 1], &[1000, 2], Some((1, bad)), 0);
+        let b: NfStep = (&[0, 1], &[2000, 0], None, 0);
+        check_nf(&gs, &sz2, "", &[a, b]);
+    }
+    let p16: Vec<u32> = (1..17).collect();
+    let s19 = [0, m, 0, 0, 0, 0, m, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    let p19 = [5, 0, 4, 3, 2, 1, 0, 6, 7, 8, 9, 0, 1, 2, 3, 4, 5, 6, 7];
+    let solo: Steps = &[
+        (&[0; 3], &[0, 1, 2], 3, 0),
+        (&[0; 8], &[3, 4, 5, 6, 7, 8, 9, 10], 8, 0),
+        (&[0; 16], &p16, 16, 0),
+        (&[0], &[17], 1, 0),
+        (&s19, &p19, 19, 0),
+    ];
+    run_rows(&gs, Pins::default(), "ax8860_pool_kv:row_tile=8", 2, solo);
+    let s17 = [0, 1, 2, 2, 1, 3, 3, 3, 1, 2, 4, 3, 3, 4, 3, 3, 2];
+    let p17 = [
+        2000, 2, 0, 0, 0, 1, 0, 0, 1001, 2002, 0, 1, 2000, 1, 0, 2, 0,
+    ];
+    let (gm, k1) = (dual_graph(4, 20, 32, 3), "ax8860_pool_kv:max_cores=1");
+    run_rows(&gm, Pins::default(), k1, 2, &[(&s17, &p17, 17, 0)]);
     same_ring(&dual_graph(1, 1_048_576, 32, 1), &dev, 1_048_576);
     assert!(lower(&dual_graph(2, 16, 24, 3), 0, &sz, &dev).is_err());
     dev.kept = kept::named("paged").unwrap();

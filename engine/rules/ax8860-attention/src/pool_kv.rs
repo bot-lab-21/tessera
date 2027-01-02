@@ -1,7 +1,6 @@
 //! Softmax-gated KV pooling lowering rule for the NPU.
 
 use crate::ATTEND_INCLUDES;
-use crate::cache_comp::ramp_words;
 use tessera_ax8860_axk::{AxKernel, Axk, Const, KeptKernel, KeptOut, LACKS, fp32_flag};
 use tessera_graph::Op;
 use tessera_lower::form::F32_FORM;
@@ -18,13 +17,24 @@ tessera_lower::knob_table! {
     // Rows batched per pooled RMSNorm step.
     chunk_rows = 8, knob 1..=8;
     // Contiguous groups batched per segment.
-    group_batch = 32, knob 1..=32;
+    group_batch = 64, knob 1..=128;
     // Minimum rows for contiguous prefill fast path.
     fast_batch = 16, knob 2..=1024;
     // Minimum work units to split across cores.
     core_rows = 4, knob 1..=1024;
     // Maximum cores for one launch.
     max_cores = 4, knob 1..=4;
+}
+
+fn gcd(mut a: usize, mut b: usize) -> usize {
+    while b != 0 {
+        (a, b) = (b, a % b);
+    }
+    a
+}
+
+fn lcm(a: usize, b: usize) -> usize {
+    a / gcd(a, b) * b
 }
 
 fn slot_offset_words(slots: usize, ratio: usize, dim: usize) -> Option<Vec<i32>> {
@@ -42,63 +52,173 @@ fn slot_offset_words(slots: usize, ratio: usize, dim: usize) -> Option<Vec<i32>>
     Some(words)
 }
 
-fn fast_step_words(
+struct FastTables {
+    max_blks: usize,
+    step_rows: usize,
+    steps: Vec<i32>,
+    prefs: Vec<i32>,
+}
+
+fn fast_tables(
     fast_cores: usize,
-    groups: usize,
+    batch: usize,
+    groups_use: usize,
     group_batch: usize,
-    ratio: usize,
-    dim: usize,
-    (val_bytes, out_bytes): (usize, usize),
-) -> Option<(usize, usize, Vec<i32>)> {
-    let max_blks = groups.div_ceil(fast_cores) / group_batch;
+    (ratio, dim, val_bytes, out_bytes): (usize, usize, usize, usize),
+    n_prefs: usize,
+) -> Option<FastTables> {
+    let max_blks = groups_use.div_ceil(fast_cores) / group_batch;
     let stride = max_blks + 1;
-    let total_rows = fast_cores.checked_mul(stride)?;
-    if total_rows.checked_mul(64)? > i32::MAX as usize {
+    let step_rows = n_prefs.checked_mul(fast_cores)?.checked_mul(stride)?;
+    if step_rows.checked_mul(64)? > i32::MAX as usize {
         return None;
     }
-    let row_in = ratio.checked_mul(dim)?.checked_mul(val_bytes)?;
-    let row_out = ratio.checked_mul(dim)?.checked_mul(out_bytes)?;
-    if groups.checked_mul(row_in.max(row_out))? > i32::MAX as usize {
+    let row_in = dim.checked_mul(val_bytes)?;
+    let row_out = dim.checked_mul(out_bytes)?;
+    if batch.checked_mul(row_in.max(row_out))? > i32::MAX as usize {
         return None;
     }
-    let mut words = vec![0i32; total_rows * 16];
-    for c in 0..fast_cores {
-        let g_start = c * groups / fast_cores;
-        let g_end = (c + 1) * groups / fast_cores;
-        let full_blks = (g_end - g_start) / group_batch;
-        let base = c * stride;
-        for i in 0..full_blks {
-            let row = base + i;
-            let g0 = g_start + i * group_batch;
-            words[row * 16] = (g0 * row_in) as i32;
-            words[row * 16 + 1] = (g0 * row_out) as i32;
-            words[row * 16 + 7] = ((base + i + 1) * 64) as i32;
+    let mut steps = vec![0i32; step_rows * 16];
+    let mut prefs = vec![0i32; n_prefs * 16];
+    let groups_full = batch / ratio;
+    for pref in 0..n_prefs {
+        for c in 0..fast_cores {
+            let g_start = c * groups_use / fast_cores;
+            let g_end = (c + 1) * groups_use / fast_cores;
+            let full_blks = (g_end - g_start) / group_batch;
+            // Core 0 also has the extra group of aligned rows.
+            let extra = usize::from(pref == 0 && c > 0) * (groups_full - groups_use);
+            let g_start = g_start + extra;
+            let base = (pref * fast_cores + c) * stride;
+            let first = pref + g_start * ratio;
+            prefs[pref * 16 + c] = (base * 64) as i32;
+            prefs[pref * 16 + 8 + c] = (first * row_in) as i32;
+            prefs[pref * 16 + 12 + c] = (first * row_out) as i32;
+            for i in 0..full_blks {
+                let row = base + i;
+                let r0 = pref + (g_start + i * group_batch) * ratio;
+                steps[row * 16] = (r0 * row_in) as i32;
+                steps[row * 16 + 1] = (r0 * row_out) as i32;
+                steps[row * 16 + 7] = ((base + i + 1) * 64) as i32;
+            }
+            let rem_r0 = pref + (g_start + full_blks * group_batch) * ratio;
+            let end_row = base + full_blks;
+            steps[end_row * 16] = (rem_r0 * row_in) as i32;
+            steps[end_row * 16 + 1] = (rem_r0 * row_out) as i32;
+            steps[end_row * 16 + 15] = 1;
         }
-        words[(base + full_blks) * 16 + 15] = 1;
+        let last_g = pref + groups_use.saturating_sub(1) * ratio;
+        let t_start = pref + groups_use * ratio;
+        let rem_tail = batch.saturating_sub(t_start);
+        prefs[pref * 16 + 4] = (last_g * row_in) as i32;
+        prefs[pref * 16 + 5] = (pref as f32).to_bits().cast_signed();
+        prefs[pref * 16 + 6] = (t_start as f32).to_bits().cast_signed();
+        prefs[pref * 16 + 7] = (rem_tail as f32).to_bits().cast_signed();
     }
-    Some((max_blks.max(1), stride, words))
+    Some(FastTables {
+        max_blks: max_blks.max(1),
+        step_rows,
+        steps,
+        prefs,
+    })
+}
+
+fn slot_step_words(
+    batch: usize,
+    row_tile: usize,
+    dim: usize,
+    val_bytes: usize,
+    out_bytes: usize,
+) -> Option<(usize, Vec<i32>)> {
+    let full_passes = batch / row_tile;
+    if full_passes < 2 || !row_tile.is_multiple_of(8) {
+        return None;
+    }
+    let rows = full_passes + 1;
+    if rows.checked_mul(64)? > i32::MAX as usize {
+        return None;
+    }
+    let row_in = dim.checked_mul(val_bytes)?;
+    let row_out = dim.checked_mul(out_bytes)?;
+    if batch.checked_mul(row_in.max(row_out).max(4))? > i32::MAX as usize {
+        return None;
+    }
+    let mut words = vec![0i32; rows * 16];
+    for p in 0..full_passes {
+        let r0 = p * row_tile;
+        words[p * 16] = (r0 * 4) as i32;
+        words[p * 16 + 1] = (r0 * row_in) as i32;
+        words[p * 16 + 2] = (r0 * row_out) as i32;
+        words[p * 16 + 7] = ((p + 1) * 64) as i32;
+    }
+    words[full_passes * 16 + 15] = 1;
+    Some((rows, words))
+}
+
+fn pool_ramp_words(n: usize, ratio: usize) -> Vec<i32> {
+    let one = 1.0f32.to_bits().cast_signed();
+    let mut words = vec![0i32; n * 8];
+    for i in 0..n {
+        words[i * 8] = (i as f32).to_bits().cast_signed();
+        if i.is_multiple_of(ratio) {
+            words[i * 8 + 1] = one;
+        } else {
+            words[i * 8 + 2] = one;
+        }
+    }
+    words
+}
+
+struct CompileCfg {
+    inv_dim: f32,
+    eps: f32,
+    ratio: usize,
+    batch: usize,
+    dim: usize,
+    seqs: usize,
+    ragged: bool,
+    val_b: usize,
+    out_b: usize,
+    min_ramp: usize,
+    max_tile: usize,
 }
 
 fn compile_pool(
     tree: &Tree,
     base: &[(&'static str, usize)],
-    (inv_dim, eps, min_ramp, max_tile): (f32, f32, usize, usize),
-    (slot_offs, fast_steps): (&[i32], &[i32]),
+    cfg: &CompileCfg,
+    (slot_offs, fast_steps, pref_tbl): (&[i32], &[i32], &[i32]),
 ) -> Option<(&'static str, usize)> {
-    let mut tile = max_tile.max(1);
+    let mut tile = cfg.max_tile.max(1);
     while tile > 0 {
-        let ramp_n = min_ramp.max(tile).max(8).div_ceil(8) * 8;
+        let ramp_n = cfg.min_ramp.max(tile).max(8).div_ceil(8) * 8;
+        let (sl_loop, sl_rows, sl_words) = if cfg.ragged && cfg.seqs == 1 {
+            match slot_step_words(cfg.batch, tile, cfg.dim, cfg.val_b, cfg.out_b) {
+                Some((rows, words)) => (1, rows, words),
+                None => (0, 1, vec![0i32; 16]),
+            }
+        } else {
+            (0, 1, vec![0i32; 16])
+        };
         let mut params = base.to_vec();
+        params.push(("row_tile", tile));
         params.push(("ramp_n", ramp_n));
+        params.push(("slot_loop", sl_loop));
+        params.push(("slot_rows", sl_rows));
         let consts = [
-            ("inv_dim", Const::Value(inv_dim)),
-            ("eps_val", Const::Value(eps)),
-            ("ramp_words", Const::Words(ramp_words(ramp_n))),
+            ("inv_dim", Const::Value(cfg.inv_dim)),
+            ("eps_val", Const::Value(cfg.eps)),
+            (
+                "ramp_words",
+                Const::Words(pool_ramp_words(ramp_n, cfg.ratio)),
+            ),
             ("slot_offs", Const::Words(slot_offs.to_vec())),
             ("fast_steps", Const::Words(fast_steps.to_vec())),
+            ("pref_words", Const::Words(pref_tbl.to_vec())),
+            ("slot_steps", Const::Words(sl_words)),
         ];
-        if let Some(hit) = KERNEL.largest_with(tree, &params, &consts, "row_tile", tile) {
-            return Some(hit);
+        if let Some(text) = KERNEL.exact_with(tree, &params, &consts) {
+            return Some((text, tile));
         }
         tile /= 2;
     }
@@ -106,6 +226,9 @@ fn compile_pool(
 }
 
 fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
+    if tree.lanes != 16 {
+        return None;
+    }
     let node = tree.node(at);
     let Term::Op(Op::PoolKv(cfg)) = &node.term else {
         return None;
@@ -158,12 +281,35 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let has_slot_offs = slot_offs_opt.is_some();
     let can_single = ragged && batch == 1 && copy_state == 0 && has_slot_offs;
     let groups = batch / ratio;
+    let groups_common = if batch >= 2 * ratio {
+        (batch - (ratio - 1)) / ratio
+    } else {
+        groups
+    };
+    // For one group, the slow path is faster.
+    let want_unaligned = ragged && groups_common >= 2;
+    let groups_use = if want_unaligned {
+        groups_common
+    } else {
+        groups
+    };
+    let n_prefs_want = if want_unaligned { ratio } else { 1 };
     let fast_cores_want = groups.min(tune.max_cores()).max(1);
     let use_fast = ragged
         && batch >= tune.fast_batch()
-        && groups >= 1
+        && groups_use >= 1
         && has_slot_offs
-        && fast_step_words(fast_cores_want, groups, 1, ratio, dim, (val_b, out_b)).is_some();
+        && fast_tables(
+            fast_cores_want,
+            batch,
+            groups_use,
+            1,
+            (ratio, dim, val_b, out_b),
+            n_prefs_want,
+        )
+        .is_some();
+    let use_unaligned = use_fast && want_unaligned;
+    let n_prefs = if use_unaligned { ratio } else { 1 };
     let fast_cores = if use_fast { fast_cores_want } else { 1 };
     let slot_offs = slot_offs_opt.unwrap_or_else(|| vec![0i32; seqs * 8]);
 
@@ -179,17 +325,24 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         1
     };
     let inv_dim = 1.0 / dim as f32;
+    let chk_unit = lcm(ratio, 8);
+    let chk_max = (512 / chk_unit).max(1) * chk_unit;
+    let chk_len = if use_fast {
+        batch.next_multiple_of(chk_unit).min(chk_max)
+    } else {
+        8
+    };
     let min_ramp = if ragged {
-        seqs.max(ratio)
-            .max(if use_fast { batch.min(256) } else { 8 })
+        seqs.max(2 * ratio).max(if use_fast { chk_len } else { 8 })
     } else {
         8
     };
     let max_tile = tune.row_tile().min(batch).max(1);
     let sr = usize::from(can_single);
     let uf = usize::from(use_fast);
+    let uu = usize::from(use_unaligned);
     let make_base =
-        |ac: usize, fc: usize, cs: usize, srow: usize, gb: usize, mb: usize, st: usize| {
+        |ac: usize, fc: usize, cs: usize, srow: usize, gb: usize, mb: usize, srows: usize| {
             let nc = if ac > 1 || (uf == 1 && fc > 1) { 4 } else { 1 };
             [
                 ("n_cores", nc),
@@ -198,6 +351,7 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
                 ("ragged", usize::from(ragged)),
                 ("single_row", srow),
                 ("use_fast", uf),
+                ("use_unaligned", uu),
                 ("slots", seqs),
                 ("batch", batch),
                 ("dim", dim),
@@ -209,7 +363,9 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
                 ("chunk_rows", tune.chunk_rows()),
                 ("group_batch", gb),
                 ("max_blks", mb),
-                ("step_stride", st),
+                ("step_rows", srows),
+                ("n_prefs", n_prefs),
+                ("chk_len", chk_len),
             ]
         };
 
@@ -219,9 +375,29 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         } else {
             tune.group_batch()
         };
+        let ccfg = CompileCfg {
+            inv_dim,
+            eps: cfg.eps,
+            ratio,
+            batch,
+            dim,
+            seqs,
+            ragged,
+            val_b,
+            out_b,
+            min_ramp,
+            max_tile: tile_cap,
+        };
         while gb > 0 {
-            let (mb, st, fs) = if use_fast {
-                match fast_step_words(fast_cores, groups, gb, ratio, dim, (val_b, out_b)) {
+            let ft = if use_fast {
+                match fast_tables(
+                    fast_cores,
+                    batch,
+                    groups_use,
+                    gb,
+                    (ratio, dim, val_b, out_b),
+                    n_prefs,
+                ) {
                     Some(v) => v,
                     None => {
                         gb /= 2;
@@ -229,14 +405,17 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
                     }
                 }
             } else {
-                (1, 1, vec![0i32; 16])
+                FastTables {
+                    max_blks: 1,
+                    step_rows: 1,
+                    steps: vec![0i32; 16],
+                    prefs: vec![0i32; n_prefs * 16],
+                }
             };
-            let base = make_base(ac, fast_cores, cs, srow, gb, mb, st);
-            let tables = (&slot_offs[..], &fs[..]);
-            if let Some((text, tile)) =
-                compile_pool(tree, &base, (inv_dim, cfg.eps, min_ramp, tile_cap), tables)
-            {
-                return Some((text, tile, mb));
+            let base = make_base(ac, fast_cores, cs, srow, gb, ft.max_blks, ft.step_rows);
+            let tables = (&slot_offs[..], &ft.steps[..], &ft.prefs[..]);
+            if let Some((text, tile)) = compile_pool(tree, &base, &ccfg, tables) {
+                return Some((text, tile, ft.max_blks));
             }
             if !use_fast {
                 break;
