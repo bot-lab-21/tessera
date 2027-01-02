@@ -253,8 +253,10 @@ fn attends_mla_rows() {
         let w = rk(&g, &[], &mut Store::default(), 0, &x).unwrap();
         assert!(diff(&y, w[0].floats().unwrap()) < 0.005);
     }
-    let (g5, s5) = (fwd(8, 512, 160, Causal), [(Rows, 512), (Context, 512)]);
+    let (g5, s5) = (fwd(8, 2048, 160, Causal), [(Rows, 2048), (Context, 2048)]);
     assert!(up(&gs, &sb(2, 16), &[Context], &d1).is_err() && up(&g5, &s5, &[], &d1).is_err());
+    let many = slot_bias_step([16, 1, 512], 512, 0.125, true);
+    assert!(up(&many, &[(Seqs, 1), (Rows, 512), (Context, 512)], &[], &d1).is_ok());
 }
 
 fn run_rows(g: &Graph, pins: Pins, knob: &str, at: usize, steps: Steps) {
@@ -329,14 +331,26 @@ fn dual_graph(seqs: u64, ctx: u64, d: u64, mode: u8) -> Graph {
         return m.finish([(Logits, &y)]);
     }
     let k2 = mk(vec![Seqs.into(), Context.into(), (d / 2).into()]);
-    let (pq, pi) = (floats([Rows, Heads, HeadDim]), ids([Rows, Picks]));
+    let pi = [ids([Rows, Picks]), floats([Rows, Heads])][usize::from(mode == 4)].clone();
+    let pq = floats([Rows, Heads, HeadDim]);
     let [q, kv, gt, nm, p, sk, sl, ps] = m.entry(Step, [pq, f2(), f2(), pn, pi, ph, r(), r()]);
     let at = [&sl, &ps];
     let swa = kv.reshape(vec![Rows.into(), 1u64.into(), HeadDim.into()]);
     let swa = swa.append(&mk(s4), at);
     let cc = m.cache_comp(&k2, 2, &m.pool_kv_rows(pk, [&kv, &gt, &nm], at, &k1), at);
+    let index = SparseIndex {
+        ratio: 2,
+        topk: 2,
+        cand_topk: 0,
+        block_size: 0,
+        cand_off: 0,
+        has_cand: false,
+        ragged: true,
+    };
+    let picks = || m.sparse_index(index, [&q, &p, &cc], None, Some(at));
     let y = match mode {
         2 => m.dual_attend_plain(da, [&q, &swa, &cc, &p], Some(at)),
+        4 => m.dual_attend(da, [&q, &swa, &cc, &picks(), &sk], Some(at)),
         _ => m.dual_attend(da, [&q, &swa, &cc, &p, &sk], Some(at)),
     };
     m.finish([(Logits, &y)])
@@ -346,22 +360,34 @@ fn dual_graph(seqs: u64, ctx: u64, d: u64, mode: u8) -> Graph {
 fn runs_dual_pool_comp() {
     let (r2, m) = (["ax8860_pool_kv", "ax8860_dual_attend"], u32::MAX);
     let r4 = ["ax8860_append", r2[0], "ax8860_cache_comp", r2[1]];
-    let ks = ["ax8860_dual_attend:by_row=0", "ax8860_pool_kv:row_tile=2"];
+    let r5 = [r4[0], r4[1], r4[2], "ax8860_sparse_index", r4[3]];
+    let cases = [
+        (1, 4, 8, "by_key=0"),
+        (2, 4, 16, "by_row=0 by_key=0"),
+        (1, 1, 16, "max_cores=1 unit_work=1"),
+        (4, 4, 16, "whole_bank=2 by_key=0"),
+        (1, 4, 8, "by_key=2"),
+        (2, 4, 16, "by_key=2 q_tile=1"),
+    ];
     let s0: (&[u32], &[u32], &[u32]) = (&[0; 4], &[0, 1, 2, 3], &[0, m, 0, 1, 0, 1, 0, 1]);
     let s1: (&[u32], &[u32], &[u32]) = (&[2, 0, 1, 0], &[0, 4, 0, 5], &[0, m, 0, 1, 0, m, 0, 2]);
     let s3: (&[u32], &[u32], &[u32]) = (&[0; 4], &[6, 7, 8, 9], &[0, 1, 0, 2, 0, 2, 1, 3]);
-    for (bf, mode, sq, ctx) in [(true, 1, 4, 8), (false, 2, 4, 16)] {
+    for (mode, sq, ctx, ks) in cases {
         let g = dual_graph(sq, ctx, 32, mode);
-        let mut p = Parity::new(&g, if bf { bf16_pins() } else { Pins::default() });
-        p.device.knobs.parse(ks[(ctx == 8) as usize]).unwrap();
+        let pins = [Pins::default(), bf16_pins()][usize::from(mode != 2)].clone();
+        let mut p = Parity::new(&g, pins);
+        for k in ks.split(' ') {
+            p.device.knobs.parse(&format!("{}:{k}", r2[1])).unwrap();
+        }
+        p.device.knobs.parse("ax8860_pool_kv:row_tile=2").unwrap();
         let b = [s1, (&[0; 4], &[4, 5, 6, 7], s3.2)][usize::from(sq == 1)];
         let c = [(&[0][..], &[6][..], &[0, 2][..]), s3][usize::from(mode > 1 || sq == 1)];
         for &(sl, ps, pk) in &[s0, b, c] {
             let sz = [(Rows, sl.len() as u64), (Context, ctx)];
             let mut x = p.inputs(&sz);
             (x[6], x[7]) = (u32t(sl.to_vec()), u32t(ps.to_vec()));
-            x[4] = u32t(pk.to_vec()).reshaped(vec![sl.len(), 2]);
-            assert!(p.step(&sz, &x, &r4) < 0.005);
+            let _ = (mode != 4).then(|| x[4] = u32t(pk.to_vec()).reshaped(vec![sl.len(), 2]));
+            assert!(p.step(&sz, &x, [&r4[..], &r5][usize::from(mode == 4)]) < 0.005);
         }
     }
     let (gf, gp) = (dual_graph(2, 5, 32, 0), dual_graph(4, 16, 32, 3));

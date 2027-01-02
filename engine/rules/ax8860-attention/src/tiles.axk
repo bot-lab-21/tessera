@@ -1,0 +1,237 @@
+# Loop over the 128-key tiles that the rows read.
+
+# Keys of one tile. Short banks get empty keys.
+let tile = min(128, keys)
+# Table rows before the end row. Tiles of one list.
+let tiles = div_ceil(slots * div_ceil(keys, 128), 8) * 8
+let list = div_ceil(products, 8) * 8
+# Inputs of one running sum, and outputs of all.
+let turns = min(div_ceil(tiles, 16) * 16, 128)
+let tile_sums = div_ceil(tiles, 128) * 128
+if looped == 1 {
+    const next_list = teng.fp32(1.0 * products * tile_step)
+    const next_rank = teng.fp32(1.0 * tile_step)
+    const running = conv.running_sum(turns)
+}
+if looped == 1 && ring_kv == 1 {
+    const tail_key = teng.fp32(1.0 * (keys - 1))
+}
+
+def clear0(to, value) {
+    to[:] = teng.min(value, value) on teng[0]
+}
+
+# counts[0, i] = tiles 0..=i that a row reads.
+def count_tiles(counts, at_row, places, pos_lim, all) {
+    zero = load zero32
+    one32 = load unity32
+    scale = load one_scale
+    sums = load running
+    let table = s32[tiles + 1, 8] of tile_tbl
+    buffer tile_s s32[tiles, 8]
+    tile_s[:] = load table[..tiles, :] on sdma[0]
+    let of = fp32[tiles, 8] of tile_s
+    buffer back fp32[tiles, all]
+    buffer hits fp32[tiles, all]
+    back[:] = teng.sub(places, of[:, 5..6]) on teng[0]
+    if ring_kv == 1 {
+        m_one = load minus_one
+        n_ring = load neg_ring
+        buffer wrap fp32[tiles, all]
+        wrap[:] = teng.min(back, zero) on teng[0]
+        wrap[:] = teng.max(wrap, m_one) on teng[0]
+        back[:] = teng.mul_add(wrap, n_ring, back) on teng[0]
+    }
+    hits[:] = teng.add(back, one32) on teng[0]
+    if window > 0 {
+        buffer near fp32[tiles, all]
+        near[:] = teng.add(of[:, 6..7], pos_lim) on teng[1]
+        near[:] = teng.sub(near, back) on teng[1]
+        hits[:] = teng.min(hits, near) on teng[0]
+    }
+    if slots > 1 {
+        out_of = load outside
+        buffer other fp32[tiles, all]
+        other[:] = teng.sub(fp32[1, all] of at_row[..all, :], of[:, 4..5]) on teng[2]
+        other[:] = teng.mul(other, other) on teng[2]
+        hits[:] = teng.mul_add(other, out_of, hits) on teng[0]
+    }
+    hits[:] = teng.max(hits, zero) on teng[0]
+    buffer reads fp32[tiles, 1]
+    buffer flags bf16[1, tile_sums]
+    for g in 0..tiles / 8 {
+        reads[8 * g..+8, :] = teng.row_max(hits[8 * g..+8, :]) on teng[g % 4]
+    }
+    clear0(flags, zero)
+    flags[:, ..tiles] = teng.min(fp32[1, tiles] of reads, one32) on teng[0]
+    for g in 0..tile_sums / 128 {
+        let at = 128 * g..+128
+        counts[:, at] = conv.bf16(flags[:, 128 * g..+turns], sums, scale) on conv[0]
+        if g > 0 {
+            counts[:, at] = teng.add(counts[:, at], counts[:, 128 * g - 1..+1]) on teng[0]
+        }
+    }
+}
+
+# order[i] = the tile with the count ranks[i], or `tiles`.
+def order_tiles(order, ranks, counts) {
+    zero = load zero32
+    one32 = load unity32
+    buffer more fp32[list, tiles]
+    buffer number_of fp32[list, 1]
+    more[:] = teng.sub(ranks, counts[:, ..tiles]) on teng[0]
+    more[:] = teng.max(more, zero) on teng[0]
+    more[:] = teng.min(more, one32) on teng[0]
+    for g in 0..list / 8 {
+        number_of[8 * g..+8, :] = teng.sum(more[8 * g..+8, :]) on teng[0]
+    }
+    # The low 16 bits have the number.
+    base = load whole
+    buffer halves fp32[list, 2]
+    halves[:, 1..2] = teng.min(base, base) on teng[1]
+    halves[:, ..1] = teng.add(number_of, base) on teng[0]
+    join(bf16[2 * list] of order, bf16[2 * list, 2] of halves)
+}
+
+# The tiles of this core start at the count `first`.
+def first_tiles(next, ranks, counts, number, first) {
+    each = load next_rank
+    ranks[:] = teng.mul_add(fp32[list, 1] of number[0, ..list], each, number[:, first..+1]) on teng[0]
+    load_tiles(next, ranks, counts)
+}
+
+def next_tiles(next, ranks, counts) {
+    more = load next_list
+    ranks[:] = teng.add(ranks, more) on teng[0]
+    load_tiles(next, ranks, counts)
+}
+
+def load_tiles(next, ranks, counts) {
+    buffer order s32[list]
+    order_tiles(order, ranks, counts)
+    let table = s32[tiles + 1, 8] of tile_tbl
+    next[:] = load table[order, :] on sdma[0]
+}
+
+# 0 for each key that a row reads.
+def mask_tiles(seen, key, next, number, at_row, pos_mod, pos_lim, n, all, zero, slope) {
+    let of = fp32[list, 8] of next
+    for t in 0..products {
+        key[:, 128 * t..+128] = teng.add(number[:, ..128], of[t..+1, 3..4]) on teng[3]
+    }
+    if ring_kv == 1 {
+        m_one = load minus_one
+        n_ring = load neg_ring
+        buffer diff fp32[n, span]
+        buffer wrap fp32[n, span]
+        diff[:] = teng.sub(pos_mod[..n, :], key) on teng[3]
+        wrap[:] = teng.min(diff, zero) on teng[3]
+        wrap[:] = teng.max(wrap, m_one) on teng[3]
+        diff[:] = teng.mul_add(wrap, n_ring, diff) on teng[3]
+        seen[:] = teng.sub(pos_lim[..n, :], diff) on teng[3]
+        seen[:] = teng.min(seen, zero) on teng[3]
+    } else {
+        seen[:] = teng.sub(at_row[all..+n, :], key) on teng[3]
+        seen[:] = teng.min(seen, zero) on teng[3]
+        if window > 0 {
+            wb = load win_back
+            buffer seen_lo fp32[n, span]
+            seen_lo[:] = teng.sub(key, at_row[all..+n, :]) on teng[3]
+            seen_lo[:] = teng.add(seen_lo, wb) on teng[3]
+            seen_lo[:] = teng.min(seen_lo, zero) on teng[3]
+            seen[:] = teng.add(seen, seen_lo) on teng[3]
+        }
+    }
+    if keys % 128 > 0 {
+        # Keys of the tile before, and keys after the bank.
+        buffer gone fp32[1, span]
+        for t in 0..products {
+            gone[:, 128 * t..+128] = teng.sub(key[:, 128 * t..+128], of[t..+1, 5..6]) on teng[3]
+        }
+        gone[:] = teng.min(gone, zero) on teng[3]
+        if keys < 128 && ring_kv == 1 {
+            tl = load tail_key
+            buffer after fp32[1, span]
+            after[:] = teng.sub(tl, key) on teng[3]
+            gone[:] = teng.min(gone, after) on teng[3]
+        }
+        seen[:] = teng.add(seen, gone) on teng[3]
+    }
+    seen[:] = teng.mul(seen, slope) on teng[3]
+    if slots > 1 {
+        out_of = load outside
+        buffer who fp32[1, span]
+        buffer apart fp32[n, span]
+        for t in 0..products {
+            who[:, 128 * t..+128] = teng.min(of[t..+1, 4..5], of[t..+1, 4..5]) on teng[3]
+        }
+        apart[:] = teng.sub(at_row[..n, :], who) on teng[3]
+        apart[:] = teng.mul(apart, apart) on teng[3]
+        seen[:] = teng.mul_add(apart, out_of, seen) on teng[3]
+    }
+}
+
+# Shares and largest scores of `size` lines, on one vector unit.
+# Kind 0: each group of `each` lines has the same masks.
+# Kind 1: each line has a mask.
+# Kind 2: each group of `each` lines has one mask.
+def softmax_unit(shares, top, raw, seen, exp2, to_exp2, factor, u, first, size, each, kind, some) {
+    buffer s fp32[size, some]
+    if q_parts > 1 {
+        buffer whole fp32[size, some]
+        whole[:] = teng.add(raw[0][first..+size, :], raw[1][first..+size, :]) on teng[u]
+        for part in 2..q_parts {
+            whole[:] = teng.add(whole, raw[part][first..+size, :]) on teng[u]
+        }
+        mask_scores(s, whole, seen, factor, u, first, size, each, kind)
+    } else {
+        mask_scores(s, raw[0][first..+size, :], seen, factor, u, first, size, each, kind)
+    }
+    for g in 0..div_ceil(size, 8) {
+        let at = min(8 * g, size - 2)..min(8 * g + 8, size)
+        top[at, :] = teng.row_max(s[at, :]) on teng[u]
+    }
+    s[:] = teng.sub(s, top[..size, :]) on teng[u]
+    shares[first..+size, :] = teng.exp2(exp2, s, to_exp2) on teng[u]
+}
+
+def mask_scores(to, scores, seen, factor, u, first, size, each, kind) {
+    if kind == 1 {
+        to[:] = teng.mul_add(scores, factor, seen[first..+size, :]) on teng[u]
+    }
+    if kind == 0 && each == 1 {
+        to[:] = teng.mul_add(scores, factor, seen) on teng[u]
+    }
+    if kind == 0 && each > 1 {
+        for i in 0..size / each {
+            to[i * each..+each, :] = teng.mul_add(scores[i * each..+each, :], factor, seen) on teng[u]
+        }
+    }
+    if kind == 2 {
+        for i in 0..size / each {
+            to[i * each..+each, :] = teng.mul_add(scores[i * each..+each, :], factor, seen[first / each + i..+1, :]) on teng[u]
+        }
+    }
+}
+
+# Add the results of one run, on one vector unit of `units`.
+def merge_unit(best, weight, values, top, sums, share_sums, exp2, to_exp2, one32, u, units, first, size, width, parts) {
+    buffer most fp32[size, 1]
+    buffer less fp32[size, 1]
+    buffer old fp32[size, 1]
+    buffer new fp32[size, 1]
+    most[:] = teng.max(best[..size, :], top[..size, :]) on teng[u]
+    less[:] = teng.sub(best[..size, :], most) on teng[u]
+    old[:] = teng.exp2(exp2, less, to_exp2) on teng[u]
+    less[:] = teng.sub(top[..size, :], most) on teng[u]
+    new[:] = teng.exp2(exp2, less, to_exp2) on teng[u]
+    best[..size, :] = teng.mul(most, one32) on teng[u]
+    weight[..size, :] = teng.mul(weight[..size, :], old) on teng[u]
+    # Use a free vector unit for the values.
+    let side = (u + units) % 4
+    values[..size, :] = teng.mul(values[..size, :], old) on teng[side]
+    for part in 0..parts {
+        weight[..size, :] = teng.mul_add(share_sums[part][first..+size, ..1], new, weight[..size, :]) on teng[u]
+        values[..size, :] = teng.mul_add(sums[part][first..+size, ..width], new, values[..size, :]) on teng[side]
+    }
+}

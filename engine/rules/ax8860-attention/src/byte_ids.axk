@@ -1,0 +1,29 @@
+# Ids and ramps from a table of byte values.
+const one_scale = conv.scale(1.0)
+const minus_one = teng.fp32(-1.0)
+const one_value = teng.value(1.0)
+const byte_1 = teng.fp32(256.0)
+const byte_2 = teng.fp32(65536.0)
+
+# values[i] = ids[i]. Ids from 2^24 stay large.
+def read_ids(values, src, table, count, unit) {
+    buffer digits bf16[count, 4]
+    f1 = load byte_1
+    f2 = load byte_2
+    f3 = load byte_3
+    let codes = fp4[16 * count] of digits
+    codes[:] = teng.lookup(u8[512] of table, u8[4 * count] of src) on teng[unit]
+    values[:] = teng.mul_add(digits[:, 1..2], f1, digits[:, ..1]) on teng[unit]
+    values[:] = teng.mul_add(digits[:, 2..3], f2, values) on teng[unit]
+    values[:] = teng.mul_add(digits[:, 3..4], f3, values) on teng[unit]
+}
+
+# number[0, i] = i for i in 0..numbers (multiple of 128).
+def count_up(number, table, numbers) {
+    more = load next_128
+    one32 = load unity32
+    number[:, ..128] = teng.mul(bf16[1, 128] of table[..64], one32) on teng[0]
+    for j in 1..numbers / 128 {
+        number[:, 128 * j..+128] = teng.add(number[:, 128 * j - 128..+128], more) on teng[0]
+    }
+}

@@ -15,6 +15,7 @@ mod rope_adj;
 mod rope_tail;
 mod rope_util;
 mod sparse_index;
+mod tiles;
 
 /// Keys of one attention product.
 pub(crate) const PRODUCT_KEYS: usize = 128;
@@ -23,6 +24,8 @@ pub(crate) const BEAT_BYTES: usize = 32;
 /// Common `.axk` includes shared by attention kernels.
 pub(crate) const ATTEND_INCLUDES: &[(&str, &str)] = &[
     ("ids.axk", IDS_AXK),
+    ("byte_ids.axk", include_str!("byte_ids.axk")),
+    ("tiles.axk", include_str!("tiles.axk")),
     ("attend_common.axk", include_str!("attend_common.axk")),
     ("int_math.axk", INT_MATH_AXK),
 ];

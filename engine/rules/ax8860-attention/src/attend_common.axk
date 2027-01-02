@@ -65,32 +65,21 @@ def find_slots(far, used, numbers, row_slots, n_slots, all) {
 }
 
 # reads[s * blocks + b] = 0 if no row of slot s reads a key of block b.
-def find_blocks(reads, firsts, numbers, places, far, blocks, n_slots, all, has_window, is_ring) {
+# Each block has `most` keys. A row reads all keys up to its place.
+def find_blocks(reads, firsts, number, places, far, blocks, n_slots, all, most) {
     one32 = load unity32
     zero = load zero32
-    size = load next_span
+    product = load next_128
     buffer back fp32[blocks, all]
-    firsts[:] = teng.mul(numbers, size) on teng[0]
+    buffer size fp32[1, 1]
+    size[:] = teng.mul(number[:, most / 128..+1], product) on teng[0]
+    firsts[:] = teng.mul(fp32[blocks, 1] of number[0, ..blocks], size) on teng[0]
     back[:] = teng.sub(places, firsts) on teng[0]
-    if is_ring == 1 {
-        m_one = load minus_one
-        n_ring = load neg_ring
-        buffer wrap fp32[blocks, all]
-        wrap[:] = teng.min(back, zero) on teng[0]
-        wrap[:] = teng.max(wrap, m_one) on teng[0]
-        back[:] = teng.mul_add(wrap, n_ring, back) on teng[0]
-    }
     for s in 0..n_slots {
         let unit = s % 4
         buffer hits fp32[blocks, all]
         hits[:] = teng.add(back, far[s..+1, :]) on teng[unit]
         hits[:] = teng.add(hits, one32) on teng[unit]
-        if has_window == 1 {
-            reach = load win_reach
-            buffer near fp32[blocks, all]
-            near[:] = teng.sub(reach, back) on teng[unit]
-            hits[:] = teng.min(hits, near) on teng[unit]
-        }
         hits[:] = teng.max(hits, zero) on teng[unit]
         for g in 0..div_ceil(blocks, 8) {
             let at = min(8 * g, blocks - 2)
@@ -110,6 +99,13 @@ def softmax(shares, top, total, raw, seen, exp2, to_exp2, factor, count, some, u
     p[:] = teng.exp2(exp2, d, to_exp2) on teng[unit]
     total[:] = teng.sum(p) on teng[unit]
     shares[:] = teng.exp2(exp2, d, to_exp2) on teng[unit]
+}
+
+# sums[0] += the other parts
+def add_parts(sums, width, parts) {
+    for part in 1..parts {
+        sums[0][:, ..width] = teng.add(sums[0][:, ..width], sums[part][:, ..width]) on teng[1]
+    }
 }
 
 # Add the results of a segment to those of the segments before it.
@@ -184,9 +180,7 @@ def sv_merge(best, weight, values, shares, columns, top, total, exp2, to_exp2, o
             }
         }
     }
-    for part in 1..parts {
-        sums[0][:, ..v_w] = teng.add(sums[0][:, ..v_w], sums[part][:, ..v_w]) on teng[1]
-    }
+    add_parts(sums, v_w, parts)
     merge(best, weight, values, top, total, sums[0][:, ..v_w], exp2, to_exp2, one32, lines)
 }
 
