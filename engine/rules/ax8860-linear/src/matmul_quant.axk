@@ -17,7 +17,11 @@ param buffers = 8
 param pass_in = 1024
 param joined = 1
 param ahead = 6
-param raw_ring = 6
+param raw_ring = 4
+param out_ring = 4
+param k_splits = 1 in [1, 2, 4]
+param split_rows = 0 in [0, 1]
+param dual_x = 1 in [0, 1]
 
 include "constants"
 
@@ -26,6 +30,8 @@ cores n_cores
 let group = 32 * (format < 3) + 16 * (format == 3)
 let header = 128 * (format > 1)
 let products = div_ceil(outputs, 128)
+let total_jobs = batches * products
+let flat = (batches > 1 || split_rows == 1)
 let max_pass = min(pass_in, inputs)
 let parts = div_ceil(inputs, pass_in)
 let loads = div_ceil(parts, joined)
@@ -34,12 +40,18 @@ let min_t = 16 * (format < 3) + 32 * (format == 3)
 let s_cap = max(min_t, max_pass / group)
 let ls_cap = max(load_in / group, (min(parts, joined) - 1) * (pass_in / group) + min_t)
 let p_scale_bytes = 128 * (format != 2) + 512 * (format == 2)
-let raws = min(each, raw_ring) * (format == 3) + (format != 3)
+let out_slots = min(each, out_ring)
+let raws = min(each, raw_ring) * (format == 3 && k_splits == 1) + (format != 3 || k_splits > 1)
+let prep_ring = min(buffers, 8 / k_splits)
+let prep_slots = buffers * (k_splits == 1) + prep_ring * k_splits * (k_splits > 1)
+let max_sub_parts = div_ceil(parts, k_splits)
+let p_slots = out_slots * k_splits * (max_sub_parts > 1) + (max_sub_parts == 1)
 
 assert outputs >= 1, "outputs must be positive"
 assert (format == 2 && inputs % 32 == 0) || (format != 2 && inputs % 64 == 0), "inputs must align to weight line"
-assert products >= cores, "each core must have a product"
+assert (split_rows == 0 && total_jobs >= cores) || (split_rows == 1 && batch >= cores), "each core must have work"
 assert ahead < buffers, "ahead needs buffers"
+assert k_splits == 1 || (loads == 1 && parts >= k_splits), "k_splits needs full K in OCM"
 
 if fp32_inputs == 1 {
     input a fp32[batches * batch, inputs]
@@ -57,8 +69,8 @@ if fp32_results == 1 {
 
 const unity32 = teng.fp32(1.0)
 
-def run_conv(dst, xs, wf, prms, part, p, unit) {
-    if parts == 1 {
+def run_conv(dst, xs, wf, prms, part, sub_p, sub_n, unit) {
+    if sub_n == 1 {
         if format == 1 {
             dst[:] = conv.mxfp4(xs, wf, prms) on conv[unit]
         }
@@ -69,7 +81,7 @@ def run_conv(dst, xs, wf, prms, part, p, unit) {
             dst[:] = conv.nvfp4(xs, wf, prms) on conv[unit]
         }
     } else {
-        if p == 0 {
+        if sub_p == 0 {
             if format == 1 {
                 part[:] = conv.mxfp4.first(xs, wf, prms) on conv[unit]
             }
@@ -80,7 +92,7 @@ def run_conv(dst, xs, wf, prms, part, p, unit) {
                 part[:] = conv.nvfp4.first(xs, wf, prms) on conv[unit]
             }
         }
-        if p > 0 && p < parts - 1 {
+        if sub_p > 0 && sub_p < sub_n - 1 {
             if format == 1 {
                 part[:] = conv.mxfp4.middle(xs, wf, prms) on conv[unit]
             }
@@ -91,7 +103,7 @@ def run_conv(dst, xs, wf, prms, part, p, unit) {
                 part[:] = conv.nvfp4.middle(xs, wf, prms) on conv[unit]
             }
         }
-        if p == parts - 1 {
+        if sub_p == sub_n - 1 {
             if format == 1 {
                 dst[:] = conv.mxfp4.last(xs, wf, prms, part) on conv[unit]
             }
@@ -105,7 +117,40 @@ def run_conv(dst, xs, wf, prms, part, p, unit) {
     }
 }
 
-def compute_loop(b, first, count, x, raw_tile, out_tile, partial, ts_line, weights, scales, long, turned, packed, wide_s, params, tbl, one32, from, to) {
+def prep_scales(scales_buf, long_slot, turned_slot, packed_slot, wide_slot, params_slot, tbl, one32, s_local_of, s_line, t_cols, unit) {
+    if format == 1 {
+        long_slot[:, ..4 * t_cols] = teng.lookup(u8[512] of tbl, scales_buf[:, s_local_of..+t_cols]) on teng[unit]
+        let src = fp8[128, 2 * s_cap] of long_slot
+        for c in 0..div_ceil(t_cols, 16) {
+            let col0 = 2 * min(16 * c, t_cols - 16)
+            turned_slot[col0..+32, :] = dau.transpose(src[:, col0..+32]) on dau[unit]
+        }
+        let pairs = u8[s_cap, 128, 2] of turned_slot
+        packed_slot[..s_line, :, :] = dau.pack(pairs[..s_line, :, ..1]) on dau[unit]
+        params_slot[..512 + 128 * s_line] = dau.add_zeros(u8[128 * s_line] of packed_slot[..s_line, :, :]) on dau[unit]
+    }
+    if format == 2 {
+        long_slot[:, ..4 * t_cols] = teng.lookup(u8[512] of tbl, scales_buf[:, s_local_of..+t_cols]) on teng[unit]
+        let src = fp8[128, 2 * s_cap] of long_slot
+        for c in 0..div_ceil(t_cols, 16) {
+            let col0 = 2 * min(16 * c, t_cols - 16)
+            turned_slot[col0..+32, :] = dau.transpose(src[:, col0..+32]) on dau[unit]
+        }
+        let bf = bf16[s_cap, 128] of turned_slot
+        wide_slot[..s_line, :] = teng.mul(bf[..s_line, :], one32) on teng[unit]
+        params_slot[..512 + 512 * s_line] = dau.add_zeros(u8[512 * s_line] of wide_slot[..s_line, :]) on dau[unit]
+    }
+    if format == 3 {
+        let src = fp8[128, ls_cap] of scales_buf
+        for c in 0..div_ceil(t_cols, 32) {
+            let col0 = min(32 * c, t_cols - 32)
+            turned_slot[col0..+32, :] = dau.transpose(src[:, s_local_of + col0..+32]) on dau[unit]
+        }
+        params_slot[..512 + 128 * s_line] = dau.add_zeros(u8[128 * s_line] of turned_slot[..s_line, :]) on dau[unit]
+    }
+}
+
+def compute_loop(b_lo, job_start, row_off, count, x, raw_tile, out_tile, partial, split_out, ts_line, weights, scales, long, turned, packed, wide_s, params, tbl, one32, from, to) {
     let batch_bytes = stored_outputs * (code_row + scale_row)
     let all_codes = batches * stored_outputs * code_row
     let all_scales = batches * stored_outputs * scale_row
@@ -115,7 +160,10 @@ def compute_loop(b, first, count, x, raw_tile, out_tile, partial, ts_line, weigh
             let line = min(pass_in * joined, inputs - of)
             let s_of = of / group
             let s_line = line / group
-            let row = 128 * (step / loads * cores + core)
+            let si = step / loads
+            let job = (si * cores + core) * (flat == 0) + (job_start + si) * (flat == 1)
+            let b = job / products
+            let row = 128 * (job % products)
             let width = min(128, outputs - row)
             let buf = step % buffers
             if format == 1 {
@@ -141,69 +189,86 @@ def compute_loop(b, first, count, x, raw_tile, out_tile, partial, ts_line, weigh
             let now = step - ahead
             let i = now / loads
             let buf = now % buffers
-            let unit = i % 4
-            let row = 128 * (i * cores + core)
+            let job = (i * cores + core) * (flat == 0) + (job_start + i) * (flat == 1)
+            let b = job / products
+            let row = 128 * (job % products)
             let width = min(128, outputs - row)
-            let part_from = (now % loads) * joined
-            for p in part_from..min(parts, part_from + joined) {
-                let local_p = p - part_from
-                let of = pass_in * p
-                let line = min(pass_in, inputs - of)
-                let local_of = pass_in * local_p
-                let s_local_of = local_of / group
-                let s_line = line / group
-                let t_cols = max(min_t, s_line)
-                if format == 1 {
-                    long[buf][:, ..4 * t_cols] = teng.lookup(u8[512] of tbl, scales[buf][:, s_local_of..+t_cols]) on teng[unit]
-                    let src = fp8[128, 2 * s_cap] of long[buf]
-                    for c in 0..div_ceil(t_cols, 16) {
-                        let col0 = 2 * min(16 * c, t_cols - 16)
-                        turned[buf][col0..+32, :] = dau.transpose(src[:, col0..+32]) on dau[unit]
+            let first = b * batch + row_off
+            if k_splits == 1 {
+                let unit = i % 4
+                let os = i % out_slots
+                let part_from = (now % loads) * joined
+                for p in part_from..min(parts, part_from + joined) {
+                    let local_p = p - part_from
+                    let of = pass_in * p
+                    let line = min(pass_in, inputs - of)
+                    let local_of = pass_in * local_p
+                    let s_local_of = local_of / group
+                    let s_line = line / group
+                    let t_cols = max(min_t, s_line)
+                    prep_scales(scales[buf], long[buf], turned[buf], packed[buf], wide_s[buf], params[buf], tbl, one32, s_local_of, s_line, t_cols, unit)
+                    let xs = x[b - b_lo, :, of..+line]
+                    let wf = weights[buf][:, local_of..+line]
+                    let prms = params[buf][..512 + p_scale_bytes * s_line]
+                    if format == 3 {
+                        run_conv(raw_tile[i % raws], xs, wf, prms, partial[os % p_slots], p, parts, unit)
+                        if p == parts - 1 {
+                            out_tile[os][:] = teng.mul(raw_tile[i % raws], ts_line[:, ..1]) on teng[unit]
+                            out[first..+count, row..+width] = store out_tile[os][:, ..width] on sdma[i % 2]
+                        }
+                    } else {
+                        run_conv(out_tile[os], xs, wf, prms, partial[os % p_slots], p, parts, unit)
+                        if p == parts - 1 {
+                            out[first..+count, row..+width] = store out_tile[os][:, ..width] on sdma[i % 2]
+                        }
                     }
-                    let pairs = u8[s_cap, 128, 2] of turned[buf]
-                    packed[buf][..s_line, :, :] = dau.pack(pairs[..s_line, :, ..1]) on dau[unit]
-                    params[buf][..512 + 128 * s_line] = dau.add_zeros(u8[128 * s_line] of packed[buf][..s_line, :, :]) on dau[unit]
                 }
-                if format == 2 {
-                    long[buf][:, ..4 * t_cols] = teng.lookup(u8[512] of tbl, scales[buf][:, s_local_of..+t_cols]) on teng[unit]
-                    let src = fp8[128, 2 * s_cap] of long[buf]
-                    for c in 0..div_ceil(t_cols, 16) {
-                        let col0 = 2 * min(16 * c, t_cols - 16)
-                        turned[buf][col0..+32, :] = dau.transpose(src[:, col0..+32]) on dau[unit]
+            } else {
+                let os = i % out_slots
+                let base_sp = os * k_splits
+                for ks in 0..k_splits {
+                    let p_lo = ks * parts / k_splits
+                    let p_hi = (ks + 1) * parts / k_splits
+                    let sub_n = p_hi - p_lo
+                    let unit = (i * k_splits + i / (4 / k_splits) + ks) % 4
+                    let pslot = (i % prep_ring) * k_splits + ks
+                    for p in p_lo..p_hi {
+                        let of = pass_in * p
+                        let line = min(pass_in, inputs - of)
+                        let s_local_of = of / group
+                        let s_line = line / group
+                        let t_cols = max(min_t, s_line)
+                        prep_scales(scales[buf], long[pslot], turned[pslot], packed[pslot], wide_s[pslot], params[pslot], tbl, one32, s_local_of, s_line, t_cols, unit)
+                        let xs = x[b - b_lo, :, of..+line]
+                        let wf = weights[buf][:, of..+line]
+                        let prms = params[pslot][..512 + p_scale_bytes * s_line]
+                        run_conv(split_out[base_sp + ks], xs, wf, prms, partial[(base_sp + ks) % p_slots], p - p_lo, sub_n, unit)
                     }
-                    let bf = bf16[s_cap, 128] of turned[buf]
-                    wide_s[buf][..s_line, :] = teng.mul(bf[..s_line, :], one32) on teng[unit]
-                    params[buf][..512 + 512 * s_line] = dau.add_zeros(u8[512 * s_line] of wide_s[buf][..s_line, :]) on dau[unit]
                 }
-                if format == 3 {
-                    let src = fp8[128, ls_cap] of scales[buf]
-                    for c in 0..div_ceil(t_cols, 32) {
-                        let col0 = min(32 * c, t_cols - 32)
-                        turned[buf][col0..+32, :] = dau.transpose(src[:, s_local_of + col0..+32]) on dau[unit]
-                    }
-                    params[buf][..512 + 128 * s_line] = dau.add_zeros(u8[128 * s_line] of turned[buf][..s_line, :]) on dau[unit]
-                }
-                let xs = x[:, of..+line]
-                let wf = weights[buf][:, local_of..+line]
-                let prms = params[buf][..512 + p_scale_bytes * s_line]
-                if format == 3 {
-                    run_conv(raw_tile[i % raws], xs, wf, prms, partial[i % each], p, unit)
-                    if p == parts - 1 {
-                        out_tile[i % each][:] = teng.mul(raw_tile[i % raws], ts_line[:, ..1]) on teng[unit]
-                        out[first..+count, row..+width] = store out_tile[i % each][:, ..width] on sdma[i % 2]
+                if k_splits == 2 {
+                    if format == 3 {
+                        split_out[base_sp][:] = teng.add(split_out[base_sp], split_out[base_sp + 1]) on teng[i % 4]
+                        out_tile[os][:] = teng.mul(split_out[base_sp], ts_line[:, ..1]) on teng[i % 4]
+                    } else {
+                        out_tile[os][:] = teng.add(split_out[base_sp], split_out[base_sp + 1]) on teng[i % 4]
                     }
                 } else {
-                    run_conv(out_tile[i % each], xs, wf, prms, partial[i % each], p, unit)
-                    if p == parts - 1 {
-                        out[first..+count, row..+width] = store out_tile[i % each][:, ..width] on sdma[i % 2]
+                    split_out[base_sp][:] = teng.add(split_out[base_sp], split_out[base_sp + 1]) on teng[(i * 2) % 4]
+                    split_out[base_sp + 2][:] = teng.add(split_out[base_sp + 2], split_out[base_sp + 3]) on teng[(i * 2 + 1) % 4]
+                    if format == 3 {
+                        split_out[base_sp][:] = teng.add(split_out[base_sp], split_out[base_sp + 2]) on teng[i % 4]
+                        out_tile[os][:] = teng.mul(split_out[base_sp], ts_line[:, ..1]) on teng[i % 4]
+                    } else {
+                        out_tile[os][:] = teng.add(split_out[base_sp], split_out[base_sp + 2]) on teng[i % 4]
                     }
                 }
+                out[first..+count, row..+width] = store out_tile[os][:, ..width] on sdma[i % 2]
             }
         }
     }
 }
 
-def with_weights(b, first, count, x, out_tile, partial, from, to) {
+def with_weights(b_lo, job_start, row_off, count, x, out_tile, partial, split_out, from, to) {
     one32 = load unity32
     tbl = load scale_table
     buffer ts_line fp32[1, 8]
@@ -211,57 +276,89 @@ def with_weights(b, first, count, x, out_tile, partial, from, to) {
         let ts_dram = fp32[1, 8] of w[32..+32]
         ts_line[:] = load ts_dram on sdma[0]
     }
-    let raw_rows = count * (format == 3) + (format != 3)
+    let raw_rows = count * (format == 3 && k_splits == 1) + (format != 3 || k_splits > 1)
     buffer raw_tile[raws] fp32[raw_rows, 128]
     buffer scales[buffers] u8[128, ls_cap]
     let t_rows = s_cap * (1 + (format < 3))
-    buffer turned[buffers] fp8[t_rows, 128]
-    buffer params[buffers] u8[512 + p_scale_bytes * (max_pass / group)]
+    buffer turned[prep_slots] fp8[t_rows, 128]
+    buffer params[prep_slots] u8[512 + p_scale_bytes * (max_pass / group)]
     let long_cols = 4 * s_cap * (format < 3) + 4 * (format == 3)
-    buffer long[buffers] fp4[128, long_cols]
+    buffer long[prep_slots] fp4[128, long_cols]
     let pack_rows = s_cap * (format == 1) + (format != 1)
-    buffer packed[buffers] u8[pack_rows, 128, 1]
+    buffer packed[prep_slots] u8[pack_rows, 128, 1]
     let wide_rows = (max_pass / group) * (format == 2) + (format != 2)
-    buffer wide_s[buffers] fp32[wide_rows, 128]
+    buffer wide_s[prep_slots] fp32[wide_rows, 128]
     if format == 2 {
         buffer weights[buffers] fp8[128, load_in]
-        compute_loop(b, first, count, x, raw_tile, out_tile, partial, ts_line, weights, scales, long, turned, packed, wide_s, params, tbl, one32, from, to)
+        compute_loop(b_lo, job_start, row_off, count, x, raw_tile, out_tile, partial, split_out, ts_line, weights, scales, long, turned, packed, wide_s, params, tbl, one32, from, to)
     } else {
         buffer weights[buffers] fp4[128, load_in]
-        compute_loop(b, first, count, x, raw_tile, out_tile, partial, ts_line, weights, scales, long, turned, packed, wide_s, params, tbl, one32, from, to)
+        compute_loop(b_lo, job_start, row_off, count, x, raw_tile, out_tile, partial, split_out, ts_line, weights, scales, long, turned, packed, wide_s, params, tbl, one32, from, to)
     }
 }
 
-let own = div_ceil(products - core, cores)
-for b in 0..batches {
-    for block in 0..div_ceil(batch, rows) {
-        for turn in 0..div_ceil(own, each) {
-            segment {
-                let first = b * batch + block * rows
-                let count = min(rows, batch - block * rows)
-                buffer x bf16[count, inputs]
-                if fp32_inputs == 1 {
-                    wide = load a[first..+count, :]
-                    one32 = load unity32
-                    let w_parts = div_ceil(inputs, 384)
+let job_start = (core * total_jobs / cores) * (batches > 1 && split_rows == 0)
+let own = div_ceil(products - core, cores) * (flat == 0) + ((core + 1) * total_jobs / cores - job_start) * (batches > 1 && split_rows == 0) + total_jobs * (split_rows == 1)
+let row_start = (core * batch / cores) * (split_rows == 1)
+let row_own = ((core + 1) * batch / cores - row_start) * (split_rows == 1) + batch * (split_rows == 0)
+for block in 0..div_ceil(row_own, rows) {
+    let row_off = row_start + block * rows
+    let count = min(rows, row_own - block * rows)
+    for turn in 0..div_ceil(own, each) {
+        let i_from = turn * each
+        let i_to = min(own, (turn + 1) * each)
+        let first_job = (i_from * cores + core) * (flat == 0) + (job_start + i_from) * (flat == 1)
+        let last_job = ((i_to - 1) * cores + core) * (flat == 0) + (job_start + i_to - 1) * (flat == 1)
+        let b_lo = first_job / products
+        let b_hi = last_job / products + 1
+        let b_cnt = b_hi - b_lo
+        segment {
+            buffer x bf16[b_cnt, count, inputs]
+            if fp32_inputs == 1 {
+                one32 = load unity32
+                let w_parts = div_ceil(inputs, 384)
+                let w_slots = min(b_cnt, 2)
+                buffer wide[w_slots] fp32[count, inputs]
+                for bi in 0..b_cnt {
+                    let first = (b_lo + bi) * batch + row_off
+                    let ws = bi % w_slots
+                    if dual_x == 1 && count >= 2 {
+                        let half = count / 2
+                        wide[ws][..half, :] = load a[first..+half, :] on sdma[0]
+                        wide[ws][half.., :] = load a[first + half..+count - half, :] on sdma[1]
+                    } else {
+                        wide[ws][:] = load a[first..+count, :] on sdma[bi % 2]
+                    }
                     for j in 0..w_parts {
                         let of = 384 * j..+min(384, inputs - 384 * j)
-                        x[:, of] = teng.mul(wide[:, of], one32) on teng[j % 4]
+                        x[bi, :, of] = teng.mul(wide[ws][:, of], one32) on teng[j % 4]
                     }
-                } else {
-                    x[:] = load a[first..+count, :]
                 }
-                let from = turn * each * loads
-                let to = min(own, (turn + 1) * each) * loads
-                let p_rows = div_ceil(count, 8) * 8 * (parts > 1) + (parts == 1)
-                buffer partial[each] fp32[p_rows, 128]
-                if fp32_results == 1 {
-                    buffer out_tile[each] fp32[count, 128]
-                    with_weights(b, first, count, x, out_tile, partial, from, to)
-                } else {
-                    buffer out_tile[each] bf16[count, 128]
-                    with_weights(b, first, count, x, out_tile, partial, from, to)
+            } else {
+                for bi in 0..b_cnt {
+                    let first = (b_lo + bi) * batch + row_off
+                    if dual_x == 1 && count >= 2 {
+                        let half = count / 2
+                        x[bi, ..half, :] = load a[first..+half, :] on sdma[0]
+                        x[bi, half.., :] = load a[first + half..+count - half, :] on sdma[1]
+                    } else {
+                        x[bi, :, :] = load a[first..+count, :] on sdma[bi % 2]
+                    }
                 }
+            }
+            let from = i_from * loads
+            let to = i_to * loads
+            let p_rows = div_ceil(count, 8) * 8 * (max_sub_parts > 1) + (max_sub_parts == 1)
+            buffer partial[p_slots] fp32[p_rows, 128]
+            let split_rows_sz = count * (k_splits > 1) + (k_splits == 1)
+            let split_slots = out_slots * k_splits * (k_splits > 1) + (k_splits == 1)
+            buffer split_out[split_slots] fp32[split_rows_sz, 128]
+            if fp32_results == 1 {
+                buffer out_tile[out_slots] fp32[count, 128]
+                with_weights(b_lo, job_start, row_off, count, x, out_tile, partial, split_out, from, to)
+            } else {
+                buffer out_tile[out_slots] bf16[count, 128]
+                with_weights(b_lo, job_start, row_off, count, x, out_tile, partial, split_out, from, to)
             }
         }
     }

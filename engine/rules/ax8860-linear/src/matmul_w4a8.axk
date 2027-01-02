@@ -15,11 +15,15 @@ param buffers = 6
 param pass_in = 1024
 param joined = 1
 param ahead = 4
+param out_ring = 4
+param split_rows = 0 in [0, 1]
 
 cores n_cores
 
 let header = 128
 let products = div_ceil(outputs, 128)
+let prod_stride = cores * (split_rows == 0) + (split_rows == 1)
+let prod_off = core * (split_rows == 0)
 let tiles = div_ceil(stored_outputs, 128)
 let groups = inputs / 128
 let max_pass = min(pass_in, inputs)
@@ -29,7 +33,7 @@ let load_in = min(pass_in * joined, inputs)
 
 assert inputs % 128 == 0 && outputs >= 1, "inputs must align to 128 and outputs must be positive"
 assert pass_in % 128 == 0 && pass_in >= 128 && pass_in <= 1536, "pass_in must align to 128"
-assert products >= cores, "each core must have a product"
+assert (split_rows == 0 && products >= cores) || (split_rows == 1 && batch >= cores), "each core must have work"
 assert ahead < buffers, "ahead needs buffers"
 
 if fp32_inputs == 1 {
@@ -59,7 +63,7 @@ def quantize_rows(x_s8, row_scale, first, count) {
     qmax = load max_q
     bias = load magic
     let q_cap = min(count, 8)
-    let slots = 1 + (count > 8)
+    let slots = min(div_ceil(count, 8), 4)
     buffer xf[slots] fp32[q_cap, inputs]
     buffer tmp[slots] fp32[q_cap, inputs]
     buffer amax[slots] fp32[q_cap, 1]
@@ -121,7 +125,7 @@ def run_conv(dst, xs, wf, prms, part, p, unit) {
     }
 }
 
-def compute_loop(b, first, count, x_s8, row_scale, raw, out_tile, partial, from, to) {
+def compute_loop(b, first, count, x_s8, row_scale, raw, out_tile, partial, out_slots, from, to) {
     let c_dram = s4[batches, stored_outputs, inputs] of w[header..+code_bytes]
     let s_dram = fp8[batches, tiles, groups, 128] of w[header + code_bytes..+scale_bytes]
     buffer weights[buffers] s4[128, load_in]
@@ -133,7 +137,7 @@ def compute_loop(b, first, count, x_s8, row_scale, raw, out_tile, partial, from,
             let line = min(pass_in * joined, inputs - of)
             let g0 = of / 128
             let gn = line / 128
-            let tile = step / loads * cores + core
+            let tile = step / loads * prod_stride + prod_off
             let row = 128 * tile
             let width = min(128, outputs - row)
             let buf = step % buffers
@@ -143,9 +147,10 @@ def compute_loop(b, first, count, x_s8, row_scale, raw, out_tile, partial, from,
         if step >= from + ahead {
             let now = step - ahead
             let i = now / loads
+            let os = i % out_slots
             let buf = now % buffers
             let unit = i % 4
-            let row = 128 * (i * cores + core)
+            let row = 128 * (i * prod_stride + prod_off)
             let width = min(128, outputs - row)
             let part_from = (now % loads) * joined
             for p in part_from..min(parts, part_from + joined) {
@@ -156,10 +161,10 @@ def compute_loop(b, first, count, x_s8, row_scale, raw, out_tile, partial, from,
                 let g_local = local_of / 128
                 let gn = line / 128
                 params[buf][..512 + line] = dau.add_zeros(u8[line] of scales[buf][g_local..+gn, :]) on dau[unit]
-                run_conv(raw[i % each], x_s8[:, of..+line], weights[buf][:, local_of..+line], params[buf][..512 + line], partial[i % each], p, unit)
+                run_conv(raw[os], x_s8[:, of..+line], weights[buf][:, local_of..+line], params[buf][..512 + line], partial[os], p, unit)
                 if p == parts - 1 {
-                    out_tile[i % each][:] = teng.mul(raw[i % each], row_scale) on teng[unit]
-                    out[first..+count, row..+width] = store out_tile[i % each][:, ..width] on sdma[i % 2]
+                    out_tile[os][:] = teng.mul(raw[os], row_scale) on teng[unit]
+                    out[first..+count, row..+width] = store out_tile[os][:, ..width] on sdma[i % 2]
                 }
             }
         }
@@ -167,23 +172,26 @@ def compute_loop(b, first, count, x_s8, row_scale, raw, out_tile, partial, from,
 }
 
 def run_turn(b, first, count, x_s8, row_scale, from, to) {
+    let out_slots = min(each, out_ring)
     let p_rows = div_ceil(count, 8) * 8 * (parts > 1) + (parts == 1)
-    buffer partial[each] fp32[p_rows, 128]
-    buffer raw[each] fp32[count, 128]
+    buffer partial[out_slots] fp32[p_rows, 128]
+    buffer raw[out_slots] fp32[count, 128]
     if fp32_results == 1 {
-        buffer out_tile[each] fp32[count, 128]
-        compute_loop(b, first, count, x_s8, row_scale, raw, out_tile, partial, from, to)
+        buffer out_tile[out_slots] fp32[count, 128]
+        compute_loop(b, first, count, x_s8, row_scale, raw, out_tile, partial, out_slots, from, to)
     } else {
-        buffer out_tile[each] bf16[count, 128]
-        compute_loop(b, first, count, x_s8, row_scale, raw, out_tile, partial, from, to)
+        buffer out_tile[out_slots] bf16[count, 128]
+        compute_loop(b, first, count, x_s8, row_scale, raw, out_tile, partial, out_slots, from, to)
     }
 }
 
-let own = div_ceil(products - core, cores)
+let own = div_ceil(products - prod_off, prod_stride)
+let row_start = (core * batch / cores) * (split_rows == 1)
+let row_own = ((core + 1) * batch / cores - row_start) * (split_rows == 1) + batch * (split_rows == 0)
 for b in 0..batches {
-    for block in 0..div_ceil(batch, rows) {
-        let first = b * batch + block * rows
-        let count = min(rows, batch - block * rows)
+    for block in 0..div_ceil(row_own, rows) {
+        let first = b * batch + row_start + block * rows
+        let count = min(rows, row_own - block * rows)
         if own > each {
             segment {
                 keep buffer x_s8 s8[count, inputs]

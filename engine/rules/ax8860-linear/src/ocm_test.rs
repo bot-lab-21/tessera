@@ -1,5 +1,5 @@
-use crate::cost::SIM_COST;
-use crate::matmul::{CostCtx, JOB_OUTPUTS, Kind};
+use crate::cost::{CostCtx, PlanCfg, SIM_COST};
+use crate::matmul::{JOB_OUTPUTS, Kind};
 use npu_tinyc::compile::Source;
 
 const PROGRAMS_START: usize = 0xbc00;
@@ -45,24 +45,26 @@ fn actual_main_ocm(kind: Kind, defs: &[String]) -> usize {
 #[test]
 fn ocm_budget_matches_compiler() {
     let cases = [
-        (Kind::Bf16, false, false, 2048, 8, 1, 384, 6, 8, 4),
-        (Kind::Bf16, false, false, 2048, 8, 64, 384, 6, 4, 4),
-        (Kind::Bf16, false, false, 256, 8, 64, 256, 1, 4, 4),
-        (Kind::Bf16, true, true, 1024, 4, 64, 256, 4, 2, 4),
-        (Kind::Mxfp8p, false, false, 2048, 8, 1, 512, 4, 8, 6),
-        (Kind::Mxfp8p, false, false, 512, 8, 64, 512, 1, 4, 4),
-        (Kind::Mxfp8p, false, false, 2048, 8, 256, 512, 1, 4, 4),
-        (Kind::Mxfp8p, true, true, 1024, 4, 64, 512, 2, 4, 4),
-        (Kind::Mxfp4p, false, false, 2048, 8, 1, 1024, 2, 8, 6),
-        (Kind::Mxfp4p, false, false, 2048, 8, 256, 1024, 2, 4, 4),
-        (Kind::Nvfp4p, false, false, 2048, 8, 256, 1024, 2, 8, 4),
-        (Kind::Nvfp4p, true, true, 2048, 8, 64, 1024, 1, 8, 4),
-        (Kind::W4a8p, false, false, 2048, 8, 1, 1024, 2, 8, 6),
-        (Kind::W4a8p, false, false, 2048, 8, 256, 1024, 2, 4, 4),
-        (Kind::W4a8p, false, false, 2048, 8, 256, 1024, 2, 8, 4),
-        (Kind::W4a8p, true, true, 2048, 8, 64, 1024, 1, 4, 4),
+        (Kind::Bf16, false, false, 2048, 8, 1, 384, 6, 8, 4, 1),
+        (Kind::Bf16, false, false, 2048, 8, 64, 384, 6, 4, 4, 1),
+        (Kind::Bf16, false, false, 256, 8, 64, 256, 1, 4, 4, 1),
+        (Kind::Bf16, true, true, 1024, 4, 64, 256, 4, 2, 4, 1),
+        (Kind::Mxfp8p, false, false, 2048, 8, 1, 512, 4, 8, 6, 1),
+        (Kind::Mxfp8p, false, false, 512, 8, 64, 512, 1, 4, 4, 1),
+        (Kind::Mxfp8p, false, false, 2048, 8, 256, 512, 1, 4, 4, 1),
+        (Kind::Mxfp8p, true, true, 1024, 4, 64, 512, 2, 4, 4, 1),
+        (Kind::Mxfp4p, false, false, 2048, 8, 1, 1024, 2, 8, 6, 1),
+        (Kind::Mxfp4p, false, false, 2048, 8, 256, 1024, 2, 4, 4, 1),
+        (Kind::Nvfp4p, false, false, 2048, 8, 256, 1024, 2, 8, 4, 1),
+        (Kind::Nvfp4p, true, true, 2048, 8, 64, 1024, 1, 8, 4, 1),
+        (Kind::W4a8p, false, false, 2048, 8, 1, 1024, 2, 8, 6, 1),
+        (Kind::W4a8p, false, false, 2048, 8, 256, 1024, 2, 4, 4, 1),
+        (Kind::W4a8p, false, false, 2048, 8, 256, 1024, 2, 8, 4, 1),
+        (Kind::W4a8p, true, true, 2048, 8, 64, 1024, 1, 4, 4, 1),
+        (Kind::Mxfp8p, false, false, 2048, 8, 1, 512, 4, 8, 6, 4),
+        (Kind::Nvfp4p, false, false, 2048, 8, 1, 512, 4, 8, 6, 4),
     ];
-    for (kind, fi, fo, k, prods, rows, pass_in, joined, each, bufs) in cases {
+    for (kind, fi, fo, k, prods, rows, pass_in, joined, each, bufs, ks) in cases {
         let out = prods * JOB_OUTPUTS;
         let mut defs: Vec<String> = [
             ("n_cores", 1),
@@ -78,6 +80,7 @@ fn ocm_budget_matches_compiler() {
             ("buffers", bufs),
             ("ahead", bufs - 1),
             ("joined", joined),
+            ("out_ring", 4),
             (kind.pass_key(), pass_in),
         ]
         .iter()
@@ -86,13 +89,17 @@ fn ocm_budget_matches_compiler() {
         if let Some(fmt) = kind.quant_format() {
             defs.push(format!("format={fmt}"));
             defs.push("raw_ring=6".into());
+            defs.push(format!("k_splits={ks}"));
         }
         let ctx = CostCtx {
             sim: SIM_COST,
             kind,
             fp32_inputs: fi,
             fp32_results: fo,
+            dual_x: true,
             cores: 1,
+            batches: 1,
+            out_products: prods,
             m: rows,
             k,
             products: prods,
@@ -100,8 +107,8 @@ fn ocm_budget_matches_compiler() {
             seg_cycles: 512.0,
             load_cycles: 192.0,
         };
-        let est = ctx.ocm_used(pass_in, rows, joined, each, bufs);
-        let actual = actual_main_ocm(kind, &defs);
+        let plan = PlanCfg::for_test(pass_in, rows, joined, each, bufs, ks);
+        let (est, actual) = (ctx.ocm_used(plan), actual_main_ocm(kind, &defs));
         assert!(
             est <= actual + SMALL_POOL + PB_STEP,
             "{}: {est} > {actual}",

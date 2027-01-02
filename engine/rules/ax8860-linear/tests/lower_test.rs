@@ -8,17 +8,24 @@ use tessera_graph::{DimName::Rows, *};
 use tessera_lower::{Pins, form::BF16_FORM, form::named, lower};
 use tessera_testkit::graphs::{chain, dense, moe_layer, push_node};
 
-fn check(g: &Graph, pins: Pins, m: u64, scale: f32, rules: &[&str], lim: f64) {
+fn check_knobs(g: &Graph, pins: Pins, m: u64, scale: f32, knobs: &str, rules: &[&str], lim: f64) {
     let mut p = Parity::new(g, pins);
     p.scale_weights(scale);
+    for k in knobs.split_whitespace() {
+        p.device.knobs.parse(&format!("ax8860_matmul:{k}")).unwrap();
+    }
     let x = p.inputs(&[(Rows, m)]);
     assert!(p.step(&[(Rows, m)], &x, rules) < lim);
 }
 
-fn sim_cycles(form: &str, m: u64, k: u64, n: u64) -> f64 {
-    let g = chain(&[Dim::bounded(Rows, 64)], k, n, 1);
-    let dev = device(Pins::all(named(form).unwrap()).activations(BF16_FORM));
-    let plan = lower(&g, 0, &[(Rows, m)], &dev).unwrap();
+fn check(g: &Graph, pins: Pins, m: u64, scale: f32, rules: &[&str], lim: f64) {
+    check_knobs(g, pins, m, scale, "", rules, lim);
+}
+
+fn sim_cycles(form: &str, m: u64, k: u64, n: u64, kv: &str) -> f64 {
+    let mut dev = device(Pins::all(named(form).unwrap()).activations(BF16_FORM));
+    dev.knobs.parse(kv).unwrap();
+    let plan = lower(&dense(m.max(64), k, n, 0), 0, &[(Rows, m)], &dev).unwrap();
     plan.steps[0].kernel.load(m as usize).unwrap().trip.float
 }
 
@@ -68,6 +75,15 @@ fn bf16_kernels_multiply() {
         let g = dense(64, 256, n, 0);
         check(&g, bf16_pins(), m, 1.0, &["ax8860_matmul"], 4e-3);
     }
+    check_knobs(
+        &dense(64, 1024, 512, 0),
+        bf16_pins(),
+        8,
+        1.0,
+        "most=256 out_ring=2 split_rows=2",
+        &["ax8860_matmul"],
+        4e-3,
+    );
     // An output head with more than 512 MB of weights.
     let head = dense(64, 2560, 151_936, 0);
     assert!(lower(&head, 0, &[(Rows, 1)], &device(bf16_pins())).is_ok());
@@ -96,27 +112,59 @@ fn quant_kernels_multiply() {
     let bg = matmul_graph(&[3, 0, 256], &[3, 144, 256], &[3, 0, 144], true);
     let rg = matmul_graph(&[2, 0, 256], &[256, 256], &[2, 0, 128], true);
     let ks = "most=256 joined=2 bf16_buffers=2 bf16_ahead=1 buffers=2 ahead=1 \
-              fp4_pass_in=512 fp8_pass_in=512 w4a8_buffers=2 w4a8_ahead=1 w4a8_pass_in=256";
+              fp4_pass_in=512 fp8_pass_in=512 w4a8_buffers=2 w4a8_ahead=1 w4a8_pass_in=256 \
+              out_ring=2 split_rows=2 dual_x=1";
     for form in ["bf16", "mxfp4p", "mxfp8p", "nvfp4p", "w4a8p"] {
         let pins = Pins::all(named(form).unwrap()).activations(BF16_FORM);
-        let mut p = Parity::new(&bg, pins.clone());
-        for k in ks.split_whitespace() {
-            p.device.knobs.parse(&format!("ax8860_matmul:{k}")).unwrap();
-        }
-        let inp = p.inputs(&[(Rows, 4)]);
-        assert!(p.step(&[(Rows, 4)], &inp, &["ax8860_matmul"]) < 2.5e-2);
+        check_knobs(&bg, pins.clone(), 9, 1.0, ks, &["ax8860_matmul"], 2.5e-2);
         if form == "mxfp4p" {
             assert!(lower(&rg, 0, &[(Rows, 4)], &device(pins)).is_err());
         } else {
             check(&rg, pins, 4, 1.0, &["ax8860_matmul"], 2.5e-2);
         }
     }
-    for m in [1u64, 64] {
-        let bf = sim_cycles("bf16", m, 4096, 4096);
-        for f in ["mxfp8p", "mxfp4p", "nvfp4p", "w4a8p"] {
-            assert!(sim_cycles(f, m, 4096, 4096) < bf);
+    let (bg5, kg) = (
+        matmul_graph(&[5, 0, 512], &[5, 128, 512], &[5, 0, 128], true),
+        dense(16, 1536, 512, 0),
+    );
+    for form in ["bf16", "mxfp4p", "mxfp8p", "nvfp4p"] {
+        let mut pins = Pins::all(named(form).unwrap()).activations(BF16_FORM);
+        if form != "mxfp4p" {
+            check(&bg5, pins.clone(), 3, 1.0, &["ax8860_matmul"], 5e-3);
+        }
+        if form == "bf16" {
+            continue;
+        }
+        pins.outputs = BF16_FORM;
+        for sp in [2, 4] {
+            let k =
+                format!("k_splits={sp} fp4_pass_in=256 fp8_pass_in=256 out_ring=2 split_rows=2");
+            check_knobs(&kg, pins.clone(), 4, 1.0, &k, &["ax8860_matmul"], 5e-3);
         }
     }
+    let w4 = Pins::all(named("w4a8p").unwrap()).activations(BF16_FORM);
+    check_knobs(
+        &dense(64, 512, 512, 0),
+        w4,
+        36,
+        1.0,
+        "out_ring=2 split_rows=1",
+        &["ax8860_matmul"],
+        2.5e-2,
+    );
+}
+
+#[test]
+fn quantized_beats_bf16() {
+    let auto = "ax8860_matmul:split_rows=0";
+    for m in [1u64, 64] {
+        let bf = sim_cycles("bf16", m, 4096, 4096, auto);
+        for f in ["mxfp8p", "mxfp4p", "nvfp4p", "w4a8p"] {
+            assert!(sim_cycles(f, m, 4096, 4096, auto) < bf);
+        }
+    }
+    let fast = sim_cycles("nvfp4p", 512, 5120, 576, auto);
+    assert!(fast * 1.5 < sim_cycles("nvfp4p", 512, 5120, 576, "ax8860_matmul:split_rows=1"));
 }
 
 #[test]
