@@ -3,7 +3,10 @@
 #[cfg(test)]
 mod steps_test;
 
-use crate::{FINISHED_ABORTED, FINISHED_LENGTH, FINISHED_STOP, TPOT, TTFT};
+use crate::{
+    CACHED_SIZE, FINISHED_ABORTED, FINISHED_LENGTH, FINISHED_STOP, MADE_SIZE, PROMPT_SIZE, TPOT,
+    TTFT,
+};
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
@@ -84,10 +87,11 @@ impl Drop for StepGuard {
     }
 }
 
-/// Records TTFT, TPOT, and finish counts for one generation.
+/// Records timing, token and finish metrics for one generation.
 struct StepMeter {
     started: Instant,
     first: Option<Instant>,
+    prompt: usize,
     stats: Arc<StepStats>,
 }
 
@@ -126,6 +130,9 @@ impl StepMeter {
                         Finish::Stop => FINISHED_STOP.add(1),
                         Finish::Length => FINISHED_LENGTH.add(1),
                     }
+                    PROMPT_SIZE.observe(self.prompt as u64);
+                    CACHED_SIZE.observe(*cached as u64);
+                    MADE_SIZE.observe(*tokens as u64);
                 }
             }
             Step::Error { .. } => self.abort(),
@@ -220,6 +227,7 @@ pub(crate) fn watch_steps<F: FnMut(Step) -> bool>(
     let mut meter = StepMeter {
         started: Instant::now(),
         first: None,
+        prompt,
         stats,
     };
     let sink = move |step: Step| {
