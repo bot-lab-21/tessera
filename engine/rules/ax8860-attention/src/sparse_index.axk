@@ -22,6 +22,7 @@ param cand_off = 0
 param cand_len = 1
 param fp32_q = 0 in [0, 1]
 param fp32_w = 0 in [0, 1]
+param round_w = 0 in [0, 1]
 param fp32_k = 0 in [0, 1]
 param products = 4
 param teng_units = 1 in 1..=4
@@ -34,10 +35,13 @@ param spans = 1
 param span_keys = 0
 # Cores that share the spans of one row.
 param ways = 1 in [1, 4]
+# 1 cooperates across 4 cores on a single span.
+param coop = 0 in [0, 1]
 param max_passes = 1
 # Columns of the last sum of a count.
 param fold_least = 1024
 param bsearch_steps = 23 in 16..=23
+param bsearch_radix = 4 in [2, 4]
 param prog_kb = 1536
 
 cores n_cores
@@ -72,6 +76,7 @@ let b_cols = blks_pad + chain_b * keep_b
 let split_blks = spans * max_blks
 let split_cols = div_ceil(split_blks, part_step) * part_step
 let row_words = 2 * ways * keep_k + split_blks
+let work_words = coop * (cols_pad + cols_pad / 2) + (1 - coop) * row_words
 let has_blks = cand_topk > 0 && cand_topk < all_blks
 # Temporary tensors for the longest search of a pass
 let most_cols = max(k_cols, has_blks * (ways == 1) * b_cols)
@@ -99,6 +104,7 @@ let out_w = topk + cand_topk
 let all_keys = has_cand == 0 && spans == 1 && topk >= max_comp
 let all_found = cand_topk >= all_blks
 let scored = all_keys == 0 || (cand_topk > 0 && all_found == 0)
+let needs_unit_128 = listed || kept || ways > 1
 let take_k = min(topk, kept * topk + (kept == 0) * min(max_cols, max_comp))
 let take_b = min(cand_topk, all_blks)
 
@@ -113,6 +119,7 @@ assert listed == 0 || (128 / bs * bs == 128 && bs <= 16 && max_comp % bs == 0), 
 assert max(part_cols, (ways > 1) * merge_part) <= 128 * fold_least, "bf16 has exact numbers to 256"
 assert parts == 1 || (row_batch == 1 && teng_units * parts <= 4), "parts need one row and free units"
 assert active_cores <= n_cores, "active_cores exceeds n_cores"
+assert coop == 0 || (n_cores == 4 && active_cores == 4 && spans == 1 && ways == 1 && has_cand == 0 && all_keys == 0 && teng_units == 1 && row_batch == 1 && cols_pad % (4 * part_step) == 0), "invalid coop"
 
 if fp32_q == 1 {
     input q fp32[batch, ih, id]
@@ -137,19 +144,22 @@ if ragged == 1 {
     input position s32[batch]
 }
 output out s32[batch, out_w]
-if ways > 1 {
+if ways > 1 || coop == 1 {
     # Keys of each way with ids, then scores of blocks
-    output work fp32[batch, row_words]
+    output work fp32[batch, work_words]
 }
 
 include "ids.axk"
-include "attend_common.axk"
+const unity32 = teng.fp32(1.0)
+const zero32 = teng.fp32(0.0)
+const next_128 = teng.fp32(128.0)
 include "int_math.axk"
 include "constants"
 include "top_k.axk"
 
 let steps = s32[n_cores * (max_passes + 1), 16] of step_words
 let k_tbl = s32[slots * spans, 8] of k_slot_offs
+let none_tbl = s32[128] of none_words
 
 const slots_f = teng.fp32(1.0 * slots)
 const ctx_f = teng.fp32(1.0 * ctx)
@@ -182,47 +192,58 @@ const spans_f = teng.fp32(1.0 * spans)
 const past_blks = teng.fp32(1.0 * (all_blks + blks_pad))
 const part_128 = teng.fp32(1.0 / 128)
 const shift_128 = teng.fp32(0.5 - 0.5 / 128)
-# Exact floor(n / d) on one unit.
-def div_floor_u(q_out, n, inv_d, sh_d, d_f, dm1_f, base_w, one32, zero, m_one, u) {
-    buffer q fp32[1, 8]
-    buffer r fp32[1, 8]
-    buffer corr fp32[1, 8]
-    q[:] = teng.mul_sub(n, inv_d, sh_d) on teng[u]
-    q[:] = teng.add(q, base_w) on teng[u]
-    q[:] = teng.sub(q, base_w) on teng[u]
-    r[:] = teng.mul_sub(q, d_f, n) on teng[u]
-    r[:] = teng.sub(zero, r) on teng[u]
-    corr[:] = teng.max(r, m_one) on teng[u]
-    corr[:] = teng.min(corr, zero) on teng[u]
-    q[:] = teng.add(q, corr) on teng[u]
-    r[:] = teng.sub(r, dm1_f) on teng[u]
-    corr[:] = teng.min(r, one32) on teng[u]
-    corr[:] = teng.max(corr, zero) on teng[u]
-    q_out[:] = teng.add(q, corr) on teng[u]
+# Scales loaded head weights into fp32 `w_r`.
+def scale_w(w_r, w_in, one32, w_sc, x) {
+    if round_w == 1 {
+        buffer w_q bf16[ih, 1]
+        w_q[:] = teng.mul(w_in, w_sc) on teng[x]
+        w_r[:] = teng.mul(w_q, one32) on teng[x]
+    } else {
+        w_r[:] = teng.mul(w_in, w_sc) on teng[x]
+    }
+}
+
+# Loads the query and the head weights from `q_src` and `w_src`.
+def load_qw(q_r, w_r, q_f, q_src, w_src, one32, w_sc, x) {
+    if fp32_q == 1 {
+        q_f[:] = load q_src on sdma[x % 2]
+        q_r[:] = teng.mul(q_f, one32) on teng[x]
+    } else {
+        q_r[:] = load q_src on sdma[x % 2]
+    }
+    if fp32_w == 1 {
+        buffer w_f fp32[ih, 1]
+        let line = fp32[ih] of w_f
+        line[:] = load w_src on sdma[(x + 1) % 2]
+        scale_w(w_r, w_f, one32, w_sc, x)
+    } else {
+        buffer w_b bf16[ih, 1]
+        let line = bf16[ih] of w_b
+        line[:] = load w_src on sdma[(x + 1) % 2]
+        scale_w(w_r, w_b, one32, w_sc, x)
+    }
 }
 
 # Loads the query and the head weights of row r.
-def load_query(q_r, w_r, q_f, pass, r, one32, x) {
+def load_query(q_r, w_r, q_f, pass, r, one32, w_sc, x) {
     if fp32_q == 1 {
         let q_p = fp32[rows_per_pass, ih, id] at q + pass[0]
-        q_f[:] = load q_p[r, :, :] on sdma[x % 2]
-        q_r[:] = teng.mul(q_f, one32) on teng[x]
+        if fp32_w == 1 {
+            let w_p = fp32[rows_per_pass, ih] at w + pass[1]
+            load_qw(q_r, w_r, q_f, q_p[r, :, :], w_p[r, :], one32, w_sc, x)
+        } else {
+            let w_p = bf16[rows_per_pass, ih] at w + pass[1]
+            load_qw(q_r, w_r, q_f, q_p[r, :, :], w_p[r, :], one32, w_sc, x)
+        }
     } else {
         let q_p = bf16[rows_per_pass, ih, id] at q + pass[0]
-        q_r[:] = load q_p[r, :, :] on sdma[x % 2]
-    }
-    if fp32_w == 1 {
-        let w_p = fp32[rows_per_pass, ih] at w + pass[1]
-        buffer w_f fp32[ih, 1]
-        let line = fp32[ih] of w_f
-        line[:] = load w_p[r, :] on sdma[(x + 1) % 2]
-        w_r[:] = teng.mul(w_f, one32) on teng[x]
-    } else {
-        let w_p = bf16[rows_per_pass, ih] at w + pass[1]
-        buffer w_b bf16[ih, 1]
-        let line = bf16[ih] of w_b
-        line[:] = load w_p[r, :] on sdma[(x + 1) % 2]
-        w_r[:] = teng.mul(w_b, one32) on teng[x]
+        if fp32_w == 1 {
+            let w_p = fp32[rows_per_pass, ih] at w + pass[1]
+            load_qw(q_r, w_r, q_f, q_p[r, :, :], w_p[r, :], one32, w_sc, x)
+        } else {
+            let w_p = bf16[rows_per_pass, ih] at w + pass[1]
+            load_qw(q_r, w_r, q_f, q_p[r, :, :], w_p[r, :], one32, w_sc, x)
+        }
     }
 }
 
@@ -259,6 +280,7 @@ def list_keys(ids, safe, pass, ri, klen_h, ramp, y) {
 def mark_blocks(marks, in_tiles, in_rows, mores, pass, ri, from_block, ramp, u) {
     one = load one_scale
     one32 = load unity32
+    w_sc = load w_scale
     zero = load zero32
     past = load past_blks
     size = load next_128
@@ -448,10 +470,84 @@ def join_state(scores, ids, offset, old, keep, join, from, fresh, ramp, ncap, on
     }
 }
 
+# Resolves row slots, positions, and key table offsets for `n_rows` rows.
+def resolve_rows(k_begins, pos_vals, row_ok, pass, facts, ramp, n_rows, n_pad) {
+    one32 = load unity32
+    zero = load zero32
+    m_one = load minus_one
+    sf = load slots_f
+    cf = load ctx_f
+    base_w = load whole
+    buffer sl_vals fp32[n_pad, 1]
+    buffer safe_sl_i s32[n_pad]
+    if ragged == 1 {
+        let sl_p = s32[n_rows] at slot + pass[2]
+        let pos_p = s32[n_rows] at position + pass[3]
+        buffer raw_sl s32[n_pad]
+        buffer raw_pos s32[n_pad]
+        raw_sl[..n_rows] = load sl_p[:] on sdma[0]
+        raw_pos[..n_rows] = load pos_p[:] on sdma[1]
+        for pad in n_rows..n_pad {
+            raw_sl[pad..+1] = load sl_p[..1] on sdma[0]
+            raw_pos[pad..+1] = load pos_p[..1] on sdma[1]
+        }
+        to_values_u32(sl_vals, raw_sl, n_pad)
+        to_values_u32(pos_vals, raw_pos, n_pad)
+        buffer sl_ok fp32[n_pad, 1]
+        buffer pos_ok fp32[n_pad, 1]
+        buffer safe_sl fp32[n_pad, 1]
+        sl_ok[:] = teng.sub(sf, sl_vals) on teng[0]
+        sl_ok[:] = teng.max(sl_ok, zero) on teng[0]
+        sl_ok[:] = teng.min(sl_ok, one32) on teng[0]
+        pos_ok[:] = teng.sub(cf, pos_vals) on teng[0]
+        pos_ok[:] = teng.max(pos_ok, zero) on teng[0]
+        pos_ok[:] = teng.min(pos_ok, one32) on teng[0]
+        row_ok[:] = teng.mul(sl_ok, pos_ok) on teng[0]
+        safe_sl[:] = teng.mul(sl_vals, sl_ok) on teng[0]
+        pos_vals[:] = teng.mul(pos_vals, row_ok) on teng[0]
+        span_rows(safe_sl, facts)
+        to_s32(safe_sl_i, safe_sl, n_pad)
+    } else {
+        ic = load inv_ctx
+        cs = load ctx_shift
+        cm1 = load ctx_m1
+        end_row = load last_row
+        buffer r_off fp32[n_pad, 1]
+        r_off[:] = teng.mul(fp32[n_pad, 1] of ramp[..1, ..n_pad], one32) on teng[0]
+        buffer r_row fp32[n_pad, 1]
+        r_row[:] = teng.add(r_off, facts[2..+1, :]) on teng[0]
+        r_row[:] = teng.min(r_row, end_row) on teng[0]
+        buffer q_ctx fp32[n_pad, 1]
+        buffer r_ctx fp32[n_pad, 1]
+        buffer c_ctx fp32[n_pad, 1]
+        q_ctx[:] = teng.mul_sub(r_row, ic, cs) on teng[0]
+        q_ctx[:] = teng.add(q_ctx, base_w) on teng[0]
+        q_ctx[:] = teng.sub(q_ctx, base_w) on teng[0]
+        r_ctx[:] = teng.mul_sub(q_ctx, cf, r_row) on teng[0]
+        r_ctx[:] = teng.sub(zero, r_ctx) on teng[0]
+        c_ctx[:] = teng.max(r_ctx, m_one) on teng[0]
+        c_ctx[:] = teng.min(c_ctx, zero) on teng[0]
+        q_ctx[:] = teng.add(q_ctx, c_ctx) on teng[0]
+        r_ctx[:] = teng.sub(r_ctx, cm1) on teng[0]
+        c_ctx[:] = teng.min(r_ctx, one32) on teng[0]
+        c_ctx[:] = teng.max(c_ctx, zero) on teng[0]
+        sl_vals[:] = teng.add(q_ctx, c_ctx) on teng[0]
+        r_ctx[:] = teng.mul_sub(sl_vals, cf, r_row) on teng[0]
+        pos_vals[:] = teng.sub(zero, r_ctx) on teng[0]
+        clear_u(row_ok, one32, 0)
+        buffer key_sl fp32[n_pad, 1]
+        key_sl[:] = teng.mul(sl_vals, one32) on teng[0]
+        span_rows(key_sl, facts)
+        to_s32(safe_sl_i, key_sl, n_pad)
+    }
+    k_begins[:] = load k_tbl[safe_sl_i, :] on sdma[0]
+}
+
 # Body of one pass of rows_per_pass rows.
 def run_pass(ramp, tri, none, pass, old_k, old_b) {
     one = load one_scale
     one32 = load unity32
+    w_sc = load w_scale
     zero = load zero32
     half = load half32
     m_one = load minus_one
@@ -461,8 +557,6 @@ def run_pass(ramp, tri, none, pass, old_k, old_b) {
     wide = load far
     kf = load k_f
     n_all = load all_cols
-    sf = load slots_f
-    cf = load ctx_f
     rf = load ratio_f
     rm1 = load ratio_m1
     inv_r = load inv_ratio
@@ -479,73 +573,10 @@ def run_pass(ramp, tri, none, pass, old_k, old_b) {
     let from_key = facts[10..11, :]
     let from_block = facts[13..14, :]
 
-    buffer sl_vals fp32[rpp_pad, 1]
     buffer pos_vals fp32[rpp_pad, 1]
     buffer row_ok fp32[rpp_pad, 1]
-    buffer safe_sl_i s32[rpp_pad]
-    if ragged == 1 {
-        let sl_p = s32[rows_per_pass] at slot + pass[2]
-        let pos_p = s32[rows_per_pass] at position + pass[3]
-        buffer raw_sl s32[rpp_pad]
-        buffer raw_pos s32[rpp_pad]
-        raw_sl[..rows_per_pass] = load sl_p[:] on sdma[0]
-        raw_pos[..rows_per_pass] = load pos_p[:] on sdma[1]
-        for pad in rows_per_pass..rpp_pad {
-            raw_sl[pad..+1] = load sl_p[..1] on sdma[0]
-            raw_pos[pad..+1] = load pos_p[..1] on sdma[1]
-        }
-        to_values_u32(sl_vals, raw_sl, rpp_pad)
-        to_values_u32(pos_vals, raw_pos, rpp_pad)
-        buffer sl_ok fp32[rpp_pad, 1]
-        buffer pos_ok fp32[rpp_pad, 1]
-        buffer safe_sl fp32[rpp_pad, 1]
-        sl_ok[:] = teng.sub(sf, sl_vals) on teng[0]
-        sl_ok[:] = teng.max(sl_ok, zero) on teng[0]
-        sl_ok[:] = teng.min(sl_ok, one32) on teng[0]
-        pos_ok[:] = teng.sub(cf, pos_vals) on teng[0]
-        pos_ok[:] = teng.max(pos_ok, zero) on teng[0]
-        pos_ok[:] = teng.min(pos_ok, one32) on teng[0]
-        row_ok[:] = teng.mul(sl_ok, pos_ok) on teng[0]
-        safe_sl[:] = teng.mul(sl_vals, sl_ok) on teng[0]
-        pos_vals[:] = teng.mul(pos_vals, row_ok) on teng[0]
-        span_rows(safe_sl, facts)
-        to_s32(safe_sl_i, safe_sl, rpp_pad)
-    } else {
-        ic = load inv_ctx
-        cs = load ctx_shift
-        cm1 = load ctx_m1
-        end_row = load last_row
-        buffer r_off fp32[rpp_pad, 1]
-        r_off[:] = teng.mul(fp32[rpp_pad, 1] of ramp[..1, ..rpp_pad], one32) on teng[0]
-        buffer r_row fp32[rpp_pad, 1]
-        r_row[:] = teng.add(r_off, facts[2..+1, :]) on teng[0]
-        r_row[:] = teng.min(r_row, end_row) on teng[0]
-        buffer q_ctx fp32[rpp_pad, 1]
-        buffer r_ctx fp32[rpp_pad, 1]
-        buffer c_ctx fp32[rpp_pad, 1]
-        q_ctx[:] = teng.mul_sub(r_row, ic, cs) on teng[0]
-        q_ctx[:] = teng.add(q_ctx, base_w) on teng[0]
-        q_ctx[:] = teng.sub(q_ctx, base_w) on teng[0]
-        r_ctx[:] = teng.mul_sub(q_ctx, cf, r_row) on teng[0]
-        r_ctx[:] = teng.sub(zero, r_ctx) on teng[0]
-        c_ctx[:] = teng.max(r_ctx, m_one) on teng[0]
-        c_ctx[:] = teng.min(c_ctx, zero) on teng[0]
-        q_ctx[:] = teng.add(q_ctx, c_ctx) on teng[0]
-        r_ctx[:] = teng.sub(r_ctx, cm1) on teng[0]
-        c_ctx[:] = teng.min(r_ctx, one32) on teng[0]
-        c_ctx[:] = teng.max(c_ctx, zero) on teng[0]
-        sl_vals[:] = teng.add(q_ctx, c_ctx) on teng[0]
-        r_ctx[:] = teng.mul_sub(sl_vals, cf, r_row) on teng[0]
-        pos_vals[:] = teng.sub(zero, r_ctx) on teng[0]
-        clear_u(row_ok, one32, 0)
-        buffer key_sl fp32[rpp_pad, 1]
-        key_sl[:] = teng.mul(sl_vals, one32) on teng[0]
-        span_rows(key_sl, facts)
-        to_s32(safe_sl_i, key_sl, rpp_pad)
-    }
-
     buffer k_begins s32[rpp_pad, 8]
-    k_begins[:] = load k_tbl[safe_sl_i, :] on sdma[0]
+    resolve_rows(k_begins, pos_vals, row_ok, pass, facts, ramp, rows_per_pass, rpp_pad)
 
     buffer q_r[teng_units] bf16[ih, id]
     buffer q_long[teng_units] fp32[fp32_q * (ih - 1) + 1, id]
@@ -566,7 +597,7 @@ def run_pass(ramp, tri, none, pass, old_k, old_b) {
     let first_k = k_cols - cols_pad
     let old_ids = chain * keep_k
     buffer offset fp32[1, 1]
-    buffer flat[3 * units] bf16[row_batch * part_cols]
+    buffer flat[units] bf16[3 * row_batch * part_cols]
     buffer mags[units] fp32[row_batch * part_cols]
     buffer pairs[units] fp32[row_batch, pair_cols]
     buffer tile[teng_units * tiles_each] bf16[128, 128]
@@ -594,7 +625,7 @@ def run_pass(ramp, tri, none, pass, old_k, old_b) {
                 buffer p1 fp32[1, 8]
                 buffer klen fp32[1, 8]
                 if scored {
-                    load_query(q_r[u], w_r[u], q_long[u], pass, ri, one32, y)
+                    load_query(q_r[u], w_r[u], q_long[u], pass, ri, one32, w_sc, y)
                 }
                 p1[:] = teng.add(pos_vals[ri..+1, :], one32) on teng[y]
                 div_floor_u(klen, p1[:, ..1], inv_r, sh_r, rf, rm1, base_w, one32, zero, m_one, y)
@@ -741,43 +772,198 @@ def merge_blocks(to, from, flat, mags, pairs, tile, wide, old, tri, ramp, none) 
     )
 }
 
+# Cooperative 4-core single-span scoring of one row slice.
+def coop_score_row(r, k_begins, klens_all, ramp) {
+    one = load one_scale
+    one32 = load unity32
+    w_sc = load w_scale
+    zero = load zero32
+    half = load half32
+    ncap = load neg_cap
+    s_cap = load score_cap
+    s_floor = load score_floor
+    wide = load far
+    let c_cols = cols_pad / 4
+    let c_col0 = core * c_cols
+    let c_span = min(c_cols / parts, products * 128)
+    buffer q_r bf16[ih, id]
+    buffer q_f fp32[fp32_q * (ih - 1) + 1, id]
+    buffer w_r fp32[ih, 1]
+    load_qw(q_r, w_r, q_f, q[r, :, :], w[r, :], one32, w_sc, 0)
+    buffer klen_h fp32[1, 8]
+    klen_h[:] = teng.sub(klens_all[r..+1, :], half) on teng[0]
+    buffer raw[parts] fp32[ih, c_span]
+    buffer sums[parts] fp32[min(ih, 8), c_span]
+    buffer room[parts] fp32[1, c_span]
+    buffer ks[2 * parts] bf16[128, id]
+    buffer longs[2 * parts] fp32[1 + fp32_k * 127, id]
+    buffer safe s32[8]
+    buffer scores_c fp32[1, c_cols]
+    let c_live = max(0, min(div_ceil(max_cols, 128) * 128 - c_col0, c_cols))
+    clear_rest(scores_c, ncap, c_live, c_cols, 0)
+    for set in 0..div_ceil(c_cols, parts * c_span) {
+        for t in 0..c_span / 128 {
+            for x in 0..parts {
+                let at = c_col0 + (set * parts + x) * c_span + t * 128
+                if at < max_cols {
+                    let keys = ks[2 * x + t % 2]
+                    load_keys(keys, longs[2 * x + t % 2], k_begins[r, ..1], at, safe, zero, one32, x, t)
+                    products(raw[x][:, t * 128..+128], q_r, keys, one, x)
+                }
+            }
+        }
+        for x in 0..parts {
+            let local = (set * parts + x) * c_span
+            let first = c_col0 + local
+            if first < max_cols {
+                let some = div_ceil(min(c_span, max_cols - first), 128) * 128
+                let cols = first..+some
+                let score = sums[x][..1, ..some]
+                let space = room[x][:, ..some]
+                space[:] = teng.sub(klen_h[:, ..1], ramp[:, cols]) on teng[x]
+                weigh(sums[x][:, ..some], raw[x][:, ..some], w_r, zero, x)
+                score[:] = teng.min(score, s_cap) on teng[x]
+                score[:] = teng.max(score, s_floor) on teng[x]
+                scores_c[:, local..+some] = teng.mul_min(space, wide, score) on teng[x]
+            }
+        }
+    }
+    work[r..+1, c_col0..+c_cols] = store scores_c on sdma[0]
+}
+
 let ids_pad = div_ceil(max(take_k, take_b), 128) * 128
 let after_old = chain * (max(keep_k, chain_b * keep_b) + 1)
 let after_split = (ways > 1) * uneven * split_blks
 let most_ids = max(max(max(cols_pad, blks_pad), ids_pad), max(rpp_pad, bs))
 let ramp_len = div_ceil(max(most_ids, max(after_old, after_split)), 128) * 128
 if core < active_cores {
+    let b_pad = div_ceil(batch, 8) * 8
     segment {
         keep buffer ramp fp32[1, ramp_len]
-        keep buffer tri bf16[128, 128]
+        keep buffer tri bf16[scored * 127 + 1, 128]
         keep buffer none s32[128]
         keep buffer pass s32[16]
         keep buffer old_k fp32[2, kept * keep_k + (kept == 0) * 8]
         keep buffer old_b fp32[2, max(chain_b * keep_b, 8)]
+        if coop == 1 {
+            keep buffer k_begins s32[b_pad, 8]
+            keep buffer klens_all fp32[b_pad, 8]
+        }
         zero = load zero32
         one32 = load unity32
         m_one = load minus_one
         ncap = load neg_cap
-        buffer after fp32[128, 1]
-        buffer empty fp32[128, 1]
+        none[:] = load none_tbl[:] on sdma[1]
         fill_ramp(ramp, ramp_len)
-        # tri[i, j] = 1 if j is not after i
-        after[:] = teng.add(fp32[128, 1] of ramp[:, ..128], one32) on teng[0]
-        unit_step(tri, after, ramp[:, ..128], zero, one32, 0)
-        clear_u(empty, m_one, 0)
-        to_s32(none, empty, 128)
+        if scored == 1 {
+            # tri[i, j] = 1 if j is not after i
+            buffer after fp32[128, 1]
+            after[:] = teng.add(fp32[128, 1] of ramp[:, ..128], one32) on teng[0]
+            for u in 0..4 {
+                let r = u * 32..+32
+                unit_step(tri[r, :], after[r, :], ramp[:, ..128], zero, one32, u)
+            }
+        }
         clear_u(old_k, ncap, 1)
         clear_u(old_b, ncap, 1)
         pass[:] = load steps[core * (max_passes + 1), :] on sdma[0]
+        if coop == 1 {
+            rf = load ratio_f
+            rm1 = load ratio_m1
+            inv_r = load inv_ratio
+            sh_r = load div_shift
+            base_w = load whole
+            buffer facts fp32[16, 1]
+            clear_u(facts, zero, 0)
+            buffer pos_vals fp32[b_pad, 1]
+            buffer row_ok fp32[b_pad, 1]
+            resolve_rows(k_begins, pos_vals, row_ok, pass, facts, ramp, batch, b_pad)
+            clear_u(klens_all, zero, 0)
+            for r in 0..batch {
+                buffer p1 fp32[1, 8]
+                buffer kl fp32[1, 8]
+                p1[:] = teng.add(pos_vals[r..+1, :], one32) on teng[0]
+                div_floor_u(kl, p1[:, ..1], inv_r, sh_r, rf, rm1, base_w, one32, zero, m_one, 0)
+                klens_all[r..+1, :] = teng.mul(kl, row_ok[r..+1, :]) on teng[0]
+            }
+        }
     }
 
-    if max_passes > 1 {
-        segment until pass[7] {
-            run_pass(ramp, tri, none, pass, old_k, old_b)
+    if coop == 1 {
+        let m = k_cols / parts
+        let chunks = div_ceil(take_k, 128)
+        for r in 0..batch {
+            segment {
+                coop_score_row(r, k_begins, klens_all, ramp)
+            }
+            segment {
+                exchange
+                if core == 0 {
+                    kf = load k_f
+                    n_all = load all_cols
+                    buffer scores[1] fp32[1, k_cols]
+                    buffer flat[parts] bf16[3 * part_cols]
+                    buffer mags[parts] fp32[part_cols]
+                    buffer pairs[parts] fp32[1, pair_cols]
+                    scores[0][:] = load work[r..+1, ..k_cols] on sdma[0]
+                    select_best(scores, flat, mags, pairs, k_cols, n_all, kf)
+                    for x in 0..parts {
+                        let half_m = m / 2
+                        work[r..+1, k_cols + x * half_m..+half_m] = store fp32[1, half_m] of flat[x][..m] on sdma[x % 2]
+                    }
+                }
+                if core == 1 && has_blks == 1 {
+                    zero = load zero32
+                    one32 = load unity32
+                    half = load half32
+                    m_one = load minus_one
+                    ncap = load neg_cap
+                    base_w = load whole
+                    ckf = load ck_f
+                    n_blks = load all_blk_cols
+                    buffer scores[1] fp32[1, k_cols]
+                    buffer best[1] fp32[1, b_cols]
+                    buffer klens[1] fp32[1, 8]
+                    buffer blocks[1] fp32[1, 8]
+                    buffer flat[parts] bf16[3 * part_cols]
+                    buffer mags[parts] fp32[part_cols]
+                    buffer pairs[parts] fp32[1, pair_cols]
+                    buffer tile[tiles_each] bf16[128, 128]
+                    buffer wides[max(wides_each, 1)] fp32[128, 8]
+                    scores[0][:] = load work[r..+1, ..k_cols] on sdma[0]
+                    klens[0][:] = teng.mul(klens_all[r..+1, :], one32) on teng[0]
+                    block_scores(best, scores, klens, zero, ramp, ncap, zero, one32, half, m_one, base_w)
+                    store_best(out[r..+1, topk..], best, blocks, 0, 0, 0, zero, old_b, 0, flat, mags, pairs, tile, wides, b_cols, n_blks, ckf, cand_topk, take_b, tri, ramp, none)
+                }
+                if core == 2 && cand_topk > 0 && all_found == 1 {
+                    bsf = load bs_f
+                    store_first(out[r, topk..], klens_all[r..+1, ..1], bsf, cand_topk, take_b, ramp, none, 0)
+                }
+            }
+            segment {
+                exchange
+                n_all = load all_cols
+                buffer dummy[1] fp32[1, 8]
+                buffer flat[parts] bf16[m]
+                buffer tile[tiles_each] bf16[128, 128]
+                buffer wides[max(wides_each, 1)] fp32[128, 8]
+                for x in 0..parts {
+                    let half_m = m / 2
+                    let dst = fp32[1, half_m] of flat[x][..m]
+                    dst[:] = load work[r..+1, k_cols + x * half_m..+half_m] on sdma[x % 2]
+                }
+                list_columns_range(out[r..+1, ..topk], old_k, dummy, 0, 0, 0, n_all, dummy, 0, flat, tile, wides, 0, m, k_cols, topk, core * chunks / 4, (core + 1) * chunks / 4, 1, tri, ramp, none)
+            }
         }
     } else {
-        segment {
-            run_pass(ramp, tri, none, pass, old_k, old_b)
+        if max_passes > 1 {
+            segment until pass[7] {
+                run_pass(ramp, tri, none, pass, old_k, old_b)
+            }
+        } else {
+            segment {
+                run_pass(ramp, tri, none, pass, old_k, old_b)
+            }
         }
     }
     if ways > 1 {
@@ -791,7 +977,7 @@ if core < active_cores {
                     exchange
                 }
                 if task < batch * each_row {
-                    buffer flat[3 * units] bf16[merge_part]
+                    buffer flat[units] bf16[3 * merge_part]
                     buffer mags[units] fp32[merge_part]
                     buffer pairs[units] fp32[1, merge_pairs]
                     buffer tile[merge_tiles] bf16[128, 128]

@@ -5,13 +5,12 @@ use std::iter::successors;
 use tessera_ax8860_axk::{
     AxKernel, Axk, Const, IDS_AXK, INT_MATH_AXK, KeptKernel, KeptOut, LACKS, fp32_flag,
 };
-use tessera_graph::{Op, SparseIndex};
+use tessera_graph::{Op, SparseIndex, Stage};
 use tessera_lower::form::{F32_FORM, Load as Stored, U32_FORM, kv_read, plain};
 use tessera_lower::{Draft, Read, T, Term, Tree, plan_target};
 
 const INCLUDES: &[(&str, &str)] = &[
     ("ids.axk", IDS_AXK),
-    ("attend_common.axk", include_str!("attend_common.axk")),
     ("int_math.axk", INT_MATH_AXK),
     ("top_k.axk", include_str!("top_k.axk")),
 ];
@@ -26,6 +25,10 @@ tessera_lower::knob_table! {
     products = 4, knob 1..=64;
     // Mantissa bits of the top-k threshold. 23 is exact.
     bsearch_steps = 23, knob 16..=23;
+    // Search radix for single-row threshold search (2 or 4).
+    bsearch_radix = 4, knob 2..=4;
+    // Cooperate across 4 cores on small batches.
+    coop = 1, knob 0..=1;
     // Parallel vector units per core.
     teng_units = 4, knob 1..=4;
     // Rows batched per vector reduction.
@@ -181,6 +184,50 @@ fn power_words() -> Vec<i32> {
     words
 }
 
+/// 4-way exponent trials and mantissa step weights.
+fn power_words4() -> Vec<i32> {
+    let mut words = vec![0i32; 16 * 8];
+    let vals: [f32; 15] = [
+        2f32.powi(-28),
+        2f32.powi(36),
+        2f32.powi(36),
+        2f32.powi(16),
+        2f32.powi(32),
+        2f32.powi(48),
+        2f32.powi(4),
+        2f32.powi(8),
+        2f32.powi(12),
+        2f32.powi(1),
+        2f32.powi(2),
+        2f32.powi(3),
+        1.0,
+        2.0,
+        3.0,
+    ];
+    for (i, v) in vals.into_iter().enumerate() {
+        words[i * 8] = v.to_bits() as i32;
+    }
+    words
+}
+
+/// Absorbs an unshared scalar multiplier on `w`.
+fn unscale_w(tree: &Tree, w: T) -> (T, f32, bool) {
+    if !tree.leaf(w) && !tree.output(w) && tree.readers_of(w).len() == 1 {
+        let node = tree.node(w);
+        if let Term::Stage(Stage::Scale(s)) = node.term
+            && s.is_finite()
+        {
+            let src = node.args[0];
+            if fp32_flag(plain(tree.node(src).form)).is_some() {
+                let is_bf16 = fp32_flag(plain(node.form)) == Some(0);
+                let exact_pow2 = s != 0.0 && (s.to_bits() & 0x7f_ffff) == 0;
+                return (src, s, is_bf16 && !exact_pow2);
+            }
+        }
+    }
+    (w, 1.0, false)
+}
+
 /// The first byte of each span of each slot.
 fn key_offsets(slots: usize, slot_bytes: usize, key: usize, spans: &Spans) -> Option<Vec<i32>> {
     let mut words = Vec::with_capacity(slots * spans.count * 8);
@@ -207,6 +254,8 @@ struct Site<'a> {
     products: usize,
     /// Kilobytes for a program to try first.
     least_kb: usize,
+    w_scale: f32,
+    bsearch_radix: usize,
     strides: Strides,
 }
 
@@ -215,17 +264,26 @@ type Built = (&'static str, usize, usize);
 
 impl Site<'_> {
     /// The kernel for groups of `[units, row_batch, parts, groups]`.
-    fn build(&self, masked: bool, spans: &Spans, group: [usize; 4]) -> Option<Built> {
+    fn build(&self, masked: bool, spans: &Spans, group: [usize; 4], coop: bool) -> Option<Built> {
         let [units, batch, parts, groups] = group;
         let wide = spans.ways > 1;
-        let (hw, active) = if wide {
+        let (hw, active) = if wide || coop {
             (4, 4)
         } else {
             (self.hw_cores, self.active)
         };
-        let shape = [active, self.rows, units * batch * groups];
-        let (steps, passes) = build_steps(hw, shape, spans, &self.strides)?;
+        let (steps, passes) = if coop {
+            (vec![0i32; 4 * 2 * PASS_WORDS], 1)
+        } else {
+            let shape = [active, self.rows, units * batch * groups];
+            build_steps(hw, shape, spans, &self.strides)?
+        };
         let offsets = key_offsets(self.slots, self.slot_bytes, self.key_bytes, spans)?;
+        let radix = if self.bsearch_radix >= 4 && batch == 1 {
+            4
+        } else {
+            2
+        };
         let mut params = self.base.clone();
         params.extend([
             ("n_cores", hw),
@@ -234,18 +292,34 @@ impl Site<'_> {
             ("spans", spans.count),
             ("span_keys", if spans.count > 1 { spans.keys } else { 0 }),
             ("ways", spans.ways),
+            ("coop", usize::from(coop)),
             ("teng_units", units),
             ("row_batch", batch),
             ("parts", parts),
             ("groups_per_pass", groups),
             ("max_passes", passes),
+            ("bsearch_radix", radix),
         ]);
-        let consts = [
+        let mut consts = vec![
             ("step_words", Const::Words(steps)),
             ("k_slot_offs", Const::Words(offsets)),
-            ("power_words", Const::Words(power_words())),
+            ("none_words", Const::Words(vec![-1i32; 128])),
+            ("w_scale", Const::Value(self.w_scale)),
         ];
-        let most = spans.keys.div_ceil(PRODUCT_KEYS).min(self.products);
+        if radix == 4 {
+            consts.push(("power_words4", Const::Words(power_words4())));
+        } else {
+            consts.push(("power_words", Const::Words(power_words())));
+        }
+        let part_step = PRODUCT_KEYS * parts;
+        let cols_pad = spans.keys.next_multiple_of(part_step);
+        let most = if coop {
+            (cols_pad / (4 * parts))
+                .div_ceil(PRODUCT_KEYS)
+                .min(self.products)
+        } else {
+            spans.keys.div_ceil(PRODUCT_KEYS).min(self.products)
+        };
         let (text, products) =
             KERNEL.largest_with(self.tree, &params, &consts, "products", most.max(1))?;
         // Joined kernels share the largest program size.
@@ -253,8 +327,14 @@ impl Site<'_> {
         let least = ("prog_kb", self.least_kb);
         let small = KERNEL.least_with(self.tree, &params, &consts, least);
         let text = small.unwrap_or(text);
-        let scratch = self.rows * spans.row_words();
-        Some((text, passes, if wide { scratch } else { 0 }))
+        let scratch = if coop {
+            self.rows * (cols_pad + cols_pad / 2)
+        } else if wide {
+            self.rows * spans.row_words()
+        } else {
+            0
+        };
+        Some((text, passes, scratch))
     }
 
     /// The largest groups of rows that fit in one pass.
@@ -273,7 +353,7 @@ impl Site<'_> {
                 for parts in halves(most_parts) {
                     for groups in halves((least / (units * batch)).min(max_gpp)) {
                         let group = [units, batch, parts, groups];
-                        if let Some(built) = self.build(masked, spans, group) {
+                        if let Some(built) = self.build(masked, spans, group, false) {
                             return Some(built);
                         }
                     }
@@ -390,8 +470,9 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     {
         return None;
     }
+    let (w_src, w_scale, round_w) = unscale_w(tree, w);
     let q_form = plain(tree.node(q).form);
-    let w_form = plain(tree.node(w).form);
+    let w_form = plain(tree.node(w_src).form);
     let (fq, fw, fk) = (fp32_flag(q_form)?, fp32_flag(w_form)?, fp32_flag(k_form)?);
     let max_comp = ctx / ratio;
     let has_cand = cfg.has_cand && !lists_all_blocks(tree, at, cfg, max_comp.div_ceil(bs));
@@ -460,6 +541,7 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         ("cand_len", cand_len),
         ("fp32_q", fq),
         ("fp32_w", fw),
+        ("round_w", usize::from(round_w)),
         ("fp32_k", fk),
         ("fold_least", tune.fold_least()),
         ("bsearch_steps", tune.bsearch_steps()),
@@ -476,6 +558,8 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         rows: total_rows,
         products: tune.products(),
         least_kb: tune.least_kb(),
+        w_scale,
+        bsearch_radix: tune.bsearch_radix(),
         strides,
     };
     let knobs = [tune.teng_units(), tune.row_batch(), tune.groups_per_pass()];
@@ -493,6 +577,21 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
             .then(|| site.grouped(has_cand, &whole, knobs))
             .flatten(),
     ];
+    let parts = 1 << tune.teng_units().ilog2();
+    let part_step = PRODUCT_KEYS * parts;
+    let cols_pad = max_comp.next_multiple_of(part_step);
+    let coop_ok = tune.coop() > 0
+        && in_one_pass
+        && !has_cand
+        && topk < max_comp
+        && total_rows < 4
+        && tune.max_cores() >= 4
+        && topk.div_ceil(PRODUCT_KEYS) >= 4
+        && cols_pad.is_multiple_of(4 * part_step)
+        && max_comp > 3 * (cols_pad / 4);
+    if coop_ok {
+        built.push(site.build(false, &whole, [1, 1, parts, 1], true));
+    }
     let full_blocks = max_comp.is_multiple_of(bs) && bs <= 16 && 128usize.is_multiple_of(bs);
     if has_cand
         && full_blocks
@@ -502,7 +601,6 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         built.push(site.grouped(false, &whole, knobs));
     }
     // A row in spans uses all units of a core.
-    let parts = 1 << tune.teng_units().ilog2();
     let step = lcm(parts * PRODUCT_KEYS, 8 * bs);
     for ways in [1, 4] {
         // Full groups of rows already use all cores.
@@ -525,14 +623,14 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
                 kept: topk.next_multiple_of(parts * PRODUCT_KEYS),
                 ..whole
             };
-            if let Some(one) = site.build(has_cand, &spans, [1, 1, parts, 1]) {
+            if let Some(one) = site.build(has_cand, &spans, [1, 1, parts, 1], false) {
                 built.push(Some(one));
                 break;
             }
         }
     }
 
-    let mut reads = vec![Read::Node(q), Read::Node(w), k_read];
+    let mut reads = vec![Read::Node(q), Read::Node(w_src), k_read];
     let mut read_forms = vec![q_form, w_form, k_form];
     if let Some(c) = cand {
         reads.push(Read::Node(c));
