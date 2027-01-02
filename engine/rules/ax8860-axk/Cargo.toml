@@ -14,8 +14,8 @@ testutil = [
 ]
 
 [dependencies]
-npu_sim = { package = "open-npu-sim", version = "0.8.0" }
-npu_tinyc = { package = "open-npu-tinyc", version = "0.8.0" }
+npu_sim = { package = "open-npu-sim", version = "=0.8.1" }
+npu_tinyc = { package = "open-npu-tinyc", version = "=0.8.1" }
 tessera-gpukit = { workspace = true, optional = true }
 tessera-graph = { workspace = true }
 tessera-interp = { workspace = true, optional = true }

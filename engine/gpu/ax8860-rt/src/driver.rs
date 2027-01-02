@@ -211,7 +211,7 @@ pub fn simulate() {
         // SAFETY: set once before the client connects.
         unsafe { std::env::set_var("NPU_SIM_SERVER", addr.to_string()) };
         std::thread::spawn(move || {
-            let _ = npu_sim::server::serve(&listener);
+            let _ = npu_sim::server::serve(&listener, None);
         });
         Api::load(&|name| {
             Some(match name {

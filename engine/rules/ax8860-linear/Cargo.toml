@@ -7,8 +7,8 @@ publish.workspace = true
 description = "AX8860P Neutron v7 linear matmul lowering rules"
 
 [dependencies]
-npu_sim = { package = "open-npu-sim", version = "0.8.0" }
-npu_tinyc = { package = "open-npu-tinyc", version = "0.8.0" }
+npu_sim = { package = "open-npu-sim", version = "=0.8.1" }
+npu_tinyc = { package = "open-npu-tinyc", version = "=0.8.1" }
 tessera-ax8860-axk = { workspace = true }
 tessera-graph = { workspace = true }
 tessera-lower = { workspace = true }

@@ -1630,15 +1630,15 @@ checksum = "9f7c3e4beb33f85d45ae3e3a1792185706c8e16d043238c593331cc7cd313b50"
 
 [[package]]
 name = "open-npu-client"
-version = "0.8.0"
+version = "0.8.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3ba5f9f114c10dc0eb37d568127997abfb646daab77a2d887a5eb7d220f7bae8"
+checksum = "5ff879fa1687fdee715bb294931395927a45e34362e89d4844a230e17b7fe428"
 
 [[package]]
 name = "open-npu-sim"
-version = "0.8.0"
+version = "0.8.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4908d4c06c4c990fb187d0f5e0bfa65fb5d1ef4f0c1e1ca95299fa3de4eb6b01"
+checksum = "43888ebcaffadc1cdb61a4ed4973cebeaa8062c51f3b843073e9c72a26937c0d"
 dependencies = [
  "open-npu-client",
  "open-npu-tinyc",
@@ -1646,9 +1646,9 @@ dependencies = [
 
 [[package]]
 name = "open-npu-tinyc"
-version = "0.8.0"
+version = "0.8.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "784af67458f73f5d4f265934b60d2c6f2839bb6644ddd8ccab14caafb9e73014"
+checksum = "aac33c06ae61cd83690efa9b539223320a0301312ec576436dc8f68d208a8194"
 dependencies = [
  "flatbuffers",
 ]
