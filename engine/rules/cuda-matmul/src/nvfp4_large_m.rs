@@ -18,6 +18,10 @@ pub(crate) const SRC: &str = include_str!("nvfp4_large_m.cu");
 pub(crate) const GLU_SRC: &str = include_str!("nvfp4_large_m_glu.cuh");
 pub(crate) const CONV_SRC: &str = include_str!("nvfp4_large_m_conv.cuh");
 
+tessera_lower::kernel_header!("cuda-matmul", "nvfp4_large_m_glu.cuh");
+tessera_lower::kernel_header!("cuda-matmul", "nvfp4_large_m_conv.cuh");
+tessera_lower::kernel_header!("cuda-matmul", "nvfp4_large_m.cu");
+
 /// Minimum token rows to engage large-M or small-tail kernels.
 pub(crate) const MIN_ROWS: usize = 65;
 /// Upper row bound for the 2-CTA/SM 128x64x128 small-tail specialization.
@@ -89,6 +93,23 @@ pub(crate) fn use_tiled_align(
 pub(crate) fn stream_weights(m: usize, k: usize, units: usize) -> bool {
     // Stream weights on small-L2 parts so activations stay L2-resident.
     k >= 12_288 && m <= 2048 && units <= 64
+}
+
+pub(crate) fn pack_dyn_smem(mode: PackMode, k: usize, bf: bool) -> usize {
+    if mode != PackMode::DynTiled {
+        return 0;
+    }
+    if bf {
+        if (4097..=8192).contains(&k) {
+            k.div_ceil(8) * 16
+        } else {
+            0
+        }
+    } else if (2049..=8192).contains(&k) {
+        k.div_ceil(4) * 16
+    } else {
+        0
+    }
 }
 
 /// Launch parameters for persistent NVFP4 large-M GEMM.

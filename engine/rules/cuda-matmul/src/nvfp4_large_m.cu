@@ -18,7 +18,7 @@
 #define NV4LM_CONV 0
 #endif
 
-#if defined(TESSERA_CUDA) && !NV4LM_GLU_PACK && defined(__CUDA_ARCH_SPECIFIC__) && (__CUDA_ARCH__ == 1200 || __CUDA_ARCH__ == 1210)
+#if defined(TESSERA_CUDA) && !NV4LM_GLU_PACK && (!defined(TESSERA_NVFP4_CORE_CUH) || NV4_MODE == 7) && defined(__CUDA_ARCH_SPECIFIC__) && (__CUDA_ARCH__ == 1200 || __CUDA_ARCH__ == 1210)
 
 #if NV4LM_MULTI
 #define NV4LM_SLOT(i) , const u8* w##i, u8* y##i, u32 n##i

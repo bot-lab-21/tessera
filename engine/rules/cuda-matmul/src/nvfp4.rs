@@ -874,7 +874,7 @@ impl SkRed {
     work = self.groups as f64 * 16.0,
     guess = GUESS * 0.1,
     order = Order::PerConfig,
-    needs = needs(Backend::Cuda, self.smem(), self.threads()),
+    needs = Needs { dynamic_shared: crate::nvfp4_large_m::pack_dyn_smem(self.mode, self.k, self.bf), ..needs(Backend::Cuda, self.smem(), self.threads()) },
     accepts = x_accepts(self.bf, form),
     emits = x_accepts(false, form),
     source = PORT.source((self.tune, self.mode_def()), self.entry()),
@@ -915,9 +915,10 @@ impl Pack {
     }
 
     fn smem(&self) -> usize {
-        match self.mode {
-            PackMode::DynTiled => 32_800,
-            _ => 0,
+        if self.mode == PackMode::DynTiled {
+            32
+        } else {
+            0
         }
     }
 
@@ -981,7 +982,9 @@ impl Pack {
         Load {
             group: self.threads(),
             threads: ctas * self.threads(),
-            group_bytes: self.smem() as f64,
+            group_bytes: (self.smem()
+                + crate::nvfp4_large_m::pack_dyn_smem(self.mode, self.k, self.bf))
+                as f64,
             trips: 1.0,
             trip,
             reads: vec![(self.m * self.k * ex) as f64],

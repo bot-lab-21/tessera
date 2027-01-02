@@ -483,14 +483,25 @@ fn propose_shadow(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         (7, 6) if (g.cap - u.cap).abs() <= 1e-6 => g.cap,
         _ => return None,
     };
-    let tune = ShadowMoeTune::at(&tree.knobs, plan_target(tree, m.rows));
+    let tgt = plan_target(tree, m.rows);
+    let tune = ShadowMoeTune::at(&tree.knobs, tgt);
     let (ex, w4) = (
         global_experts(tree, m.down_reads[1], d.count),
         tune.w4a4() as u32,
     );
+    // Guard sm_121 W4A4 MoE shadows below BM=128.
+    let no_rpe = tree
+        .knobs
+        .lookup_at("cuda_trellis_fp4_shadow", "min_rpe", &tgt)
+        .is_none();
+    let min_rpe = if w4 != 0 && sm_arch(&tree.chip) == Some(121) && no_rpe {
+        tune.min_rpe().max(48)
+    } else {
+        tune.min_rpe()
+    };
     if tune.enabled() == 0
         || m.rows < tune.min_rows()
-        || m.total_rows < ex.saturating_mul(tune.min_rpe())
+        || m.total_rows < ex.saturating_mul(min_rpe)
         || (w4 != 1 && d.k > 576)
     {
         return None;

@@ -7,8 +7,11 @@
 #include "nvfp4_mma.cuh"
 #include "nvfp4_pack.cuh"
 #include "nvfp4_a4.cuh"
+#include "nvfp4_large_m_glu.cuh"
+#include "nvfp4_large_m_conv.cuh"
+#include "nvfp4_large_m.cu"
 
-#if defined(TESSERA_CUDA)
+#if defined(TESSERA_CUDA) && NV4_MODE != 7
 
 namespace {
 TESSERA_FN void nv4_unpack8(u32 w4, float scale, float out[8]) {

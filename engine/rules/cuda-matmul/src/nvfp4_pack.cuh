@@ -200,10 +200,75 @@ extern "C" __global__ __launch_bounds__(NV4_T8) void tessera_nvfp4_pack_tiled(
     nv4_emit_fp4_tile(a, scale, inv6s, out_u32, c_off, s_off, lr, lane);
 }
 #elif NV4_MODE == 4
-// Dynamic per-row tiled FP4 pack with 32 KB SMEM staging.
+__device__ __forceinline__ uint2 nv4_ld_elem(const u8* x, u64 idx, uint2*) {
+    return nv4_ld_cs_u2_safe(x + idx * 2ull);
+}
+
+__device__ __forceinline__ float4 nv4_ld_elem(const u8* x, u64 idx, float4*) {
+    return nv4_ld_cs_f4_safe(reinterpret_cast<const float*>(x) + idx);
+}
+
+__device__ __forceinline__ float4 nv4_to_f4(uint2 v) {
+    return make_float4(
+        __uint_as_float(v.x << 16u), __uint_as_float(v.x & 0xFFFF0000u),
+        __uint_as_float(v.y << 16u), __uint_as_float(v.y & 0xFFFF0000u));
+}
+
+__device__ __forceinline__ float4 nv4_to_f4(float4 v) { return v; }
+
+__device__ __forceinline__ float nv4_f4_amax(float cur, float4 a) {
+    return fmaxf(cur, fmaxf(fmaxf(fabsf(a.x), fabsf(a.y)), fmaxf(fabsf(a.z), fabsf(a.w))));
+}
+
+__device__ __forceinline__ void nv4_row_scale(
+    float local_mx, float* sm_wmax, float* row_scales, u32 row,
+    u32 tid, u32 warp, u32 lane, float& row_sc, float& inv6s) {
+    float row_mx = nv4_block_max8(local_mx, sm_wmax, warp, lane);
+    row_sc = (row_mx > 1e-26f) ? (row_mx * (1.0f / (6.0f * 448.0f))) : 0.0f;
+    if (tid == 0u) row_scales[row] = row_sc;
+    inv6s = (row_sc > 0.0f) ? ((1.0f / 6.0f) / row_sc) : 0.0f;
+}
+
+__device__ __forceinline__ void nv4_emit_dyn(
+    float4 a, float row_sc, float inv6s, u32* out_u32, u64 c_tiles,
+    u32 by0, u32 ns, u32 s, u32 lr, u32 lane) {
+    u64 tile = u64(by0) * ns + s;
+    nv4_emit_fp4_tile(
+        a, row_sc, inv6s, out_u32,
+        tile * 2048ull + lr * 16u, c_tiles + tile * 256ull + lr * 2u, lr, lane);
+}
+
+template <typename T, u32 N>
+__device__ __forceinline__ void nv4_pack_reg(
+    const u8* x, u64 row_off, u32 k, float* sm_wmax, float* row_scales,
+    u32 row, u32 tid, u32 warp, u32 lane, u32* out_u32, u64 c_tiles, u32 by0, u32 ns, u32 lr) {
+    T reg[N];
+    float local_mx = 0.0f;
+#pragma unroll
+    for (u32 i = 0u; i < N; i++) {
+        u32 col = (i << 10u) + (tid << 2u);
+        T v = {};
+        if (col < k) {
+            v = nv4_ld_elem(x, row_off + col, static_cast<T*>(nullptr));
+            local_mx = nv4_f4_amax(local_mx, nv4_to_f4(v));
+        }
+        reg[i] = v;
+    }
+    float row_sc, inv6s;
+    nv4_row_scale(local_mx, sm_wmax, row_scales, row, tid, warp, lane, row_sc, inv6s);
+#pragma unroll
+    for (u32 i = 0u; i < N; i++) {
+        u32 s = warp + (i << 3u);
+        if (s < ns) {
+            nv4_emit_dyn(nv4_to_f4(reg[i]), row_sc, inv6s, out_u32, c_tiles, by0, ns, s, lr, lane);
+        }
+    }
+}
+
+// Dynamic per-row tiled FP4 pack.
 extern "C" __global__ __launch_bounds__(NV4_T8) void tessera_nvfp4_pack_dyn(
     const u8* x, u8* out, u32 m, u32 k, u32 bf) {
-    __shared__ __align__(16) float sm_x[8192];
+    extern __shared__ __align__(16) u32 dyn_sm[];
     __shared__ float sm_wmax[8];
     u32 ns = (k + 127u) >> 7u;
     u32 m_blk = ((m + 255u) >> 8u) << 1u;
@@ -222,43 +287,49 @@ extern "C" __global__ __launch_bounds__(NV4_T8) void tessera_nvfp4_pack_dyn(
         return;
     }
 
-    float local_mx = 0.0f;
     u64 row_off = u64(row) * k;
+    if (bf && k <= 4096u) {
+        nv4_pack_reg<uint2, 4>(
+            x, row_off, k, sm_wmax, row_scales, row, tid, warp, lane, out_u32, c_tiles, by0, ns, lr);
+        return;
+    }
+    if (!bf && k <= 2048u) {
+        nv4_pack_reg<float4, 2>(
+            x, row_off, k, sm_wmax, row_scales, row, tid, warp, lane, out_u32, c_tiles, by0, ns, lr);
+        return;
+    }
+
+    float local_mx = 0.0f;
     bool use_sm = (k <= 8192u);
+    uint2* sm_bf = reinterpret_cast<uint2*>(dyn_sm);
+    float4* sm_f4 = reinterpret_cast<float4*>(dyn_sm);
     for (u32 col = tid << 2u; col < k; col += 1024u) {
         float4 a;
         if (bf) {
             uint2 v = nv4_ld_cs_u2_safe(x + (row_off + col) * 2ull);
-            a = make_float4(__uint_as_float(v.x << 16u), __uint_as_float(v.x & 0xFFFF0000u),
-                            __uint_as_float(v.y << 16u), __uint_as_float(v.y & 0xFFFF0000u));
+            if (use_sm) sm_bf[col >> 2u] = v;
+            a = nv4_to_f4(v);
         } else {
             a = nv4_ld_cs_f4_safe(reinterpret_cast<const float*>(x) + row_off + col);
+            if (use_sm) sm_f4[col >> 2u] = a;
         }
-        if (use_sm) *reinterpret_cast<float4*>(&sm_x[col]) = a;
-        local_mx = fmaxf(local_mx, fmaxf(fmaxf(fabsf(a.x), fabsf(a.y)), fmaxf(fabsf(a.z), fabsf(a.w))));
+        local_mx = nv4_f4_amax(local_mx, a);
     }
-    float row_mx = nv4_block_max8(local_mx, sm_wmax, warp, lane);
-    float row_sc = (row_mx > 1e-26f) ? (row_mx * (1.0f / (6.0f * 448.0f))) : 0.0f;
-    if (tid == 0u) row_scales[row] = row_sc;
-    float inv6s = (row_sc > 0.0f) ? ((1.0f / 6.0f) / row_sc) : 0.0f;
+    float row_sc, inv6s;
+    nv4_row_scale(local_mx, sm_wmax, row_scales, row, tid, warp, lane, row_sc, inv6s);
 
     for (u32 s = warp; s < ns; s += 8u) {
         u32 col = (s << 7u) + (lane << 2u);
         float4 a = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
         if (col < k) {
-            if (use_sm) {
-                a = *reinterpret_cast<const float4*>(&sm_x[col]);
-            } else if (bf) {
-                uint2 v = nv4_ld_cs_u2_safe(x + (row_off + col) * 2ull);
-                a = make_float4(__uint_as_float(v.x << 16u), __uint_as_float(v.x & 0xFFFF0000u),
-                                __uint_as_float(v.y << 16u), __uint_as_float(v.y & 0xFFFF0000u));
+            if (bf) {
+                uint2 v = use_sm ? sm_bf[col >> 2u] : nv4_ld_cs_u2_safe(x + (row_off + col) * 2ull);
+                a = nv4_to_f4(v);
             } else {
-                a = nv4_ld_cs_f4_safe(reinterpret_cast<const float*>(x) + row_off + col);
+                a = use_sm ? sm_f4[col >> 2u] : nv4_ld_cs_f4_safe(reinterpret_cast<const float*>(x) + row_off + col);
             }
         }
-        u64 tile = u64(by0) * ns + s;
-        nv4_emit_fp4_tile(a, row_sc, inv6s, out_u32,
-                          tile * 2048ull + lr * 16u, c_tiles + tile * 256ull + lr * 2u, lr, lane);
+        nv4_emit_dyn(a, row_sc, inv6s, out_u32, c_tiles, by0, ns, s, lr, lane);
     }
 }
 #endif

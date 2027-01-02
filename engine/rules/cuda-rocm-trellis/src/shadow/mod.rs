@@ -5,11 +5,20 @@ use std::fmt;
 use tessera_graph::{Op, Order};
 use tessera_linear::io::x_accepts;
 use tessera_linear::{Dense, Epi, match_trellis_site};
-use tessera_lower::form::{Load as Stored, PrefillShadow};
+use tessera_lower::form::{ActDtype, Load as Stored, PrefillShadow};
 use tessera_lower::{
     Arg, Compute, Draft, Fp4ShadowArg, GUESS, Kernel, Launch, Load, Needs, Read, ShadowFormat,
     Shape, SignSide, Source, Step, T, Term, Tree, load_key,
 };
+
+const LM_MIN_ROWS: usize = 257;
+const LM_MIN_N: usize = 512;
+const LM_MIN_TILES: usize = 16;
+const LM_SMEM_STD: usize = 90_752;
+const LM_SMEM_TAIL: usize = 47_232;
+const LM_THREADS: usize = 384;
+const LM_TAIL_THREADS: usize = 256;
+const SM121_INT8_MIN_ROWS: usize = 1536;
 
 tessera_lower::knob_table! {
     kernel "trellis_nvfp4_shadow" as ShadowDenseTune;
@@ -28,6 +37,14 @@ impl fmt::Debug for Nv4Text {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum MmKind {
+    Bf16,
+    A4Small,
+    A4LargeM,
+    A4Tail,
+}
+
 fn nvfp4_text() -> Option<Nv4Text> {
     let m = tessera_lower::module::MODULES
         .iter()
@@ -41,6 +58,44 @@ fn nv4_source(text: Nv4Text, entry: &'static str, mode: usize, a4: usize) -> Sou
         entry,
         [("NV4_MULTI", 0), ("NV4_A4", a4), ("NV4_MODE", mode)],
     )
+}
+
+fn pack_dyn_smem(k: usize, x_bf16: bool, a4: bool) -> usize {
+    if !a4 {
+        return 0;
+    }
+    if x_bf16 {
+        if (4097..=8192).contains(&k) {
+            k.div_ceil(8) * 16
+        } else {
+            0
+        }
+    } else if (2049..=8192).contains(&k) {
+        k.div_ceil(4) * 16
+    } else {
+        0
+    }
+}
+
+fn pick_mm_kind(m: usize, n: usize, units: usize, a4: bool) -> (MmKind, usize) {
+    if !a4 {
+        return (MmKind::Bf16, 0);
+    }
+    let large_tiles = m.div_ceil(256).saturating_mul(n.div_ceil(128));
+    if m < LM_MIN_ROWS || n < LM_MIN_N || large_tiles < LM_MIN_TILES {
+        return (MmKind::A4Small, 0);
+    }
+    let sms = units.max(1);
+    let tail_tiles = m.div_ceil(128).saturating_mul(n.div_ceil(64));
+    let large_work = 4usize.saturating_mul(large_tiles.div_ceil(sms));
+    let tail_work = 2usize.saturating_mul(tail_tiles.div_ceil(sms.saturating_mul(2)));
+    let use_tail = large_tiles < sms.saturating_mul(2)
+        && tail_work.saturating_mul(4) <= large_work.saturating_mul(3);
+    if use_tail {
+        (MmKind::A4Tail, tail_tiles.min(sms.saturating_mul(2)))
+    } else {
+        (MmKind::A4LargeM, large_tiles.min(sms))
+    }
 }
 
 fn scale_ok(form: &dyn Stored) -> bool {
@@ -101,7 +156,10 @@ fn pack_grid_x(m: usize, k: usize, a4: bool) -> Option<usize> {
     work = self.m * self.k,
     guess = GUESS * 0.08,
     order = Order::PerConfig,
-    needs = needs(Backend::Cuda, if self.a4 { 32_800 } else { 0 }, 256),
+    needs = Needs {
+        dynamic_shared: pack_dyn_smem(self.k, self.x_bf16, self.a4),
+        ..needs(Backend::Cuda, if self.a4 { 32 } else { 0 }, 256)
+    },
     accepts = x_accepts(self.x_bf16, form),
     emits = x_accepts(false, form),
     source = nv4_source(self.text, if self.a4 { "tessera_nvfp4_pack_dyn" } else { "tessera_nvfp4_pack_bf16" }, if self.a4 { 4 } else { 5 }, if self.a4 { 2 } else { 0 }),
@@ -131,10 +189,15 @@ fn pack_launches(k: &Nv4ShadowPack, step: &Step) -> Vec<Launch> {
 fn pack_load(k: &Nv4ShadowPack) -> Load {
     let ex = if k.x_bf16 { 2 } else { 4 };
     let ctas = pack_grid_x(k.m, k.k, k.a4).unwrap_or(1);
+    let smem = if k.a4 {
+        32 + pack_dyn_smem(k.k, k.x_bf16, true)
+    } else {
+        0
+    };
     Load {
         group: 256,
         threads: ctas * 256,
-        group_bytes: if k.a4 { 32_800.0 } else { 0.0 },
+        group_bytes: smem as f64,
         trips: 1.0,
         reads: vec![(k.m * k.k * ex) as f64],
         written: (k.words * 4) as f64,
@@ -153,10 +216,10 @@ fn pack_load(k: &Nv4ShadowPack) -> Load {
     needs = mm_needs(self),
     accepts = mm_accepts,
     emits = x_accepts(self.y_bf16, form),
-    source = nv4_source(self.text, if self.a4 { "tessera_nvfp4_a4" } else { "tessera_nvfp4_mma" }, if self.a4 { 3 } else { 5 }, if self.a4 { 2 } else { 0 }),
+    source = mm_source(self),
     launches = mm_launches,
     load = Some(mm_load(self)),
-    load_key = load_key((self.m, self.n, self.k, self.x_bf16, self.y_bf16, self.a4, self.turned, self.form.name())),
+    load_key = load_key((self.m, self.n, self.k, self.x_bf16, self.y_bf16, self.kind, self.ctas, self.turned, self.form.name())),
 )]
 struct Nv4ShadowMm {
     m: usize,
@@ -164,7 +227,8 @@ struct Nv4ShadowMm {
     k: usize,
     x_bf16: bool,
     y_bf16: bool,
-    a4: bool,
+    kind: MmKind,
+    ctas: usize,
     turned: bool,
     form: &'static dyn Stored,
     text: Nv4Text,
@@ -179,19 +243,52 @@ fn mm_accepts(k: &Nv4ShadowMm, input: usize, form: &dyn Stored) -> bool {
     }
 }
 
+fn mm_source(k: &Nv4ShadowMm) -> Source {
+    match k.kind {
+        MmKind::Bf16 => nv4_source(k.text, "tessera_nvfp4_mma", 5, 0),
+        MmKind::A4Small => nv4_source(k.text, "tessera_nvfp4_a4", 3, 2),
+        MmKind::A4LargeM => tessera_device::cuda_source_with(
+            k.text.0,
+            "tessera_nvfp4_large_m",
+            [("NV4_MODE", 7), ("NV4LM_MULTI", 0), ("NV4LM_STREAM_W", 0)],
+        ),
+        MmKind::A4Tail => tessera_device::cuda_source_with(
+            k.text.0,
+            "tessera_nvfp4_tail_128x64",
+            [
+                ("NV4_MODE", 7),
+                ("NV4LM_MULTI", 0),
+                ("NV4LM_STREAM_W", 0),
+                ("NV4LM_TAIL", 1),
+            ],
+        ),
+    }
+}
+
 fn mm_needs(k: &Nv4ShadowMm) -> Needs {
-    if k.a4 {
-        Needs {
+    match k.kind {
+        MmKind::Bf16 => Needs {
+            bf16_tile: true,
+            ..needs(Backend::Cuda, 45_072, 256)
+        },
+        MmKind::A4Small => Needs {
             bf16_tile: true,
             mxfp8_tile: true,
             dynamic_shared: 84_096,
             ..needs(Backend::Cuda, 0, 256)
-        }
-    } else {
-        Needs {
+        },
+        MmKind::A4LargeM => Needs {
             bf16_tile: true,
-            ..needs(Backend::Cuda, 45_072, 256)
-        }
+            mxfp8_tile: true,
+            dynamic_shared: LM_SMEM_STD,
+            ..needs(Backend::Cuda, 0, LM_THREADS)
+        },
+        MmKind::A4Tail => Needs {
+            bf16_tile: true,
+            mxfp8_tile: true,
+            dynamic_shared: LM_SMEM_TAIL,
+            ..needs(Backend::Cuda, 0, LM_TAIL_THREADS)
+        },
     }
 }
 
@@ -216,35 +313,67 @@ fn mm_launches(k: &Nv4ShadowMm, step: &Step) -> Vec<Launch> {
         Arg::count(k.k),
         Arg::count(flags as usize),
     ];
-    if k.a4 {
+    if k.kind != MmKind::Bf16 {
         args.push(Arg::value(&0.0f32));
     }
-    let grid = if k.a4 {
-        Shape::grid((k.n.div_ceil(128), k.m.div_ceil(256)), 256)
-    } else {
-        Shape::grid((k.n.div_ceil(128), k.m.div_ceil(128)), 256)
+    let grid = match k.kind {
+        MmKind::Bf16 => Shape::grid((k.n.div_ceil(128), k.m.div_ceil(128)), 256),
+        MmKind::A4Small => Shape::grid((k.n.div_ceil(128), k.m.div_ceil(256)), 256),
+        MmKind::A4LargeM => Shape::grid((k.ctas, 1), LM_THREADS),
+        MmKind::A4Tail => Shape::grid((k.ctas, 1), LM_TAIL_THREADS),
     };
     vec![Launch { args, shape: grid }]
 }
 
 fn mm_load(k: &Nv4ShadowMm) -> Load {
-    let (gx, gy, k_step, smem) = if k.a4 {
-        (k.n.div_ceil(128), k.m.div_ceil(256), 128, 84_096.0)
-    } else {
-        (k.n.div_ceil(128), k.m.div_ceil(128), 64, 45_072.0)
+    let (group, ctas, trips, smem, a4) = match k.kind {
+        MmKind::Bf16 => (
+            256,
+            k.n.div_ceil(128) * k.m.div_ceil(128),
+            k.k.div_ceil(64),
+            45_072.0,
+            false,
+        ),
+        MmKind::A4Small => (
+            256,
+            k.n.div_ceil(128) * k.m.div_ceil(256),
+            k.k.div_ceil(128),
+            84_096.0,
+            true,
+        ),
+        MmKind::A4LargeM => {
+            let tiles = k.m.div_ceil(256) * k.n.div_ceil(128);
+            (
+                LM_THREADS,
+                k.ctas,
+                tiles.div_ceil(k.ctas.max(1)) * k.k.div_ceil(128),
+                LM_SMEM_STD as f64,
+                true,
+            )
+        }
+        MmKind::A4Tail => {
+            let tiles = k.m.div_ceil(128) * k.n.div_ceil(64);
+            (
+                LM_TAIL_THREADS,
+                k.ctas,
+                tiles.div_ceil(k.ctas.max(1)) * k.k.div_ceil(128),
+                LM_SMEM_TAIL as f64,
+                true,
+            )
+        }
     };
     let w_bytes = 4 + k.n * (k.k / 16) * 9;
-    let x_bytes = if k.a4 {
+    let x_bytes = if a4 {
         k.m * (k.k / 16) * 9
     } else {
         k.m * k.k * 2
     };
     let y_bpe = if k.y_bf16 { 2 } else { 4 };
     Load {
-        group: 256,
-        threads: gx * gy * 256,
+        group,
+        threads: ctas * group,
         group_bytes: smem,
-        trips: k.k.div_ceil(k_step) as f64,
+        trips: trips as f64,
         reads: vec![w_bytes as f64, x_bytes as f64],
         written: (y_bpe * k.m * k.n) as f64,
         flight: 1024.0,
@@ -274,11 +403,26 @@ fn eligible_dense(
     if tree.compute_at(mm) != Compute::Bf16 {
         return None;
     }
-    let tune = ShadowDenseTune::at(&tree.knobs, plan_target(tree, d.m));
-    if tune.enabled() == 0 || d.m < tune.min_rows() {
+    let tgt = plan_target(tree, d.m);
+    let tune = ShadowDenseTune::at(&tree.knobs, tgt);
+    let a4 = tune.a4() != 0;
+    // Defer sm_121 INT8 dense shadows below 1536 rows.
+    let no_min = tree
+        .knobs
+        .lookup_at("trellis_nvfp4_shadow", "min_rows", &tgt)
+        .is_none();
+    let min_rows = if sm_arch(&tree.chip) == Some(121)
+        && tree.act_dtypes.dense == ActDtype::Int8
+        && a4
+        && no_min
+    {
+        tune.min_rows().max(SM121_INT8_MIN_ROWS)
+    } else {
+        tune.min_rows()
+    };
+    if tune.enabled() == 0 || d.m < min_rows {
         return None;
     }
-    let a4 = tune.a4() != 0;
     let gy = d.m.div_ceil(if a4 { 256 } else { 128 });
     let pack_gx = pack_grid_x(d.m, d.k, a4)?;
     if gy > 65_535 || pack_gx > i32::MAX as usize || d.n.div_ceil(128) > i32::MAX as usize {
@@ -317,6 +461,7 @@ fn eval_shadow(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         return None;
     }
     let (text, a4, words) = eligible_dense(tree, at, &d, None)?;
+    let (kind, ctas) = pick_mm_kind(d.m, d.n, tree.units, a4);
     let pack = Nv4ShadowPack {
         m: d.m,
         k: d.k,
@@ -335,7 +480,8 @@ fn eval_shadow(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         k: d.k,
         x_bf16: d.x_bf16,
         y_bf16: d.y_bf16,
-        a4,
+        kind,
+        ctas,
         turned: d.turned(),
         form: d.form,
         text,
@@ -347,3 +493,6 @@ fn eval_shadow(tree: &Tree, at: T) -> Option<Vec<Draft>> {
 }
 
 cuda_rule!("trellis_nvfp4_shadow", eval_shadow);
+
+#[cfg(test)]
+mod shadow_test;
