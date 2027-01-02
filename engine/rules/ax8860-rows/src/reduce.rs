@@ -11,6 +11,29 @@ static ROW_MEAN: Axk = Axk::new(include_str!("row_mean.axk"));
 const INNER_STEP: usize = 16;
 /// Cores of the device.
 const CORES: usize = 4;
+/// Segment IO plus compute microcode OCM budget (`0x65c00 - 0x800`).
+const CODE_OCM_BYTES: usize = 0x65c00 - 0x800;
+/// Segment compute microcode OCM budget (`0x65c00 - 0xbc00`).
+const COMPUTE_OCM_BYTES: usize = 0x65c00 - 0xbc00;
+/// Conservative lower bound in bytes per SDMA load job.
+const SDMA_MIN_BYTES: usize = 48;
+/// Conservative lower bound in bytes per TENG vector job.
+const TENG_MIN_BYTES: usize = 64;
+
+/// Maximum parallel units whose unrolled count loop fits microcode OCM.
+fn max_code_units(count: usize, mode: usize, fx: usize, fw: usize) -> usize {
+    let sdma = 1 + usize::from(mode == 0);
+    let teng = usize::from(fx == 0) + usize::from(mode == 0 && fw == 0) + 1;
+    let io_unit = count.saturating_mul(sdma).saturating_mul(SDMA_MIN_BYTES);
+    let compute_unit = count.saturating_mul(teng).saturating_mul(TENG_MIN_BYTES);
+    let total_unit = io_unit.saturating_add(compute_unit);
+    if total_unit == 0 {
+        return CORES;
+    }
+    let by_total = CODE_OCM_BYTES / total_unit;
+    let by_compute = COMPUTE_OCM_BYTES / compute_unit.max(1);
+    by_total.min(by_compute).min(CORES)
+}
 
 tessera_lower::knob_table! {
     kernel "ax8860_reduce" as ReduceTune;
@@ -120,6 +143,10 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     if !inv.is_finite() {
         return None;
     }
+    let unit_cap = max_code_units(count, mode, fx, fw);
+    if unit_cap == 0 {
+        return None;
+    }
     let tune = ReduceTune::at(&tree.knobs, plan_target(tree, outer));
     let cores = pick_cores(outer, tune.core_rows(), tune.max_cores());
     let base = [
@@ -133,7 +160,12 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         ("fp32_out", fo),
     ];
     let consts = [("inv_count", Const::Value(inv))];
-    let max_o = tune.tile_o().min(outer.div_ceil(cores)).max(1);
+    let o_cap = if unit_cap == CORES {
+        tune.tile_o()
+    } else {
+        unit_cap.min(tune.tile_o())
+    };
+    let max_o = o_cap.min(outer.div_ceil(cores)).max(1);
     let mut tile_i = tune.tile_i().min(inner.next_multiple_of(INNER_STEP));
     let text = loop {
         let mut params = base.to_vec();
