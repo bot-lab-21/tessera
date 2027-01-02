@@ -87,10 +87,11 @@ fn dflash_commit_metrics() {
 #[test]
 fn dflash_request_metrics() {
     let _lock = metrics_lock();
-    use tessera_engine_settings::metrics::{MADE, PROMPT, RUNNING, WAITING};
+    use tessera_engine_settings::metrics::{MADE, PROMPT, QUEUE_WAIT, RUNNING, WAITING};
     let (_, mut te, mut dr) = toy_pair((307, 311));
     let mut batch = BatchDFlash::new(&mut te, &mut dr).unwrap();
     let (prompt_before, made_before) = (PROMPT.get(), MADE.get());
+    let waited = QUEUE_WAIT.count();
     let (p0, p1) = ([1u32, 2, 3, 4], [5u32, 6, 7]);
     let rxs = submit_all(&mut batch, vec![req(&p0, 6), req(&p1, 4)]);
     assert!(batch.step().unwrap());
@@ -101,6 +102,7 @@ fn dflash_request_metrics() {
     assert_eq!((got0.len(), got1.len()), (6, 4));
     assert_eq!(PROMPT.get() - prompt_before, (p0.len() + p1.len()) as u64);
     assert_eq!(MADE.get() - made_before, (got0.len() + got1.len()) as u64);
+    assert_eq!(QUEUE_WAIT.count() - waited, 2);
     assert_eq!((RUNNING.get(), WAITING.get()), (0, 0));
 }
 

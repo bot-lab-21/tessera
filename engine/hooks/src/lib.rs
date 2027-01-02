@@ -138,6 +138,9 @@ pub struct Request {
     /// Set when the caller no longer wants this answer.
     #[serde(skip)]
     pub cancel: Option<Cancel>,
+    /// When a batch queue took this request.
+    #[serde(skip)]
+    pub queued: Option<std::time::Instant>,
 }
 
 /// Emits a prefix-reuse event when `skip` rows were kept.
@@ -154,7 +157,7 @@ pub fn notify_kept(sink: &mut Option<Sink>, skip: usize) {
 pub fn queue_request(
     waiting: &mut std::collections::VecDeque<(Request, Sink)>,
     max_ctx: usize,
-    request: Request,
+    mut request: Request,
     mut sink: Sink,
 ) {
     if request.is_cancelled() {
@@ -168,6 +171,7 @@ pub fn queue_request(
         sink(Event::Done(Reason::Length));
         return;
     }
+    request.queued = Some(std::time::Instant::now());
     waiting.push_back((request, sink));
 }
 

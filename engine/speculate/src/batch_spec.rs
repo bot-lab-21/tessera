@@ -185,6 +185,9 @@ impl<'a> BatchCore<'a> {
     pub(crate) fn pop_admitted(&mut self, idx: usize, slot: u32, adopt: ExactAdopt) -> Admitted {
         let (mut request, sink) = self.waiting.remove(idx).expect("waiting request");
         tessera_engine_settings::metrics::PROMPT.add(request.tokens.len() as u64);
+        if let Some(at) = request.queued.take() {
+            tessera_engine_settings::metrics::QUEUE_WAIT.observe(at.elapsed().as_micros() as u64);
+        }
         request.sampling = request.sampling.seeded();
         let guided = request.is_guided();
         let mrope_delta = wire::visual_delta(&request);
