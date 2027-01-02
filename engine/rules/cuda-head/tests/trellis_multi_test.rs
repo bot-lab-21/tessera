@@ -299,3 +299,42 @@ fn tm_k4_multichunk_cuda() {
         );
     }
 }
+
+#[test]
+fn tm_pmcgx_sm121_direct() {
+    let pin = Pins::default()
+        .pin("*.w", named("trellis_k4_pmcgx").unwrap())
+        .activations(BF16_FORM);
+    let dev = Device::default()
+        .on(Platform::preset("cuda", "sm_121").unwrap())
+        .with_compute(Bf16)
+        .pinned(pin);
+    let g = graph(&[3072, 9216, 4608, 1536], 3072, false, 0.0).0;
+    let chk = |r: u64, d: &Device| {
+        let p = lower(&g, 0, &[(Rows, r)], d).unwrap();
+        let st = p.steps.iter().find(|s| s.rule == RULE).unwrap();
+        let Source::Fixed { text, .. } = st.kernel.source() else {
+            panic!()
+        };
+        let head = text[Cuda].split("#line 1 ").next().unwrap().to_owned();
+        (head, st.kernel.needs().group_bytes)
+    };
+    for (r, ch, bytes) in [
+        (1, 4, 8_192),
+        (16, 4, 16_384),
+        (24, 2, 12_288),
+        (32, 2, 16_384),
+    ] {
+        let (h, b) = chk(r, &dev);
+        assert!(!h.contains("TM_TMA") && !h.contains("TM_MIN_BLK"), "r={r}");
+        assert!(
+            h.contains(&format!("#define TM_CHUNK {ch}\n")) && b == bytes,
+            "r={r}"
+        );
+    }
+    let mut tma_on = dev.clone();
+    tma_on.knobs.set(&format!("{RULE}:tma"), 1).unwrap();
+    let (h, b) = chk(16, &tma_on);
+    assert!(h.contains("#define TM_TMA 1\n") && h.contains("#define TM_MIN_BLK 4\n"));
+    assert_eq!(b, 24_704);
+}

@@ -310,14 +310,23 @@ fn trellis_drafts(tree: &Tree, at: T, d: &Dense, epi: Epi) -> Option<Result<Vec<
         Ok(ks) => ks,
         Err(e) => return Some(Err(e)),
     };
+    let target = plan_target(tree, m);
+    let groups = (n / BLOCK) * ks;
+    let pmcgx_t16 = d.k2 == 8
+        && d.book == 2
+        && turned
+        && groups >= 24
+        && tree
+            .knobs
+            .lookup_at(rule, "tile8_min_groups", &target)
+            .is_none();
     let tile = match tune.tile_rows() {
         Some(8) => 8,
         Some(16) => 16,
         Some(32) => 32,
         Some(v) => return Some(Err(format!("tile_rows={v} (requires 8, 16, or 32)"))),
-        None => dtr_tile_for(tree, rule, m, (n / BLOCK) * ks),
+        None => dtr_tile_for(tree, rule, m, if pmcgx_t16 { usize::MAX } else { groups }),
     };
-    let target = plan_target(tree, m);
     let m1f_db_off = tree
         .knobs
         .lookup_at(rule, "m1f_db", &target)

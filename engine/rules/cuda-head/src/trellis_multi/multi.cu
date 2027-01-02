@@ -39,8 +39,10 @@ constexpr u32 TM_THREADS = 256u;
 #define TM_BLK_DEF 2
 #elif TM_NT <= 2 && TM_K2 > 8u && TM_TMA && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
 #define TM_BLK_DEF 3
-#elif TM_NT == 2 && TM_K2 == 8u && !TM_DIRECT && !TM_USE_TMA && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+#elif ((TM_NT == 1 && !TM_SPLIT && !TM_SWIGLU) || TM_NT == 2) && TM_K2 == 8u && !TM_DIRECT && !TM_USE_TMA && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
 #define TM_BLK_DEF 5
+#elif (TM_NT == 3 || TM_NT == 4) && TM_K2 == 8u && !TM_DIRECT && !TM_USE_TMA && !TM_SWIGLU && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+#define TM_BLK_DEF 4
 #elif TM_NT == 2 && TM_K2 <= 8u && !TM_USE_TMA && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
 #define TM_BLK_DEF 4
 #elif TM_NT > 1 || TM_K2 > 8u

@@ -352,21 +352,37 @@ fn trellis_site(tree: &Tree, at: T, max_rows: usize) -> Option<(Dense, [T; 2], T
     Some((d, turn, mat))
 }
 
+fn pick_tma(tree: &Tree, target: Target<'_>, tune: MultiTune<'_>, k2: u32, book: u32) -> bool {
+    if k2 == 8
+        && book == 2
+        && tree
+            .knobs
+            .at("cuda_trellis_multi", "tma", &target)
+            .is_none()
+    {
+        return false;
+    }
+    tune.tma() != 0
+}
+
 fn pick_min_blocks(
     tree: &Tree,
     target: Target<'_>,
     tune: MultiTune<'_>,
     k2: u32,
+    book: u32,
     tma: bool,
     tile: usize,
 ) -> Option<u32> {
+    let unset = tree
+        .knobs
+        .at("cuda_trellis_multi", "min_blocks", &target)
+        .is_none();
+    if !tma && k2 == 8 && book == 2 && unset {
+        return None;
+    }
     let mb = tune.min_blocks().map(|v| v as u32);
-    if k2 > 8
-        && tree
-            .knobs
-            .at("cuda_trellis_multi", "min_blocks", &target)
-            .is_none()
-    {
+    if k2 > 8 && unset {
         let cap = if tma && tile == 16 { 3 } else { 2 };
         mb.map(|v| v.min(cap))
     } else {
@@ -504,7 +520,7 @@ fn match_swiglu(
         let tile = pick_tile(gd.m, true);
         let ks = pick_ks(2 * gd.n, gd.k, true, tune);
         let db = tune.db() != 0;
-        let tma = tune.tma() != 0;
+        let tma = pick_tma(tree, target, tune, gd.k2, gd.book);
         let chunk = tune
             .chunk()
             .map(|v| v as u32)
@@ -527,7 +543,7 @@ fn match_swiglu(
             book: gd.book,
             x_bf16: gd.x_bf16,
             y_bf16,
-            min_blocks: pick_min_blocks(tree, target, tune, gd.k2, tma, tile),
+            min_blocks: pick_min_blocks(tree, target, tune, gd.k2, gd.book, tma, tile),
             evict: tune.evict().map(|v| v as u32),
             db,
             tma,
@@ -606,7 +622,7 @@ fn propose_multi(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let tile = pick_tile(first.m, false);
     let ks = pick_ks(total_n, first.k, false, tune);
     let db = tune.db() != 0;
-    let tma = tune.tma() != 0;
+    let tma = pick_tma(tree, target, tune, first.k2, first.book);
     let chunk = tune
         .chunk()
         .map(|v| v as u32)
@@ -633,7 +649,7 @@ fn propose_multi(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         book: first.book,
         x_bf16: first.x_bf16,
         y_bf16: first.y_bf16,
-        min_blocks: pick_min_blocks(tree, target, tune, first.k2, tma, tile),
+        min_blocks: pick_min_blocks(tree, target, tune, first.k2, first.book, tma, tile),
         evict: tune.evict().map(|v| v as u32),
         db,
         tma,

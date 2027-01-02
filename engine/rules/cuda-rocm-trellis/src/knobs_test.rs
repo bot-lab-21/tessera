@@ -645,3 +645,39 @@ fn sm89_knobs() {
     assert_eq!(super::tune::group_par_blocks(pt, 4096, 128), 1);
     assert_eq!(super::tune::group_par_blocks(pt, 8192, 128), 2);
 }
+
+#[test]
+fn pmcgx_sm121_tile16_lowering() {
+    use tessera_lower::Compute::Bf16;
+    use tessera_rule_cases::testing::trellis::{assert_entries, gb10, low, pinned};
+    use tessera_testkit::graphs::{TurnPost, TurnedLinear, turned_linear};
+    let mk = |k, n| {
+        turned_linear(&TurnedLinear {
+            k,
+            n,
+            max_rows: 32,
+            post: TurnPost::Signs,
+        })
+    };
+    let dev = pinned(&gb10(), Bf16, "trellis_k4_pmcgx");
+    assert_entries(
+        "gdp_wo",
+        &low(&mk(1536, 3072), 16, &dev),
+        &["dtr_k4_pmcgx_t2s"],
+    );
+    assert_entries(
+        "moe_up",
+        &low(&mk(768, 3072), 16, &dev),
+        &["dtr_k4_pmcgx_t2"],
+    );
+    assert_entries("tiny", &low(&mk(512, 512), 16, &dev), &["dtr_k4_pmcgx_t1s"]);
+    let mut ovr = dev.clone();
+    ovr.knobs
+        .parse("trellis_turned:tile8_min_groups=64")
+        .unwrap();
+    assert_entries(
+        "ovr",
+        &low(&mk(1536, 3072), 16, &ovr),
+        &["dtr_k4_pmcgx_t1s"],
+    );
+}

@@ -73,7 +73,7 @@ static constexpr __host__ __device__ int dtr_blk_default(int nt) {
 #else
     if (nt == 4) return 2;
 #endif
-    return sm120 ? ((m1f_db && m1f_wide) ? 3 : (t2_fast ? 4 : 2)) : 2;
+    return sm120 ? ((m1f_db && m1f_wide) ? 3 : (pmcgx ? 5 : (t2_fast ? 4 : 2))) : 2;
 }
 constexpr int DTR_T1_BLK_DEF = dtr_blk_default(1), DTR_T2_BLK_DEF = dtr_blk_default(2), DTR_T4_BLK_DEF = dtr_blk_default(4);
 #ifndef DTR_T1_BLK
@@ -424,12 +424,13 @@ static __device__ __forceinline__ void dtr_body(const trellis::x_t* x, const u8*
 #endif
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
     if constexpr (K == 8u && BOOK == trellis::BOOK_PMCGX && TURNED && (NT == 1u || NT == 2u)
-                  && !is_db_smem<S>::value) {
+                  && pmcgx_dec::is_smem<S>::value) {
         pmcgx_dec::run<NT, SPLIT>(x, w, suh, svh, out, part, cnt, other, bias_p, mode, m, n, k, ks,
                                   sm, dtr_apply_epi4, stage_acc<NT>);
         return;
-    }
+    } else
 #endif
+    {
     u32 nblk = n >> 7u, ob = blockIdx.x % nblk, p = blockIdx.x / nblk, r0 = blockIdx.y * (8u * NT);
     if (ob >= nblk || p >= ks || r0 >= m) return;
     u32 nr = min(8u * NT, m - r0), tid = threadIdx.x, lane = tid & 31u, j = tid >> 5u;
@@ -461,6 +462,7 @@ static __device__ __forceinline__ void dtr_body(const trellis::x_t* x, const u8*
             float4 y = dtr_apply_epi4(other, bias_p, r0 + r, n, base, mode, make_float4(v[0], v[1], v[2], v[3]));
             trellis::store_y4(out + u64(r0 + r) * n + base, y);
         }
+    }
     }
 }
 
