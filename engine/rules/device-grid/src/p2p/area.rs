@@ -4,8 +4,9 @@ use super::fused::Peers;
 #[cfg(target_os = "linux")]
 use super::shm;
 use super::{
-    BASE, CommError, Device, DeviceBuffer, Error, Gpu, MAX_RANKS, P2pKnobs, Transport, ack_offset,
-    area_bytes, bytes_of, resident_payload, resident_ranges,
+    BASE, CommError, Device, DeviceBuffer, Error, Gpu, MAX_RANKS, P2pKnobs, Transport,
+    ack_offset_for, area_bytes_for, bytes_of, resident_payload, resident_ranges_for,
+    slot_bytes_for,
 };
 use tessera_gpukit::device::IpcHandle;
 
@@ -36,21 +37,23 @@ impl<D: Device> Area<D> {
         ctx: &D,
         boot: &mut dyn Transport,
         resolved: &P2pKnobs,
+        max_floats: usize,
         table: &mut [u64; MAX_RANKS],
     ) -> Result<Self, Error> {
         let (rank, ranks) = (boot.rank(), boot.ranks());
+        let max_bytes = max_floats * 4;
+        let slot_bytes = slot_bytes_for(max_floats);
+        let bytes = area_bytes_for(ranks, slot_bytes);
+        let ack_off = ack_offset_for(ranks, slot_bytes);
         let residency = ctx.residency();
-        let page = residency.map_or(1, |r| r.page(area_bytes(ranks)));
+        let page = residency.map_or(1, |r| r.page(bytes));
         let pinning = residency.filter(|_| resolved.resident);
         // Page padding keeps every residency range aligned in bounds.
-        let area = DeviceBuffer::alloc(ctx, area_bytes(ranks).next_multiple_of(page))?;
+        let area = DeviceBuffer::alloc(ctx, bytes.next_multiple_of(page))?;
         area.zero()?;
         let ack_stride = if D::BACKEND == Gpu::Intel { 8 } else { 1 };
         let acks = vec![BASE - 1; ranks as usize * ack_stride];
-        ctx.upload(
-            area.device_ptr() + ack_offset(ranks) as u64,
-            bytes_of(&acks),
-        )?;
+        ctx.upload(area.device_ptr() + ack_off as u64, bytes_of(&acks))?;
         ctx.finish()?;
 
         let exported = ctx
@@ -90,7 +93,7 @@ impl<D: Device> Area<D> {
             // Best effort: residency must never fail the transport.
             if let Some(residency) = pinning.filter(|_| residency_err.is_none()) {
                 let payload = resident_payload(resolved.one_shot_max);
-                for (off, len) in resident_ranges(ranks, payload, page) {
+                for (off, len) in resident_ranges_for(ranks, payload, page, max_bytes) {
                     let at = ptr + off as u64;
                     residency_err = residency.make_resident(at, len).err();
                     if residency_err.is_some() {
@@ -114,7 +117,7 @@ impl<D: Device> Area<D> {
                 // Close every import before freeing exported memory.
                 boot.exchange(&[])?;
                 drop(area);
-                return shm::register(ctx, boot, table, err).map(Self::Shm);
+                return shm::register(ctx, boot, slot_bytes, table, err).map(Self::Shm);
             }
             return Err(err);
         }

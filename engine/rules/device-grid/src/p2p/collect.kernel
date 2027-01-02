@@ -80,11 +80,19 @@ P2P_NOINLINE bool fanout_sum_cpp(const u64* areas, u32* ci, u64 mine, u64 seq, u
     Fp8Blk kept{};
     u64 self_slot = mine + slot_off(seq, me, nr);
     if constexpr (W == WIRE_FP8) {
-        for (u32 b = (lo4 >> 2) + tid; b < (hi4 >> 2); b += nt) {
-            Fp8Blk blk = pack_src_fp8(src, b, al_src, io_bf16);
-            if (keep) kept = blk;
-            if constexpr (!P2P_SHM) store_fp8_local(self_slot, b, blk);
-            for (u32 k = 1u; k < nr; k++) store_fp8_blk(rem[k], b, blk);
+        if (keep) {
+            for (u32 b = (lo4 >> 2) + tid; b < (hi4 >> 2); b += nt) {
+                Fp8Blk blk = pack_src_fp8(src, b, al_src, io_bf16);
+                kept = blk;
+                for (u32 k = 1u; k < nr; k++) store_fp8_blk(rem[k], b, blk);
+            }
+        } else {
+            store_fp8_fanout_loop<FP8_CHUNK_BYTES, FP8_SCALE_OFF>(
+                rem, nr, lo4 >> 2, hi4 >> 2,
+                [&](u32 b) { return pack_src_fp8(src, b, al_src, io_bf16); },
+                store_fp8_data, store_fp8_blk, [&](u32 b, Fp8Blk blk) {
+                    if constexpr (!P2P_SHM) store_fp8_local(self_slot, b, blk);
+                });
         }
     } else if constexpr (W != WIRE_F32) {
         u32 p0 = (lo4 & 1u) ? (lo4 + 1u) : lo4, p1 = hi4 & ~1u;
@@ -132,12 +140,13 @@ template <Wire W, bool COPY_MY = true>
 TESSERA_FN void gr_send_self(u64 rem, u64 self_slot, bool cache, u64 src, u64 my_dst, u32 n,
                              u32 lo4, u32 hi4, bool al_src, bool al_dst, bool io_bf16) {
     if constexpr (W == WIRE_FP8) {
-        for (u32 b = (lo4 >> 2) + threadIdx.x; b < (hi4 >> 2); b += blockDim.x) {
-            Fp8Blk blk = pack_src_fp8(src, b, al_src, io_bf16);
-            store_fp8_blk(rem, b, blk);
-            if (cache) store_fp8_local(self_slot, b, blk);
-            if constexpr (COPY_MY) store_fp8_out(blk, my_dst, b, al_dst, io_bf16);
-        }
+        store_fp8_loop<FP8_CHUNK_BYTES, FP8_SCALE_OFF>(
+            rem, lo4 >> 2, hi4 >> 2,
+            [&](u32 b) { return pack_src_fp8(src, b, al_src, io_bf16); },
+            store_fp8_data, store_fp8_blk, [&](u32 b, Fp8Blk blk) {
+                if (cache) store_fp8_local(self_slot, b, blk);
+                if constexpr (COPY_MY) store_fp8_out(blk, my_dst, b, al_dst, io_bf16);
+            });
     } else if constexpr (W != WIRE_F32) {
         u32 p0 = (lo4 & 1u) ? (lo4 + 1u) : lo4;
         u32 p1 = hi4 & ~1u;
@@ -187,9 +196,10 @@ template <Wire W>
 TESSERA_FN void gr_send_cached(u64 rem, u64 self_slot, u64 src, u32 n, u32 lo4, u32 hi4,
                                bool al_src, bool io_bf16) {
     if constexpr (W == WIRE_FP8) {
-        for (u32 b = (lo4 >> 2) + threadIdx.x; b < (hi4 >> 2); b += blockDim.x) {
-            store_fp8_blk(rem, b, load_fp8_local(self_slot, b));
-        }
+        store_fp8_loop<FP8_CHUNK_BYTES, FP8_SCALE_OFF>(
+            rem, lo4 >> 2, hi4 >> 2,
+            [&](u32 b) { return load_fp8_local(self_slot, b); },
+            store_fp8_data, store_fp8_blk, [](u32, Fp8Blk) {});
     } else if constexpr (W != WIRE_F32) {
         u32 p0 = (lo4 & 1u) ? (lo4 + 1u) : lo4;
         u32 p1 = hi4 & ~1u;

@@ -93,6 +93,88 @@ TESSERA_FN void store_u4_at(u64 addr, u32 idx, uint4 v) {
 TESSERA_FN void store_u16_at(u64 addr, u32 idx, u16 v) {
     store_u16(reinterpret_cast<u16*>(addr) + idx, v);
 }
+
+#if defined(TESSERA_CUDA)
+TESSERA_FN uint4 pack_scales_warp(u16 s) {
+    u32 lane = threadIdx.x & 31u;
+    u32 s_lo = u32(s);
+    u32 s_hi = __shfl_down_sync(0xffffffffu, s_lo, 1u);
+    u32 pair = s_lo | (s_hi << 16u);
+    u32 src0 = (lane & 3u) << 3u;
+    return make_uint4(
+        __shfl_sync(0xffffffffu, pair, src0),
+        __shfl_sync(0xffffffffu, pair, src0 + 2u),
+        __shfl_sync(0xffffffffu, pair, src0 + 4u),
+        __shfl_sync(0xffffffffu, pair, src0 + 6u));
+}
+
+template <u64 CHUNK_BYTES, u64 SCALE_OFF>
+TESSERA_FN void store_scales_warp_packed(u64 remote, u32 base, uint4 sw) {
+    u32 lane = threadIdx.x & 31u;
+    if (lane < 4u) {
+        u64 p = remote + (u64(base >> 6u) * CHUNK_BYTES) + SCALE_OFF;
+        store_u4_at(p, ((base & 63u) >> 3u) + lane, sw);
+    }
+}
+#endif
+
+template <u64 CHUNK_BYTES, u64 SCALE_OFF, typename Make, typename PutData, typename PutBlk,
+          typename After>
+TESSERA_FN void store_fp8_fanout_loop(
+    const u64* rem, u32 nr, u32 b0, u32 b1, Make make_blk, PutData put_data, PutBlk put_blk,
+    After after_blk) {
+    u32 tid = threadIdx.x, nt = blockDim.x;
+#if defined(TESSERA_CUDA)
+    u32 bw0 = (b0 + 31u) & ~31u;
+    u32 bw1 = b1 & ~31u;
+    if ((nt & 31u) == 0u && bw0 < bw1) {
+        if (b0 + tid < bw0) {
+            u32 b = b0 + tid;
+            auto blk = make_blk(b);
+            after_blk(b, blk);
+            for (u32 k = 1u; k < nr; k++) put_blk(rem[k], b, blk);
+        }
+        u32 lane = tid & 31u;
+        for (u32 base = bw0 + ((tid >> 5u) << 5u); base < bw1; base += nt) {
+            u32 b = base + lane;
+            auto blk = make_blk(b);
+            after_blk(b, blk);
+            uint4 sw = pack_scales_warp(blk.s);
+            for (u32 k = 1u; k < nr; k++) {
+                put_data(rem[k], b, blk);
+                store_scales_warp_packed<CHUNK_BYTES, SCALE_OFF>(rem[k], base, sw);
+            }
+        }
+        if (bw1 + tid < b1) {
+            u32 b = bw1 + tid;
+            auto blk = make_blk(b);
+            after_blk(b, blk);
+            for (u32 k = 1u; k < nr; k++) put_blk(rem[k], b, blk);
+        }
+        return;
+    }
+#else
+    (void)put_data;
+#endif
+    for (u32 b = b0 + tid; b < b1; b += nt) {
+        auto blk = make_blk(b);
+        after_blk(b, blk);
+        for (u32 k = 1u; k < nr; k++) put_blk(rem[k], b, blk);
+    }
+}
+
+template <u64 CHUNK_BYTES, u64 SCALE_OFF, typename Make, typename PutData, typename PutBlk,
+          typename After>
+TESSERA_FN void store_fp8_loop(
+    u64 remote, u32 b0, u32 b1, Make make_blk, PutData put_data, PutBlk put_blk, After after_blk) {
+    u64 rems[2] = {0ull, remote};
+    store_fp8_fanout_loop<CHUNK_BYTES, SCALE_OFF>(rems, 2u, b0, b1, make_blk, put_data, put_blk,
+                                                  after_blk);
+}
+
+#define P2P_FP8_STORE(rem, lo4, hi4, mk, af)                                                   \
+    store_fp8_loop<FP8_CHUNK_BYTES, FP8_SCALE_OFF>(rem, (lo4) >> 2, (hi4) >> 2, mk,            \
+                                                   store_fp8_data, store_fp8_blk, af)
 TESSERA_FN u64 load_acq_sys(const u64* p) { return prim::load_acquire_sys(p); }
 TESSERA_FN void store_rel_sys(u64* p, u64 v) { prim::store_release_sys(p, v); }
 TESSERA_FN float from_bf16_u16(u16 h) { return prim::from_bits(u32(h) << 16); }

@@ -53,4 +53,12 @@ TESSERA_FN float warp_amax(float v) {
     return v;
 }
 
+TESSERA_FN float warp_bcast0(float v) {
+#if defined(TESSERA_CUDA)
+    return __shfl_sync(0xFFFFFFFFu, v, 0);
+#else
+    return __shfl(v, 0, 32);
+#endif
+}
+
 }  // namespace p2p_i8

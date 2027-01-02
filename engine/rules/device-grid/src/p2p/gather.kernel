@@ -81,17 +81,16 @@ P2P_FN void gather_copy(
 }
 
 #ifdef P2P_CPP
-template <Wire W>
+template <Wire W, bool SELF = false>
 TESSERA_FN void gather_copy_wire(u64 src_addr, u64 dst_addr, u32 rk_w, u32 cols, u32 r_cnt,
-                                 bool io_bf16, u32 first, u32 stride) {
+                                 bool al_src, bool io_bf16, u32 first, u32 stride) {
     if constexpr (W == WIRE_FP8) {
-        u32 blk_w = rk_w >> 4;
-        u32 blk_tot = r_cnt * blk_w;
+        u32 blk_w = rk_w >> 4, blk_tot = r_cnt * blk_w;
         for (u32 q = first; q < blk_tot; q += stride) {
-            u32 row = q / blk_w;
-            u32 c16 = (q % blk_w) << 4;
+            u32 row = q / blk_w, c16 = (q % blk_w) << 4;
+            Fp8Blk blk = SELF ? pack_src_fp8(src_addr, q, al_src, io_bf16) : load_fp8_blk(src_addr, q);
             float4 r0, r1, r2, r3;
-            unpack_fp8_ptr(load_fp8_blk(src_addr, q), &r0, &r1, &r2, &r3);
+            unpack_fp8_ptr(blk, &r0, &r1, &r2, &r3);
             u64 dp = io_off(dst_addr, u64(row) * cols + c16, io_bf16);
             store_blk4(dp, 0u, io_aligned(dp, io_bf16), io_bf16, r0, r1, r2, r3);
         }
@@ -99,18 +98,18 @@ TESSERA_FN void gather_copy_wire(u64 src_addr, u64 dst_addr, u32 rk_w, u32 cols,
     }
     if constexpr (W == WIRE_BF16) {
         if (!io_bf16) {
-            u32 q_w = rk_w >> 2;
-            u32 q_tot = r_cnt * q_w;
+            u32 q_w = rk_w >> 2, q_tot = r_cnt * q_w;
             for (u32 q = first; q < q_tot; q += stride) {
-                u32 row = q / q_w;
-                u32 c4 = (q % q_w) << 2;
-                float4 v = unpack_bf16x4(load_fresh_u2_at(src_addr, q));
-                *reinterpret_cast<float4*>(dst_addr + (u64(row) * cols + c4) * 4ull) = v;
+                u32 row = q / q_w, c4 = (q % q_w) << 2;
+                uint2 w = SELF ? pack_wire4<WIRE_BF16>(load_io4(src_addr, q, al_src, false))
+                               : load_fresh_u2_at(src_addr, q);
+                u64 dp = dst_addr + (u64(row) * cols + c4) * 4ull;
+                store_io4(dp, 0u, unpack_bf16x4(w), io_aligned(dp, false), false);
             }
             return;
         }
     }
-    gather_copy(src_addr, dst_addr, rk_w, cols, r_cnt, false, io_bf16, first, stride);
+    gather_copy(src_addr, dst_addr, rk_w, cols, r_cnt, SELF, io_bf16, first, stride);
 }
 
 template <Wire W>
@@ -125,19 +124,26 @@ TESSERA_FN bool gather_push(const u64* areas, u32* counters, u32* ci, u64 mine, 
     chunk_slice<W>(n, blocks, &vec4s, &lo4, &hi4);
     u64 my_meta = u64(local_w) | (u64(my_off) << 32);
     if (!spin_all_peers<false>(mine, seq, me, nr, seq - 2ull, deadline, fault, stop)) return false;
+    u64 self_slot = mine + slot_off(seq, me, nr);
     for (u32 k = nr - 1u; k >= 1u; k--) {
         u32 dst_r = peer_of(me, k, nr, pow2);
-        write_slice<W>(areas[dst_r], seq, me, nr, src_chunk, n, lo4, hi4, al_src, io_bf16);
+        u64 rem = areas[dst_r] + slot_off(seq, me, nr);
+        if (k == nr - 1u) {
+            gr_send_self<W, false>(rem, self_slot, nr > 2u && W != WIRE_F32, src_chunk, 0ull, n,
+                                   lo4, hi4, al_src, false, io_bf16);
+        } else {
+            gr_send_cached<W>(rem, self_slot, src_chunk, n, lo4, hi4, al_src, io_bf16);
+        }
         if (k > 1u) local_grid_barrier(ci + 2u + k, barrier_gen(counters, seq, k), seq);
     }
     signal_peers_meta(areas, ci, seq, me, nr, pow2, my_meta);
-    gather_copy(src_chunk, io_off(to_ptr, u64(r0) * cols + my_off, io_bf16), local_w, cols, r_cnt,
-                true, io_bf16, first, stride);
+    gather_copy_wire<W, true>(src_chunk, io_off(to_ptr, u64(r0) * cols + my_off, io_bf16), local_w,
+                              cols, r_cnt, al_src, io_bf16, first, stride);
     return recv_peers_meta(mine, seq, me, nr, deadline, fault, stop, tm,
                            [&](u32 r, u32 rk_w, u32 roff) {
                                gather_copy_wire<W>(mine + slot_off(seq, r, nr),
                                                    io_off(to_ptr, u64(r0) * cols + roff, io_bf16),
-                                                   rk_w, cols, r_cnt, io_bf16, first, stride);
+                                                   rk_w, cols, r_cnt, false, io_bf16, first, stride);
                            });
 }
 
@@ -148,12 +154,13 @@ TESSERA_FN void gather_body_w(
     u64 seq = 0ull;
     P2P_BEGIN(fault, seq_ptr, timeout_ticks, seq)
     bool io_bf16 = (sched & SCHED_IO_BF16) != 0u;
+    bool even_g = (sched & SCHED_EVEN_GATHER) != 0u;
     sched &= SCHED_MASK;
     u64 mine = areas[me];
     bool pow2 = (nr & (nr - 1u)) == 0u;
     u32 cols = total / rows;
     u32 local_w = part / rows;
-    u32 step_rows = P2P_CHUNK_OF(W) / cols;
+    u32 step_rows = P2P_CHUNK_OF(W) / (even_g ? local_w : cols);
     if (step_rows == 0u) step_rows = 1u;
     u32 blocks = group_blocks();
     u32 first = group_bid() * lane_nt() + lane_tid();
@@ -206,12 +213,13 @@ P2P_FN void gather_body(
     ulong seq = (ulong)0;
     P2P_BEGIN(fault, seq_ptr, timeout_ticks, seq)
     bool io_bf16 = (sched & SCHED_IO_BF16) != 0u;
+    bool even_g = (sched & SCHED_EVEN_GATHER) != 0u;
     sched &= SCHED_MASK;
     ulong mine = areas[me];
     bool pow2 = (nr & (nr - 1u)) == 0u;
     uint cols = total / rows;
     uint local_w = part / rows;
-    uint step_rows = (io_bf16 ? H16_MAX_FLOATS : MAX_FLOATS) / cols;
+    uint step_rows = (io_bf16 ? H16_MAX_FLOATS : MAX_FLOATS) / (even_g ? local_w : cols);
     if (step_rows == 0u) step_rows = 1u;
     uint blocks = group_blocks();
     uint tid = lane_tid();

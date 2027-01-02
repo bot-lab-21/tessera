@@ -1,7 +1,10 @@
 #define MAX_RANKS 8u
-#define MAX_FLOATS (4u << 20)
-#define H16_MAX_FLOATS ((8u << 20) - 16u)
-#define FP8_MAX_FLOATS (14u << 20)
+#ifndef P2P_MAX_FLOATS
+#define P2P_MAX_FLOATS (4u << 20)
+#endif
+#define MAX_FLOATS P2P_MAX_FLOATS
+#define H16_MAX_FLOATS ((MAX_FLOATS * 2u) - 16u)
+#define FP8_MAX_FLOATS ((MAX_FLOATS / 2u) * 7u)
 #define MAX_BYTES ((ulong)MAX_FLOATS * (ulong)4)
 #ifndef P2P_FP4_WIRE
 #define FP8_CHUNK_BYTES ((ulong)1152)
@@ -12,6 +15,7 @@
 #define RING 4u
 #define CNT_STRIDE (MAX_RANKS + 2u)
 #define SCHED_IO_BF16 8u
+#define SCHED_EVEN_GATHER 16u
 #define SCHED_MASK 7u
 
 P2P_FN ulong io_off(ulong base, ulong elems, bool io_bf16) {
@@ -82,11 +86,13 @@ P2P_FN Fp8Blk load_fp8_blk(ulong slot_ptr, uint b) {
     return blk;
 }
 
+P2P_FN void store_fp8_data(ulong remote, uint b, Fp8Blk blk) {
+    store_u4_at(remote + ((ulong)(b >> 6) * FP8_CHUNK_BYTES), b & 63u, blk.q);
+}
+
 P2P_FN void store_fp8_blk(ulong remote, uint b, Fp8Blk blk) {
-    ulong p = remote + ((ulong)(b >> 6) * FP8_CHUNK_BYTES);
-    uint i = b & 63u;
-    store_u4_at(p, i, blk.q);
-    store_u16_at(p + FP8_SCALE_OFF, i, blk.s);
+    store_fp8_data(remote, b, blk);
+    store_u16_at(remote + ((ulong)(b >> 6) * FP8_CHUNK_BYTES) + FP8_SCALE_OFF, b & 63u, blk.s);
 }
 #endif
 
@@ -253,9 +259,7 @@ P2P_FN void write_slice(
             store_fp8_blk(dst, b1 - 1u, pack_src_fp8(src, b1 - 1u, aligned, io_bf16));
         }
 #else
-        for (u32 b = (lo4 >> 2) + tid; b < (hi4 >> 2); b += nt) {
-            store_fp8_blk(dst, b, pack_src_fp8(src, b, aligned, io_bf16));
-        }
+        P2P_FP8_STORE(dst, lo4, hi4, [&](u32 b) { return pack_src_fp8(src, b, aligned, io_bf16); }, [](u32, Fp8Blk) {});
 #endif
     } else P2P_IF_W (P2P_W_VAL != WIRE_F32) {
         uint p0 = (lo4 & 1u) ? (lo4 + 1u) : lo4;
@@ -470,12 +474,11 @@ P2P_FN void add_pair(
                 else store_fp8_out(f, dst_buf, b1 - 1u, aligned_dst, io_bf16);
             }
 #else
-            for (u32 b = (lo4 >> 2) + tid; b < (hi4 >> 2); b += nt) {
-                Fp8Blk blk = add_fp8_one(peer, in_ptr, b, aligned_in, round_in, io_bf16, in_wire);
-                store_fp8_blk(remote, b, blk);
-                if (out_wire) store_fp8_local(dst_buf, b, blk);
-                else store_fp8_out(blk, dst_buf, b, aligned_dst, io_bf16);
-            }
+            P2P_FP8_STORE(remote, lo4, hi4,
+                [&](u32 b) { return add_fp8_one(peer, in_ptr, b, aligned_in, round_in, io_bf16, in_wire); },
+                [&](u32 b, Fp8Blk blk) {
+                    if (out_wire) store_fp8_local(dst_buf, b, blk); else store_fp8_out(blk, dst_buf, b, aligned_dst, io_bf16);
+                });
 #endif
         }
     } else P2P_IF_W (P2P_W_VAL != WIRE_F32) {
@@ -671,9 +674,7 @@ P2P_FN void rs_send(
             store_fp8_blk(remote, b1 - 1u, add_fp8_one(peer, src, b1 - 1u, aligned_src, false, io_bf16, false));
         }
 #else
-        for (u32 b = (lo4 >> 2) + tid; b < (hi4 >> 2); b += nt) {
-            store_fp8_blk(remote, b, add_fp8_one(peer, src, b, aligned_src, false, io_bf16, false));
-        }
+        P2P_FP8_STORE(remote, lo4, hi4, [&](u32 b) { return add_fp8_one(peer, src, b, aligned_src, false, io_bf16, false); }, [](u32, Fp8Blk) {});
 #endif
     } else P2P_IF_W (P2P_W_VAL != WIRE_F32) {
 #ifdef P2P_INTEL
@@ -753,8 +754,9 @@ P2P_FN void rs_finish(
         if ((b1 & 1u) != 0u && (p1 << 1) < b1 && tid == 0u)
             fin_fp8_blk(rem1, self_slot, peer0, peer1, src, dst, b1 - 1u, aligned_src, aligned_dst, io_bf16);
 #else
-        for (u32 b = (lo4 >> 2) + tid; b < (hi4 >> 2); b += nt)
-            fin_fp8_blk(rem1, self_slot, peer0, peer1, src, dst, b, aligned_src, aligned_dst, io_bf16);
+        P2P_FP8_STORE(
+            rem1, lo4, hi4, [&](u32 b) { return fin_fp8_one(peer0, peer1, src, b, aligned_src, io_bf16); },
+            [&](u32 b, Fp8Blk f) { store_fp8_local(self_slot, b, f); store_fp8_out(f, dst, b, aligned_dst, io_bf16); });
 #endif
     } else P2P_IF_W (P2P_W_VAL != WIRE_F32) {
 #ifdef P2P_INTEL
@@ -858,9 +860,12 @@ P2P_FN void ag_copy(
             ag_fp8_one(remote, peer, dst, b1 - 1u, aligned_dst, io_bf16, true, write_dst);
         }
 #else
-        for (u32 b = (lo4 >> 2) + tid; b < (hi4 >> 2); b += nt) {
+        if constexpr (WRITE_REMOTE) {
+            P2P_FP8_STORE(remote, lo4, hi4,
+                [&](u32 b) { return LOCAL_SRC ? load_fp8_local(peer, b) : load_fp8_blk(peer, b); },
+                [&](u32 b, Fp8Blk blk) { if constexpr (WRITE_DST) store_fp8_out(blk, dst, b, aligned_dst, io_bf16); });
+        } else for (u32 b = (lo4 >> 2) + tid; b < (hi4 >> 2); b += nt) {
             Fp8Blk blk = LOCAL_SRC ? load_fp8_local(peer, b) : load_fp8_blk(peer, b);
-            if constexpr (WRITE_REMOTE) store_fp8_blk(remote, b, blk);
             if constexpr (WRITE_DST) store_fp8_out(blk, dst, b, aligned_dst, io_bf16);
         }
 #endif

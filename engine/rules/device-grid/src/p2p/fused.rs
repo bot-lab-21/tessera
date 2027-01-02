@@ -1,13 +1,15 @@
 //! Intel fused all-reduce consumers and the residency they lean on.
 
 use super::{
-    AddNorm, COLLECT_GRID_BYTES, DType, Device, Error, HcPostSum, KernelArgs, Launch, MAX_BYTES,
-    P2p, SLOT_BYTES, Schedule, io_sched, pick, resolved_grids, wire_bytes,
+    AddNorm, COLLECT_GRID_BYTES, DType, Device, Error, HcPostSum, KernelArgs, Launch, P2p,
+    Schedule, io_sched, pick, resolved_grids, wire_bytes,
 };
 use tessera_gpukit::backend::Backend as Gpu;
 use tessera_lower::Knobs;
 pub(crate) use tessera_p2p_ce::p2p_util::{
-    Peers, fused_by_wire, hc_post_fusable, intel_sched, norm_flags, wire_code,
+    FUSED_ADD_NORM, FUSED_HC_POST, Peers, ack_offset_for, area_bytes_for, fused_by_wire,
+    hc_post_fusable, intel_sched, norm_flags, pick_gather_wire, report_path, resident_ranges_for,
+    sched_kind, seen_once, wire_code,
 };
 
 const KERNEL: &str = include_str!("p2p.kernel");
@@ -34,9 +36,10 @@ pub(crate) fn format_source(
     threads: u32,
     min_blocks: Option<usize>,
     wire_fp4: u8,
+    max_floats: usize,
     flat: &str,
 ) -> String {
-    let mut out = format!("#define P2P_THREADS {threads}\n");
+    let mut out = format!("#define P2P_THREADS {threads}\n#define P2P_MAX_FLOATS {max_floats}u\n");
     if let Some(mb) = min_blocks {
         out.push_str(&format!("#define P2P_MIN_BLOCKS {mb}\n"));
     }
@@ -59,27 +62,12 @@ pub(crate) const HC_POST_BF16_ENTRY: &str = "tessera_p2p_hc_post_bf16";
 pub(crate) const GATHER_BF16_ENTRY: &str = "tessera_p2p_gather_bf16";
 pub(crate) const GATHER_FP8_ENTRY: &str = "tessera_p2p_gather_fp8";
 
-/// Selects effective wire dtype for uneven `gather_parts`.
-pub(crate) fn pick_gather_wire(
-    mode: u8,
-    req: tessera_mem::DType,
-    bf16: bool,
-    widths: &[usize],
-    has_bf16: bool,
-    has_fp8: bool,
-) -> tessera_mem::DType {
-    use tessera_mem::DType;
-    if mode >= 2 && req == DType::Fp8 && has_fp8 && widths.iter().all(|&w| w.is_multiple_of(16)) {
-        DType::Fp8
-    } else if bf16
-        || (mode >= 1
-            && matches!(req, DType::Bf16 | DType::Fp8)
-            && has_bf16
-            && widths.iter().all(|&w| w.is_multiple_of(4)))
-    {
-        DType::Bf16
-    } else {
-        DType::F32
+/// Effective gather wire dtype after `p2p_ce` Fp8 downgrade.
+pub(crate) const fn effective_gather_wire(wire: DType, bf16: bool, has_p2p_ce: bool) -> DType {
+    match (wire, has_p2p_ce) {
+        (DType::Fp8, true) if bf16 => DType::Bf16,
+        (DType::Fp8, true) => DType::F32,
+        _ => wire,
     }
 }
 
@@ -90,15 +78,16 @@ pub(crate) fn launch_gather<D>(
     to: u64,
     shape: (u32, u32, u32, u32),
     wire: DType,
-    bf16: bool,
+    (bf16, even): (bool, bool),
 ) -> Result<(), Error>
 where
     D: Device + Launch<Kernel = <D as Device>::Kernel>,
 {
     let (part, total, rows, my_off) = shape;
-    let part_bytes = wire_bytes(part as usize, wire);
+    let pb = wire_bytes(part as usize, wire);
     let collect = wire_bytes(total as usize, wire) >= COLLECT_GRID_BYTES;
-    let (sched, grid, mut args) = p.prepare((part_bytes, part_bytes), (from, to), collect, bf16)?;
+    let (sched, grid, mut args) = p.prepare((pb, pb), (from, to), collect, bf16)?;
+    let sched = sched | if even { SCHED_EVEN_GATHER } else { 0 };
     args.u32(part).u32(total).u32(rows).u32(my_off);
     let kernel = match wire {
         DType::Fp8 => p.gather_fp8_kernel.as_ref().unwrap_or(&p.gather_kernel),
@@ -125,6 +114,7 @@ pub(crate) struct P2pKnobs {
     pub p2p_fast: bool,
     pub p2p_fast_sync: bool,
     pub ce: (bool, usize, bool, bool, Option<usize>),
+    pub ce_ring_bytes: usize,
     pub gather_wire: u8,
     pub wire_fp4: u8,
     pub wire_i8: bool,
@@ -160,6 +150,7 @@ pub(crate) fn resolve_knobs(knobs: &Knobs, arch: &str) -> P2pKnobs {
             group.p2p_ce_ring() != 0,
             local.p2p_ce_grid(),
         ),
+        ce_ring_bytes: group.p2p_ce_ring_bytes(),
         gather_wire: group.gather_wire() as u8,
         wire_fp4: group.wire_fp4() as u8,
         wire_i8: group.wire_i8() != 0,
@@ -172,6 +163,9 @@ pub(crate) fn resolve_knobs(knobs: &Knobs, arch: &str) -> P2pKnobs {
 pub(crate) const ONE_SHOT_MAX: usize = 16 << 10;
 /// 16 rows of 6144 f32 columns.
 pub(crate) const VERIFY_ONE_SHOT_MAX: usize = 16 * 6144 * 4;
+
+/// Bit flag in `sched` marking equal column widths across ranks.
+pub(crate) const SCHED_EVEN_GATHER: u32 = 16;
 
 /// Bit flag in `sched` selecting the lean one-shot diet.
 pub(crate) const SCHED_LEAN_SUM: u32 = 32;
@@ -218,16 +212,6 @@ pub(crate) const fn resident_payload(one_shot_max: usize) -> usize {
     2 * one_shot_max
 }
 
-/// Bytes in one rank's IPC area.
-pub(crate) const fn area_bytes(ranks: u32) -> usize {
-    ack_offset(ranks) + 4096
-}
-
-/// Ack array offset in one rank's IPC area.
-pub(crate) const fn ack_offset(ranks: u32) -> usize {
-    2 * ranks as usize * SLOT_BYTES
-}
-
 /// Opens `P2pCe` when enabled by knobs.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn open_ce<D: Device + Launch<Kernel = <D as Device>::Kernel>>(
@@ -236,12 +220,14 @@ pub(crate) fn open_ce<D: Device + Launch<Kernel = <D as Device>::Kernel>>(
     table: [u64; super::MAX_RANKS],
     (areas, p2p_seq): (u64, u64),
     (rank, ranks): (u32, u32),
+    max_bytes: usize,
     shm: bool,
 ) -> Result<Option<tessera_p2p_ce::P2pCe<D>>, Error> {
     let (ce_on, min_bytes, prefer_i8, ring_mode, ce_grid) = resolved.ce;
     if !ce_on {
         return Ok(None);
     }
+    let slot_bytes = max_bytes + 4096;
     tessera_p2p_ce::P2pCe::open(
         ctx,
         tessera_p2p_ce::CeConfig {
@@ -249,9 +235,9 @@ pub(crate) fn open_ce<D: Device + Launch<Kernel = <D as Device>::Kernel>>(
             areas,
             p2p_seq,
             base_seq: super::BASE,
-            max_bytes: MAX_BYTES,
-            slot_bytes: SLOT_BYTES,
-            ack_off: ack_offset(ranks) as u64,
+            max_bytes,
+            slot_bytes,
+            ack_off: ack_offset_for(ranks, slot_bytes) as u64,
             rank,
             ranks,
             grid: ce_grid.map_or(ctx.platform().units as u32, |g| g as u32),
@@ -259,6 +245,7 @@ pub(crate) fn open_ce<D: Device + Launch<Kernel = <D as Device>::Kernel>>(
             prefer_i8,
             wire_fp4: resolved.wire_fp4,
             ring_mode,
+            ring_min_bytes: resolved.ce_ring_bytes,
             shm,
         },
     )
@@ -272,11 +259,12 @@ pub(crate) fn open_sm_i8<D: Device + Launch<Kernel = <D as Device>::Kernel>>(
     ranks: u32,
     threads: u32,
     grid: u32,
+    max_bytes: usize,
 ) -> Result<Option<tessera_p2p_ce::P2pSmI8<D>>, Error> {
     if !resolved.wire_i8 {
         return Ok(None);
     }
-    tessera_p2p_ce::P2pSmI8::open(ctx, rank, ranks, threads, grid)
+    tessera_p2p_ce::P2pSmI8::open(ctx, rank, ranks, threads, grid, max_bytes)
 }
 
 /// Builds the lazy P2P mHC epilogue cache from resolved knobs.
@@ -382,7 +370,7 @@ pub(crate) fn ce_rs<D: Device + Launch<Kernel = <D as Device>::Kernel>>(
         return Ok(true);
     }
     try_sm_i8(p2p, |sm, c, ptrs, t| {
-        sm.try_reduce_scatter(c, ptrs, (from, to), s, wire, bf16, t)
+        sm.try_reduce_scatter(c, ptrs, (from, to), s, wire, bf16, p2p.pdl, t)
     })
 }
 
@@ -408,49 +396,8 @@ pub(crate) fn ce_gr<D: Device + Launch<Kernel = <D as Device>::Kernel>>(
         return Ok(true);
     }
     try_sm_i8(p2p, |sm, c, ptrs, t| {
-        sm.try_gather_rows(c, ptrs, (from, to), s, wire, bf16, t)
+        sm.try_gather_rows(c, ptrs, (from, to), s, wire, bf16, p2p.pdl, t)
     })
-}
-
-/// Touched byte ranges in one peer area, with lengths.
-pub(crate) fn touched_ranges(nr: u32, bytes: usize) -> Vec<(usize, usize)> {
-    let payload = bytes.min(MAX_BYTES);
-    // Each entry is an (offset, bytes) span.
-    let mut out = Vec::with_capacity(2 * nr as usize * 2 + 1);
-    for par in 0..2usize {
-        for src in 0..nr as usize {
-            let base = (par * nr as usize + src) * SLOT_BYTES;
-            out.push((base, payload));
-            // Tail flag, size/ag words and the <=3 float remainder.
-            out.push((base + MAX_BYTES, 4096));
-        }
-    }
-    out.push((ack_offset(nr), 4096));
-    out
-}
-
-/// `touched_ranges` widened to `page` multiples, then coalesced.
-pub(crate) fn resident_ranges(nr: u32, bytes: usize, page: usize) -> Vec<(usize, usize)> {
-    let page = page.max(1);
-    // Allocation pads the area to this page, bounding all ranges.
-    let limit = area_bytes(nr).next_multiple_of(page);
-    let mut spans: Vec<(usize, usize)> = Vec::new();
-    for (off, len) in touched_ranges(nr, bytes) {
-        // A zero one-shot cap skips its payload prefix.
-        if len == 0 {
-            continue;
-        }
-        let start = off - off % page;
-        let end = (off + len).next_multiple_of(page).min(limit);
-        match spans.last_mut() {
-            Some(last) if start <= last.1 => last.1 = last.1.max(end),
-            _ => spans.push((start, end)),
-        }
-    }
-    spans
-        .into_iter()
-        .map(|(start, end)| (start, end - start))
-        .collect()
 }
 
 /// Rank 0 Auto sum plan, for host checks.
@@ -482,67 +429,6 @@ pub fn sum_plan(
         grid = grid_hint;
     }
     (sched, grid)
-}
-
-/// Fused consumer report kinds, after the five sum schedules.
-pub(super) const FUSED_ADD_NORM: u64 = 5;
-pub(super) const FUSED_HC_POST: u64 = 6;
-
-/// Report kind names: sum schedules, then fused consumers.
-const PATH_NAMES: [&str; 7] = [
-    "fanout",
-    "rounds",
-    "butterfly",
-    "scatter",
-    "one_shot",
-    "one_shot+sum_add_norm",
-    "one_shot+hc_post",
-];
-
-const WIRE_NAMES: [&str; 4] = ["f32", "bf16", "f16", "fp8"];
-
-/// Report kind of the sum schedule in `sched`.
-pub(super) fn sched_kind(sched: u32) -> u64 {
-    match sched & 7 {
-        kind @ 1..=4 => u64::from(kind),
-        _ => 0,
-    }
-}
-
-/// Wire name for the log line.
-fn wire_name(wire: DType) -> &'static str {
-    WIRE_NAMES[wire_code(wire)]
-}
-
-/// Marks report code `code`, true when new to this rank.
-fn seen_once(seen: &mut u64, code: u64) -> bool {
-    debug_assert!(code < 64, "report code {code} overflows seen_paths");
-    let bit = 1u64 << code;
-    if *seen & bit != 0 {
-        return false;
-    }
-    *seen |= bit;
-    true
-}
-
-/// Reports each sum path of report `kind` once per rank.
-pub(super) fn report_path(
-    seen: &mut u64,
-    rank: u32,
-    kind: u64,
-    io_bf16: bool,
-    wire: DType,
-    grid: u32,
-    n: u32,
-) -> bool {
-    let code = (kind << 3) | (u64::from(io_bf16) << 2) | (wire_code(wire) as u64);
-    if !seen_once(seen, code) {
-        return false;
-    }
-    let io = if io_bf16 { "bf16" } else { "f32" };
-    let (path, wire) = (PATH_NAMES[kind as usize], wire_name(wire));
-    eprintln!("rank {rank}: all_reduce p2p_{io} {path} (wire {wire}, grid {grid}, elems {n})");
-    true
 }
 
 /// Plans and launches a single-CTA fused all-reduce consumer.

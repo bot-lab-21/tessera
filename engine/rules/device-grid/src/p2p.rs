@@ -9,7 +9,8 @@ use tessera_gpukit::launch::{KernelArgs, Launch};
 use tessera_lower::Knobs;
 use tessera_mem::DType;
 use tessera_p2p_ce::{
-    DEFAULT_MHC_ONE_MAX, DEFAULT_MIN_BYTES as CE_MIN_BYTES, P2pCe, P2pDev, P2pMhc, P2pSmI8,
+    DEFAULT_MHC_ONE_MAX, DEFAULT_MIN_BYTES as CE_MIN_BYTES,
+    DEFAULT_RING_MIN_BYTES as CE_RING_MIN_BYTES, P2pCe, P2pDev, P2pMhc, P2pSmI8,
 };
 use tessera_resident::{Error, Status, backend};
 use tessera_run::{AddNorm, HcPostSum, MhcSum, Sum};
@@ -29,8 +30,9 @@ pub use fused::sum_plan;
 use fused::{FUSED_MAX_WIDTH, P2pKnobs};
 pub(crate) use fused::{
     HC_POST_BF16_ENTRY, HC_POST_ENTRY, ONE_SHOT_MAX, SUM_NORM_BF16_ENTRY, SUM_NORM_ENTRY,
-    VERIFY_ONE_SHOT_MAX, ack_offset, area_bytes, fast_sched, fast_sync_sched, intel_sched,
-    intel_source, lean_sched, resident_payload, resident_ranges, resolve_knobs, source, wire_code,
+    VERIFY_ONE_SHOT_MAX, ack_offset_for, area_bytes_for, fast_sched, fast_sync_sched, intel_sched,
+    intel_source, lean_sched, resident_payload, resident_ranges_for, resolve_knobs, source,
+    wire_code,
 };
 pub use schedule::Schedule;
 pub(crate) use schedule::pick;
@@ -45,16 +47,26 @@ const RS_ENTRY: &str = "tessera_p2p_rs";
 const MAX_RANKS: usize = 8;
 /// Floats per chunk. Larger sums loop over chunks.
 const MAX_FLOATS: usize = 4 << 20;
-const H16_MAX_FLOATS: usize = (8 << 20) - 16;
-const FP8_MAX_FLOATS: usize = 14 << 20;
+/// Wide chunk float count on >= 48 GiB CUDA.
+const WIDE_MAX_FLOATS: usize = 6 << 20;
+/// Minimum GPU VRAM to enable 24 MiB P2P slots.
+const WIDE_MIN_VRAM: u64 = 48 << 30;
 pub(crate) const MAX_BYTES: usize = MAX_FLOATS * 4;
 
-fn wire_chunk(wire: DType) -> usize {
+fn wire_chunk_for(max_floats: usize, wire: DType) -> usize {
     match wire {
-        DType::Fp8 => FP8_MAX_FLOATS,
-        DType::Bf16 | DType::F16 => H16_MAX_FLOATS,
-        _ => MAX_FLOATS,
+        DType::Fp8 => (max_floats / 2) * 7,
+        DType::Bf16 | DType::F16 => max_floats * 2 - 16,
+        _ => max_floats,
     }
+}
+
+fn wire_chunk(wire: DType) -> usize {
+    wire_chunk_for(MAX_FLOATS, wire)
+}
+
+pub(crate) const fn slot_bytes_for(max_floats: usize) -> usize {
+    max_floats * 4 + 4096
 }
 
 /// Wire bytes sent per rank for `elems` in `wire`.
@@ -66,6 +78,7 @@ pub(crate) const fn wire_bytes(elems: usize, wire: DType) -> usize {
     }
 }
 /// Slot stride: max payload plus a fixed tail page.
+#[cfg(all(test, target_os = "linux"))]
 pub(crate) const SLOT_BYTES: usize = MAX_BYTES + 4096;
 /// Byte threshold switching from fan-out to pairwise rounds.
 pub(crate) const CROSSOVER: usize = 24 << 10;
@@ -112,6 +125,7 @@ tessera_lower::knob_table! {
     p2p_ce_bytes = CE_MIN_BYTES, knob 0..=MAX_BYTES as u64;
     p2p_ce_i8 = 1, knob 0..=1;
     p2p_ce_ring = 1, knob 0..=1;
+    p2p_ce_ring_bytes = CE_RING_MIN_BYTES, knob 0..=MAX_BYTES as u64;
     p2p_ce_grid, knob 1..=(u32::MAX / 256) as u64, unset;
     gather_wire = 2, knob 0..=2;
     wire_fp4 = 0, knob ["off", "e2m1", "rfp4", "lm4", "lm6"];
@@ -199,6 +213,7 @@ pub struct P2p<D: Device> {
     sm_i8: Option<P2pSmI8<D>>,
     mhc: P2pMhc<D>,
     gather_wire: u8,
+    max_floats: usize,
 }
 
 /// How long drop waits for peers' final acks.
@@ -220,7 +235,7 @@ impl<D: Device> Drop for P2p<D> {
         }
         let want = seq - 1;
         let stride = if D::BACKEND == Gpu::Intel { 8 } else { 1 };
-        let offset = ack_offset(self.ranks);
+        let offset = ack_offset_for(self.ranks, slot_bytes_for(self.max_floats));
         let mut raw = vec![0u8; self.ranks as usize * stride * 8];
         let start = Instant::now();
         while start.elapsed() < DRAIN {
@@ -261,10 +276,16 @@ where
             return Err(Error::Comm(CommError::Fit(what)));
         }
         let resolved = resolve_knobs(knobs, &ctx.platform().arch);
+        let local_wide = D::BACKEND == Gpu::Cuda && ctx.platform().memory >= WIDE_MIN_VRAM;
+        let votes = boot.exchange(&[u8::from(local_wide)])?;
+        let wide = local_wide
+            && votes.len() == ranks as usize
+            && votes.iter().all(|v| v.as_slice() == [1]);
+        let max_floats = if wide { WIDE_MAX_FLOATS } else { MAX_FLOATS };
         let mut table = [0u64; MAX_RANKS];
-        let area = Area::open(ctx, boot, &resolved, &mut table)?;
+        let area = Area::open(ctx, boot, &resolved, max_floats, &mut table)?;
         // All ranks must choose the same transport.
-        let local = Self::build(ctx, rank, ranks, resolved, area, table);
+        let local = Self::build(ctx, rank, ranks, resolved, max_floats, area, table);
         area::agree(boot, local, "peer p2p setup failed")
     }
 
@@ -273,6 +294,7 @@ where
         rank: u32,
         ranks: u32,
         resolved: P2pKnobs,
+        max_floats: usize,
         area: Area<D>,
         table: [u64; MAX_RANKS],
     ) -> Result<Self, Error> {
@@ -290,9 +312,15 @@ where
             if shm {
                 flat.insert_str(0, "#define P2P_SHM true\n");
             }
-            let base = fused::format_source(threads, resolved.min_blocks, 0, &flat);
+            let base = fused::format_source(threads, resolved.min_blocks, 0, max_floats, &flat);
             let fp4 = (resolved.wire_fp4 > 0).then(|| {
-                fused::format_source(threads, resolved.min_blocks, resolved.wire_fp4, &flat)
+                fused::format_source(
+                    threads,
+                    resolved.min_blocks,
+                    resolved.wire_fp4,
+                    max_floats,
+                    &flat,
+                )
             });
             (base, fp4, &[])
         };
@@ -375,21 +403,24 @@ where
             resolved.intel_spins as u64,
         );
 
-        let p2p_ce = fused::open_ce(
+        let max_bytes = max_floats * 4;
+        let ptrs = (areas.device_ptr(), seq.device_ptr());
+        let p2p_ce = fused::open_ce(ctx, &resolved, table, ptrs, (rank, ranks), max_bytes, shm)?;
+        let sm_i8 = fused::open_sm_i8(
             ctx,
             &resolved,
-            table,
-            (areas.device_ptr(), seq.device_ptr()),
-            (rank, ranks),
-            shm,
+            rank,
+            ranks,
+            threads,
+            collect_grid,
+            max_bytes,
         )?;
-        let sm_i8 = fused::open_sm_i8(ctx, &resolved, rank, ranks, threads, collect_grid)?;
         let mhc = fused::open_mhc(
             ctx,
             &resolved,
             (rank, ranks),
             (large_grid, collect_grid),
-            MAX_BYTES,
+            max_bytes,
             (shm, p2p_ce.is_some()),
         );
 
@@ -437,6 +468,7 @@ where
             sm_i8,
             mhc,
             gather_wire: resolved.gather_wire,
+            max_floats,
         })
     }
 
@@ -550,7 +582,11 @@ where
         let src = crate::stage_forward_overlap(
             &self.ctx,
             &self.move_fwd,
-            (self.threads, self.pdl, elems > wire_chunk(wire)),
+            (
+                self.threads,
+                self.pdl,
+                elems > wire_chunk_for(self.max_floats, wire),
+            ),
             (from, to, total_bytes),
         )?;
         let (sched, grid, mut args) =
@@ -614,11 +650,12 @@ where
         to: u64,
         shape: (usize, usize, usize, usize),
         wire: DType,
-        bf16: bool,
+        (bf16, even): (bool, bool),
     ) -> Result<bool, tessera_run::Error> {
         let (part, total, rows, my_off) = shape;
         self.check_alive()?;
-        let max_cols = wire_chunk(wire);
+        let wire = fused::effective_gather_wire(wire, bf16, self.p2p_ce.is_some());
+        let max_cols = wire_chunk_for(self.max_floats, wire);
         let fits = rows > 0
             && part > 0
             && total > 0
@@ -637,8 +674,15 @@ where
         ) else {
             return Ok(false);
         };
-        fused::launch_gather(self, from, to, (part, total, rows, my_off), wire, bf16)
-            .map_err(|e| tessera_run::Error::Sums(Box::new(e)))?;
+        fused::launch_gather(
+            self,
+            from,
+            to,
+            (part, total, rows, my_off),
+            wire,
+            (bf16, even),
+        )
+        .map_err(|e| tessera_run::Error::Sums(Box::new(e)))?;
         Ok(true)
     }
 
@@ -654,7 +698,7 @@ where
         }
         let my_off = self.rank as usize * (part / rows);
         let wire = if bf16 { DType::Bf16 } else { DType::F32 };
-        self.gather_typed(from, to, (part, total, rows, my_off), wire, bf16)
+        self.gather_typed(from, to, (part, total, rows, my_off), wire, (bf16, true))
     }
 
     fn check_alive(&self) -> Result<(), tessera_run::Error> {
@@ -691,9 +735,7 @@ where
     }
 
     fn run_mhc(&mut self, args: MhcSum, rs: bool) -> Result<bool, tessera_run::Error> {
-        if !self.carries(args.wire) {
-            return Err(tessera_run::Error::Wire(args.wire));
-        }
+        self.check_wire(args.wire)?;
         if self.schedule != Schedule::Auto {
             return Ok(false);
         }
@@ -835,13 +877,9 @@ where
             self.gather_fp8_kernel.is_some(),
         );
         let my_off: usize = op.widths[..rank].iter().sum();
-        self.gather_typed(
-            op.from,
-            op.to,
-            (op.part, op.total, op.rows, my_off),
-            wire,
-            op.bf16,
-        )
+        let even = op.widths.iter().all(|&w| w == op.widths[0]);
+        let shape = (op.part, op.total, op.rows, my_off);
+        self.gather_typed(op.from, op.to, shape, wire, (op.bf16, even))
     }
 
     fn gather_bf16(
@@ -884,7 +922,7 @@ where
         }
         let ranks = self.ranks as usize;
         let even = part > 0 && start == self.rank as usize * part && part * ranks == total;
-        if !even && (total > wire_chunk(wire) || (part == 0 && start == 0)) {
+        if !even && (total > wire_chunk_for(self.max_floats, wire) || (part == 0 && start == 0)) {
             return Ok(false);
         }
         let limit = if even { part } else { 1 };

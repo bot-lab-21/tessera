@@ -47,7 +47,7 @@ P2P_FN Fp8Blk load_fp8_blk(ulong slot_ptr, uint b) {
 #endif
 }
 
-P2P_FN void store_fp8_blk(ulong remote, uint b, Fp8Blk blk) {
+P2P_FN void store_fp8_data(ulong remote, uint b, Fp8Blk blk) {
     ulong p = remote + ((ulong)(b >> 6) * FP8_CHUNK_BYTES);
     uint i = b & 63u;
 #if P2P_FP4_WIRE == 4
@@ -56,7 +56,11 @@ P2P_FN void store_fp8_blk(ulong remote, uint b, Fp8Blk blk) {
 #else
     store_u2_at(p, i, blk.q);
 #endif
-    store_u16_at(p + FP8_SCALE_OFF, i, blk.s);
+}
+
+P2P_FN void store_fp8_blk(ulong remote, uint b, Fp8Blk blk) {
+    store_fp8_data(remote, b, blk);
+    store_u16_at(remote + ((ulong)(b >> 6) * FP8_CHUNK_BYTES) + FP8_SCALE_OFF, b & 63u, blk.s);
 }
 
 TESSERA_FN Fp8Blk load_fp8_local(u64 slot_ptr, u32 b) {

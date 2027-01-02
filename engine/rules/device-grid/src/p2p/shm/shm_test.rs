@@ -1,4 +1,4 @@
-use super::{BASE, MAX_RANKS, area_bytes, create, fill, fs, join};
+use super::{BASE, MAX_RANKS, area_bytes_for, create, fill, fs, join};
 
 #[test]
 fn shared_slots() {
@@ -30,7 +30,7 @@ fn shared_slots() {
 fn device_offsets() {
     let mut table = [0; MAX_RANKS];
     for ranks in 2..=MAX_RANKS {
-        let stride = area_bytes(ranks as u32).next_multiple_of(4096);
+        let stride = area_bytes_for(ranks as u32, super::super::SLOT_BYTES).next_multiple_of(4096);
         fill(&mut table[..ranks], 1 << 34, stride);
         assert_eq!(table[0], 1 << 34);
         assert!(

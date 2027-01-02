@@ -1,6 +1,6 @@
 //! CUDA peer slots in registered shared memory.
 
-use super::{BASE, CommError, Device, Error, MAX_RANKS, Transport, ack_offset, area_bytes};
+use super::{BASE, CommError, Device, Error, MAX_RANKS, Transport, ack_offset_for, area_bytes_for};
 use std::fs::{self, OpenOptions};
 use std::io;
 use std::os::fd::AsRawFd;
@@ -104,19 +104,21 @@ fn fill(table: &mut [u64], base: u64, stride: usize) {
 pub(super) fn register<D: Device>(
     ctx: &D,
     boot: &mut dyn Transport,
+    slot_bytes: usize,
     table: &mut [u64; MAX_RANKS],
     reason: Error,
 ) -> Result<ShmArea<D>, Error> {
     let (rank, ranks) = (boot.rank(), boot.ranks());
-    let stride = area_bytes(ranks).next_multiple_of(4096);
+    let ack_off = ack_offset_for(ranks, slot_bytes);
+    let stride = area_bytes_for(ranks, slot_bytes).next_multiple_of(4096);
     let total = ranks as usize * stride;
-    let area = open(boot, stride, ack_offset(ranks), |map| {
+    let area = open(boot, stride, ack_off, |map| {
         let base = ctx.register(map.base(), total)?;
         fill(&mut table[..ranks as usize], base, stride);
         Ok(ShmArea {
             ctx: ctx.clone(),
             map,
-            acks: rank as usize * stride + ack_offset(ranks),
+            acks: rank as usize * stride + ack_off,
         })
     })?;
     if rank == 0 {

@@ -67,6 +67,7 @@ fn p2p_ce_flatten() {
             "tessera_p2p_ce_drain",
             "tessera_p2p_ce_sig",
             "tessera_p2p_ce_wait",
+            "tessera_p2p_ce_unpack_cols_",
             "P2P_CE_KERNELS(F32, f32)",
             "P2P_CE_KERNELS(Bf16, bf16)",
             "P2P_CE_KERNELS(F16, f16)",
@@ -74,11 +75,18 @@ fn p2p_ce_flatten() {
             "P2P_CE_KERNELS(I8, i8)",
             "P2P_CE_KERNELS(Fp4, fp4)",
             "P2P_CE_KERNELS(Rfp4, rfp4)",
+            "warp_bcast0",
+            "__shfl(v, 0, 32)",
         ] {
             assert!(flat.text.contains(sym), "missing {sym}");
         }
         let flat_sm = flatten("sm_i8.kernel", crate::sm_i8::SOURCE, &|_| None, &opts).unwrap();
-        for sym in ["tessera_p2p_i8_rs", "tessera_p2p_i8_gr"] {
+        for sym in [
+            "tessera_p2p_i8_rs",
+            "tessera_p2p_i8_gr",
+            "warp_bcast0",
+            "__shfl(v, 0, 32)",
+        ] {
             assert!(flat_sm.text.contains(sym), "missing {sym}");
         }
     }
@@ -155,6 +163,7 @@ fn lossy_rank_parity() {
                 prefer_i8,
                 wire_fp4,
                 ring_mode: false,
+                ring_min_bytes: 0,
                 shm,
             };
             P2pCe::open(ctx, cfg).unwrap().unwrap()
@@ -232,6 +241,68 @@ fn lossy_rank_parity() {
                         decoded = a;
                     }
                 }
+            }
+        }
+        if prefer_i8 && wire_fp4 == 0 && shm {
+            let f = fault.device_ptr();
+            let (wf, ft) = ((DType::Fp8, true), (f, timeout));
+            let (ua, ud) = (alloc(1288), alloc(2576));
+            let p0 = (ua.device_ptr(), ud.device_ptr());
+            assert!(
+                !ce[0]
+                    .try_all_gather(ctx, p0, (644, 1288, 2), wf, ft)
+                    .unwrap()
+            );
+            ctx.finish().unwrap();
+            for (ag_rows, lw, exact) in
+                [(2usize, 320usize, false), (2, 256, false), (32, 324, true)]
+            {
+                let (part, total) = (ag_rows * lw, ag_rows * 2 * lw);
+                let ag_in = [0, 1].map(|r| {
+                    let b: Vec<_> = (0..part)
+                        .flat_map(|i| to_bf16(input(r, i)).to_ne_bytes())
+                        .collect();
+                    let buf = alloc(part * 2);
+                    buf.write_bytes(&b).unwrap();
+                    buf
+                });
+                let dst = [alloc(total * 2), alloc(total * 2)];
+                for r in 0..2 {
+                    ctx.lanes().unwrap().select(1 + r as u8);
+                    let p = (ag_in[r].device_ptr(), dst[r].device_ptr());
+                    assert!(
+                        ce[r]
+                            .try_all_gather(ctx, p, (part, total, ag_rows), wf, ft)
+                            .unwrap()
+                    );
+                    ce[r].drain_war(ctx, f, timeout).unwrap();
+                }
+                ctx.lanes().unwrap().select(0);
+                ctx.synchronize().unwrap();
+                let [ga, gb] = dst.map(|b| {
+                    let mut v = vec![0u8; total * 2];
+                    b.read_bytes(&mut v).unwrap();
+                    v
+                });
+                assert_eq!(ga, gb);
+                let mut saw_diff = false;
+                for (row, r, c) in (0..ag_rows)
+                    .flat_map(|row| (0..2).flat_map(move |r| (0..lw).map(move |c| (row, r, c))))
+                {
+                    let i = (row * 2 * lw + r * lw + c) * 2;
+                    let (gb, wb) = (
+                        u16::from_ne_bytes([ga[i], ga[i + 1]]),
+                        to_bf16(input(r, row * lw + c)),
+                    );
+                    if exact {
+                        assert_eq!(gb, wb);
+                    } else {
+                        saw_diff |= gb != wb;
+                        let (g, w) = (from_bf16(gb), from_bf16(wb));
+                        assert!((g - w).abs() <= 0.25 + 0.07 * w.abs());
+                    }
+                }
+                assert_eq!(saw_diff, !exact, "rows={ag_rows} lw={lw}");
             }
         }
     }

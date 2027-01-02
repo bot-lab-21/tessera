@@ -534,8 +534,8 @@ impl<A: Api> Context<A> {
         let idx = (lane - 1) as usize;
         let mut lanes = lock_mut(&self.0.lanes);
         while lanes.len() <= idx {
-            // Copies and overlap yield to compute and comm.
-            let s = if lanes.len() + 1 >= COPY_LANE as usize {
+            // Copy and overlap lanes yield, comm and DMA run high.
+            let s = if (COPY_LANE as usize..=8).contains(&(lanes.len() + 1)) {
                 api.stream()?
             } else {
                 api.stream_high()?

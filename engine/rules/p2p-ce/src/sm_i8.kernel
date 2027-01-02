@@ -6,7 +6,10 @@ static constexpr u32 TIMEOUT = 1u;
 static constexpr u32 MAX_RANKS = 8u;
 static constexpr u32 RING = 4u;
 static constexpr u32 CNT_STRIDE = MAX_RANKS + 2u;
-static constexpr u64 MAX_BYTES = 16ull << 20;
+#ifndef P2P_MAX_BYTES
+#define P2P_MAX_BYTES (16ull << 20)
+#endif
+static constexpr u64 MAX_BYTES = P2P_MAX_BYTES;
 static constexpr u64 SLOT_BYTES = MAX_BYTES + 4096ull;
 
 TESSERA_FN u64 slot_off(u64 seq, u32 src, u32 nr) {
@@ -80,12 +83,19 @@ using p2p_i8::pack_i8x4;
 using p2p_i8::store_io4;
 using p2p_i8::unpack_i8x4;
 using p2p_i8::warp_amax;
+using p2p_i8::warp_bcast0;
 
-TESSERA_FN void quant_i8_group(float4 v, u32& packed, u16& scale_h) {
+TESSERA_FN void quant_i8_group(float4 v, u32 lane, u32& packed, u16& scale_h) {
     float amax = fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w)));
     amax = warp_amax(amax);
-    scale_h = prim::to_fp16(amax * (1.0f / 127.0f));
-    float inv = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+    scale_h = 0u;
+    float inv = 0.0f;
+    if (lane == 0u) {
+        scale_h = prim::to_fp16(amax * (1.0f / 127.0f));
+        float sf = prim::from_fp16(scale_h);
+        inv = (sf > 0.0f) ? (1.0f / sf) : 0.0f;
+    }
+    inv = warp_bcast0(inv);
     packed = pack_i8x4(v, inv);
 }
 
@@ -131,6 +141,7 @@ TESSERA_FN void finish_ack(const u64* areas, u32* ci, u64* seq_ptr, u64 seq, u32
             prim::store_release_sys(ack_of(areas[peer], nr, me), seq);
         }
         prim::store_release_gpu64(seq_ptr, seq + 1ull);
+        TESSERA_PDL_GO();
     }
 }
 
@@ -176,7 +187,11 @@ TESSERA_FN void write_remote_group(u64 dst_slot, u32 m, u32 w, u32 lane, u32 pac
 }
 
 TESSERA_FN float4 read_remote_group(u64 rb, u32 m, u32 w, u32 lane) {
-    float scale = prim::from_fp16(prim::load_fresh(reinterpret_cast<const u16*>(rb + m) + w));
+    float scale = 0.0f;
+    if (lane == 0u) {
+        scale = prim::from_fp16(prim::load_fresh(reinterpret_cast<const u16*>(rb + m) + w));
+    }
+    scale = warp_bcast0(scale);
     u32 packed = load_fresh_u32(reinterpret_cast<const u32*>(rb) + ((w << 5u) | lane));
     return unpack_i8x4(packed, scale);
 }
@@ -186,6 +201,7 @@ TESSERA_FN float4 read_remote_group(u64 rb, u32 m, u32 w, u32 lane) {
 extern "C" __global__ void tessera_p2p_i8_rs(
     const u64* areas, u32* counters, u32* fault, u64* seq_ptr, u64 from, u64 to, u32 slice,
     u32 chunk_off, u32 m, u32 nr, u32 me, u32 io_bf16, u32 dst_in_slice, u64 timeout) {
+    TESSERA_PDL_WAIT();
     __shared__ int stop;
     __shared__ u64 seq_s;
     __shared__ u64 rem[sm_i8::MAX_RANKS];
@@ -200,7 +216,8 @@ extern "C" __global__ void tessera_p2p_i8_rs(
             u32 idx = (w << 7u) | (wk.lane << 2u);
             u32 packed;
             u16 scale_h;
-            sm_i8::quant_i8_group(sm_i8::load_io4(from, base + idx, io_bf16), packed, scale_h);
+            sm_i8::quant_i8_group(sm_i8::load_io4(from, base + idx, io_bf16), wk.lane, packed,
+                                  scale_h);
             sm_i8::write_remote_group(rem[s], m, w, wk.lane, packed, scale_h);
         }
     }
@@ -224,6 +241,7 @@ extern "C" __global__ void tessera_p2p_i8_rs(
 extern "C" __global__ void tessera_p2p_i8_gr(
     const u64* areas, u32* counters, u32* fault, u64* seq_ptr, u64 from, u64 to, u32 slice,
     u32 chunk_off, u32 m, u32 nr, u32 me, u32 io_bf16, u64 timeout) {
+    TESSERA_PDL_WAIT();
     __shared__ int stop;
     __shared__ u64 seq_s;
     __shared__ u64 rem[sm_i8::MAX_RANKS];
@@ -239,7 +257,7 @@ extern "C" __global__ void tessera_p2p_i8_gr(
         float4 v = sm_i8::load_io4(from, chunk_off + idx, io_bf16);
         u32 packed;
         u16 scale_h;
-        sm_i8::quant_i8_group(v, packed, scale_h);
+        sm_i8::quant_i8_group(v, wk.lane, packed, scale_h);
         if (copy_self) sm_i8::store_io4(to, my_dst_base + idx, v, io_bf16);
         for (u32 s = 1u; s < nr; s++) {
             sm_i8::write_remote_group(rem[s], m, w, wk.lane, packed, scale_h);

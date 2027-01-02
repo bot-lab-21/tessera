@@ -165,15 +165,12 @@ macro_rules! shared_api {
                 .inspect_err(|_| self.host_free(host as u64))?;
             Ok((host as u64, dev))
         }
-
         fn host_free(&self, host: u64) {
             unsafe { (self.$host_free)(host as *mut ::std::ffi::c_void) };
         }
-
         fn zero(&self, ptr: u64, size: usize) -> Result<(), $crate::Error> {
             self.check(unsafe { (self.$zero)(ptr, 0, size) }, $zero_label)
         }
-
         fn register(
             &self,
             host: *mut ::std::ffi::c_void,
@@ -185,17 +182,14 @@ macro_rules! shared_api {
                 .inspect_err(|_| self.unregister(host))?;
             Ok(dev)
         }
-
         fn unregister(&self, host: *mut ::std::ffi::c_void) {
             unsafe { (self.$unreg)(host) };
         }
-
         fn ipc_export(&self, ptr: u64) -> Result<$crate::device::IpcHandle, $crate::Error> {
             let mut handle = $crate::device::IpcHandle([0; 64]);
             self.check(unsafe { (self.$ipc_get)(&mut handle, ptr) }, $ipc_get_label)?;
             Ok(handle)
         }
-
         fn ipc_open(&self, handle: $crate::device::IpcHandle) -> Result<u64, $crate::Error> {
             let mut ptr = 0;
             self.check(
@@ -204,22 +198,19 @@ macro_rules! shared_api {
             )?;
             Ok(ptr)
         }
-
         fn ipc_close(&self, ptr: u64) {
             unsafe { (self.$ipc_close)(ptr) };
         }
-
         fn occupancy(&self, k: $crate::api::Handle, t: u32, sh: u32) -> Result<u32, $crate::Error> {
-            let blocks = self.int($occ_label, |n| unsafe {
-                (self.$occ)(n, k, t as ::std::ffi::c_int, sh as usize)
+            let n = self.int($occ_label, |n| unsafe {
+                (self.$occ)(n, k, t as _, sh as usize)
             })?;
-            Ok(blocks.max(0) as u32)
+            Ok(n.max(0) as u32)
         }
-
         fn stats(&self, kernel: $crate::api::Handle) -> Option<$crate::device::KernelStats> {
-            let attr = |which: ::std::ffi::c_int| {
+            let attr = |w: ::std::ffi::c_int| {
                 self.int($func_attr_label, |v| unsafe {
-                    (self.$func_attr)(v, which, kernel)
+                    (self.$func_attr)(v, w, kernel)
                 })
                 .ok()
                 .map(|v| v.max(0) as u32)
@@ -232,20 +223,14 @@ macro_rules! shared_api {
                 max_threads: attr(0)?,
             })
         }
-
         fn event(&self) -> Result<$crate::api::Handle, $crate::Error> {
             let event = self.out(stringify!($event), |e| unsafe { (self.$event)(e, 0) })?;
-            self.check(
-                unsafe { (self.$record)(event, ::std::ptr::null_mut()) },
-                stringify!($record),
-            )?;
+            self.record_event(event, ::std::ptr::null_mut())?;
             Ok(event)
         }
-
         fn sync_event(&self) -> Result<$crate::api::Handle, $crate::Error> {
             self.out(stringify!($event), |e| unsafe { (self.$event)(e, 2) })
         }
-
         fn record_event(
             &self,
             e: $crate::api::Handle,
@@ -253,7 +238,6 @@ macro_rules! shared_api {
         ) -> Result<(), $crate::Error> {
             self.check(unsafe { (self.$record)(e, s) }, stringify!($record))
         }
-
         fn wait_event(
             &self,
             s: $crate::api::Handle,
@@ -261,13 +245,11 @@ macro_rules! shared_api {
         ) -> Result<(), $crate::Error> {
             self.check(unsafe { (self.$wait_ev)(s, e, 0) }, stringify!($wait_ev))
         }
-
         fn global(&self, module: $crate::api::Handle, name: &::std::ffi::CStr) -> Option<u64> {
             let (mut at, mut size) = (0, 0);
             let rc = unsafe { (self.$global)(&mut at, &mut size, module, name.as_ptr()) };
             self.check(rc, stringify!($global)).ok().map(|_| at)
         }
-
         fn elapsed(
             &self,
             from: $crate::api::Handle,
@@ -308,11 +290,9 @@ impl<A: Api> Ipc for Context<A> {
     fn export(&self, ptr: u64) -> Result<IpcHandle, Error> {
         self.locked(|a| a.ipc_export(ptr))
     }
-
     fn import(&self, handle: IpcHandle) -> Result<u64, Error> {
         self.locked(|a| a.ipc_open(handle))
     }
-
     fn unmap(&self, ptr: u64) {
         self.with_current(|a| a.ipc_close(ptr));
     }
@@ -322,17 +302,36 @@ impl<A: Api> Lanes for Context<A> {
     fn select(&self, lane: u8) {
         A::active_lane().with(|c| c.set(lane));
     }
-
     fn active(&self) -> u8 {
         A::active_lane().with(Cell::get)
     }
-
     fn record(&self, lane: u8, slot: usize) -> Result<(), Error> {
         self.locked(|a| a.record_event(self.event_of(a, slot)?, self.stream_of(a, lane)?))
     }
-
     fn wait(&self, lane: u8, slot: usize) -> Result<(), Error> {
         self.locked(|a| a.wait_event(self.stream_of(a, lane)?, self.event_of(a, slot)?))
+    }
+    fn new_event(&self) -> Result<u64, Error> {
+        self.locked(|a| Ok(a.sync_event()? as usize as u64))
+    }
+    fn sync_event(&self, lane: u8, event: u64, wait: bool) -> Result<(), Error> {
+        if event == 0 {
+            return Ok(());
+        }
+        let ev = event as usize as super::Handle;
+        self.locked(|a| {
+            let s = self.stream_of(a, lane)?;
+            if wait {
+                a.wait_event(s, ev)
+            } else {
+                a.record_event(ev, s)
+            }
+        })
+    }
+    fn drop_event(&self, event: u64) {
+        if event != 0 {
+            self.with_current(|a| a.destroy(Kind::Event, event as usize as super::Handle));
+        }
     }
 }
 
@@ -575,16 +574,13 @@ impl<A: Api> Context<A> {
         use std::sync::atomic::Ordering;
         let target = self.0.queued.load(Ordering::Acquire).min(u64::MAX - 1);
         self.locked(|a| {
-            let res = (|| {
-                a.synchronize()?;
-                let extra = if full {
-                    self.lane_handles()
-                } else {
-                    self.work_lane_handles()
-                };
-                for &s in &extra {
-                    a.wait(s as super::Handle)?;
-                }
+            let extra = if full {
+                self.lane_handles()
+            } else {
+                self.work_lane_handles()
+            };
+            let res = a.synchronize().and_then(|()| {
+                extra.iter().try_for_each(|&s| a.wait(s as super::Handle))?;
                 if full
                     && A::capturing().with(Cell::get).is_null()
                     && a.has_retired_pins(&self.0.own)
@@ -592,7 +588,7 @@ impl<A: Api> Context<A> {
                     a.drain_pins(&self.0.own, &extra);
                 }
                 Ok(())
-            })();
+            });
             if res.is_err() {
                 self.note_drain_failure();
             }
@@ -609,7 +605,7 @@ impl<A: Api> Context<A> {
         if !self.0.api.l2_persist_supported(&self.0.own) {
             return None;
         }
-        let depth = L2_DEPTH.with(std::cell::Cell::get);
+        let depth = L2_DEPTH.with(Cell::get);
         let _lock = (depth == 0).then(|| L2_SUBMIT.lock().unwrap_or_else(|e| e.into_inner()));
         L2_DEPTH.with(|d| d.set(depth + 1));
         Some(L2Guard { _lock })
@@ -631,7 +627,6 @@ pub struct Graph<A: Api> {
     pub(super) exec: super::Handle,
     pub(super) meta: Option<super::GraphMeta>,
 }
-
 impl<A: Api> Graph<A> {
     pub(super) fn with_meta(
         api: &'static A,
@@ -641,10 +636,8 @@ impl<A: Api> Graph<A> {
         Self { api, exec, meta }
     }
 }
-
 unsafe impl<A: Api> Send for Graph<A> {}
 unsafe impl<A: Api> Sync for Graph<A> {}
-
 impl<A: Api> Drop for Graph<A> {
     fn drop(&mut self) {
         if !self.exec.is_null() {
@@ -661,33 +654,28 @@ struct CaptureGuard<A: Api> {
     active: bool,
     tracked: bool,
 }
-
 impl<A: Api> CaptureGuard<A> {
     fn new(api: &'static A, stream: super::Handle) -> Self {
+        let graph = std::ptr::null_mut();
         Self {
             api,
             stream,
-            graph: std::ptr::null_mut(),
+            graph,
             active: false,
             tracked: false,
         }
     }
-
     fn finish_track(&mut self) -> Option<super::GraphMeta> {
-        let meta = self
-            .tracked
-            .then(|| {
-                self.tracked = false;
-                self.api.end_track(self.graph)
-            })
-            .flatten();
+        let meta = self.tracked.then(|| {
+            self.tracked = false;
+            self.api.end_track(self.graph)
+        })?;
         if meta.is_some() {
             self.graph = std::ptr::null_mut();
         }
         meta
     }
 }
-
 impl<A: Api> Drop for CaptureGuard<A> {
     fn drop(&mut self) {
         if self.tracked {
@@ -697,11 +685,13 @@ impl<A: Api> Drop for CaptureGuard<A> {
             A::capturing().with(|c| c.set(std::ptr::null_mut()));
             let _ = self.api.end_capture(self.stream, &mut self.graph);
         }
-        if !self.graph.is_null() {
-            self.api.destroy(super::Kind::Graph, self.graph);
-        }
-        if !self.stream.is_null() {
-            self.api.destroy(super::Kind::Stream, self.stream);
+        for (k, h) in [
+            (super::Kind::Graph, self.graph),
+            (super::Kind::Stream, self.stream),
+        ] {
+            if !h.is_null() {
+                self.api.destroy(k, h);
+            }
         }
     }
 }
@@ -711,15 +701,12 @@ pub(super) struct Stream<A: Api> {
     api: &'static A,
     pub(super) raw: super::Handle,
 }
-
 impl<A: Api> Stream<A> {
     pub(super) fn new(api: &'static A, raw: super::Handle) -> Self {
         Self { api, raw }
     }
 }
-
 unsafe impl<A: Api> Send for Stream<A> {}
-
 impl<A: Api> Drop for Stream<A> {
     fn drop(&mut self) {
         if !self.raw.is_null() {
@@ -735,7 +722,6 @@ pub(super) struct Apart<A: Api> {
     untracked_id: Option<u64>,
     waited: std::sync::atomic::AtomicBool,
 }
-
 impl<A: Api> Apart<A> {
     pub(super) fn new(ctx: Context<A>, stream: Stream<A>, untracked_id: Option<u64>) -> Self {
         Self {

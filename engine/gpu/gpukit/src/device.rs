@@ -55,6 +55,16 @@ pub trait Lanes {
     fn record(&self, lane: u8, slot: usize) -> Result<(), Error>;
     /// Makes `lane` wait on sync event `slot`.
     fn wait(&self, lane: u8, slot: usize) -> Result<(), Error>;
+    /// Allocates a private device sync event (`0` if unsupported).
+    fn new_event(&self) -> Result<u64, Error> {
+        Ok(0)
+    }
+    /// Records (`wait=false`) or waits (`wait=true`) `event` on `lane`.
+    fn sync_event(&self, _lane: u8, _event: u64, _wait: bool) -> Result<(), Error> {
+        Ok(())
+    }
+    /// Destroys a private sync event from `new_event`.
+    fn drop_event(&self, _event: u64) {}
 }
 /// Settings for one capture.
 #[derive(Clone, Copy, Debug, Default)]

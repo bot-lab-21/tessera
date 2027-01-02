@@ -3,7 +3,7 @@
 use crate::wire::WireCodec;
 use tessera_device::{Options, flatten};
 use tessera_gpukit::backend::Backend as Gpu;
-use tessera_gpukit::device::Device;
+use tessera_gpukit::device::{Device, overlap};
 use tessera_gpukit::launch::{KernelArgs, Launch};
 use tessera_mem::DType;
 use tessera_resident::{Error, backend};
@@ -22,6 +22,7 @@ pub struct P2pSmI8<D: Device> {
     ranks: u32,
     threads: u32,
     grid: u32,
+    max_bytes: usize,
 }
 
 impl<D> P2pSmI8<D>
@@ -35,12 +36,15 @@ where
         ranks: u32,
         threads: u32,
         grid: u32,
+        max_bytes: usize,
     ) -> Result<Option<Self>, Error> {
         if !matches!(D::BACKEND, Gpu::Cuda | Gpu::Rocm) || ranks < 2 {
             return Ok(None);
         }
+        let max_bytes = max_bytes.max(MAX_BYTES);
         let options = Options::plain(backend::<D>()?);
-        let flat = flatten("sm_i8.kernel", SOURCE, &|_| None, &options)?.text;
+        let mut flat = flatten("sm_i8.kernel", SOURCE, &|_| None, &options)?.text;
+        flat.insert_str(0, &format!("#define P2P_MAX_BYTES {max_bytes}ull\n"));
         Ok(Some(Self {
             rs: ctx.compile(&flat, "tessera_p2p_i8_rs")?,
             gr: ctx.compile(&flat, "tessera_p2p_i8_gr")?,
@@ -48,6 +52,7 @@ where
             ranks,
             threads: threads.clamp(32, 1024),
             grid: grid.clamp(1, 128),
+            max_bytes,
         }))
     }
 
@@ -76,6 +81,7 @@ where
         wire: DType,
         bf16: bool,
         dst_in_slice: Option<u32>,
+        pdl: bool,
         timeout: u64,
     ) -> Result<bool, Error> {
         if len == 0 || start != self.rank as usize * len || len * self.ranks as usize != total {
@@ -84,10 +90,17 @@ where
         let Some(slice) = self.check(from, to, total, wire, bf16) else {
             return Ok(false);
         };
-        let max_m = WireCodec::I8.max_ring_elems(MAX_BYTES);
+        let max_m = WireCodec::I8.max_ring_elems(self.max_bytes);
+        let w_per_cta = (self.threads >> 5).max(1) as usize;
         let mut off = 0;
         while off < slice {
             let m = (slice - off).min(max_m);
+            let warps = (m >> 7).max(1);
+            let mut grid = warps.div_ceil(w_per_cta).clamp(1, self.grid as usize) as u32;
+            if ctx.active_lane() != 0 {
+                let cap = if m <= (1 << 20) { 4 } else { 16 };
+                grid = grid.min(cap);
+            }
             let mut a = KernelArgs::new();
             a.device_ptr(areas)
                 .device_ptr(counters)
@@ -105,7 +118,8 @@ where
                 a.u32(flag);
             }
             a.u64(timeout);
-            ctx.launch(kernel, (self.grid, 1, 1), (self.threads, 1, 1), 0, &mut a)?;
+            overlap(ctx, pdl);
+            ctx.launch(kernel, (grid, 1, 1), (self.threads, 1, 1), 0, &mut a)?;
             off += m;
         }
         Ok(true)
@@ -121,9 +135,21 @@ where
         span: (usize, usize, usize),
         wire: DType,
         bf16: bool,
+        pdl: bool,
         timeout: u64,
     ) -> Result<bool, Error> {
-        self.run_chunks(ctx, &self.rs, state, io, span, wire, bf16, Some(1), timeout)
+        self.run_chunks(
+            ctx,
+            &self.rs,
+            state,
+            io,
+            span,
+            wire,
+            bf16,
+            Some(1),
+            pdl,
+            timeout,
+        )
     }
 
     /// Runs single-kernel SM-store I8 gather-rows on even slices.
@@ -136,8 +162,11 @@ where
         span: (usize, usize, usize),
         wire: DType,
         bf16: bool,
+        pdl: bool,
         timeout: u64,
     ) -> Result<bool, Error> {
-        self.run_chunks(ctx, &self.gr, state, io, span, wire, bf16, None, timeout)
+        self.run_chunks(
+            ctx, &self.gr, state, io, span, wire, bf16, None, pdl, timeout,
+        )
     }
 }
