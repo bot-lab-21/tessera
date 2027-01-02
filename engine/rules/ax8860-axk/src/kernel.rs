@@ -10,7 +10,7 @@ use tessera_lower::{
 pub const LACKS: &[Backend] = Backend::Ax8860.others();
 
 /// Lanes that the chip reports.
-pub(crate) const LANES: usize = 16;
+pub const LANES: usize = 16;
 
 fn ax_needs() -> Needs {
     Needs {

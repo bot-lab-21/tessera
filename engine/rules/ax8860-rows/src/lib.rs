@@ -2,8 +2,10 @@
 
 mod allow;
 mod argmax;
+mod cost;
 mod extra_row;
 mod gather;
+mod join;
 mod kept_gather;
 mod log_scale;
 mod permute;

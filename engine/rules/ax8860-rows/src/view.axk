@@ -15,6 +15,12 @@ param dst_w = 1
 param start_off = 0
 param tile_r = 64
 param tile_w = 512
+# Joins whole tiles in OCM and stores long lines.
+param join = 0 in [0, 1]
+# Rows from one aligned row to the next.
+param period = 1
+# Elements that share a beat in all tiles.
+param beat = 8
 
 cores n_cores
 
@@ -57,12 +63,13 @@ const unity32 = teng.fp32(1.0)
 let pure = (elem_a == elem_out) && (mode != 1 || elem_b == elem_out)
 # Elements of a row that come from `x`.
 let x_w = dst_w * (mode == 0) + src_w * (mode == 1) + inner * (mode == 2)
+let groups = tile_r / period
 let pad = div_ceil(min(max(x_w, d0 * (mode == 1)), tile_w), 16) * 16
 let o_start = core * outer / cores
 let o_own = (core + 1) * outer / cores - o_start
 # Steps of `x`, and of all inputs, for one row tile.
 let x_blks = div_ceil(x_w, tile_w)
-let w_blks = x_blks + (mode == 1) * div_ceil(d0, tile_w)
+let w_blks = join + (1 - join) * (x_blks + (mode == 1) * div_ceil(d0, tile_w))
 
 # Mode 2 stores `d0` copies.
 def put(os, buf, o0, r, off, len) {
@@ -96,6 +103,84 @@ def xfer(os, o0, dst_off, src, src_off, r, len, in_kind, k, same, lo, hi, one32)
     }
 }
 
+def load_rows(to, from, kind, r, w) {
+    if kind == 0 {
+        let rows = bf16[tile_r, w] of to
+        rows[..r] = load from[..r, :] on sdma[0]
+    } else {
+        let rows = fp32[tile_r, w] of to
+        rows[..r] = load from[..r, :] on sdma[0]
+    }
+}
+
+# Copies `w` columns to column `off` of `to`, in parts of one beat.
+def copy_cols(to, from, one32, u, r, w, off) {
+    for i in 0..min(period, r) {
+        let rows = div_ceil(r - i, period)
+        let from_cut = (period * beat - i * w) % beat
+        let to_cut = (period * beat * dst_w - i * dst_w - off) % beat
+        let first = min(from_cut, to_cut)
+        let second = max(from_cut, to_cut)
+        # Equal cuts give one part of many beats.
+        let step = max(beat, (first == second) * ((w - min(first, w)) / beat * beat))
+        for q in 0..2 * div_ceil(w, step) + 1 {
+            let at = min(w, (q > 0) * ((q - 1) / 2 * step + (q % 2) * first + (1 - q % 2) * second))
+            let end = min(w, q / 2 * step + (1 - q % 2) * first + (q % 2) * second)
+            if at < end {
+                let line = from[..rows, i * w + at..+(end - at)]
+                to[..rows, i * dst_w + off + at..+(end - at)] = teng.mul(line, one32) on teng[(u + i + q) % 4]
+            }
+        }
+    }
+}
+
+def join_tiles(s0, n, xs, bs, os, left, right, both, one32) {
+    for k in 0..n {
+        let o0 = o_start + (s0 + k) * tile_r
+        let r = min(tile_r, o_start + o_own - o0)
+        load_rows(left[k], xs[o0..+r, :], elem_a, r, src_w)
+        load_rows(right[k], bs[o0..+r, :], elem_b, r, d0)
+        copy_cols(both[k], left[k], one32, k, r, src_w, 0)
+        copy_cols(both[k], right[k], one32, k + 1, r, d0, src_w)
+        if elem_out == 0 {
+            os[o0..+r, :] = store (bf16[tile_r, dst_w] of both[k])[..r, :] on sdma[1]
+        } else {
+            os[o0..+r, :] = store (fp32[tile_r, dst_w] of both[k])[..r, :] on sdma[1]
+        }
+    }
+}
+
+def with_both(s0, n, xs, bs, os, left, right) {
+    one32 = load unity32
+    if elem_out == 0 {
+        buffer both[n] bf16[groups, period * dst_w]
+        join_tiles(s0, n, xs, bs, os, left, right, both, one32)
+    } else {
+        buffer both[n] fp32[groups, period * dst_w]
+        join_tiles(s0, n, xs, bs, os, left, right, both, one32)
+    }
+}
+
+def with_right(s0, n, xs, bs, os, left) {
+    if elem_b == 0 {
+        buffer right[n] bf16[groups, period * d0]
+        with_both(s0, n, xs, bs, os, left, right)
+    } else {
+        buffer right[n] fp32[groups, period * d0]
+        with_both(s0, n, xs, bs, os, left, right)
+    }
+}
+
+def with_left(s0, n, xs, bs, os) {
+    if elem_a == 0 {
+        buffer left[n] bf16[groups, period * src_w]
+        with_right(s0, n, xs, bs, os, left)
+    } else {
+        buffer left[n] fp32[groups, period * src_w]
+        with_right(s0, n, xs, bs, os, left)
+    }
+}
+
 def run_tiles(s0, n, xs, bs, os, same, lo, hi, one32) {
     for k in 0..n {
         let o0 = o_start + (s0 + k) / w_blks * tile_r
@@ -113,7 +198,7 @@ def run_tiles(s0, n, xs, bs, os, same, lo, hi, one32) {
     }
 }
 
-def with_bufs(s0, n, xs, bs, os) {
+def with_copies(s0, n, xs, bs, os) {
     if pure == 1 {
         if elem_out == 0 {
             buffer same[n] bf16[tile_r, pad]
@@ -127,6 +212,14 @@ def with_bufs(s0, n, xs, bs, os) {
         buffer lo[n] bf16[tile_r, pad]
         buffer hi[n] fp32[tile_r, pad]
         run_tiles(s0, n, xs, bs, os, lo, lo, hi, one32)
+    }
+}
+
+def with_bufs(s0, n, xs, bs, os) {
+    if join == 1 {
+        with_left(s0, n, xs, bs, os)
+    } else {
+        with_copies(s0, n, xs, bs, os)
     }
 }
 

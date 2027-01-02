@@ -1,0 +1,62 @@
+use DimName::{Heads, Hidden, Rows, Vocab};
+use tessera_ax8860_axk::testutil::{Parity, bf16_pins};
+use tessera_ax8860_rows as _;
+use tessera_graph::{DType, Dim, DimExpr, DimName, EntryKind, Port, Role, TensorType};
+use tessera_lower::Pins;
+use tessera_trace::Model;
+
+/// Swaps axes `a` and `b`, or joins two parts.
+fn copies(dt: DType, join: bool, [rows, a, b, c]: [u64; 4]) {
+    let dims = [(Heads, a), (Vocab, b), (Hidden, c)].map(|(name, n)| Dim::fixed(name, n));
+    let m = Model::new([vec![Dim::bounded(Rows, 512)], dims.to_vec()].concat());
+    let role = if dt == DType::U32 {
+        Role::Tokens
+    } else {
+        Role::Logits
+    };
+    let port = |names: &[DimName]| Port {
+        role,
+        ty: TensorType::new(
+            names.iter().map(|&d| DimExpr::Dim(d)).collect::<Vec<_>>(),
+            dt,
+        ),
+    };
+    let out = if join {
+        let ports = [port(&[Rows, Heads, Vocab]), port(&[Rows, Heads, Hidden])];
+        let [x, y] = m.entry(EntryKind::Forward, ports);
+        x.concat(&y)
+    } else {
+        let [x] = m.entry(EntryKind::Forward, [port(&[Rows, Heads, Vocab, Hidden])]);
+        x.permute(&[0, 2, 1, 3])
+    };
+    let g = m.finish([(role, &out)]);
+    let narrow = bf16_pins();
+    for pins in [Pins::default(), narrow.clone().outputs(narrow.weights)] {
+        let mut p = Parity::new(&g, pins);
+        let x = p.inputs(&[(Rows, rows)]);
+        assert!(
+            p.step(&[(Rows, rows)], &x, &["ax8860_view"]) < 8e-3,
+            "{rows} rows"
+        );
+    }
+}
+
+#[test]
+fn swaps_narrow_axes() {
+    for shape in [
+        [1, 12, 1000, 1],
+        [5, 5, 700, 1],
+        [3, 200, 7, 3],
+        [200, 3, 33, 2],
+    ] {
+        copies(DType::F32, false, shape);
+        copies(DType::U32, false, shape);
+    }
+}
+
+#[test]
+fn joins_narrow_parts() {
+    for shape in [[3, 1001, 4, 1], [1, 70, 3, 5], [7, 129, 9, 32]] {
+        copies(DType::F32, true, shape);
+    }
+}

@@ -1,15 +1,17 @@
 //! View rules (`Slice`, `Concat`, `Expand`, `Permute`) for AX8860P.
 
+use crate::join::Join;
 use crate::permute::{Swap, elem_bytes};
 use crate::pick_cores;
 use tessera_ax8860_axk::{
-    AxKernel, Axk, LACKS, STEPS_AXK, Steps, core_part, is_bf16, largest_tiles,
+    AxKernel, Axk, LACKS, LANES, STEPS_AXK, Steps, core_part, is_bf16, largest_tiles,
 };
 use tessera_graph::{Op, View};
 use tessera_lower::form::Load as Stored;
 use tessera_lower::{Draft, T, Term, Tree, plan_target};
 
-static KERNEL: Axk = Axk::including(include_str!("view.axk"), &[("steps.axk", STEPS_AXK)]);
+pub(crate) static KERNEL: Axk =
+    Axk::including(include_str!("view.axk"), &[("steps.axk", STEPS_AXK)]);
 /// Copy tile alignment in elements.
 const INNER_STEP: usize = 16;
 
@@ -21,12 +23,36 @@ tessera_lower::knob_table! {
     tile_w = 4096, knob 16..=65536;
     // Pipelined OCM buffers overlapping SDMA load and store.
     bufs = 4, knob 1..=16;
+    // Most elements of a tile that units join.
+    join_cells = 65536, knob 16..=1048576;
+    // Joined tiles in one segment.
+    join_bufs = 16, knob 1..=64;
+    // Start cycles of one unit job.
+    job_cycles = 96, knob 1..=4096;
+    // Cycles to copy the program of one unit job.
+    code_cycles = 16, knob 0..=4096;
+    // Cycles from one segment to the next.
+    segment_cycles = 800, knob 0..=65536;
+    // More cycles for each segment of a loop.
+    pass_cycles = 1500, knob 0..=65536;
     // Least program bytes of one unit job.
     job_bytes = 32, knob 1..=4096;
     // Outer units needed to split across 4 cores.
     core_outer = 4, knob 1..=1024;
     // Maximum Neutron cores for one launch.
     max_cores = 4, knob 1..=4;
+}
+
+impl ViewTune<'_> {
+    /// Rows of a tile for `own` rows of `steps` copies.
+    pub fn rows(&self, own: usize, steps: usize, bufs: usize) -> usize {
+        let rows = if steps < bufs && own >= bufs {
+            own.div_ceil(bufs)
+        } else {
+            own
+        };
+        rows.min(self.tile_r())
+    }
 }
 
 /// Element kind code: 0 = bf16, 1 = fp32, 2 = u32.
@@ -142,10 +168,36 @@ fn describe(tree: &Tree, at: T, view: &View, x: T, a_kind: usize, out_kind: usiz
 }
 
 impl Spec {
+    /// Element codes of `x`, `b` and the output.
+    fn copy_kinds(&self, [a, out]: [usize; 2]) -> [usize; 3] {
+        // Copies of fp32 and u32 have the same bits.
+        if a == 1 && out == 1 && (self.mode != 1 || self.b_kind == 1) {
+            [2, 2, 2]
+        } else {
+            [a, self.b_kind, out]
+        }
+    }
+
     /// The kernel text and its passes.
-    fn compile(&self, tree: &Tree, kinds: [usize; 3]) -> Option<(&'static str, usize)> {
+    fn compile(&self, tree: &Tree, kinds: [usize; 2]) -> Option<(&'static str, usize)> {
         let tune = ViewTune::at(&tree.knobs, plan_target(tree, self.outer));
         let cores = pick_cores(self.outer, tune.core_outer(), tune.max_cores());
+        // Vector units change the bits of integers.
+        if self.mode == 1 && kinds[1] != 2 {
+            let join = Join {
+                outer: self.outer,
+                widths: [self.src_w, self.d0, self.dst_w],
+                kinds: [kinds[0], self.b_kind, kinds[1]],
+                cores,
+                tune: &tune,
+            };
+            if join.saves()
+                && let Some(built) = join.build(tree)
+            {
+                return Some(built);
+            }
+        }
+        let kinds = self.copy_kinds(kinds);
         let base = [
             ("n_cores", cores),
             ("mode", self.mode),
@@ -175,14 +227,7 @@ impl Spec {
         let bytes = [kinds[0], kinds[2], kinds[1]].map(elem_bytes);
         let own = self.outer.div_ceil(cores);
         let width = tune.tile_w().min(self.work_w.next_multiple_of(INNER_STEP));
-        let rows = |width, bufs| {
-            let rows = if steps_of(width) < bufs && own >= bufs {
-                own.div_ceil(bufs)
-            } else {
-                own
-            };
-            rows.min(tune.tile_r())
-        };
+        let rows = |width, bufs| tune.rows(own, steps_of(width), bufs);
         largest_tiles(
             tree,
             [width, INNER_STEP],
@@ -211,6 +256,9 @@ impl Spec {
 }
 
 fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
+    if tree.lanes != LANES {
+        return None;
+    }
     let node = tree.node(at);
     let Term::Op(Op::View(view)) = &node.term else {
         return None;
@@ -248,14 +296,7 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     if [s.outer, s.d0, s.inner, s.src_w, s.dst_w, s.work_w].contains(&0) {
         return None;
     }
-    // Fold pure 4-byte copies into one s32 path.
-    let pure = a_kind == out_kind && (s.mode != 1 || s.b_kind == out_kind);
-    let kinds = if pure && out_kind == 1 {
-        [2, 2, 2]
-    } else {
-        [a_kind, s.b_kind, out_kind]
-    };
-    let built = s.compile(tree, kinds)?;
+    let built = s.compile(tree, [a_kind, out_kind])?;
     let sizes = vec![s.mode, s.outer, s.d0, 1, s.inner, s.dst_w];
     Some(draft(s.name, sizes, s.reads, built))
 }

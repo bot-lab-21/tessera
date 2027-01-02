@@ -8,6 +8,8 @@ use tessera_lower::Tree;
 const PROGRAMS: usize = 0xbc00;
 /// Default OCM bytes for the program of one core.
 const PROGRAM_BYTES: usize = 0x65c00 - PROGRAMS;
+/// OCM bytes for the tensors of a default program.
+pub const OCM_BYTES: usize = 0x6f_8000 - 0x65c00;
 /// OCM bytes for the programs of all cores.
 const ALL_BYTES: usize = 0x70_0000 - PROGRAMS;
 /// Words of a row in `step_tbl`.
@@ -65,17 +67,23 @@ impl Steps {
         passes.fold(1, usize::max)
     }
 
+    /// Most steps in the program of one core.
+    pub fn unrolled(&self) -> usize {
+        let pass = self.group() * self.part_steps();
+        let steps = self.cores.iter().map(|&(blocks, steps)| {
+            let again = (self.looped(blocks) - 1) * pass;
+            steps - again.min(steps)
+        });
+        steps.fold(0, usize::max)
+    }
+
     /// Whether the program of each core can fit in `range`.
     fn fits(&self, range: Range) -> bool {
         let most = match range {
             Range::Default => PROGRAM_BYTES,
             Range::All => ALL_BYTES / self.cores.len(),
         };
-        let group = self.group();
-        self.cores.iter().all(|(blocks, steps)| {
-            let again = (self.looped(*blocks) - 1) * group * self.part_steps();
-            (steps - again.min(*steps)).saturating_mul(self.step_bytes) <= most
-        })
+        self.unrolled().saturating_mul(self.step_bytes) <= most
     }
 
     /// Byte offsets of `pass` in the 3 tensors.
