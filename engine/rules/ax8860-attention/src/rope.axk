@@ -48,22 +48,7 @@ if fp32_results == 1 {
 include "constants"
 const whole = teng.fp32(12582912.0)
 const unity32 = teng.fp32(1.0)
-const minus_two = teng.fp32(-2.0)
-# Terms of sin(pi * t) / t and cos(pi * t) for powers of t^2.
-const s0 = teng.fp32(3.1415927)
-const s1 = teng.fp32(-5.1677127)
-const s2 = teng.fp32(2.550164)
-const s3 = teng.fp32(-0.5992645)
-const s4 = teng.fp32(0.08214589)
-const s5 = teng.fp32(-0.0073704309)
-const s6 = teng.fp32(0.00046630281)
-const c1 = teng.fp32(-4.934802)
-const c2 = teng.fp32(4.058712)
-const c3 = teng.fp32(-1.3352628)
-const c4 = teng.fp32(0.23533063)
-const c5 = teng.fp32(-0.025806891)
-const c6 = teng.fp32(0.0019295743)
-const c7 = teng.fp32(-0.00010463810)
+include "rope_common.axk"
 
 def look_up(out_v, table, codes) {
     out_v[:] = teng.lookup(table, codes) on teng[0]
@@ -178,33 +163,7 @@ def normalize(level, in_v, lines) {
     share = load mean
     eps = load epsilon
     one32 = load unity32
-    buffer long fp32[lines, width]
-    buffer sums fp32[max(lines, 2), 1]
-    buffer root fp32[lines, 1]
-    for g in 0..div_ceil(lines, 8) {
-        # A sum needs two lines, so the last ones can occur again.
-        let begin = max(0, min(8 * g, lines - 2))
-        let at = begin..min(8 * g + 8, lines)
-        # Two groups that have the same line use one unit.
-        let unit = (g + begin - 8 * g) % 4
-        long[at, :] = teng.mul(in_v[at, :], one32) on teng[unit]
-        if lines > 1 {
-            sums[at, :] = teng.sum_squares(long[at, :]) on teng[unit]
-        }
-    }
-    if lines == 1 {
-        # The two halves of a single line are two lines.
-        buffer parts fp32[2, 1]
-        parts[:] = teng.sum_squares(fp32[2, half] of long) on teng[0]
-        sums[..1, :] = teng.add(parts[..1, :], parts[1.., :]) on teng[0]
-    }
-    root[:] = teng.mul_add(sums[..lines, :], share, eps) on teng[0]
-    root[:] = teng.sqrt(root) on teng[0]
-    root[:] = teng.reciprocal(root) on teng[0]
-    for unit in 0..min(4, lines) {
-        let at = unit * lines / min(4, lines)..(unit + 1) * lines / min(4, lines)
-        level[at, :] = teng.mul(long[at, :], root[at, :]) on teng[unit]
-    }
+    rms_normalize(level, in_v, lines, width, share, eps, one32)
 }
 
 def apply_turn(y, xs, pos_buf, tbl, words, count) {

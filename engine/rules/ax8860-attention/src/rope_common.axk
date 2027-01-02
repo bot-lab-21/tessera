@@ -82,3 +82,32 @@ def rot_swap(dst, src, cos_v, sin_v, swap_m, rows_n, rot_w, one, one32) {
     resid[:] = teng.mul(resid, sin_v) on teng[0]
     dst[:] = teng.mul_add(src, cos_v, resid) on teng[0]
 }
+
+# Normalizes `lines` rows of width `cols` by RMS into fp32 `level`.
+def rms_normalize(level, xs, lines, cols, inv_d, eps, one32) {
+    buffer long fp32[lines, cols]
+    buffer sums fp32[max(lines, 2), 1]
+    buffer root fp32[lines, 1]
+    for g in 0..div_ceil(lines, 8) {
+        let begin = max(0, min(8 * g, lines - 2))
+        let at = begin..min(8 * g + 8, lines)
+        let u = (g + begin - 8 * g) % 4
+        long[at, :] = teng.mul(xs[at, :], one32) on teng[u]
+        if lines > 1 {
+            sums[at, :] = teng.sum_squares(long[at, :]) on teng[u]
+        }
+    }
+    if lines == 1 {
+        buffer parts fp32[2, 1]
+        parts[:] = teng.sum_squares(fp32[2, cols / 2] of long) on teng[0]
+        sums[..1, :] = teng.add(parts[..1, :], parts[1.., :]) on teng[0]
+    }
+    root[..lines, :] = teng.mul_add(sums[..lines, :], inv_d, eps) on teng[0]
+    root[..lines, :] = teng.sqrt(root[..lines, :]) on teng[0]
+    root[..lines, :] = teng.reciprocal(root[..lines, :]) on teng[0]
+    let nu = min(4, lines)
+    for u in 0..nu {
+        let at = u * lines / nu..(u + 1) * lines / nu
+        level[at, :] = teng.mul(long[at, :], root[at, :]) on teng[u]
+    }
+}

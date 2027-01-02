@@ -1,13 +1,18 @@
 //! Rotary positions, alone or after an RMS norm.
 
-use crate::rope_util::{DIGITS, RopeSpec, build_rope_draft, byte_bf16_words, turn_parts};
+use crate::rope_util::{
+    DIGITS, ROPE_COMMON_AXK, RopeSpec, build_rope_draft, byte_bf16_words, turn_parts,
+};
 use tessera_ax8860_axk::{Axk, Const, LACKS, is_bf16, pick_cores};
 use tessera_graph::{Pairs, Stage};
 use tessera_kernels::rope::fused_norm;
 use tessera_lower::form::{Load as Stored, plain};
 use tessera_lower::{Draft, T, Tree, plan_target, sites};
 
-static KERNEL: Axk = Axk::new(include_str!("rope.axk"));
+static KERNEL: Axk = Axk::including(
+    include_str!("rope.axk"),
+    &[("rope_common.axk", ROPE_COMMON_AXK)],
+);
 
 tessera_lower::knob_table! {
     kernel "ax8860_rope" as RopeTune;

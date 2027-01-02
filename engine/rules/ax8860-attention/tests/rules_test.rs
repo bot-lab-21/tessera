@@ -543,6 +543,115 @@ fn runs_rope_qsa_group() {
     }
     dev.kept = kept::named("paged").unwrap();
     assert!(!lo(&ggi, &s3(2, 2, 32), &dev) && !lo(&gq, &s3(2, 2, 16), &dev));
+    // Fused leading partial RoPE with slice, norm, and append.
+    type T = tessera_trace::Tensor;
+    let nr = |x: &T, w: &T, ps: &T, rot: u64, dim: u64| {
+        let (r, g) = (
+            x.rms(1e-6),
+            w.reshape(vec![1u64.into(), 1u64.into(), HeadDim.into()]),
+        );
+        let n = if rot > 128 {
+            x.clone()
+        } else {
+            r.add(&r.mul(&g.expand(0, Rows).expand(1, Heads)))
+        };
+        n.slice(2, 0u64, rot)
+            .rope(ps, 1e6, Pairs::Halves)
+            .concat(&n.slice(2, rot, dim - rot))
+    };
+    for (m1, rows, dim, hid, rot, pos) in [
+        (true, 8u64, 128u64, 256u64, 64u64, (0..8).collect()),
+        (false, 4, 128, 640, 64, vec![0, 7, 128, 300]),
+        (true, 4, 256, 320, 192, vec![1, 5, 19, 42]),
+    ] {
+        let m = Model::new(vec![
+            d(Rows, rows),
+            d(Heads, 4),
+            d(Hidden, hid),
+            d(HeadDim, dim),
+        ]);
+        let ty = if m1 {
+            floats([Rows, Heads, Hidden])
+        } else {
+            floats([Rows, Hidden])
+        };
+        let [x, w, ps] = m.entry(Forward, [ty, floats([HeadDim]), ids([Rows])]);
+        let s = if m1 {
+            x.slice(2, 0u64, dim)
+        } else {
+            x.slice(1, 0u64, 512u64)
+                .reshape(vec![Rows.into(), Heads.into(), HeadDim.into()])
+        };
+        let g = m.finish([(Logits, &nr(&s, &w, &ps, rot, dim))]);
+        let mut p = Parity::new(&g, bf16_pins());
+        let pl = lower(&g, 0, &[], &p.device).unwrap();
+        assert!(rot <= 128 || pl.steps[0].kernel.name() == "ax8860_slice_rope_part");
+        let mut ins = p.inputs(&[]);
+        ins[2] = u32t(pos);
+        assert!(p.step(&[], &ins, &["ax8860_rope_part"]) < 5e-2);
+    }
+    let mk = |app: bool| {
+        let ds = vec![
+            d(Seqs, 2),
+            Dim::bounded(Rows, 36),
+            Dim::bounded(Context, 16),
+            d(Heads, 2),
+            d(HeadDim, 128),
+        ];
+        let m = Model::new(ds);
+        let [x, w, sl, ps] = m.entry(
+            Forward,
+            [
+                floats([Rows, Heads, HeadDim]),
+                floats([HeadDim]),
+                ids([Rows]),
+                ids([Rows]),
+            ],
+        );
+        let r = nr(&x, &w, &ps, 64, 128);
+        let out = if app {
+            r.append(
+                &m.kept(floats([Seqs, Context, Heads, HeadDim]).ty),
+                [&sl, &ps],
+            )
+        } else {
+            r
+        };
+        m.finish([(Logits, &out)])
+    };
+    let (g_app, g_ref) = (mk(true), mk(false));
+    let mut p_ref = Parity::new(&g_ref, bf16_pins());
+    for (ring, sl, ps) in [
+        (true, 1u32, 21u32),
+        (true, u32::MAX, 5),
+        (false, 0, 3),
+        (false, u32::MAX, 3),
+    ] {
+        let sz = [(Rows, 1), (Context, 16)];
+        let mut dev = device(bf16_pins().kept(bf16_pins().weights));
+        let _ = ring.then(|| dev.kept = kept::named("ring").unwrap());
+        let pl = lower(&g_app, 0, &sz, &dev).unwrap();
+        assert_eq!(
+            pl.steps.iter().map(|s| s.rule).collect::<Vec<_>>(),
+            vec!["ax8860_rope_part"]
+        );
+        let mut ins = p_ref.inputs(&sz);
+        (ins[2], ins[3]) = (u32t(vec![sl]), u32t(vec![ps]));
+        let got = pl.outputs[0]
+            .slot
+            .form
+            .unpack_all(&Board::default().run(&pl, &[], &ins)[0]);
+        let want = tessera_interp::run(&g_ref, &[], 0, &ins).unwrap()[0]
+            .floats()
+            .unwrap()
+            .to_vec();
+        let mut expect = vec![0.0f32; 2 * 16 * 256];
+        if sl < 2 && (ring || ps < 16) {
+            let dst = (sl as usize * 16 + if ring { ps % 16 } else { ps } as usize) * 256;
+            expect[dst..dst + 256].copy_from_slice(&want[..256]);
+        }
+        assert!(diff(&got, &expect) < 5e-2, "ring={ring} sl={sl}");
+    }
 }
 
 #[test]

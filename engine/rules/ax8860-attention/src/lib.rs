@@ -12,6 +12,7 @@ mod pool_kv;
 mod qsa;
 mod rope;
 mod rope_adj;
+mod rope_part;
 mod rope_tail;
 mod rope_util;
 mod sparse_index;
