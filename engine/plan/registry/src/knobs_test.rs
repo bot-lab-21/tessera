@@ -246,4 +246,8 @@ fn phase_knobs() {
     k.parse("ranks:own_router_rows=0").unwrap();
     assert_eq!(k.own_router_rows(), 0);
     assert!(k.parse("ranks:phase_lane=0").is_err());
+    assert_eq!(k.npu_stay(""), None);
+    k.parse("npu_stay:most_ms=5000").unwrap();
+    k.parse("npu_stay:spin_us=0").unwrap();
+    assert_eq!(k.npu_stay(""), Some([5000, 100, 30_000, 0]));
 }

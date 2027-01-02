@@ -832,6 +832,25 @@ impl Knobs {
         RankKnobs::of(self).launch_times() != 0
     }
 
+    /// `npu_stay` override `(most_ms, idle_ms, run_ms, spin_us)`, if any.
+    pub fn npu_stay(&self, chip: &str) -> Option<[u64; 4]> {
+        let tune = NpuStayKnobs::at(self, module::Target { rows: 0, chip });
+        let (m, i, r, s) = (
+            tune.most_ms(),
+            tune.idle_ms(),
+            tune.run_ms(),
+            tune.spin_us(),
+        );
+        (m.is_some() || i.is_some() || r.is_some() || s.is_some()).then(|| {
+            [
+                m.unwrap_or(20_000) as u64,
+                i.unwrap_or(100) as u64,
+                r.unwrap_or(30_000) as u64,
+                s.unwrap_or(200) as u64,
+            ]
+        })
+    }
+
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
     }
@@ -849,6 +868,14 @@ knob_table! {
     phase_heavy = 0, knob 0..=64;
     phase_lane = 3, knob 1..=3;
     launch_times = 0, knob 0..=1;
+}
+
+knob_table! {
+    kernel "npu_stay" as NpuStayKnobs;
+    most_ms, knob 1..=59_999, unset;
+    idle_ms, knob 1..=60_000, unset;
+    run_ms, knob 1..=59_999, unset;
+    spin_us, knob 0..=(u32::MAX as u64), unset;
 }
 
 impl TryFrom<Vec<(String, u64)>> for Knobs {

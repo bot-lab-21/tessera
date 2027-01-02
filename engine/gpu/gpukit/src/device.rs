@@ -97,6 +97,11 @@ pub trait Graphs {
     fn rebind(&self, _graph: &mut Self::Graph, _remaps: &[Remap]) -> Result<bool, Error> {
         Ok(false)
     }
+
+    /// Configures resident stay policy `(most_ms, idle_ms, run_ms, spin_us)`.
+    fn set_stay(&self, _policy: [u64; 4]) -> Result<(), Error> {
+        Ok(())
+    }
 }
 
 /// Launch settings for this thread.

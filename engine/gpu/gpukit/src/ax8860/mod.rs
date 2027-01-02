@@ -9,6 +9,7 @@ use std::sync::Arc;
 use tessera_ax8860_rt::driver::Driver;
 pub use tessera_ax8860_rt::driver::{IoSpec, KernelHandle as Kernel};
 use tessera_ax8860_rt::graph::{Graph, Recording};
+use tessera_ax8860_rt::session::Stay;
 
 /// Hardware limits reported for one AX8860P Neutron v7 cluster.
 pub(super) const LIMITS: Limits = Limits {
@@ -51,47 +52,30 @@ impl Context {
         Ok(Self(Arc::new(State { drv, platform })))
     }
 
-    /// Tunes sync spin microseconds and timeout.
     pub fn set_wait_tuning(&self, spin_us: u64, timeout_ms: u64) {
         self.0.drv.set_wait_tuning(spin_us, timeout_ms);
     }
-
-    /// Underlying runtime driver handle.
     pub fn driver(&self) -> &Driver {
         &self.0.drv
     }
-
-    /// Allocates cacheable CMM memory for fast CPU reads.
     pub fn alloc_cached(&self, size: usize) -> Result<u64, Error> {
         self.0.drv.alloc_cmm(size, true).map_err(err)
     }
-
-    /// Flushes dirty CPU cache lines to CMM.
     pub fn flush_cache(&self, vir: u64, size: usize) -> Result<(), Error> {
         self.0.drv.cache_op(vir, size, true, false).map_err(err)
     }
-
-    /// Invalidates CPU cache lines before reading CMM.
     pub fn invalidate_cache(&self, vir: u64, size: usize) -> Result<(), Error> {
         self.0.drv.cache_op(vir, size, false, false).map_err(err)
     }
-
-    /// Resolves a base or interior CMM span.
     pub fn resolve_span(&self, vir: u64, size: usize) -> Result<(u64, usize), Error> {
         self.0.drv.resolve_span(vir, size).map_err(err)
     }
-
-    /// Physical address of a buffer from `Device::alloc`.
     pub fn phys_addr(&self, vir: u64) -> Result<u64, Error> {
         self.0.drv.phys_addr(vir).map_err(err)
     }
-
-    /// Loads a raw `.neu` FlatBuffer directly.
     pub fn load_neu(&self, neu: &[u8]) -> Result<Kernel, Error> {
         self.0.drv.load_neu(neu).map_err(err)
     }
-
-    /// Loads an `.axmodel` container by extracting `.neu`.
     pub fn load_axmodel(&self, bytes: &[u8]) -> Result<Kernel, Error> {
         self.0.drv.load_axmodel(bytes).map_err(err)
     }
@@ -151,11 +135,9 @@ impl Device for Context {
     fn alloc(&self, size: usize) -> Result<u64, Error> {
         self.0.drv.alloc_cmm(size, false).map_err(err)
     }
-
     fn free(&self, ptr: u64) {
         self.0.drv.free_cmm(ptr);
     }
-
     fn mapped(&self, ptr: u64, size: usize) -> Option<NonNull<u8>> {
         if !self.0.drv.is_host_mapped() {
             return None;
@@ -163,39 +145,30 @@ impl Device for Context {
         self.resolve_span(ptr, size).ok()?;
         NonNull::new(ptr as *mut u8)
     }
-
     fn upload(&self, ptr: u64, b: &[u8]) -> Result<(), Error> {
         self.0.drv.upload(ptr, b).map_err(err)
     }
-
     fn download(&self, ptr: u64, b: &mut [u8]) -> Result<(), Error> {
         self.0.drv.download(ptr, b).map_err(err)
     }
-
     fn zero(&self, ptr: u64, size: usize) -> Result<(), Error> {
         self.0.drv.zero(ptr, size).map_err(err)
     }
-
     fn copy_d2d(&self, dst: u64, src: u64, n: usize) -> Result<(), Error> {
         self.0.drv.copy_d2d(dst, src, n).map_err(err)
     }
-
     fn compile(&self, source: &str, _entry: &str) -> Result<Self::Kernel, Error> {
         self.0.drv.compile(source).map_err(err)
     }
-
     fn finish(&self) -> Result<Option<f64>, Error> {
         self.0.drv.drain(false).map(|()| None).map_err(err)
     }
-
     fn drain_failures(&self) -> u64 {
         self.0.drv.drain_failures()
     }
-
     fn close(&self) -> Result<(), Error> {
         self.0.drv.drain(true).map_err(err)
     }
-
     fn graphs(&self) -> Option<&dyn Graphs<Graph = Graph>> {
         Some(self)
     }
@@ -211,10 +184,24 @@ impl Graphs for Context {
     fn capture(&self, _: CaptureOpts<'_>, run: Launches<'_>) -> Result<Graph, Error> {
         let recording = Recording::start().map_err(err)?;
         run()?;
-        Ok(self.0.drv.graph(recording.end()))
+        let graph = self.0.drv.graph(recording.end()).map_err(err)?;
+        if let Some(reason) = graph.separate_reason() {
+            eprintln!("warning: NPU graph replays separately: {reason}");
+        } else if let Some(reason) = graph.split_reason() {
+            eprintln!(
+                "warning: NPU graph split into {} chunks: {reason}",
+                graph.resident_chunks()
+            );
+        }
+        Ok(graph)
     }
 
     fn replay(&self, graph: &Graph) -> Result<(), Error> {
         self.0.drv.replay(graph).map_err(err)
+    }
+
+    fn set_stay(&self, p: [u64; 4]) -> Result<(), Error> {
+        let stay = Stay::from_ms(p[0], p[1], p[2], p[3]).map_err(err)?;
+        self.0.drv.set_stay(stay).map_err(err)
     }
 }

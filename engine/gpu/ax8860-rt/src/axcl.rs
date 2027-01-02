@@ -1,6 +1,7 @@
 //! Host-side AXCL runtime over `libaxcl_rt.so` and `libaxcl_engine.so`.
 
 use crate::driver::IoSpec;
+use crate::program::{BlockCache, ShotModel};
 use npu_tinyc::compile::Source;
 use std::collections::HashMap;
 use std::ffi::{CStr, c_char, c_int, c_void};
@@ -45,6 +46,17 @@ fn need(ok: bool, msg: &str) -> Result<(), String> {
     ok.then_some(()).ok_or_else(|| msg.to_string())
 }
 
+/// Device memory descriptor filled by `axclrtMemGetDevAddr`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct AxclDevMemDesc {
+    pub device_id: i32,
+    pub flags: u32,
+    pub device_pa: u64,
+    pub device_va: u64,
+    pub size: u64,
+}
+
 pub(crate) struct AxclApi {
     pub(crate) get_device_count: unsafe extern "C" fn(*mut u32) -> c_int,
     pub(crate) get_device_info: Option<unsafe extern "C" fn(i32, u32, *mut u64) -> c_int>,
@@ -56,6 +68,8 @@ pub(crate) struct AxclApi {
     pub(crate) sync_stream: unsafe extern "C" fn(Ptr) -> c_int,
     pub(crate) sync_stream_timeout: Option<unsafe extern "C" fn(Ptr, i32) -> c_int>,
     pub(crate) get_mem_info: Option<unsafe extern "C" fn(u32, *mut usize, *mut usize) -> c_int>,
+    pub(crate) mem_get_dev_addr:
+        Option<unsafe extern "C" fn(CPtr, u64, *mut AxclDevMemDesc) -> c_int>,
     pub(crate) malloc: unsafe extern "C" fn(*mut Ptr, usize, u32) -> c_int,
     pub(crate) malloc_cached: Option<unsafe extern "C" fn(*mut Ptr, usize, u32) -> c_int>,
     pub(crate) free: unsafe extern "C" fn(Ptr) -> c_int,
@@ -87,12 +101,13 @@ pub(crate) struct AxclApi {
 
 static LIVE_DRIVERS: Mutex<Vec<Weak<AxclDriver>>> = Mutex::new(Vec::new());
 static ATEXIT_REGISTERED: Once = Once::new();
+static FINALIZED: AtomicBool = AtomicBool::new(false);
 
 unsafe extern "C" {
     fn atexit(func: extern "C" fn()) -> c_int;
 }
 
-extern "C" fn finalize_on_exit() {
+pub(crate) extern "C" fn finalize_on_exit() {
     let live: Vec<Arc<AxclDriver>> = lock(&LIVE_DRIVERS)
         .drain(..)
         .filter_map(|w| w.upgrade())
@@ -100,6 +115,7 @@ extern "C" fn finalize_on_exit() {
     for drv in live {
         drv.shutdown();
     }
+    FINALIZED.store(true, Ordering::Release);
     if let Some(Ok(api)) = AXCL_API.get()
         && let Some(fin) = api.finalize
     {
@@ -179,6 +195,7 @@ impl AxclApi {
                 sync_stream: load_fn(&find, "axclrtSynchronizeStream")?,
                 sync_stream_timeout: load_fn(&find, "axclrtSynchronizeStreamWithTimeout").ok(),
                 get_mem_info: load_fn(&find, "axclrtGetMemInfo").ok(),
+                mem_get_dev_addr: load_fn(&find, "axclrtMemGetDevAddr").ok(),
                 malloc: load_fn(&find, "axclrtMalloc")?,
                 malloc_cached: load_fn(&find, "axclrtMallocCached").ok(),
                 free: load_fn(&find, "axclrtFree")?,
@@ -220,25 +237,38 @@ fn axcl_api() -> Result<&'static AxclApi, String> {
         .map_err(Clone::clone)
 }
 
-/// Resolves a base or interior AXCL device allocation span.
-pub(crate) fn resolve_span_map(
-    allocs: &HashMap<u64, usize>,
+/// Tracked allocation span and cached base physical address.
+#[derive(Clone, Copy)]
+struct AllocEntry {
+    size: usize,
+    id: u64,
+    pa: Option<u64>,
+}
+
+fn find_span(
+    allocs: &HashMap<u64, AllocEntry>,
     ptr: u64,
     size: usize,
-) -> Result<(u64, usize), String> {
-    for (&base, &avail) in allocs {
+) -> Result<(u64, AllocEntry), String> {
+    for (&base, &entry) in allocs {
         let off = match ptr.checked_sub(base).and_then(|o| usize::try_from(o).ok()) {
-            Some(o) if o < avail => o,
+            Some(o) if o < entry.size => o,
             _ => continue,
         };
         let end = off
             .checked_add(size)
             .ok_or_else(|| "AXCL span overflow".to_string())?;
-        need(end <= avail, "AXCL span out of bounds")?;
-        return Ok((ptr, avail - off));
+        need(end <= entry.size, "AXCL span out of bounds")?;
+        return Ok((base, entry));
     }
     Err(format!("unknown AXCL buffer {ptr:#x}+{size}"))
 }
+
+/// Tracked device buffer span `(ptr, size, alloc_id)`.
+pub(crate) type SpanId = (u64, usize, u64);
+
+/// Resolved physical addresses and their tracked source spans.
+pub(crate) type TrackedTensors = (Vec<u64>, Vec<SpanId>);
 
 /// Explicit fault latch for an AXCL context.
 pub(crate) struct Fault(Mutex<Option<String>>);
@@ -277,7 +307,12 @@ unsafe impl Send for AxclContext {}
 unsafe impl Sync for AxclContext {}
 
 impl AxclContext {
+    fn is_closed(&self) -> bool {
+        FINALIZED.load(Ordering::Acquire)
+    }
+
     fn bind(&self) -> Result<(), String> {
+        need(!self.is_closed(), "AXCL context closed")?;
         self.api.check(
             unsafe { (self.api.set_current_context)(self.raw) },
             "axclrtSetCurrentContext",
@@ -287,7 +322,9 @@ impl AxclContext {
 
 impl Drop for AxclContext {
     fn drop(&mut self) {
-        let _ = unsafe { (self.api.destroy_context)(self.raw) };
+        if !FINALIZED.load(Ordering::Acquire) {
+            let _ = unsafe { (self.api.destroy_context)(self.raw) };
+        }
     }
 }
 
@@ -303,6 +340,7 @@ pub(crate) struct AxclModel {
     in_slots: Vec<Option<(usize, u64)>>,
     /// Per engine output index: `(user_idx, bytes)`.
     out_slots: Vec<(usize, u64)>,
+    pub source: Option<Source>,
     free_io: Mutex<Vec<Ptr>>,
 }
 
@@ -311,7 +349,9 @@ unsafe impl Sync for AxclModel {}
 
 impl Drop for AxclModel {
     fn drop(&mut self) {
-        let _ = self.ctx.bind();
+        if self.ctx.is_closed() || self.ctx.bind().is_err() {
+            return;
+        }
         for io in lock(&self.free_io).drain(..) {
             let _ = unsafe { (self.ctx.api.destroy_io)(io) };
         }
@@ -333,8 +373,11 @@ pub(crate) struct AxclDriver {
     zero: u64,
     closed: AtomicBool,
     fault: Fault,
-    allocs: Mutex<HashMap<u64, usize>>,
+    allocs: Mutex<HashMap<u64, AllocEntry>>,
+    next_alloc: AtomicU64,
+    free_gen: AtomicU64,
     stream: Mutex<StreamState>,
+    shots: Mutex<BlockCache<ShotModel>>,
     timeout_ms: AtomicU64,
     drain_fails: AtomicU64,
     ctx: Arc<AxclContext>,
@@ -351,11 +394,12 @@ impl Drop for AxclDriver {
 
 impl AxclDriver {
     pub(crate) fn shutdown(&self) {
-        if self.closed.swap(true, Ordering::AcqRel) {
+        if self.closed.swap(true, Ordering::AcqRel) || FINALIZED.load(Ordering::Acquire) {
             return;
         }
         let drained = self.drain(true);
         if drained.is_ok() && !self.fault.is_faulted() {
+            lock(&self.shots).clear();
             let _ = self.bind();
             for (ptr, _) in lock(&self.allocs).drain() {
                 let _ = unsafe { (self.ctx.api.free)(ptr as Ptr) };
@@ -424,10 +468,13 @@ impl AxclDriver {
             closed: AtomicBool::new(false),
             fault: Fault::new(),
             allocs: Mutex::default(),
+            next_alloc: AtomicU64::new(1),
+            free_gen: AtomicU64::new(0),
             stream: Mutex::new(StreamState {
                 stream: Some(stream),
                 pending: Vec::new(),
             }),
+            shots: Mutex::default(),
             timeout_ms: AtomicU64::new(30_000),
             drain_fails: AtomicU64::new(0),
             ctx,
@@ -495,18 +542,33 @@ impl AxclDriver {
             .check(unsafe { f(&mut ptr, size, MEM_HUGE_FIRST) }, "axclrtMalloc")?;
         need(!ptr.is_null(), "axclrtMalloc returned null")?;
         let addr = ptr as u64;
-        lock(&self.allocs).insert(addr, size);
+        let id = self.next_alloc.fetch_add(1, Ordering::Relaxed);
+        lock(&self.allocs).insert(addr, AllocEntry { size, id, pa: None });
         Ok(addr)
     }
 
     pub fn free(&self, ptr: u64) {
+        if self.closed.load(Ordering::Acquire) || FINALIZED.load(Ordering::Acquire) {
+            return;
+        }
         if self.drain(false).is_err() || self.fault.is_faulted() {
             return;
         }
         if lock(&self.allocs).remove(&ptr).is_some() {
-            let _ = self.bind();
-            let _ = unsafe { (self.ctx.api.free)(ptr as Ptr) };
+            self.free_gen.fetch_add(1, Ordering::AcqRel);
+            if self.bind().is_ok() {
+                let _ = unsafe { (self.ctx.api.free)(ptr as Ptr) };
+            }
         }
+    }
+
+    pub(crate) fn free_gen(&self) -> u64 {
+        self.free_gen.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn check_span_id(&self, ptr: u64, size: usize, id: u64) -> Result<(), String> {
+        let (_, entry) = find_span(&lock(&self.allocs), ptr, size)?;
+        need(entry.id == id, "graph buffer was freed")
     }
 
     pub fn cache_op(&self, ptr: u64, sz: usize, flush: bool) -> Result<(), String> {
@@ -535,13 +597,88 @@ impl AxclDriver {
     }
 
     pub fn resolve_span(&self, ptr: u64, size: usize) -> Result<(u64, usize), String> {
-        resolve_span_map(&lock(&self.allocs), ptr, size)
+        let (base, entry) = find_span(&lock(&self.allocs), ptr, size)?;
+        Ok((ptr, entry.size - (ptr - base) as usize))
+    }
+
+    pub fn has_phys_addr(&self) -> bool {
+        self.ctx.api.mem_get_dev_addr.is_some()
+    }
+
+    fn phys_addr_with_id(&self, ptr: u64, size: usize) -> Result<(u64, u64), String> {
+        self.fault.check()?;
+        let f = self
+            .ctx
+            .api
+            .mem_get_dev_addr
+            .ok_or_else(|| "axclrtMemGetDevAddr unavailable".to_string())?;
+        let (base, entry) = find_span(&lock(&self.allocs), ptr, size)?;
+        let off = ptr - base;
+        let base_pa = match entry.pa {
+            Some(pa) => pa,
+            None => {
+                self.bind()?;
+                let mut desc = AxclDevMemDesc::default();
+                let full = entry.size as u64;
+                self.ctx.api.check(
+                    unsafe { f(base as CPtr, full, &mut desc) },
+                    "axclrtMemGetDevAddr",
+                )?;
+                need(desc.device_pa != 0, "axclrtMemGetDevAddr returned zero pa")?;
+                need(
+                    desc.size >= full,
+                    "axclrtMemGetDevAddr span shorter than allocation",
+                )?;
+                let mut allocs = lock(&self.allocs);
+                let cur = allocs
+                    .get_mut(&base)
+                    .filter(|e| e.id == entry.id)
+                    .ok_or_else(|| "AXCL buffer was freed".to_string())?;
+                cur.pa = Some(desc.device_pa);
+                desc.device_pa
+            }
+        };
+        let pa = base_pa
+            .checked_add(off)
+            .ok_or_else(|| "axclrtMemGetDevAddr pa overflow".to_string())?;
+        Ok((pa, entry.id))
+    }
+
+    pub fn phys_addr(&self, ptr: u64, size: usize) -> Result<u64, String> {
+        self.phys_addr_with_id(ptr, size).map(|(pa, _)| pa)
+    }
+
+    pub fn resolve_tensors_tracked(
+        &self,
+        model: &AxclModel,
+        ins: &[u64],
+        outs: &[u64],
+    ) -> Result<TrackedTensors, String> {
+        need(
+            ins.len() == model.inputs.len() && outs.len() == model.outputs.len(),
+            "AXCL io count mismatch",
+        )?;
+        let mut out = Vec::with_capacity(ins.len() + outs.len());
+        let mut tracked = Vec::with_capacity(ins.len() + outs.len());
+        for (&ptr, spec) in ins
+            .iter()
+            .zip(&model.inputs)
+            .chain(outs.iter().zip(&model.outputs))
+        {
+            let sz = usize::try_from(spec.bytes).map_err(|_| "io size overflow".to_string())?;
+            let (pa, id) = self.phys_addr_with_id(ptr, sz)?;
+            need(pa.is_multiple_of(32), "unaligned AXCL tensor pa")?;
+            out.push(pa);
+            tracked.push((ptr, sz, id));
+        }
+        Ok((out, tracked))
     }
 
     pub fn load_axmodel(
         &self,
         bytes: &[u8],
         shapes: Option<&HashMap<String, Vec<i32>>>,
+        source: Option<Source>,
     ) -> Result<Arc<AxclModel>, String> {
         self.fault.check()?;
         need(!bytes.is_empty(), "axmodel payload empty")?;
@@ -624,6 +761,7 @@ impl AxclDriver {
                 outputs,
                 in_slots,
                 out_slots,
+                source,
                 free_io: Mutex::default(),
             }))
         })();
@@ -634,20 +772,6 @@ impl AxclDriver {
                 Err(e)
             }
         }
-    }
-
-    pub fn compile(&self, text: &str) -> Result<Arc<AxclModel>, String> {
-        let module = if text.starts_with(".axasm") {
-            npu_tinyc::asm::parse(text)?
-        } else {
-            Source::parse(text)?.module(&[])?
-        };
-        let bytes = npu_tinyc::asm::write_axmodel(&module)?;
-        let mut shapes = HashMap::new();
-        for a in module.inputs.iter().chain(&module.outputs) {
-            shapes.insert(a.name.clone(), a.shape.iter().map(|&d| d as i32).collect());
-        }
-        self.load_axmodel(&bytes, Some(&shapes))
     }
 
     pub fn enqueue(&self, model: &Arc<AxclModel>, ins: &[u64], outs: &[u64]) -> Result<(), String> {
@@ -666,11 +790,11 @@ impl AxclDriver {
             let allocs = lock(&self.allocs);
             for slot in model.in_slots.iter().flatten() {
                 let req = usize::try_from(slot.1).map_err(|_| "io size overflow".to_string())?;
-                resolve_span_map(&allocs, ins[slot.0], req)?;
+                find_span(&allocs, ins[slot.0], req)?;
             }
             for &(idx, bytes) in &model.out_slots {
                 let req = usize::try_from(bytes).map_err(|_| "io size overflow".to_string())?;
-                resolve_span_map(&allocs, outs[idx], req)?;
+                find_span(&allocs, outs[idx], req)?;
             }
         }
         let api = self.ctx.api;
@@ -761,7 +885,10 @@ impl AxclDriver {
                     dropped.extend(st.pending.drain(..).map(|(model, _)| model));
                 }
             }
-            if close && let Some(stream) = st.stream.take() {
+            if close
+                && let Some(stream) = st.stream.take()
+                && !FINALIZED.load(Ordering::Acquire)
+            {
                 let _ = unsafe { (self.ctx.api.destroy_stream)(stream) };
             }
             (res, dropped)
@@ -772,6 +899,10 @@ impl AxclDriver {
 
     pub fn drain_failures(&self) -> u64 {
         self.drain_fails.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn shots(&self) -> &Mutex<BlockCache<ShotModel>> {
+        &self.shots
     }
 
     pub fn upload(&self, ptr: u64, b: &[u8]) -> Result<(), String> {

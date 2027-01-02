@@ -11,6 +11,8 @@ pub mod graph;
 #[cfg(feature = "ax8860")]
 pub mod program;
 #[cfg(feature = "ax8860")]
+mod queue;
+#[cfg(feature = "ax8860")]
 pub mod session;
 
 #[cfg(all(test, feature = "ax8860"))]

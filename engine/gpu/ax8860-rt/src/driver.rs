@@ -3,13 +3,13 @@
 use std::collections::HashMap;
 use std::ffi::{CStr, c_char, c_int, c_void};
 use std::ptr::{copy, copy_nonoverlapping, null, null_mut, write_bytes};
-use std::sync::atomic::{AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
-use std::time::{Duration, Instant};
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
+use std::time::Duration;
 
 use crate::axcl::{AxclDriver, AxclModel, load_fn};
-use crate::graph::LaunchOf;
-use crate::program::{Program, Programs};
+use crate::program::{BlockCache, Program, ProgramKind, Programs, ShotModel};
+pub(crate) use crate::queue::{CompletionToken, PendingQueue, on_task_finish};
 use crate::session::{Block, Host, Session, Stay, Task};
 use npu_tinyc::compile::{Commands, Source};
 use tessera_dl::Library;
@@ -52,9 +52,7 @@ fn need(ok: bool, msg: &str) -> Result<(), String> {
 }
 
 fn check(c: c_int, op: &str) -> Result<(), String> {
-    (c == 0)
-        .then_some(())
-        .ok_or_else(|| format!("{op}: {c:#x}"))
+    need(c == 0, &format!("{op}: {c:#x}"))
 }
 
 /// CMM span metadata `(phys_addr, size, cached)`.
@@ -68,64 +66,12 @@ pub(crate) fn resolve_cmm(a: &CmmMap, vir: u64, sz: usize) -> Result<CmmBlock, S
             Some(o) if o < avail => o,
             _ => continue,
         };
-        let end = off
-            .checked_add(sz)
-            .ok_or_else(|| "CMM overflow".to_string())?;
+        let end = off.checked_add(sz).ok_or("CMM overflow")?;
         need(end <= avail, "CMM span out of bounds")?;
-        let p = phy
-            .checked_add(off as u64)
-            .ok_or_else(|| "CMM phys".to_string())?;
+        let p = phy.checked_add(off as u64).ok_or("CMM phys")?;
         return Ok(CmmBlock(p, avail - off, cached));
     }
     Err(format!("unknown CMM span {vir:#x}+{sz}"))
-}
-
-/// Cache-line-aligned completion flag signaled by `libax_interpreter.so`.
-#[repr(C, align(64))]
-pub(crate) struct CompletionToken(AtomicU32, AtomicI32);
-
-impl CompletionToken {
-    pub const fn new() -> Self {
-        Self(AtomicU32::new(0), AtomicI32::new(0))
-    }
-
-    pub fn complete(&self, status: i32) {
-        self.1.store(status, Ordering::Relaxed);
-        self.0.store(1, Ordering::Release);
-    }
-
-    /// Waits for completion. Zero `timeout_ms` disables the timeout.
-    pub fn wait(&self, spin_us: u64, timeout_ms: u64) -> Result<(), String> {
-        let (t0, mut n) = (Instant::now(), 0u32);
-        while self.0.load(Ordering::Acquire) == 0 {
-            let y = spin_us == 0
-                || (spin_us < u64::MAX
-                    && (n & 63) == 0
-                    && t0.elapsed().as_micros() as u64 >= spin_us);
-            if y {
-                std::thread::yield_now();
-            } else {
-                std::hint::spin_loop();
-            }
-            n = n.wrapping_add(1);
-            let lim = timeout_ms > 0 && t0.elapsed().as_millis() as u64 >= timeout_ms;
-            need((n & 4095) != 0 || !lim, "AX_NPU async task timed out")?;
-        }
-        check(self.1.load(Ordering::Relaxed), "AX_NPU task")
-    }
-}
-
-impl Default for CompletionToken {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-/// Completion callback passed into `AX_NPU_Create_task`.
-pub(crate) unsafe extern "C" fn on_task_finish(_: u32, _: u32, _: u32, st: i32, ud: Ptr) {
-    if !ud.is_null() {
-        unsafe { Arc::from_raw(ud.cast::<CompletionToken>()) }.complete(st);
-    }
 }
 
 struct Api {
@@ -239,11 +185,10 @@ pub fn simulate() {
 }
 
 fn raw_alloc(api: &Api, sz: usize, cached: bool) -> Result<(u64, u64, usize), String> {
-    let f = match cached {
-        true => api
-            .alloc_cached
-            .ok_or_else(|| "MemAllocCached unavailable".to_string())?,
-        false => api.alloc,
+    let f = if cached {
+        api.alloc_cached.ok_or("MemAllocCached unavailable")?
+    } else {
+        api.alloc
     };
     let (size, mut phy, mut vir, tag) = (sz.max(64), 0u64, null_mut(), c"ax8860".as_ptr());
     check(
@@ -285,11 +230,44 @@ enum KernelInner {
     Axcl(Arc<AxclModel>),
 }
 
+#[derive(Clone)]
+enum KernelKeyInner {
+    Native(Weak<ModelInner>),
+    Axcl(Weak<AxclModel>),
+}
+
+/// Weak identity key for a loaded kernel.
+#[derive(Clone)]
+pub(crate) struct KernelKey(KernelKeyInner);
+
+impl KernelKey {
+    pub(crate) fn is_alive(&self) -> bool {
+        match &self.0 {
+            KernelKeyInner::Native(w) => w.strong_count() > 0,
+            KernelKeyInner::Axcl(w) => w.strong_count() > 0,
+        }
+    }
+
+    pub(crate) fn same(&self, other: &Self) -> bool {
+        match (&self.0, &other.0) {
+            (KernelKeyInner::Native(a), KernelKeyInner::Native(b)) => a.ptr_eq(b),
+            (KernelKeyInner::Axcl(a), KernelKeyInner::Axcl(b)) => a.ptr_eq(b),
+            _ => false,
+        }
+    }
+}
+
 /// Compiled `.neu` or `.axmodel` kernel loaded on the NPU.
 #[derive(Clone)]
 pub struct KernelHandle(KernelInner);
 
 impl KernelHandle {
+    pub(crate) fn key(&self) -> KernelKey {
+        KernelKey(match &self.0 {
+            KernelInner::Native(m) => KernelKeyInner::Native(Arc::downgrade(m)),
+            KernelInner::Axcl(m) => KernelKeyInner::Axcl(Arc::downgrade(m)),
+        })
+    }
     pub fn inputs(&self) -> &[IoSpec] {
         match &self.0 {
             KernelInner::Native(m) => &m.2,
@@ -314,73 +292,6 @@ impl KernelHandle {
 
 type PendingItem = (KernelHandle, Vec<AxNpuIoBuf>);
 
-struct QueueInner<T> {
-    stream: Option<AxNpuStreamId>,
-    tasks: Vec<(T, u32, Arc<CompletionToken>)>,
-    spin_us: u64,
-    timeout_ms: u64,
-}
-
-pub(crate) struct PendingQueue<T> {
-    inner: Mutex<QueueInner<T>>,
-    pending: AtomicUsize,
-    drain_fails: AtomicU64,
-}
-
-impl<T> PendingQueue<T> {
-    pub(crate) fn new(stream: Option<AxNpuStreamId>, spin_us: u64, timeout_ms: u64) -> Self {
-        Self {
-            inner: Mutex::new(QueueInner {
-                stream,
-                tasks: Vec::new(),
-                spin_us,
-                timeout_ms,
-            }),
-            pending: AtomicUsize::new(0),
-            drain_fails: AtomicU64::new(0),
-        }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn push(&self, item: T, tid: u32, tok: Arc<CompletionToken>) {
-        let mut q = lock(&self.inner);
-        q.tasks.push((item, tid, tok));
-        self.pending.fetch_add(1, Ordering::Release);
-    }
-
-    pub(crate) fn drain_failures(&self) -> u64 {
-        self.drain_fails.load(Ordering::Acquire)
-    }
-
-    pub(crate) fn drain(
-        &self,
-        close: bool,
-        cancel: impl Fn(u32),
-        destroy: impl Fn(&AxNpuStreamId),
-    ) -> Result<(), String> {
-        if !close && self.pending.load(Ordering::Acquire) == 0 {
-            return Ok(());
-        }
-        let mut q = lock(&self.inner);
-        let (tasks, mut first) = (std::mem::take(&mut q.tasks), None);
-        for (_, tid, tok) in &tasks {
-            if let Err(e) = tok.wait(q.spin_us, q.timeout_ms) {
-                cancel(*tid);
-                first = first.or(Some(e));
-            }
-        }
-        self.pending.store(0, Ordering::Release);
-        if close && let Some(sid) = q.stream.take() {
-            destroy(&sid);
-        }
-        if let Some(e) = first {
-            self.drain_fails.fetch_add(1, Ordering::AcqRel);
-            return Err(e);
-        }
-        Ok(())
-    }
-}
-
 struct State {
     api: &'static Api,
     allocs: Mutex<CmmMap>,
@@ -388,7 +299,21 @@ struct State {
     queue: PendingQueue<PendingItem>,
     /// Cancelled tasks that still run and use memory.
     stuck: Mutex<Vec<Arc<CompletionToken>>>,
+}
+
+/// Native runtime with resident sessions dropped before `state`.
+struct NativeDriver {
     programs: Mutex<Programs>,
+    state: Arc<State>,
+}
+
+impl NativeDriver {
+    fn drain_ready(&self) -> Result<(), String> {
+        if self.state.is_stuck() {
+            lock(&self.programs).reap_stuck();
+        }
+        self.state.drain(false)
+    }
 }
 
 impl State {
@@ -398,9 +323,62 @@ impl State {
         !stuck.is_empty()
     }
 
+    fn add_stuck(&self, task: Arc<CompletionToken>) {
+        lock(&self.stuck).push(task);
+    }
+
     fn ready(&self) -> Result<(), String> {
-        let ready = !self.is_stuck();
-        need(ready, "a cancelled kernel still runs on the device")
+        need(
+            !self.is_stuck(),
+            "a cancelled kernel still runs on the device",
+        )
+    }
+
+    fn alloc_cmm(&self, sz: usize, cached: bool) -> Result<u64, String> {
+        let (vir, phy, size) = raw_alloc(self.api, sz, cached)?;
+        lock(&self.allocs).insert(vir, CmmBlock(phy, size, cached));
+        Ok(vir)
+    }
+
+    fn free_cmm(&self, ptr: u64) {
+        let _ = self.drain(false);
+        if !self.is_stuck()
+            && let Some(CmmBlock(phy, _, _)) = lock(&self.allocs).remove(&ptr)
+        {
+            let _ = unsafe { (self.api.free)(phy, ptr as *mut c_void) };
+        }
+    }
+
+    fn resolve_span(&self, vir: u64, size: usize) -> Result<(u64, usize), String> {
+        let CmmBlock(phy, avail, _) = resolve_cmm(&lock(&self.allocs), vir, size)?;
+        Ok((phy, avail))
+    }
+
+    fn resolve_io(
+        &self,
+        k: &KernelHandle,
+        ins: &[u64],
+        outs: &[u64],
+    ) -> Result<Vec<AxNpuIoBuf>, String> {
+        let m = k.native()?;
+        need(
+            ins.len() == m.2.len() && outs.len() == m.3.len(),
+            "io count mismatch",
+        )?;
+        let (allocs, (zv, zp)) = (lock(&self.allocs), self.zero);
+        let mut bufs = Vec::with_capacity(m.4.len());
+        for &slot in &m.4 {
+            let Some((is_in, idx, min_b)) = slot else {
+                bufs.push(AxNpuIoBuf(zp, zv as *mut c_void, 64));
+                continue;
+            };
+            let req = usize::try_from(min_b).map_err(|_| "io size overflow".to_string())?;
+            let vir = if is_in { ins[idx] } else { outs[idx] };
+            let CmmBlock(phy, avail, _) = resolve_cmm(&allocs, vir, req)?;
+            need(phy != 0 && (phy & 0x1f) == 0, "unaligned io phy addr")?;
+            bufs.push(AxNpuIoBuf(phy, vir as *mut c_void, avail as u64));
+        }
+        Ok(bufs)
     }
 
     fn drain(&self, close: bool) -> Result<(), String> {
@@ -454,45 +432,45 @@ fn create_stream(api: &Api) -> Result<AxNpuStreamId, String> {
 
 /// A resident kernel. It has its own stream.
 struct ResidentKernel {
-    driver: Driver,
+    state: Arc<State>,
     kernel: KernelHandle,
     stream: AxNpuStreamId,
 }
 
 impl Drop for ResidentKernel {
     fn drop(&mut self) {
-        if let DriverInner::Native(st) = &self.driver.0 {
-            if st.is_stuck() {
-                std::mem::forget(self.kernel.clone());
-                return;
-            }
-            let _ = unsafe { (st.api.destroy_stream)(&self.stream) };
+        if self.state.is_stuck() {
+            std::mem::forget(self.kernel.clone());
+            return;
         }
+        let _ = unsafe { (self.state.api.destroy_stream)(&self.stream) };
     }
 }
 
 impl Host for ResidentKernel {
     fn alloc(&self, words: usize) -> Result<(u64, u64), String> {
-        let host = self.driver.alloc_cmm(words * size_of::<u32>(), false)?;
-        let device = self.driver.phys_addr(host);
-        let device = device.inspect_err(|_| self.driver.free_cmm(host))?;
+        let host = self.state.alloc_cmm(words * size_of::<u32>(), false)?;
+        let device = self
+            .state
+            .resolve_span(host, 0)
+            .inspect_err(|_| self.state.free_cmm(host))?
+            .0;
         Ok((device, host))
     }
 
     fn free(&self, block: Block) {
-        self.driver.free_cmm(block.host);
+        self.state.free_cmm(block.host);
     }
 
     fn launch(&self, inputs: &[Block], outputs: &[Block]) -> Result<Box<dyn Task>, String> {
-        let st = self.driver.native()?;
         let hosts = |blocks: &[Block]| blocks.iter().map(|b| b.host).collect::<Vec<_>>();
         let (ins, outs) = (hosts(inputs), hosts(outputs));
-        st.ready()?;
-        let bufs = self.driver.resolve_io(&self.kernel, &ins, &outs)?;
+        self.state.ready()?;
+        let bufs = self.state.resolve_io(&self.kernel, &ins, &outs)?;
         let attr = AxNpuTaskAttr(0, 0, self.stream, 0);
-        let (id, token) = create_task(st.api, &self.kernel, &bufs, &attr)?;
+        let (id, token) = create_task(self.state.api, &self.kernel, &bufs, &attr)?;
         Ok(Box::new(ResidentTask {
-            driver: self.driver.clone(),
+            state: Arc::clone(&self.state),
             id,
             token,
             _bufs: bufs,
@@ -504,7 +482,7 @@ impl Host for ResidentKernel {
 const CANCEL_MS: u64 = 1000;
 
 struct ResidentTask {
-    driver: Driver,
+    state: Arc<State>,
     id: u32,
     token: Arc<CompletionToken>,
     _bufs: Vec<AxNpuIoBuf>,
@@ -519,11 +497,9 @@ impl Task for ResidentTask {
         let limit = u64::try_from(limit.as_millis()).unwrap_or(u64::MAX).max(1);
         let ended = self.token.wait(0, limit);
         if !self.is_done() {
-            if let Ok(st) = self.driver.native() {
-                let _ = unsafe { (st.api.cancel_task)(self.id) };
-            }
+            let _ = unsafe { (self.state.api.cancel_task)(self.id) };
             if self.token.wait(0, CANCEL_MS).is_err() && !self.is_done() {
-                self.driver.add_stuck(self.token.clone());
+                self.state.add_stuck(self.token.clone());
             }
         }
         ended
@@ -532,7 +508,7 @@ impl Task for ResidentTask {
 
 #[derive(Clone)]
 enum DriverInner {
-    Native(Arc<State>),
+    Native(Arc<NativeDriver>),
     Axcl(Arc<AxclDriver>),
 }
 
@@ -549,13 +525,16 @@ impl Driver {
             let _ = unsafe { (api.free)(zp, zv as *mut c_void) };
         })?;
         unsafe { write_bytes(zv as *mut u8, 0, 64) };
-        Ok(Self(DriverInner::Native(Arc::new(State {
+        let state = Arc::new(State {
             api,
             allocs: Mutex::default(),
             zero: (zv, zp),
             queue: PendingQueue::new(Some(sid), 200, 30_000),
             stuck: Mutex::default(),
+        });
+        Ok(Self(DriverInner::Native(Arc::new(NativeDriver {
             programs: Mutex::default(),
+            state,
         }))))
     }
 
@@ -569,19 +548,34 @@ impl Driver {
         {
             return Ok(drv);
         }
-        match AxclDriver::open(ordinal) {
-            Ok(axcl) => Ok(Self(DriverInner::Axcl(axcl))),
-            Err(axcl_err) if ordinal == 0 => Self::open_native()
-                .map_err(|nat_err| format!("native: {nat_err}; axcl: {axcl_err}")),
-            Err(axcl_err) => Err(axcl_err),
+        AxclDriver::open(ordinal)
+            .map(|a| Self(DriverInner::Axcl(a)))
+            .or_else(|e| match ordinal {
+                0 => Self::open_native().map_err(|n| format!("native: {n}; axcl: {e}")),
+                _ => Err(e),
+            })
+    }
+
+    fn native_driver(&self) -> Result<&NativeDriver, String> {
+        match &self.0 {
+            DriverInner::Native(nd) => Ok(nd),
+            DriverInner::Axcl(_) => Err("operation requires on-card native runtime".into()),
         }
     }
 
     fn native(&self) -> Result<&State, String> {
+        Ok(&self.native_driver()?.state)
+    }
+
+    pub(crate) fn programs(&self) -> Option<&Mutex<Programs>> {
         match &self.0 {
-            DriverInner::Native(st) => Ok(st),
-            DriverInner::Axcl(_) => Err("operation requires on-card native runtime".into()),
+            DriverInner::Native(nd) => Some(&nd.programs),
+            DriverInner::Axcl(_) => None,
         }
+    }
+
+    pub(crate) fn shots(&self) -> Option<&Mutex<BlockCache<ShotModel>>> {
+        self.axcl().map(|a| a.shots())
     }
 
     pub(crate) fn axcl(&self) -> Option<&Arc<AxclDriver>> {
@@ -595,16 +589,16 @@ impl Driver {
     pub fn is_host_mapped(&self) -> bool {
         self.axcl().is_none()
     }
-
     /// Device `(free_bytes, total_bytes)` from the host AXCL runtime.
     pub fn memory_info(&self) -> Option<(u64, u64)> {
         self.axcl().and_then(|a| a.memory_info())
     }
 
     /// `task` did not end after its cancel.
+    #[cfg(test)]
     pub(crate) fn add_stuck(&self, task: Arc<CompletionToken>) {
-        if let DriverInner::Native(st) = &self.0 {
-            lock(&st.stuck).push(task);
+        if let DriverInner::Native(nd) = &self.0 {
+            nd.state.add_stuck(task);
         }
     }
 
@@ -612,32 +606,30 @@ impl Driver {
         if let Some(a) = self.axcl() {
             return a.set_wait_tuning(spin_us, timeout_ms);
         }
-        if let DriverInner::Native(st) = &self.0 {
-            let mut q = lock(&st.queue.inner);
+        if let DriverInner::Native(nd) = &self.0 {
+            let mut q = lock(&nd.state.queue.inner);
             (q.spin_us, q.timeout_ms) = (spin_us, timeout_ms);
         }
     }
 
     pub fn alloc_cmm(&self, sz: usize, cached: bool) -> Result<u64, String> {
-        if let Some(a) = self.axcl() {
-            return a.alloc(sz, cached);
+        match self.axcl() {
+            Some(a) => a.alloc(sz, cached),
+            None => self.native()?.alloc_cmm(sz, cached),
         }
-        let st = self.native()?;
-        let (vir, phy, size) = raw_alloc(st.api, sz, cached)?;
-        lock(&st.allocs).insert(vir, CmmBlock(phy, size, cached));
-        Ok(vir)
     }
 
     pub fn free_cmm(&self, ptr: u64) {
-        if let Some(a) = self.axcl() {
-            return a.free(ptr);
-        }
-        let Ok(st) = self.native() else { return };
-        let _ = st.drain(false);
-        if !st.is_stuck()
-            && let Some(CmmBlock(phy, _, _)) = lock(&st.allocs).remove(&ptr)
-        {
-            let _ = unsafe { (st.api.free)(phy, ptr as *mut c_void) };
+        match self.axcl() {
+            Some(a) => a.free(ptr),
+            None => {
+                if let Ok(nd) = self.native_driver() {
+                    if nd.state.is_stuck() {
+                        lock(&nd.programs).reap_stuck();
+                    }
+                    nd.state.free_cmm(ptr);
+                }
+            }
         }
     }
 
@@ -668,16 +660,21 @@ impl Driver {
     }
 
     pub fn resolve_span(&self, vir: u64, size: usize) -> Result<(u64, usize), String> {
-        if let Some(a) = self.axcl() {
-            return a.resolve_span(vir, size);
+        match self.axcl() {
+            Some(a) => a.resolve_span(vir, size),
+            None => self.native()?.resolve_span(vir, size),
         }
-        let st = self.native()?;
-        let CmmBlock(phy, avail, _) = resolve_cmm(&lock(&st.allocs), vir, size)?;
-        Ok((phy, avail))
     }
 
     pub fn phys_addr(&self, vir: u64) -> Result<u64, String> {
-        Ok(self.resolve_span(vir, 0)?.0)
+        match self.axcl() {
+            Some(a) => a.phys_addr(vir, 1),
+            None => Ok(self.resolve_span(vir, 0)?.0),
+        }
+    }
+
+    pub(crate) fn has_phys_addr(&self) -> bool {
+        self.axcl().is_none_or(|a| a.has_phys_addr())
     }
 
     pub fn load_neu(&self, neu: &[u8]) -> Result<KernelHandle, String> {
@@ -686,44 +683,63 @@ impl Driver {
 
     pub fn load_axmodel(&self, bytes: &[u8]) -> Result<KernelHandle, String> {
         if let Some(a) = self.axcl() {
-            return Ok(KernelHandle(KernelInner::Axcl(
-                a.load_axmodel(bytes, None)?,
-            )));
+            return a
+                .load_axmodel(bytes, None, None)
+                .map(|m| KernelHandle(KernelInner::Axcl(m)));
         }
         need(!bytes.is_empty(), "axmodel payload empty")?;
         let s = npu_tinyc::axmodel::find_dot_neu_span(bytes)?;
         self.load_neu(&bytes[s.offset..s.offset + s.len])
     }
 
-    fn load_module(
+    pub(crate) fn load_module(
         &self,
         module: &npu_tinyc::asm::Module,
         source: Option<Source>,
     ) -> Result<KernelHandle, String> {
         let c = npu_tinyc::asm::write_axmodel(module)?;
-        let mut shapes = ShapeMap::new();
-        for a in module.inputs.iter().chain(&module.outputs) {
-            shapes.insert(a.name.clone(), a.shape.iter().map(|&d| d as i32).collect());
-        }
+        let shapes: ShapeMap = module
+            .inputs
+            .iter()
+            .chain(&module.outputs)
+            .map(|a| (a.name.clone(), a.shape.iter().map(|&d| d as i32).collect()))
+            .collect();
         if let Some(a) = self.axcl() {
-            return Ok(KernelHandle(KernelInner::Axcl(
-                a.load_axmodel(&c, Some(&shapes))?,
-            )));
+            return a
+                .load_axmodel(&c, Some(&shapes), source)
+                .map(|m| KernelHandle(KernelInner::Axcl(m)));
         }
         let s = npu_tinyc::axmodel::find_dot_neu_span(&c)?;
         self.load_neu_shaped(&c[s.offset..s.offset + s.len], Some(&shapes), source)
     }
 
     pub(crate) fn kernel_source<'a>(&self, k: &'a KernelHandle) -> Option<&'a Source> {
-        k.native().ok().and_then(|m| m.5.as_ref())
+        match &k.0 {
+            KernelInner::Native(m) => m.5.as_ref(),
+            KernelInner::Axcl(m) => m.source.as_ref(),
+        }
     }
 
-    pub(crate) fn resolve_tensors(
+    pub(crate) fn free_gen(&self) -> u64 {
+        self.axcl().map_or(0, |a| a.free_gen())
+    }
+
+    pub(crate) fn check_span_id(&self, ptr: u64, size: usize, id: u64) -> Result<(), String> {
+        match self.axcl() {
+            Some(a) => a.check_span_id(ptr, size, id),
+            None => Ok(()),
+        }
+    }
+
+    pub(crate) fn resolve_tensors_tracked(
         &self,
         k: &KernelHandle,
         ins: &[u64],
         outs: &[u64],
-    ) -> Result<Vec<u64>, String> {
+    ) -> Result<crate::axcl::TrackedTensors, String> {
+        if let (DriverInner::Axcl(a), KernelInner::Axcl(m)) = (&self.0, &k.0) {
+            return a.resolve_tensors_tracked(m, ins, outs);
+        }
         let (m, bufs) = (k.native()?, self.resolve_io(k, ins, outs)?);
         let mut ts: Vec<_> = bufs
             .iter()
@@ -731,34 +747,23 @@ impl Driver {
             .filter_map(|(b, s)| s.map(|s| (s, b.0)))
             .collect();
         ts.sort_by_key(|((is_in, at, _), _)| (!is_in, *at));
-        Ok(ts.into_iter().map(|(_, d)| d).collect())
-    }
-
-    /// Puts `launches` in one resident kernel when possible.
-    pub(crate) fn program(&self, launches: &[LaunchOf]) -> Result<Option<Program>, String> {
-        crate::program::build(self, launches)
+        Ok((ts.into_iter().map(|(_, d)| d).collect(), Vec::new()))
     }
 
     /// Runs `program` to its end, after all queued launches.
     pub(crate) fn run_program(&self, program: &Program) -> Result<(), String> {
-        let st = self.native()?;
-        let mut programs = lock(&st.programs);
-        let open = lock(&st.queue.inner).stream.is_some();
-        need(open, "stream closed")?;
-        st.drain(false)?;
-        programs.run(program)
-    }
-
-    /// Stops `program` if it is on the device.
-    pub(crate) fn forget(&self, program: &Program) {
-        if let DriverInner::Native(st) = &self.0 {
-            let mut programs = lock(&st.programs);
-            if programs.is_current(program)
-                && let Err(e) = programs.stop()
-            {
-                eprintln!("warning: an NPU plan did not stop: {e}");
-            }
+        if let ProgramKind::Shot(shot) = &program.kind {
+            return shot.run();
         }
+        let nd = self.native_driver()?;
+        let mut programs = lock(&nd.programs);
+        need(
+            lock(&nd.state.queue.inner).stream.is_some(),
+            "stream closed",
+        )?;
+        programs.reap_stuck();
+        nd.state.drain(false)?;
+        programs.run(program)
     }
 
     /// Keeps a kernel with a `resident` block on the device.
@@ -780,20 +785,17 @@ impl Driver {
         commands: Commands,
         stay: Stay,
     ) -> Result<Session, String> {
-        let st = self.native()?;
+        let nd = self.native_driver()?;
         let host = ResidentKernel {
             kernel: self.load_module(module, None)?,
-            stream: create_stream(st.api)?,
-            driver: self.clone(),
+            stream: create_stream(nd.state.api)?,
+            state: Arc::clone(&nd.state),
         };
         Session::new(Arc::new(host), commands, module.cores.len(), stay)
     }
 
     /// Compiles a complete kernel or assembly.
     pub fn compile(&self, text: &str) -> Result<KernelHandle, String> {
-        if let DriverInner::Axcl(a) = &self.0 {
-            return a.compile(text).map(|m| KernelHandle(KernelInner::Axcl(m)));
-        }
         if text.starts_with(".axasm") {
             return self.load_module(&npu_tinyc::asm::parse(text)?, None);
         }
@@ -811,8 +813,10 @@ impl Driver {
         need(!neu.is_empty(), "neu payload empty")?;
         let (api, mut h) = (st.api, 0u32);
         let len = u32::try_from(neu.len()).map_err(|_| "neu > u32".to_string())?;
-        let rc = unsafe { (api.create_handle)(&mut h, neu.as_ptr().cast(), len, null()) };
-        check(rc, "Create_handle")?;
+        check(
+            unsafe { (api.create_handle)(&mut h, neu.as_ptr().cast(), len, null()) },
+            "Create_handle",
+        )?;
         let mut model = ModelInner(Some(api), h, vec![], vec![], vec![], source);
         let ip = unsafe { (api.get_io_info)(h) };
         need(!ip.is_null(), "Get_io_info null")?;
@@ -824,23 +828,24 @@ impl Driver {
             unsafe { std::slice::from_raw_parts(mp, n) }
         };
         for m in metas {
-            let name: String = match m.0.is_null() {
-                true => String::new(),
-                false => unsafe { CStr::from_ptr(m.0) }.to_string_lossy().into(),
+            let name: String = if m.0.is_null() {
+                String::new()
+            } else {
+                unsafe { CStr::from_ptr(m.0) }.to_string_lossy().into()
             };
             if m.3 == 0 && name.ends_with("_offset") && m.1 == 4 {
                 model.4.push(None);
                 continue;
             }
             let (is_in, dst) = (m.3 == 0, if m.3 == 0 { &mut model.2 } else { &mut model.3 });
-            let sh = shapes
+            let shape = shapes
                 .and_then(|s| s.get(&name).cloned())
                 .unwrap_or_default();
             model.4.push(Some((is_in, dst.len(), m.1)));
             dst.push(IoSpec {
                 name,
                 bytes: m.1,
-                shape: sh,
+                shape,
             });
         }
         Ok(KernelHandle(KernelInner::Native(Arc::new(model))))
@@ -852,45 +857,24 @@ impl Driver {
         ins: &[u64],
         outs: &[u64],
     ) -> Result<Vec<AxNpuIoBuf>, String> {
-        let st = self.native()?;
-        let m = k.native()?;
-        let ok = ins.len() == m.2.len() && outs.len() == m.3.len();
-        need(ok, "io count mismatch")?;
-        let (allocs, (zv, zp)) = (lock(&st.allocs), st.zero);
-        let mut bufs = Vec::with_capacity(m.4.len());
-        for &slot in &m.4 {
-            let Some((is_in, idx, min_b)) = slot else {
-                bufs.push(AxNpuIoBuf(zp, zv as *mut c_void, 64));
-                continue;
-            };
-            let req = usize::try_from(min_b).map_err(|_| "io size overflow".to_string())?;
-            let vir = if is_in { ins[idx] } else { outs[idx] };
-            let CmmBlock(phy, avail, _) = resolve_cmm(&allocs, vir, req)?;
-            need(phy != 0 && (phy & 0x1f) == 0, "unaligned io phy addr")?;
-            bufs.push(AxNpuIoBuf(phy, vir as *mut c_void, avail as u64));
-        }
-        Ok(bufs)
+        self.native()?.resolve_io(k, ins, outs)
     }
 
     pub fn submit_batch(&self, steps: Vec<(KernelHandle, Vec<AxNpuIoBuf>)>) -> Result<(), String> {
         if steps.is_empty() {
             return Ok(());
         }
-        let st = self.native()?;
-        let mut programs = lock(&st.programs);
+        let nd = self.native_driver()?;
+        let mut programs = lock(&nd.programs);
         programs.stop()?;
-        st.ready()?;
-        let mut q = lock(&st.queue.inner);
-        let attr = AxNpuTaskAttr(
-            0,
-            0,
-            q.stream.ok_or_else(|| "stream closed".to_string())?,
-            0,
-        );
+        nd.state.ready()?;
+        let mut q = lock(&nd.state.queue.inner);
+        let sid = q.stream.ok_or("stream closed")?;
+        let attr = AxNpuTaskAttr(0, 0, sid, 0);
         for (k, bufs) in steps {
-            let (tid, tok) = create_task(st.api, &k, &bufs, &attr)?;
+            let (tid, tok) = create_task(nd.state.api, &k, &bufs, &attr)?;
             q.tasks.push(((k, bufs), tid, tok));
-            st.queue.pending.fetch_add(1, Ordering::Release);
+            nd.state.queue.pending.fetch_add(1, Ordering::Release);
         }
         Ok(())
     }
@@ -910,18 +894,18 @@ impl Driver {
         if let Some(a) = self.axcl() {
             return a.drain(close);
         }
-        let st = self.native()?;
+        let nd = self.native_driver()?;
         if !close {
-            return st.drain(false);
+            return nd.drain_ready();
         }
-        let mut programs = lock(&st.programs);
-        let stopped = programs.stop();
-        st.drain(true).and(stopped)
+        let mut programs = lock(&nd.programs);
+        let stopped = programs.clear();
+        nd.state.drain(true).and(stopped)
     }
 
     pub fn drain_failures(&self) -> u64 {
         match &self.0 {
-            DriverInner::Native(st) => st.queue.drain_failures(),
+            DriverInner::Native(nd) => nd.state.queue.drain_failures(),
             DriverInner::Axcl(a) => a.drain_failures(),
         }
     }
@@ -939,9 +923,9 @@ impl Driver {
         if let Some(a) = self.axcl() {
             return a.download(ptr, b);
         }
-        let st = self.native()?;
+        let nd = self.native_driver()?;
         if !b.is_empty() {
-            st.drain(false)?;
+            nd.drain_ready()?;
             self.cache_op(ptr, b.len(), false, true)?;
             unsafe { copy_nonoverlapping(ptr as *const u8, b.as_mut_ptr(), b.len()) };
         }
@@ -959,9 +943,9 @@ impl Driver {
         if let Some(a) = self.axcl() {
             return a.copy_d2d(dst, src, n);
         }
-        let st = self.native()?;
+        let nd = self.native_driver()?;
         if n > 0 && dst != src {
-            st.drain(false)?;
+            nd.drain_ready()?;
             self.cache_op(src, n, false, true)?;
             self.host_write(dst, n, |d| unsafe { copy(src as *const u8, d, n) })?;
         }
@@ -969,9 +953,9 @@ impl Driver {
     }
 
     fn host_write(&self, ptr: u64, n: usize, f: impl FnOnce(*mut u8)) -> Result<(), String> {
-        let st = self.native()?;
+        let nd = self.native_driver()?;
         if n > 0 {
-            st.drain(false)?;
+            nd.drain_ready()?;
             self.resolve_span(ptr, n)?;
             f(ptr as *mut u8);
             self.cache_op(ptr, n, true, true)?;

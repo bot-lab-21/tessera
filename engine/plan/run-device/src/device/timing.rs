@@ -792,6 +792,9 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
                 grid.prep_rs_scratch(need).map_err(Capture::Err)?;
             }
         }
+        if let (Some(p), Some(g)) = (self.knobs.npu_stay(&self.chip), self.ctx.graphs()) {
+            g.set_stay(p).map_err(|e| Capture::Err(e.into()))?;
+        }
         let mut freed = false;
         loop {
             let captured = capture(self.ctx, CaptureOpts { l2, track }, || {
