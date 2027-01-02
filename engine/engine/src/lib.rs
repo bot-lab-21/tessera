@@ -15,7 +15,7 @@ use tessera_rules as _;
 use std::collections::{BTreeMap, HashMap};
 use std::time::Instant;
 pub(crate) use tessera_engine_batch::ends;
-use tessera_engine_forward::owned::{Ranked, stage_ranked};
+use tessera_engine_forward::owned::{OwnedSync, Ranked, stage_ranked};
 use tessera_engine_forward::probe::FIRST;
 pub(crate) use tessera_engine_forward::probe::launch_of;
 use tessera_engine_forward::retune::Loaded;
@@ -164,7 +164,7 @@ pub struct Engine {
     pub(crate) owned: ranks::Variant,
     pub(crate) split: ranks::Variant,
     pub(crate) split_owned: ranks::Variant,
-    owned_sync: Option<(ranks::Variant, ranks::Variant, Option<Plan>, u64)>,
+    owned_sync: Option<OwnedSync>,
     used_attn: bool,
     runner: Box<dyn Run>,
     device: Device,

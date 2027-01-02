@@ -183,19 +183,19 @@ fn ranks_share_pages() {
 
 /// Runs two-rank prefill, split or owned, against one rank.
 fn agree_mode(graph: fn() -> Graph, moe_tp: bool, split: bool) {
-    let tune = move |e: &mut Engine| {
-        if split {
-            e.set_split_rows(4);
-        } else {
-            e.set_own_rows(4);
-        }
+    let mut recipe = Recipe::default();
+    let key = if split {
+        "ranks:split_rows"
+    } else {
+        "ranks:own_rows"
     };
+    recipe.shape.set(key, 4).unwrap();
     with_ranks(
         graph,
-        &Recipe::default(),
+        &recipe,
         16,
         moe_tp,
-        tune,
+        |_| {},
         |lead, alone| {
             let first = vec![row(0, 5, 0), row(0, 7, 1), row(0, 9, 2), row(0, 2, 3)];
             let second = vec![row(1, 3, 0), row(1, 8, 1), row(0, 4, 4), row(0, 6, 5)];
@@ -237,16 +237,17 @@ fn zigzag_matches_one() {
         .collect();
     let path = tessera_testkit::stage("zigzag-ple.f32", &raw);
     let ple = PleConfig::direct(path, 0, PleRowFormat::F32, 64, 128, 16);
+    let mut recipe = Recipe::default();
+    recipe.shape.set("ranks:split_rows", 8).unwrap();
+    recipe.shape.set("ranks:own_rows", 4).unwrap();
     for (graph, host) in [(wide_glm53 as fn() -> _, None), (wide_glm53_ple, Some(ple))] {
         let cfg = host.clone();
         let tune = move |e: &mut Engine| {
-            e.set_split_rows(8);
-            e.set_own_rows(4);
             if let Some(c) = &cfg {
                 e.set_ple(PleStore::open(c.clone()).unwrap());
             }
         };
-        with_ranks(graph, &Recipe::default(), 16, true, tune, |lead, alone| {
+        with_ranks(graph, &recipe, 16, true, tune, |lead, alone| {
             if let Some(c) = &host {
                 alone.set_ple(PleStore::open(c.clone()).unwrap());
             }
@@ -344,12 +345,14 @@ fn tapped_own_rows() {
         c.stack.taps = vec![1, 2];
         mla::stepper::<mla::RotatedMoe>(&c)
     };
+    let mut recipe = Recipe::default();
+    recipe.shape.set("ranks:own_rows", 4).unwrap();
     with_ranks(
         graph,
-        &Recipe::default(),
+        &recipe,
         16,
         true,
-        |e| e.set_own_rows(4),
+        |_| {},
         |lead, alone| {
             let rows = [row(0, 5, 0), row(0, 7, 1), row(0, 9, 2), row(0, 2, 3)];
             let ((lt, lh), (at, ah)) = (

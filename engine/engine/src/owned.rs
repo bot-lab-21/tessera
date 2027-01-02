@@ -1,7 +1,10 @@
 //! Owned attention graphs and their staged weights.
 
 use crate::{Engine, Error};
-use tessera_engine_hooks::rank_wire::{encode_owned_vote, exchange_or_abort, merge_owned_votes};
+use tessera_engine_forward::owned::OwnedSync;
+use tessera_engine_hooks::rank_wire::{
+    encode_owned_vote, exchange_or_abort, merge_owned_votes, owned_min_raised,
+};
 use tessera_graph::DimName::{Context, Rows, Segments};
 use tessera_graph::{
     DType, Dim, DimExpr, Entry, EntryKind, Graph, Node, NodeId, Op, Output, PathSeg, Port, Role,
@@ -80,7 +83,7 @@ impl Engine {
             || self
                 .owned_sync
                 .as_ref()
-                .and_then(|s| s.2.as_ref())
+                .and_then(|s| s.pending.as_ref())
                 .is_some_and(|p| {
                     p.weights
                         .iter()
@@ -105,13 +108,14 @@ impl Engine {
 
     /// Declines deferred staging if weights load before `ready()`.
     pub(crate) fn cancel_pending_stage(&mut self) {
-        if let Some((owned_fb, split_fb, pending, host_need)) = self.owned_sync.as_mut()
-            && pending.take().is_some()
+        if let Some(sync) = self.owned_sync.as_mut()
+            && sync.pending.take().is_some()
         {
             self.used_attn = false;
-            self.owned = owned_fb.take();
-            self.split_owned = split_fb.take();
-            *host_need = 0;
+            self.owned = sync.owned_fb.take();
+            self.split_owned = sync.split_fb.take();
+            sync.host_need = 0;
+            sync.probe = None;
             self.plans.clear();
         }
     }
@@ -123,19 +127,56 @@ impl Engine {
     }
 
     fn sync_owned_attn_inner(&mut self) -> Result<(), Error> {
-        let Some((owned_fb, split_fb, pending, host_need)) = self.owned_sync.take() else {
+        let Some(OwnedSync {
+            owned_fb,
+            split_fb,
+            pending,
+            host_need,
+            probe,
+        }) = self.owned_sync.take()
+        else {
             return Ok(());
         };
         self.check_control()?;
-        let Some(control) = self.control.as_mut() else {
-            return Ok(());
-        };
         let min = self.owned.as_ref().map_or(0, |v| v.min);
         let host = sizer::host_id();
-        let msg = encode_owned_vote(self.used_attn, min, host, host_need);
-        let votes = exchange_or_abort(&mut **control, &msg)?;
+        let votes = {
+            let Some(control) = self.control.as_mut() else {
+                return Ok(());
+            };
+            let msg = encode_owned_vote(self.used_attn, min, host, host_need);
+            exchange_or_abort(&mut **control, &msg)?
+        };
         let (mut all_attn, agreed_min, any_shared, fit) = merge_owned_votes(&votes, host);
-        if all_attn && any_shared {
+        if agreed_min == 0 {
+            all_attn = false;
+        }
+        if all_attn && owned_min_raised(&votes, agreed_min) {
+            let re = if min < agreed_min {
+                probe.and_then(|mut guard| {
+                    guard.reprobe_agreed(
+                        (&self.graph, &mut self.owned, &self.split, &self.split_owned),
+                        self.full,
+                        (self.slots, self.context, agreed_min),
+                        &self.device,
+                        self.runner.as_ref(),
+                    )
+                })
+            } else {
+                Some(host_need)
+            };
+            let (ok, need) = re.map_or((false, 0), |n| (true, n));
+            let msg2 = encode_owned_vote(ok, agreed_min, host, need);
+            let votes2 = {
+                let control = self.control.as_mut().expect("control");
+                exchange_or_abort(&mut **control, &msg2)?
+            };
+            let (ok2, _, shared2, fit2) = merge_owned_votes(&votes2, host);
+            all_attn = ok2;
+            if all_attn && shared2 {
+                all_attn = self.all_ok(fit2)?;
+            }
+        } else if all_attn && any_shared {
             all_attn = self.all_ok(fit)?;
         }
         let fail = |why| {

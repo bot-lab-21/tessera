@@ -73,6 +73,153 @@ fn whole_of(device: &Device) -> (usize, bool) {
     )
 }
 
+/// Builds synthetic probe rows at the context tail.
+fn probe_rows(slots: usize, context: usize, n: usize) -> Vec<Row> {
+    let pos = context.saturating_sub(1) as u32;
+    let m = slots.max(1);
+    (0..n)
+        .map(|i| Row {
+            slot: (i % m) as u32,
+            token: 0,
+            position: pos,
+        })
+        .collect()
+}
+
+/// Probes full KV capacity while keeping dynamic dedicated buffers.
+fn probe_device(device: &Device) -> Device {
+    let full_alloc = device.kept_alloc_rows.map(|_| usize::MAX / 2);
+    device.clone().with_kept_alloc(full_alloc)
+}
+
+/// Saved probe high-water state for raised row-threshold checks.
+pub struct OwnedProbe {
+    stats: (u64, u64),
+    high: [u64; 5],
+    kept_ov: u64,
+    need: u64,
+    reserve: (u64, u64),
+    hi: usize,
+    verify: usize,
+    stateful: bool,
+    bctx: Buckets,
+}
+
+impl OwnedProbe {
+    fn admit(&mut self, runner: &dyn Run, p: &Plan) -> bool {
+        let pp = sizer::plan_parts(p);
+        self.high = std::array::from_fn(|i| self.high[i].max(pp[i + 1]));
+        self.kept_ov = self.kept_ov.max(sizer::kept_grow_overlap(runner.plan(), p));
+        match sizer::stage_fit_check(runner, self.stats, self.high, self.kept_ov, self.reserve) {
+            Ok(n) => {
+                self.need = self.need.max(n);
+                true
+            }
+            Err(r) => {
+                eprintln!(
+                    "tessera: stage_owned skipped: projected={} cap={} delta={} largest={} high={:?} kept_ov={} total={} live_avail={:?}",
+                    r.projected,
+                    r.cap,
+                    r.delta,
+                    r.largest,
+                    r.high,
+                    r.kept_ov,
+                    r.total,
+                    r.live_avail
+                );
+                false
+            }
+        }
+    }
+
+    fn run_probes(
+        &mut self,
+        probes: &[PlanSpec<'_>],
+        probe_dev: &Device,
+        runner: &dyn Run,
+    ) -> bool {
+        for some in probes.chunks(PROBE_BATCH) {
+            let plans = wanting_batch(&mut Cache::default(), some, probe_dev);
+            if !plans
+                .iter()
+                .all(|p| p.as_ref().is_ok_and(|p| self.admit(runner, p)))
+            {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Re-checks fallback graphs exposed when `agreed_min` rises.
+    pub fn reprobe_agreed(
+        &mut self,
+        (runtime_base, owned, split, split_owned): (&Graph, &mut Variant, &Variant, &Variant),
+        full: usize,
+        (slots, context, agreed_min): (usize, usize, usize),
+        device: &Device,
+        runner: &dyn Run,
+    ) -> Option<u64> {
+        let old_min = owned.as_ref()?.min;
+        if agreed_min <= old_min {
+            return Some(self.need.saturating_sub(runner.held().total()));
+        }
+        let upto = &[Context, Segments];
+        let bctx = self.bctx;
+        let mut prev = Vec::new();
+        let mut r = 1usize;
+        while r <= self.hi {
+            let filled = bctx.rows(r);
+            r = filled.saturating_add(1);
+            let peeks = self.stateful && filled <= bctx.rows(self.verify);
+            for peek in [false, true].into_iter().filter(|&p| !p || peeks) {
+                let mut dummy = Vec::new();
+                let gr = pick_graph(
+                    (runtime_base, owned, split, split_owned),
+                    device,
+                    !peek,
+                    filled,
+                    &mut dummy,
+                );
+                prev.push((filled, peek, gr as *const Graph));
+            }
+        }
+        owned.as_mut().expect("owned").min = agreed_min;
+        let ok = {
+            let variants = (runtime_base, &*owned, split, split_owned);
+            let mut probes = Vec::new();
+            for &(filled, peek, old_ptr) in &prev {
+                let mut dummy = Vec::new();
+                let cand = pick_graph(variants, device, !peek, filled, &mut dummy);
+                if std::ptr::eq(cand, old_ptr) {
+                    continue;
+                }
+                let picks: Vec<u32> =
+                    (0..filled.min(self.verify.max(slots).max(1)) as u32).collect();
+                let rows = probe_rows(slots, context, filled);
+                let (mut sizes, _) = launch_of(&rows, &picks, slots, context, bctx);
+                crate::add_frame_dim(runtime_base, &mut sizes);
+                sizes.extend(peek.then_some((tessera_lower::PEEK, 1)));
+                let gr = pick_graph(variants, device, !peek, filled, &mut sizes);
+                probes.push(PlanSpec::new(gr, full, Wants::ALL, sizes, upto));
+            }
+            self.run_probes(&probes, &probe_device(device), runner)
+        };
+        owned.as_mut().expect("owned").min = old_min;
+        ok.then(|| self.need.saturating_sub(runner.held().total()))
+    }
+}
+
+/// Deferred owned-attention staging state awaiting cross-rank agreement.
+pub struct OwnedSync {
+    pub owned_fb: Variant,
+    pub split_fb: Variant,
+    pub pending: Option<Plan>,
+    pub host_need: u64,
+    pub probe: Option<OwnedProbe>,
+}
+
+type StagedOwned = (Variant, bool, Option<Plan>, u64, Option<OwnedProbe>);
+
 /// Builds owned graph and stages (or defers) whole attention weights.
 fn stage_owned(
     (runtime_base, base, split): (&Graph, &Graph, &Variant),
@@ -82,11 +229,19 @@ fn stage_owned(
     runner: &mut dyn Run,
     defer: bool,
     buckets: fn(&Device, usize) -> Buckets,
-) -> Result<(Variant, bool, Option<Plan>, u64), Error> {
+) -> Result<StagedOwned, Error> {
     // Read once, before any owned graph.
     tessera_graph_passes::set_own_sketch(device.knobs.own_sketch(), device.knobs.own_sketch_bare());
     let max_unshard = whole_of(device);
-    let fb = || Ok((build_owned(base, min, false, (0, false)), false, None, 0));
+    let fb = || {
+        Ok((
+            build_owned(base, min, false, (0, false)),
+            false,
+            None,
+            0,
+            None,
+        ))
+    };
     let p = device.division();
     let ranks = p.ranks();
     let is_even = |r: usize| {
@@ -107,14 +262,12 @@ fn stage_owned(
         .zip(&base.weights)
         .any(|(w, b)| w.ty.placement != b.ty.placement)
     {
-        return Ok((Some(v), false, None, 0));
+        return Ok((Some(v), false, None, 0, None));
     }
     let split_own = split
         .as_ref()
         .and_then(|sv| build_owned(&sv.graph, sv.min, true, max_unshard));
-    // Probe full KV capacity while keeping dynamic dedicated buffers.
-    let full_alloc = device.kept_alloc_rows.map(|_| usize::MAX / 2);
-    let probe_dev = device.clone().with_kept_alloc(full_alloc);
+    let probe_dev = probe_device(device);
     let stateful =
         v.graph.nodes.iter().any(|n| n.op.recurrent()) || ring_chunk(&v.graph, &device.knobs) > 0;
     let ((prefill, verify), reserve) = probe_shapes(&v.graph, full, (slots, context), device);
@@ -122,17 +275,6 @@ fn stage_owned(
     if hi < r0 {
         return fb();
     }
-    let pos = context.saturating_sub(1) as u32;
-    let make_rows = |n: usize| -> Vec<Row> {
-        let m = slots.max(1);
-        (0..n)
-            .map(|i| Row {
-                slot: (i % m) as u32,
-                token: 0,
-                position: pos,
-            })
-            .collect()
-    };
     let upto = &[Context, Segments];
     let bctx = buckets(
         device,
@@ -148,7 +290,7 @@ fn stage_owned(
         crate::add_frame_dim(base, &mut sizes);
         sizes
     };
-    let mut seed_sz = sizes_for(&make_rows(r0), &[0]);
+    let mut seed_sz = sizes_for(&probe_rows(slots, context, r0), &[0]);
     seed_sz.iter_mut().for_each(|(k, v)| match *k {
         Rows => *v = r0 as u64,
         Picks => *v = (*v).min(r0 as u64),
@@ -169,68 +311,39 @@ fn stage_owned(
         delta,
         sizer::largest_full_weight(base, runner.plan(), &plan, ranks),
     );
-    let (mut high, mut kept_ov, mut need) = ([0u64; 5], 0u64, 0u64);
-    let mut admit = |p: &Plan| {
-        let pp = sizer::plan_parts(p);
-        high = std::array::from_fn(|i| high[i].max(pp[i + 1]));
-        kept_ov = kept_ov.max(sizer::kept_grow_overlap(runner.plan(), p));
-        match sizer::stage_fit_check(runner, stats, high, kept_ov, reserve) {
-            Ok(n) => {
-                need = need.max(n);
-                true
-            }
-            Err(r) => {
-                eprintln!(
-                    "tessera: stage_owned skipped: projected={} cap={} delta={} largest={} high={:?} kept_ov={} total={} live_avail={:?}",
-                    r.projected,
-                    r.cap,
-                    r.delta,
-                    r.largest,
-                    r.high,
-                    r.kept_ov,
-                    r.total,
-                    r.live_avail
-                );
-                false
-            }
-        }
+    let mut probe = OwnedProbe {
+        stats,
+        high: [0u64; 5],
+        kept_ov: 0,
+        need: 0,
+        reserve,
+        hi,
+        verify,
+        stateful,
+        bctx,
     };
-    if !admit(&plan) {
+    if !probe.admit(runner, &plan) {
         return fb();
     }
     let owned_var = Some(v);
     let variants = (runtime_base, &owned_var, split, &split_own);
-    let fb_variants = (runtime_base, &None, split, &None);
     let mut probes = Vec::new();
     let mut r = 1usize;
     while r <= hi {
         let filled = bctx.rows(r);
         r = filled.saturating_add(1);
         let picks: Vec<u32> = (0..filled.min(verify.max(slots).max(1)) as u32).collect();
-        let rows = make_rows(filled);
+        let rows = probe_rows(slots, context, filled);
         let peeks = stateful && filled <= bctx.rows(verify);
         for peek in [false, true].into_iter().filter(|&p| !p || peeks) {
-            let sized = || {
-                let mut sizes = sizes_for(&rows, &picks);
-                sizes.extend(peek.then_some((tessera_lower::PEEK, 1)));
-                sizes
-            };
-            let mut sizes = sized();
+            let mut sizes = sizes_for(&rows, &picks);
+            sizes.extend(peek.then_some((tessera_lower::PEEK, 1)));
             let gr = pick_graph(variants, device, !peek, filled, &mut sizes);
-            // Agreed threshold can rise, falling back to base or split.
-            let mut fb_sz = sized();
-            let fb_gr = pick_graph(fb_variants, device, !peek, filled, &mut fb_sz);
-            let fell = (!std::ptr::eq(fb_gr, gr)).then_some((fb_gr, fb_sz));
-            for (gr, sz) in [(gr, sizes)].into_iter().chain(fell) {
-                probes.push(PlanSpec::new(gr, full, Wants::ALL, sz, upto));
-            }
+            probes.push(PlanSpec::new(gr, full, Wants::ALL, sizes, upto));
         }
     }
-    for some in probes.chunks(PROBE_BATCH) {
-        let plans = wanting_batch(&mut Cache::default(), some, &probe_dev);
-        if !plans.iter().all(|p| p.as_ref().is_ok_and(|p| admit(p))) {
-            return fb();
-        }
+    if !probe.run_probes(&probes, &probe_dev, runner) {
+        return fb();
     }
     let staged = match defer {
         true => runner.base().validate_stage(&plan),
@@ -238,8 +351,14 @@ fn stage_owned(
     };
     match staged {
         Ok(()) => {
-            let host_need = need.saturating_sub(runner.held().total());
-            Ok((owned_var, true, defer.then_some(plan), host_need))
+            let host_need = probe.need.saturating_sub(runner.held().total());
+            Ok((
+                owned_var,
+                true,
+                defer.then_some(plan),
+                host_need,
+                Some(probe),
+            ))
         }
         Err(tessera_run::Error::OverBudget { planned, budget }) => {
             eprintln!("tessera: stage_owned over_budget: planned={planned} budget={budget}");
@@ -258,7 +377,8 @@ fn fallback_pair(
     used_attn: bool,
     pending: Option<Plan>,
     host_need: u64,
-) -> Option<(Variant, Variant, Option<Plan>, u64)> {
+    probe: Option<OwnedProbe>,
+) -> Option<OwnedSync> {
     let has_extra = build_owned(own_src, own_rows.max(1), true, max_unshard).is_some_and(|v| {
         v.graph
             .weights
@@ -269,14 +389,20 @@ fn fallback_pair(
     if !has_extra {
         return None;
     }
-    let ofb = used_attn
+    let owned_fb = used_attn
         .then(|| build_owned(own_src, own_rows, false, (0, false)))
         .flatten();
-    let sfb = split
+    let split_fb = split
         .as_ref()
-        .zip(ofb.as_ref())
+        .zip(owned_fb.as_ref())
         .and_then(|(sv, _)| build_owned(&sv.graph, sv.min, false, (0, false)));
-    Some((ofb, sfb, pending, host_need))
+    Some(OwnedSync {
+        owned_fb,
+        split_fb,
+        pending,
+        host_need,
+        probe,
+    })
 }
 
 /// Split and owned variants with their staged fallback pair.
@@ -285,7 +411,7 @@ pub struct Ranked {
     pub split: Variant,
     pub owned: Variant,
     pub split_owned: Variant,
-    pub owned_sync: Option<(Variant, Variant, Option<Plan>, u64)>,
+    pub owned_sync: Option<OwnedSync>,
     pub used_attn: bool,
 }
 
@@ -311,14 +437,14 @@ pub fn stage_ranked(
         defer,
         buckets,
     )?;
-    let (owned, used_attn, pending, host_need) = staged;
+    let (owned, used_attn, pending, host_need, probe) = staged;
     let max_unshard = whole_of(device);
     let split_owned = split
         .as_ref()
         .zip(owned.as_ref())
         .and_then(|(sv, _)| build_owned(&sv.graph, sv.min, used_attn, max_unshard));
     let rows = (own_rows, max_unshard);
-    let owned_sync = fallback_pair(own_src, &split, rows, used_attn, pending, host_need);
+    let owned_sync = fallback_pair(own_src, &split, rows, used_attn, pending, host_need, probe);
     Ok(Ranked {
         split,
         owned,

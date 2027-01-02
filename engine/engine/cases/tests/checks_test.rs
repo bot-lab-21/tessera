@@ -20,6 +20,8 @@ checks! {
     guided_head_ranks => guided_head::guided_head_ranks, guided_head::guided_head_cuda;
     glm54_split_phased => ranks_state::glm54_split_phased;
     kv_bounds_align => ranks_state::kv_bounds_align, ranks_state::owned_dynamic_kv, ranks_state::largest_weight_copy;
+    owned_reclaim_32k => ranks_state::owned_reclaim_32k;
+    owned_agreed_reprobe => ranks_state::owned_agreed_reprobe;
 }
 
 #[cfg(feature = "ax8860")]

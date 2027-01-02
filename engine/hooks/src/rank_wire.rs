@@ -114,6 +114,17 @@ pub fn merge_owned_votes(votes: &[Vec<u8>], host: u64) -> (bool, usize, bool, bo
     (all_attn, agreed, shared, fit)
 }
 
+/// Whether any rank voted a positive row floor below `agreed`.
+pub fn owned_min_raised(votes: &[Vec<u8>], agreed: usize) -> bool {
+    votes.iter().any(|v| {
+        let m = v
+            .get(1..5)
+            .and_then(|s| s.try_into().ok())
+            .map_or(0, u32::from_le_bytes) as usize;
+        m > 0 && m < agreed
+    })
+}
+
 /// Wire order of KV move kinds.
 const MOVES: [Move; 4] = [Move::Promote, Move::Demote, Move::Depart, Move::Settle];
 
