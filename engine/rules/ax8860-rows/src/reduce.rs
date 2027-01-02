@@ -1,4 +1,4 @@
-//! Axis reduction rules (`Mix`, `Mean`, `Max`) for AX8860P.
+//! Axis reduction rules (`Mix`, `Mean`, `Max`) for the NPU.
 
 use crate::pick_cores;
 use tessera_ax8860_axk::{AxKernel, Axk, Const, LACKS, is_bf16};
@@ -21,9 +21,9 @@ const SDMA_MIN_BYTES: usize = 48;
 const TENG_MIN_BYTES: usize = 64;
 
 /// Maximum parallel units whose unrolled count loop fits microcode OCM.
-fn max_code_units(count: usize, mode: usize, fx: usize, fw: usize) -> usize {
+fn max_code_units(count: usize, mode: usize, fw: usize) -> usize {
     let sdma = 1 + usize::from(mode == 0);
-    let teng = usize::from(fx == 0) + usize::from(mode == 0 && fw == 0) + 1;
+    let teng = usize::from(mode == 0 && fw == 0) + 1;
     let io_unit = count.saturating_mul(sdma).saturating_mul(SDMA_MIN_BYTES);
     let compute_unit = count.saturating_mul(teng).saturating_mul(TENG_MIN_BYTES);
     let total_unit = io_unit.saturating_add(compute_unit);
@@ -38,12 +38,16 @@ fn max_code_units(count: usize, mode: usize, fx: usize, fw: usize) -> usize {
 tessera_lower::knob_table! {
     kernel "ax8860_reduce" as ReduceTune;
     // Outer rows per segment on one core.
-    tile_o = 16, knob 1..=1024;
+    tile_o = 16, knob 1..=u32::MAX as u64;
     // Inner elements per segment.
-    tile_i = 2048, knob 16..=65536;
+    tile_i = 4096, knob 16..=u32::MAX as u64;
     // Outer rows needed to split across 4 cores.
-    core_rows = 4, knob 1..=1024;
-    // Maximum Neutron cores for one launch.
+    core_rows = 4, knob 1..=u32::MAX as u64;
+    // Input bytes needed to split inner axis across 4 cores.
+    inner_core_bytes = 16_384, knob 0..=u32::MAX as u64;
+    // Inner elements needed per TENG unit when splitting inner.
+    unit_elems = 2048, knob 16..=u32::MAX as u64;
+    // Maximum cores for one launch.
     max_cores = 4, knob 1..=4;
     // Rows of one job in a mean of rows.
     row_group = 8, knob 1..=8;
@@ -103,6 +107,9 @@ fn row_mean(tree: &Tree, at: T, [rows, width]: [usize; 2]) -> Option<Vec<Draft>>
 }
 
 fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
+    if tree.lanes != 16 {
+        return None;
+    }
     let node = tree.node(at);
     let (axis, mode, name, w_opt) = match node.term {
         Term::Op(Op::Mix(ax)) => (ax as usize, 0usize, "ax8860_mix", Some(*node.args.get(1)?)),
@@ -143,14 +150,27 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     if !inv.is_finite() {
         return None;
     }
-    let unit_cap = max_code_units(count, mode, fx, fw);
+    let unit_cap = max_code_units(count, mode, fw);
     if unit_cap == 0 {
         return None;
     }
     let tune = ReduceTune::at(&tree.knobs, plan_target(tree, outer));
-    let cores = pick_cores(outer, tune.core_rows(), tune.max_cores());
+    let mut cores = pick_cores(outer, tune.core_rows(), tune.max_cores());
+    let mut split_inner = 0usize;
+    let in_bytes = xn
+        .form
+        .bytes(outer.saturating_mul(count).saturating_mul(inner));
+    if cores == 1
+        && tune.max_cores() >= CORES
+        && in_bytes >= tune.inner_core_bytes()
+        && inner >= CORES * INNER_STEP
+    {
+        cores = CORES;
+        split_inner = 1;
+    }
     let base = [
         ("n_cores", cores),
+        ("split_inner", split_inner),
         ("outer", outer),
         ("count", count),
         ("inner", inner),
@@ -158,6 +178,8 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         ("fp32_x", fx),
         ("fp32_w", fw),
         ("fp32_out", fo),
+        ("unit_cap", unit_cap),
+        ("unit_elems", tune.unit_elems()),
     ];
     let consts = [("inv_count", Const::Value(inv))];
     let o_cap = if unit_cap == CORES {
@@ -165,8 +187,18 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     } else {
         unit_cap.min(tune.tile_o())
     };
-    let max_o = o_cap.min(outer.div_ceil(cores)).max(1);
-    let mut tile_i = tune.tile_i().min(inner.next_multiple_of(INNER_STEP));
+    let o_own = if split_inner == 1 {
+        outer
+    } else {
+        outer.div_ceil(cores)
+    };
+    let max_o = o_cap.min(o_own).max(1);
+    let i_own = if split_inner == 1 {
+        inner.div_ceil(cores).next_multiple_of(INNER_STEP)
+    } else {
+        inner.next_multiple_of(INNER_STEP)
+    };
+    let mut tile_i = tune.tile_i().min(i_own).max(INNER_STEP);
     let text = loop {
         let mut params = base.to_vec();
         params.push(("tile_i", tile_i));

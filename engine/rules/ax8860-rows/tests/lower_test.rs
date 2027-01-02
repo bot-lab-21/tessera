@@ -300,7 +300,7 @@ fn reduces_axes() {
     let bad = Pins::default().outputs(named("f16").unwrap());
     for count in [1u64, 4] {
         for mode in 0..3 {
-            let m = model(&[(Heads, count), (Hidden, 37)]);
+            let m = model(&[(Heads, count), (Hidden, if count == 4 { 73 } else { 37 })]);
             let (y, rules): (_, &[&str]) = if mode == 0 {
                 let ps = [floats([Rows, Heads, Hidden]), floats([Rows, Heads])];
                 let [x, w] = m.entry(EntryKind::Forward, ps);
@@ -311,7 +311,15 @@ fn reduces_axes() {
                 ([xs.mean(1), xs.max_axis(1)][mode - 1].clone(), &r2)
             };
             let g = m.finish([(Role::Logits, &y)]);
-            check(&g, &["ax8860_reduce:tile_i=16"], &[1, 5], rules);
+            let ks: &[&str] = if count == 4 {
+                &[
+                    "ax8860_reduce:tile_i=16",
+                    "ax8860_reduce:inner_core_bytes=0",
+                ]
+            } else {
+                &["ax8860_reduce:tile_i=16"]
+            };
+            check(&g, ks, &[1, 5], rules);
             if count == 4 && mode == 1 {
                 assert!(lower(&g, 0, &[(Rows, 1)], &device(bad.clone())).is_err());
             }

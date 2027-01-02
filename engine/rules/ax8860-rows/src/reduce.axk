@@ -2,6 +2,7 @@
 kernel axis_reduce
 
 param n_cores = 1 in [1, 4]
+param split_inner = 0 in [0, 1]
 param outer = 1
 param count = 4
 param inner = 64
@@ -10,14 +11,22 @@ param mode = 0 in 0..=2
 param fp32_x = 1 in [0, 1]
 param fp32_w = 1 in [0, 1]
 param fp32_out = 1 in [0, 1]
+param unit_cap = 4 in 1..=4
+param unit_elems = 512
 param tile_o = 16
 param tile_i = 512
 
 cores n_cores
 
-let o_start = core * outer / cores
-let o_own = (core + 1) * outer / cores - o_start
+let o_start = (core * outer / cores) * (split_inner == 0)
+let o_own = ((core + 1) * outer / cores - o_start) * (split_inner == 0) + outer * (split_inner == 1)
+let all_ib = div_ceil(inner, 16)
+let ib_start = (core * all_ib / cores) * (split_inner == 1)
+let ib_end = ((core + 1) * all_ib / cores) * (split_inner == 1) + all_ib * (split_inner == 0)
+let i_start = ib_start * 16
+let i_own = min(inner, ib_end * 16) - i_start
 assert o_own > 0, "each core must own rows"
+assert i_own > 0, "each core must own elements"
 
 if fp32_x == 1 {
     input x fp32[outer, count, inner]
@@ -40,87 +49,160 @@ if fp32_out == 1 {
 include "constants"
 const unity32 = teng.fp32(1.0)
 
+let bf16_max = mode == 2 && fp32_x == 0 && fp32_out == 0
+
 for ob in 0..div_ceil(o_own, tile_o) {
     let o0 = o_start + ob * tile_o
     let o_len = min(tile_o, o_start + o_own - o0)
-    let units = min(4, o_len)
-    let max_r = div_ceil(o_len, units)
-    for ib in 0..div_ceil(inner, tile_i) {
-        let i0 = ib * tile_i
-        let i_len = min(tile_i, inner - i0)
-        let i_pad = div_ceil(i_len, 16) * 16
+    let o_units = min(unit_cap, o_len)
+    let max_r = div_ceil(o_len, o_units)
+    for ib in 0..div_ceil(i_own, tile_i) {
+        let i0 = i_start + ib * tile_i
+        let i_len = min(tile_i, i_start + i_own - i0)
+        let seg_ib = div_ceil(i_len, 16)
+        let i_want = max(1, i_len / unit_elems)
+        let i_units = min(min(unit_cap / o_units, seg_ib), i_want)
+        let units = o_units * i_units
+        let max_i = div_ceil(seg_ib, i_units) * 16
         segment {
             one32 = load unity32
-            # Separate per-unit arrays let all 4 TENG units run in parallel.
-            buffer acc[units] fp32[max_r, i_pad]
-            buffer cur[units] fp32[max_r, i_pad]
+            let acc_r = max_r * (bf16_max == 0) + (bf16_max == 1)
+            let acc_c = max_i * (bf16_max == 0) + 16 * (bf16_max == 1)
+            buffer acc[units] fp32[acc_r, acc_c]
+            let dbl = 1 + (count > 1 && i_units == 1 && o_units == 1)
+            let cur_r = max_r * (fp32_x == 1) + (fp32_x == 0)
+            let cur_c = max_i * (fp32_x == 1) + 16 * (fp32_x == 0)
+            buffer cur[units * dbl] fp32[cur_r, cur_c]
             let x_rows = max_r * (fp32_x == 0) + (fp32_x == 1)
-            let x_cols = i_pad * (fp32_x == 0) + 16 * (fp32_x == 1)
-            buffer nx[units] bf16[x_rows, x_cols]
+            let x_cols = max_i * (fp32_x == 0) + 16 * (fp32_x == 1)
+            buffer nx[units * dbl] bf16[x_rows, x_cols]
             let o_rows = max_r * (fp32_out == 0) + (fp32_out == 1)
-            let o_cols = i_pad * (fp32_out == 0) + 16 * (fp32_out == 1)
+            let o_cols = max_i * (fp32_out == 0) + 16 * (fp32_out == 1)
             buffer no[units] bf16[o_rows, o_cols]
             let w_rows = max_r * (mode == 0) + (mode != 0)
-            buffer wt[units] fp32[w_rows, 8]
+            buffer wt[o_units * dbl] fp32[w_rows, 8]
             let wl_rows = max_r * (mode == 0 && fp32_w == 0) + (mode != 0 || fp32_w == 1)
-            buffer wlo[units] bf16[wl_rows, 16]
+            buffer wlo[o_units * dbl] bf16[wl_rows, 16]
             for t in 0..count {
-                for u in 0..units {
-                    let u_off = u * o_len / units
-                    let ur = (u + 1) * o_len / units - u_off
+                let slot = (t % dbl)
+                for ou_i in 0..o_units {
+                    let u_off = ou_i * o_len / o_units
+                    let ur = (ou_i + 1) * o_len / o_units - u_off
                     let ou = o0 + u_off
-                    if fp32_x == 1 {
-                        cur[u][..ur, ..i_len] = load x[ou..+ur, t, i0..+i_len] on sdma[u % 2]
-                    } else {
-                        nx[u][..ur, ..i_len] = load x[ou..+ur, t, i0..+i_len] on sdma[u % 2]
-                        cur[u][..ur, :] = teng.mul(nx[u][..ur, :], one32) on teng[u]
-                    }
+                    let wo = slot * o_units + ou_i
                     if mode == 0 {
                         if fp32_w == 1 {
-                            wt[u][..ur, ..1] = load w[ou..+ur, t..+1] on sdma[u % 2]
+                            wt[wo][..ur, ..1] = load w[ou..+ur, t..+1] on sdma[(ou_i + slot) % 2]
                         } else {
-                            wlo[u][..ur, ..1] = load w[ou..+ur, t..+1] on sdma[u % 2]
-                            wt[u][..ur, :] = teng.mul(wlo[u][..ur, ..1], one32) on teng[u]
-                        }
-                        if t == 0 {
-                            acc[u][..ur, :] = teng.mul(cur[u][..ur, :], wt[u][..ur, ..1]) on teng[u]
-                        } else {
-                            acc[u][..ur, :] = teng.mul_add(cur[u][..ur, :], wt[u][..ur, ..1], acc[u][..ur, :]) on teng[u]
+                            wlo[wo][..ur, ..1] = load w[ou..+ur, t..+1] on sdma[(ou_i + slot) % 2]
+                            wt[wo][..ur, :] = teng.mul(wlo[wo][..ur, ..1], one32) on teng[ou_i * i_units]
                         }
                     }
-                    if mode == 1 {
-                        if t == 0 {
-                            acc[u][..ur, :] = teng.mul(cur[u][..ur, :], one32) on teng[u]
+                    for iu_i in 0..i_units {
+                        let u = ou_i * i_units + iu_i
+                        let su = slot * units + u
+                        let sd = (u + slot) % 2
+                        let ub0 = iu_i * seg_ib / i_units
+                        let ub1 = (iu_i + 1) * seg_ib / i_units
+                        let ui0 = i0 + ub0 * 16
+                        let ui_len = min(i0 + i_len, i0 + ub1 * 16) - ui0
+                        let ui_pad = (ub1 - ub0) * 16
+                        if bf16_max == 1 {
+                            if t == 0 {
+                                no[u][..ur, ..ui_len] = load x[ou..+ur, 0, ui0..+ui_len] on sdma[sd]
+                            } else {
+                                nx[su][..ur, ..ui_len] = load x[ou..+ur, t, ui0..+ui_len] on sdma[sd]
+                                no[u][..ur, ..ui_pad] = teng.max(no[u][..ur, ..ui_pad], nx[su][..ur, ..ui_pad]) on teng[u]
+                            }
                         } else {
-                            acc[u][..ur, :] = teng.add(acc[u][..ur, :], cur[u][..ur, :]) on teng[u]
-                        }
-                    }
-                    if mode == 2 {
-                        if t == 0 {
-                            acc[u][..ur, :] = teng.mul(cur[u][..ur, :], one32) on teng[u]
-                        } else {
-                            acc[u][..ur, :] = teng.max(acc[u][..ur, :], cur[u][..ur, :]) on teng[u]
+                            if mode == 0 {
+                                if fp32_x == 1 {
+                                    cur[su][..ur, ..ui_len] = load x[ou..+ur, t, ui0..+ui_len] on sdma[sd]
+                                    if t == 0 {
+                                        acc[u][..ur, ..ui_pad] = teng.mul(cur[su][..ur, ..ui_pad], wt[wo][..ur, ..1]) on teng[u]
+                                    } else {
+                                        acc[u][..ur, ..ui_pad] = teng.mul_add(cur[su][..ur, ..ui_pad], wt[wo][..ur, ..1], acc[u][..ur, ..ui_pad]) on teng[u]
+                                    }
+                                } else {
+                                    nx[su][..ur, ..ui_len] = load x[ou..+ur, t, ui0..+ui_len] on sdma[sd]
+                                    if t == 0 {
+                                        acc[u][..ur, ..ui_pad] = teng.mul(nx[su][..ur, ..ui_pad], wt[wo][..ur, ..1]) on teng[u]
+                                    } else {
+                                        acc[u][..ur, ..ui_pad] = teng.mul_add(nx[su][..ur, ..ui_pad], wt[wo][..ur, ..1], acc[u][..ur, ..ui_pad]) on teng[u]
+                                    }
+                                }
+                            } else {
+                                if fp32_x == 1 {
+                                    if t == 0 {
+                                        acc[u][..ur, ..ui_len] = load x[ou..+ur, 0, ui0..+ui_len] on sdma[sd]
+                                    } else {
+                                        cur[su][..ur, ..ui_len] = load x[ou..+ur, t, ui0..+ui_len] on sdma[sd]
+                                        if mode == 1 {
+                                            acc[u][..ur, ..ui_pad] = teng.add(acc[u][..ur, ..ui_pad], cur[su][..ur, ..ui_pad]) on teng[u]
+                                        } else {
+                                            acc[u][..ur, ..ui_pad] = teng.max(acc[u][..ur, ..ui_pad], cur[su][..ur, ..ui_pad]) on teng[u]
+                                        }
+                                    }
+                                } else {
+                                    nx[su][..ur, ..ui_len] = load x[ou..+ur, t, ui0..+ui_len] on sdma[sd]
+                                    if t == 0 {
+                                        acc[u][..ur, ..ui_pad] = teng.mul(nx[su][..ur, ..ui_pad], one32) on teng[u]
+                                    } else {
+                                        if mode == 1 {
+                                            acc[u][..ur, ..ui_pad] = teng.add(acc[u][..ur, ..ui_pad], nx[su][..ur, ..ui_pad]) on teng[u]
+                                        } else {
+                                            acc[u][..ur, ..ui_pad] = teng.max(acc[u][..ur, ..ui_pad], nx[su][..ur, ..ui_pad]) on teng[u]
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
                 }
             }
             if mode == 1 {
                 inv = load inv_count
-                for u in 0..units {
-                    let u_off = u * o_len / units
-                    let ur = (u + 1) * o_len / units - u_off
-                    acc[u][..ur, :] = teng.mul(acc[u][..ur, :], inv) on teng[u]
+                for ou_i in 0..o_units {
+                    let u_off = ou_i * o_len / o_units
+                    let ur = (ou_i + 1) * o_len / o_units - u_off
+                    let ou = o0 + u_off
+                    for iu_i in 0..i_units {
+                        let u = ou_i * i_units + iu_i
+                        let ub0 = iu_i * seg_ib / i_units
+                        let ub1 = (iu_i + 1) * seg_ib / i_units
+                        let ui0 = i0 + ub0 * 16
+                        let ui_len = min(i0 + i_len, i0 + ub1 * 16) - ui0
+                        let ui_pad = (ub1 - ub0) * 16
+                        if fp32_out == 1 {
+                            acc[u][..ur, ..ui_pad] = teng.mul(acc[u][..ur, ..ui_pad], inv) on teng[u]
+                            out[ou..+ur, ui0..+ui_len] = store acc[u][..ur, ..ui_len] on sdma[u % 2]
+                        } else {
+                            no[u][..ur, ..ui_pad] = teng.mul(acc[u][..ur, ..ui_pad], inv) on teng[u]
+                            out[ou..+ur, ui0..+ui_len] = store no[u][..ur, ..ui_len] on sdma[u % 2]
+                        }
+                    }
                 }
-            }
-            for u in 0..units {
-                let u_off = u * o_len / units
-                let ur = (u + 1) * o_len / units - u_off
-                let ou = o0 + u_off
-                if fp32_out == 1 {
-                    out[ou..+ur, i0..+i_len] = store acc[u][..ur, ..i_len] on sdma[u % 2]
-                } else {
-                    no[u][..ur, :] = teng.mul(acc[u][..ur, :], one32) on teng[u]
-                    out[ou..+ur, i0..+i_len] = store no[u][..ur, ..i_len] on sdma[u % 2]
+            } else {
+                for ou_i in 0..o_units {
+                    let u_off = ou_i * o_len / o_units
+                    let ur = (ou_i + 1) * o_len / o_units - u_off
+                    let ou = o0 + u_off
+                    for iu_i in 0..i_units {
+                        let u = ou_i * i_units + iu_i
+                        let ub0 = iu_i * seg_ib / i_units
+                        let ub1 = (iu_i + 1) * seg_ib / i_units
+                        let ui0 = i0 + ub0 * 16
+                        let ui_len = min(i0 + i_len, i0 + ub1 * 16) - ui0
+                        let ui_pad = (ub1 - ub0) * 16
+                        if fp32_out == 1 {
+                            out[ou..+ur, ui0..+ui_len] = store acc[u][..ur, ..ui_len] on sdma[u % 2]
+                        } else {
+                            if bf16_max == 0 {
+                                no[u][..ur, ..ui_pad] = teng.mul(acc[u][..ur, ..ui_pad], one32) on teng[u]
+                            }
+                            out[ou..+ur, ui0..+ui_len] = store no[u][..ur, ..ui_len] on sdma[u % 2]
+                        }
+                    }
                 }
             }
         }
