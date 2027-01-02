@@ -4,9 +4,13 @@ use npu_tinyc::compile::{Format, MatMul};
 use tessera_ax8860::transcode::sqnr_db;
 use tessera_ax8860_axk::testutil::{Parity, bf16_pins, device};
 use tessera_ax8860_linear::{monokernel::*, pack::*, tiling::*};
-use tessera_graph::{DimName::Rows, *};
+use tessera_graph::{
+    DimName::{Heads, Hidden, Picks, Rows},
+    *,
+};
 use tessera_lower::{Pins, form::BF16_FORM, form::named, lower};
-use tessera_testkit::graphs::{chain, dense, moe_layer, push_node};
+use tessera_testkit::graphs::{chain, dense, floats, moe_layer};
+use tessera_trace::Model;
 
 fn check_knobs(g: &Graph, pins: Pins, m: u64, scale: f32, knobs: &str, rules: &[&str], lim: f64) {
     let mut p = Parity::new(g, pins);
@@ -29,40 +33,27 @@ fn sim_cycles(form: &str, m: u64, k: u64, n: u64, kv: &str) -> f64 {
     plan.steps[0].kernel.load(m as usize).unwrap().trip.float
 }
 
-fn matmul_graph(xs: &[u64], ws: &[u64], ys: &[u64], weight: bool) -> Graph {
-    let mut g = Graph::new(vec![Dim::bounded(Rows, 16)]);
-    let ty = |s: &[u64]| {
-        let d = s
-            .iter()
-            .map(|&n| if n == 0 { Rows.into() } else { n.into() });
-        TensorType::new(d.collect::<Vec<DimExpr>>(), DType::F32)
+/// Zero is `Rows`. A stored matrix has the shape `flat`.
+fn matmul_graph(xs: &[u64], ws: &[u64], flat: Option<&[u64]>) -> Graph {
+    let m = Model::new(vec![Dim::bounded(Rows, 16)]);
+    let dims = |s: &[u64]| -> Vec<DimExpr> {
+        let dim = |&n: &u64| if n == 0 { Rows.into() } else { n.into() };
+        s.iter().map(dim).collect()
     };
-    let (xt, wt, yt, role) = (ty(xs), ty(ws), ty(ys), Role::Logits);
-    let port = |ty| Port { role, ty };
-    let mut inputs = vec![port(xt.clone())];
-    let w_op = if weight {
-        let (path, ty) = (vec![PathSeg::Field("w".into())], wt.clone());
-        g.weights.push(Weight { path, ty });
-        Op::Weight(0)
+    let ty = |s: &[u64]| TensorType::new(dims(s), DType::F32);
+    let port = |s: &[u64]| Port {
+        role: Role::Logits,
+        ty: ty(s),
+    };
+    let out = if let Some(flat) = flat {
+        let [x] = m.entry(EntryKind::Forward, [port(xs)]);
+        let w = m.weight(&[PathSeg::Field("w".into())], ty(flat));
+        x.matmul_rows(&if flat == ws { w } else { w.reshape(dims(ws)) })
     } else {
-        inputs.push(port(wt.clone()));
-        Op::Input { entry: 0, port: 1 }
+        let [x, w] = m.entry(EntryKind::Forward, [port(xs), port(ws)]);
+        x.matmul_rows(&w)
     };
-    let x = push_node(&mut g, Op::Input { entry: 0, port: 0 }, vec![], xt);
-    let mut w = push_node(&mut g, w_op, vec![], wt);
-    if ws.len() == 2 && xs.len() == 3 {
-        let rty = ty(&[xs[0], ys[2], ws[1]]);
-        let v = View::Reshape(Shape(rty.shape.0.clone()));
-        w = push_node(&mut g, Op::View(v), vec![w], rty);
-    }
-    let node = push_node(&mut g, Op::Matmul, vec![x, w], yt);
-    let (kind, outputs) = (EntryKind::Forward, vec![Output { role, node }]);
-    g.entries.push(Entry {
-        kind,
-        inputs,
-        outputs,
-    });
-    g
+    m.finish([(Role::Logits, &out)])
 }
 
 #[test]
@@ -109,8 +100,8 @@ fn quant_kernels_multiply() {
         let g = dense(64, 512, n, 0);
         check(&g, nv.clone(), 9, s, &["ax8860_matmul"], 5e-3);
     }
-    let bg = matmul_graph(&[3, 0, 256], &[3, 144, 256], &[3, 0, 144], true);
-    let rg = matmul_graph(&[2, 0, 256], &[256, 256], &[2, 0, 128], true);
+    let bg = matmul_graph(&[3, 0, 256], &[3, 144, 256], Some(&[3, 144, 256]));
+    let rg = matmul_graph(&[2, 0, 256], &[2, 128, 256], Some(&[256, 256]));
     let ks = "most=256 joined=2 bf16_buffers=2 bf16_ahead=1 buffers=2 ahead=1 \
               fp4_pass_in=512 fp8_pass_in=512 w4a8_buffers=2 w4a8_ahead=1 w4a8_pass_in=256 \
               out_ring=2 split_rows=2 dual_x=1";
@@ -124,7 +115,7 @@ fn quant_kernels_multiply() {
         }
     }
     let (bg5, kg) = (
-        matmul_graph(&[5, 0, 512], &[5, 128, 512], &[5, 0, 128], true),
+        matmul_graph(&[5, 0, 512], &[5, 128, 512], Some(&[5, 128, 512])),
         dense(16, 1536, 512, 0),
     );
     for form in ["bf16", "mxfp4p", "mxfp8p", "nvfp4p"] {
@@ -198,13 +189,27 @@ fn stitches_two_stages() {
 }
 
 #[test]
+fn mixes_rows() {
+    let d = [(Heads, 5), (Picks, 4), (Hidden, 300)].map(|(n, v)| Dim::fixed(n, v));
+    let m = Model::new([&[Dim::bounded(Rows, 8)], &d[..]].concat());
+    let ports = [floats([Rows, Heads, Picks]), floats([Rows, Picks, Hidden])];
+    let [a, r] = m.entry(EntryKind::Forward, ports);
+    let g = m.finish([(Role::Logits, &a.matmul_rows(&r.permute(&[0, 2, 1])))]);
+    for rows in [1, 5] {
+        check(&g, Pins::default(), rows, 1.0, &["ax8860_mix_rows"], 5e-5);
+        let pins = bf16_pins().outputs(BF16_FORM);
+        check(&g, pins, rows, 1.0, &["ax8860_mix_rows"], 1.2e-2);
+    }
+}
+
+#[test]
 fn gemm_multiplies_general() {
     let graphs = [
         dense(8, 21, 1, 0),
-        matmul_graph(&[0, 40], &[11, 40], &[0, 11], false),
-        matmul_graph(&[3, 0, 21], &[3, 11, 21], &[3, 0, 11], false),
-        matmul_graph(&[0, 21], &[0, 3, 5, 21], &[0, 3, 5], false),
-        matmul_graph(&[0, 4, 4], &[0, 128, 4], &[0, 4, 128], false),
+        matmul_graph(&[0, 40], &[11, 40], None),
+        matmul_graph(&[3, 0, 21], &[3, 11, 21], None),
+        matmul_graph(&[0, 21], &[0, 3, 5, 21], None),
+        matmul_graph(&[0, 4, 4], &[0, 128, 4], None),
     ];
     let mut bf = bf16_pins();
     bf.outputs = named("bf16").unwrap();
@@ -222,7 +227,7 @@ fn gemm_multiplies_general() {
         run(g, Pins::default(), "tile_k=16", &["ax8860_gemm"], 5e-5);
         run(g, bf.clone(), "tile_k=16", &["ax8860_gemm"], 1.2e-2);
     }
-    let sc = matmul_graph(&[0, 64], &[64, 64], &[0, 64], false);
+    let sc = matmul_graph(&[0, 64], &[64, 64], None);
     run(
         &sc,
         Pins::default(),
@@ -237,7 +242,7 @@ fn gemm_multiplies_general() {
         &["ax8860_gemm"],
         5e-5,
     );
-    let bm = matmul_graph(&[4, 0, 512], &[4, 128, 512], &[4, 0, 128], false);
+    let bm = matmul_graph(&[4, 0, 512], &[4, 128, 512], None);
     run(
         &bm,
         bf.clone(),

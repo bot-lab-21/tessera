@@ -1,0 +1,102 @@
+# Products with few inner elements: each output row is a weighted sum of whole rows of r.
+kernel mix_rows
+
+param n_cores = 1 in [1, 4]
+param batches = 1
+# Output rows of each batch.
+param m = 4
+# Rows of r in each batch.
+param k = 4
+param n = 64
+param fp32_a = 1 in [0, 1]
+param fp32_r = 1 in [0, 1]
+param fp32_out = 1 in [0, 1]
+# 1: the cores share the columns. 0: they share the batches.
+param by_columns = 0 in [0, 1]
+param tile_n = 512
+
+cores n_cores
+
+if fp32_a == 1 {
+    input a fp32[batches, m, k]
+} else {
+    input a bf16[batches, m, k]
+}
+if fp32_r == 1 {
+    input r fp32[batches, k, n]
+} else {
+    input r bf16[batches, k, n]
+}
+if fp32_out == 1 {
+    output out fp32[batches, m, n]
+} else {
+    output out bf16[batches, m, n]
+}
+
+const unity32 = teng.fp32(1.0)
+
+let units = min(4, m)
+let k_pad = div_ceil(k, 16) * 16
+let tiles = div_ceil(n, tile_n)
+let whole_b = by_columns * batches
+let b_start = (core * batches / cores) * (by_columns == 0)
+let b_own = ((core + 1) * batches / cores - b_start) * (by_columns == 0) + whole_b
+let t_start = (core * tiles / cores) * by_columns
+let t_end = ((core + 1) * tiles / cores) * by_columns + tiles * (by_columns == 0)
+
+def sums(acc, rows, parts) {
+    for t in 0..k {
+        for i in 0..m {
+            if t == 0 {
+                acc[i][:] = teng.mul(rows[t], parts[i..+1, t..+1]) on teng[i % units]
+            } else {
+                acc[i][:] = teng.mul_add(rows[t], parts[i..+1, t..+1], acc[i]) on teng[i % units]
+            }
+        }
+    }
+}
+
+for bi in 0..b_own {
+    let b = b_start + bi
+    for tile in t_start..t_end {
+        let c0 = tile * tile_n
+        let len = min(tile_n, n - c0)
+        let pad = div_ceil(len, 16) * 16
+        segment {
+            one32 = load unity32
+            buffer parts fp32[m, k_pad]
+            if fp32_a == 1 {
+                parts[:, ..k] = load a[b, :, :] on sdma[0]
+            } else {
+                buffer parts16 bf16[m, k_pad]
+                parts16[:, ..k] = load a[b, :, :] on sdma[0]
+                parts[:] = teng.mul(parts16, one32) on teng[0]
+            }
+            buffer rows[k] fp32[1, pad]
+            if fp32_r == 1 {
+                for t in 0..k {
+                    rows[t][:, ..len] = load r[b, t..+1, c0..+len] on sdma[t % 2]
+                }
+            } else {
+                buffer rows16[k] bf16[1, pad]
+                for t in 0..k {
+                    rows16[t][:, ..len] = load r[b, t..+1, c0..+len] on sdma[t % 2]
+                    rows[t][:] = teng.mul(rows16[t], one32) on teng[t % 4]
+                }
+            }
+            buffer acc[m] fp32[1, pad]
+            sums(acc, rows, parts)
+            if fp32_out == 1 {
+                for i in 0..m {
+                    out[b, i..+1, c0..+len] = store acc[i][:, ..len] on sdma[i % 2]
+                }
+            } else {
+                buffer acc16[m] bf16[1, pad]
+                for i in 0..m {
+                    acc16[i][:] = teng.mul(acc[i], one32) on teng[i % units]
+                    out[b, i..+1, c0..+len] = store acc16[i][:, ..len] on sdma[i % 2]
+                }
+            }
+        }
+    }
+}

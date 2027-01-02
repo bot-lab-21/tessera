@@ -3,6 +3,7 @@
 mod cost;
 mod gemm;
 mod matmul;
+mod mix_rows;
 pub mod monokernel;
 #[cfg(test)]
 mod ocm_test;

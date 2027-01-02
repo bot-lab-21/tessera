@@ -2700,6 +2700,7 @@ dependencies = [
  "tessera-lower",
  "tessera-sites",
  "tessera-testkit",
+ "tessera-trace",
 ]
 
 [[package]]
