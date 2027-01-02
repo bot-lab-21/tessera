@@ -1,5 +1,6 @@
 //! Compressed group indexer (`Op::GroupIndex`) rule for the NPU.
 
+use crate::BEAT_BYTES;
 use crate::rope_util::{ROPE_COMMON_AXK, core_split, exact_offset, swap_words, turn_words};
 use tessera_ax8860_axk::{
     AxKernel, Axk, Const, IDS_AXK, INT_MATH_AXK, KeptKernel, KeptOut, LACKS, fp32_flag,
@@ -23,38 +24,85 @@ const DIM_STEP: usize = 16;
 
 tessera_lower::knob_table! {
     kernel "ax8860_group_index" as GroupIndexTune;
+    // Compressed group products scored per tile.
     products = 4, knob 1..=64;
-    seg_picks = 8, knob 1..=1024;
-    seg_expand = 8, knob 1..=1024;
+    // Instruction buffer size in kilobytes.
+    prog_kb = 1536, knob 1..=7089;
+    // Minimum rows to split across cores.
     core_rows = 4, knob 1..=1024;
+    // Maximum cores for one launch.
     max_cores = 4, knob 1..=4;
 }
 
-/// Compiles `KERNEL` by halving `seg_picks`, `seg_expand`, and `products`.
+/// Converts a byte offset to a signed 32-bit word.
+fn word_i32(val: usize) -> Option<i32> {
+    i32::try_from(val).ok()
+}
+
+/// Builds the step-offset table for ragged key pooling.
+fn pool_step_words(ragged: bool, rows: usize, kv_row: usize, kg_row: usize) -> Option<Vec<i32>> {
+    if !ragged {
+        return Some(vec![0; 16]);
+    }
+    let mut out = vec![0i32; (rows + 1) * 8];
+    for r in 0..rows {
+        let base = r * 8;
+        out[base] = word_i32(r.checked_mul(4)?)?;
+        out[base + 1] = word_i32(r.checked_mul(kv_row)?)?;
+        out[base + 2] = word_i32(r.checked_mul(kg_row)?)?;
+        out[base + 6] = word_i32((r + 1).checked_mul(BEAT_BYTES)?)?;
+    }
+    out[rows * 8 + 7] = 1;
+    Some(out)
+}
+
+/// Builds the per-core row-offset table for candidate selection.
+fn pick_step_words(
+    n_cores: usize,
+    active: usize,
+    total_pick: usize,
+    strides: [usize; 3],
+) -> Option<(usize, Vec<i32>)> {
+    let mut max_p = 1usize;
+    for c in 0..n_cores {
+        let lo = c.min(active) * total_pick / active;
+        let hi = (c + 1).min(active) * total_pick / active;
+        max_p = max_p.max(hi - lo);
+    }
+    let [q_row, hw_row, out_row] = strides;
+    let mut out = vec![0i32; n_cores * (max_p + 1) * 8];
+    for c in 0..n_cores {
+        let tbl = c * (max_p + 1);
+        let lo = c.min(active) * total_pick / active;
+        let hi = (c + 1).min(active) * total_pick / active;
+        for p in 0..(hi - lo) {
+            let r = lo + p;
+            let at = (tbl + p) * 8;
+            out[at] = word_i32(r.checked_mul(q_row)?)?;
+            out[at + 1] = word_i32(r.checked_mul(hw_row)?)?;
+            out[at + 2] = word_i32(r.checked_mul(4)?)?;
+            out[at + 3] = word_i32(r.checked_mul(out_row)?)?;
+            out[at + 6] = word_i32((tbl + p + 1).checked_mul(BEAT_BYTES)?)?;
+        }
+        out[(tbl + (hi - lo)) * 8 + 7] = 1;
+    }
+    Some((max_p, out))
+}
+
+/// Compiles `KERNEL` across loop modes by halving `products`.
 fn compile_kernel(
     tree: &Tree,
     base: &[(&'static str, usize)],
     consts: &[(&'static str, Const)],
-    [max_sp, max_se, max_prods]: [usize; 3],
+    max_prods: usize,
+    modes: &[usize],
 ) -> Option<&'static str> {
-    let mut sp = max_sp.max(1);
-    loop {
-        let mut se = max_se.max(1);
-        loop {
-            let mut p = base.to_vec();
-            p.extend([("seg_picks", sp), ("seg_expand", se)]);
-            if let Some((text, _)) = KERNEL.largest_with(tree, &p, consts, "products", max_prods) {
-                return Some(text);
-            }
-            if se == 1 {
-                break;
-            }
-            se /= 2;
+    for &outer in modes {
+        let mut p = base.to_vec();
+        p.push(("loop_outer", outer));
+        if let Some((text, _)) = KERNEL.largest_with(tree, &p, consts, "products", max_prods) {
+            return Some(text);
         }
-        if sp == 1 {
-            break;
-        }
-        sp /= 2;
     }
     None
 }
@@ -131,6 +179,19 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     };
     let tune = GroupIndexTune::at(&tree.knobs, plan_target(tree, total_pick));
     let (active_cores, n_cores) = core_split(total_pick, tune.core_rows(), tune.max_cores());
+    let kv_row = site.dim.checked_mul(2 + 2 * flags[2])?;
+    let kg_row = site.dim.checked_mul(2 + 2 * flags[3])?;
+    let q_row = site
+        .heads
+        .checked_mul(site.dim)?
+        .checked_mul(2 + 2 * flags[0])?;
+    let hw_row = site.heads.checked_mul(2 + 2 * flags[1])?;
+    let out_row = (cfg.candidate_topk as usize).checked_mul(4)?;
+    let pool_words = pool_step_words(ragged, pool_rows, kv_row, kg_row)?;
+    let (max_passes, step_words) =
+        pick_step_words(n_cores, active_cores, total_pick, [q_row, hw_row, out_row])?;
+    let always_fit = (cfg.include_complete_cur && max_groups <= cfg.group_topk as usize)
+        || (!cfg.include_complete_cur && max_groups < cfg.group_topk as usize);
     let base = [
         ("n_cores", n_cores),
         ("active_cores", active_cores),
@@ -158,6 +219,8 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         ("fp32_ape", flags[4]),
         ("fp32_kn", flags[5]),
         ("fp32_grp", fgrp),
+        ("max_passes", max_passes),
+        ("prog_kb", tune.prog_kb()),
     ];
     let consts = [
         ("inv_dim", Const::Value(1.0 / site.dim as f32)),
@@ -167,14 +230,21 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
             Const::Words(turn_words(rope, rope, rope / 2, cfg.theta, false)),
         ),
         ("swap_words", Const::Words(swap_words(rope, rope, false))),
+        ("pool_words", Const::Words(pool_words)),
+        ("step_words", Const::Words(step_words)),
     ];
     let max_prods = max_groups
         .div_ceil(PRODUCT_GROUPS)
         .min(tune.products())
         .max(1);
-    let max_sp = tune.seg_picks().min((cfg.group_topk as usize).max(1));
-    let max_se = tune.seg_expand().min(cfg.group_topk as usize + 1);
-    let text = compile_kernel(tree, &base, &consts, [max_sp, max_se, max_prods])?;
+    let modes: &[usize] = if always_fit {
+        &[1]
+    } else if ragged {
+        &[0, 1]
+    } else {
+        &[0]
+    };
+    let text = compile_kernel(tree, &base, &consts, max_prods, modes)?;
     let commit_text = (keeping == Some(Keeping::Peeks)).then_some(text);
 
     let mut reads: Vec<Read> = site.reads.into_iter().map(Read::Node).collect();

@@ -164,7 +164,8 @@ fn run_rows(g: &Graph, pins: Pins, knob: &str, at: usize, steps: Steps) {
     p.device.knobs.parse(knob).unwrap();
     let w = vec![Tensor::f32(vec![32], vec![0.25; 32]); g.weights.len()];
     for &(sl, ps, acc, peek) in steps {
-        let sz = [(Seqs, 4), (Rows, sl.len() as u64), (Context, 16), (PEEK, 1)];
+        let c = ps.iter().max().map_or(16, |&v| (v as u64 + 16) & !15);
+        let sz = [(Seqs, 4), (Rows, sl.len() as u64), (Context, c), (PEEK, 1)];
         let mut x = p.inputs(&sz[..3]);
         (x[at], x[at + 1]) = (u32t(sl.to_vec()), u32t(ps.to_vec()));
         let (mut clean, mut bad) = (x.clone(), x.clone());
@@ -351,21 +352,23 @@ fn runs_rope_qsa_group() {
         heads: 2,
         dim: 32,
         seqs: 4,
-        max_rows: 16,
+        max_rows: 128,
         context: 128,
         ratio: 4,
         rope: 16,
-        group_topk: 2,
-        cand_topk: 8,
+        group_topk: 4,
+        cand_topk: 16,
     };
     let ggi = pre(group_step(&gs), 0, 7);
+    let (p0, p1): (Vec<u32>, Vec<u32>) = ((0..16).collect(), (16..32).collect());
     let rows: Steps = &[
         (&[0, 0, 0, 0, 0, 1, 1, 1], &[0, 1, 2, 3, 4, 0, 1, 2], 5, 0),
         (&[0; 4], &[5, 6, 7, 8], 1, 1),
         (&[0, 0, 0, 1], &[6, 7, 8, 0], 3, 0),
-        (&[1; 8], &[0, 1, 2, 3, 4, 5, 6, 7], 8, 0),
+        (&[1; 16], &p0, 16, 0),
+        (&[1; 16], &p1, 16, 0),
     ];
-    let k = "ax8860_group_index:max_cores=3";
+    let k = "ax8860_group_index:max_cores=4";
     run_rows(&ggi, Pins::default(), k, 6, rows);
     let ds = [d(Seqs, 2), d(Context, 16), d(Heads, 2), d(HeadDim, 32)];
     let mf = Model::new([&ds[..], &[d(KvHeads, 4), d(Picks, 2)]].concat());
@@ -380,9 +383,15 @@ fn runs_rope_qsa_group() {
     let mut xgf = pf.inputs(&[]);
     xgf[6] = Tensor::u32(vec![2, 16], (0..16u32).chain(0..16u32).collect());
     pf.step(&[], &xgf, &["ax8860_group_index"]);
-    (gs.heads, gs.dim, gs.seqs, gs.context) = (16, 64, 1, 1024);
-    (gs.ratio, gs.group_topk, gs.cand_topk) = (8, 8, 64);
-    assert!(lo(&group_step(&gs), &s3(1, 1, 256), &dev));
+    (gs.group_topk, gs.cand_topk) = (32, 128);
+    let (gf, p32): (_, Vec<u32>) = (group_step(&gs), (0..32).collect());
+    run_rows(&gf, Pins::default(), k, 6, &[(&[0; 32], &p32, 32, 0)]);
+    (gs.heads, gs.dim, gs.seqs, gs.context) = (16, 128, 1, 4096);
+    (gs.rope, gs.group_topk, gs.cand_topk) = (64, 513, 2052);
+    let (glg, ms) = (group_step(&gs), [1, 16, 32, 64, 128]);
+    for c in [1024, 2048, 4096] {
+        assert!(ms.iter().all(|&m| lo(&glg, &s3(1, m, c), &dev)));
+    }
     dev.kept = kept::named("paged").unwrap();
     assert!(!lo(&ggi, &s3(2, 2, 32), &dev) && !lo(&gq, &s3(2, 2, 16), &dev));
 }
