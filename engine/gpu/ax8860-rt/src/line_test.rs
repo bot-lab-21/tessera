@@ -108,9 +108,10 @@ fn joined_graphs_wait() {
         check(b, 1.0);
     }
     line.start().unwrap();
-    line.next().unwrap();
+    line.wait().unwrap();
+    driver.write_now(b, &fill(2.0)).unwrap();
     line.cancel().unwrap();
     line.start().unwrap();
     line.wait().unwrap();
-    check(b, 8.0);
+    check(b, 1.0);
 }

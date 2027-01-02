@@ -180,6 +180,10 @@ impl ShotModel {
             cores,
         })
     }
+
+    fn done_bytes(&self) -> usize {
+        self.cores * self.commands.words as usize * size_of::<u32>()
+    }
 }
 
 /// Self-resetting single-shot resident chain for stream-enqueued replay.
@@ -277,7 +281,7 @@ impl Stops for Shot {
 
     fn is_at(&self, stop: usize) -> Result<bool, String> {
         let words = self.model.commands.words as usize;
-        let mut bytes = vec![0; self.model.cores * words * size_of::<u32>()];
+        let mut bytes = vec![0; self.model.done_bytes()];
         self.driver.read_now(self.done, &mut bytes)?;
         let done: Vec<u32> = bytes
             .as_chunks()
@@ -309,6 +313,11 @@ impl Stops for Shot {
                 self.driver.check_span_id(ptr, sz, id)?;
             }
             self.checked_gen.store(cur, Ordering::Release);
+        }
+        if !self.starts.is_empty() {
+            // The launch before can have the same stop.
+            let none = vec![0; self.model.done_bytes()];
+            self.driver.write_now(self.done, &none)?;
         }
         self.driver.enqueue_now(
             &self.model.kernel,
