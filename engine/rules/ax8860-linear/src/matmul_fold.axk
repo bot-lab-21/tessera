@@ -1,4 +1,4 @@
-# Planar matmul with few outputs: 1=mxfp4p, 2=mxfp8p, 3=nvfp4p
+# Planar matmul for few rows: 1=mxfp4p, 2=mxfp8p, 3=nvfp4p
 kernel matmul_fold
 
 param n_cores = 4 in [1, 4]
@@ -10,11 +10,18 @@ param format = 3 in 1..=3
 param fp32_inputs = 0 in [0, 1]
 param fp32_results = 0 in [0, 1]
 param rows = 1 in 1..=1024
-# Parts of the inputs. Each uses its own outputs of a product.
-param fold = 2 in [1, 2, 4, 8]
-param pass_in = 1024
 # Products of one core. Each has its own outputs.
 param products = 1
+# Input parts of the last product. Each has its own outputs.
+param fold = 2 in [1, 2, 4, 8]
+param pass_in = 1024
+# Short passes at the end, and their inputs.
+param tails = 0
+param tail_in = 256
+# Most passes in OCM.
+param buffers = 8
+# 1 if one load has all codes of a product.
+param whole = 0 in [0, 1]
 
 include "constants"
 
@@ -25,24 +32,37 @@ let header = 128 * (format > 1)
 let share = div_ceil(outputs, 16 * cores) * 16
 let first = core * share
 let own = min(share, outputs - first)
+let last = products - 1
 let lanes = 128 / fold
-# Outputs of each product, but not of the last one.
-let step = div_ceil(share, 16 * products) * 16
 let part = inputs / fold
-let passes = div_ceil(part, pass_in)
-let max_pass = min(pass_in, part)
+let tail = tails * tail_in
+let full_passes = div_ceil(inputs, pass_in)
+# Passes of the product with parts, which runs first.
+let part_passes = div_ceil(part - tail * (last == 0), pass_in) + tails * (last == 0)
+let end_passes = div_ceil(inputs - tail, pass_in) + tails
+let passes = part_passes + (last > 0) * (full_passes * (last - 1) + end_passes)
+let max_pass = min(pass_in, inputs)
 let min_t = 16 * (format < 3) + 32 * (format == 3)
 let s_cap = max(min_t, max_pass / group)
-# Columns of the scales. The last pass can read more than it has.
-let ls_cap = max(part / group, (passes - 1) * (pass_in / group) + min_t)
+# A short pass reads more columns than it has.
+let ls_cap = inputs / group + min_t
 let p_scale_bytes = 128 * (format != 2) + 512 * (format == 2)
-let code_row = inputs / 2 * (format != 2) + inputs * (format == 2)
+let nibbles = 1 + (format == 2)
+let code_row = inputs / 2 * nibbles
 let scale_row = inputs / group
+let slots = min(buffers, passes)
+# Products in OCM.
+let held = min(products, div_ceil(slots, full_passes) + 1)
+let code_slots = slots * (whole == 0) + held * whole
+let code_cols = max_pass * (whole == 0) + inputs / (1 + (fold - 1) * (last == 0)) * whole
+# Sums must not delay the scales of later passes.
+let sum_units = passes > 4
 
 assert outputs > share * (cores - 1), "each core must have outputs"
-assert step <= lanes, "a part needs its own outputs"
-assert own > step * (products - 1), "each product must have outputs"
+assert share > 128 * last && share <= 128 * last + lanes, "the products must fit the outputs"
 assert part * fold == inputs && part % 64 == 0, "parts must be equal"
+assert part > tail && tail_in <= pass_in, "the short passes must fit"
+assert slots > 1 || passes == 1, "a sum needs two passes"
 
 if fp32_inputs == 1 {
     input a fp32[batch, inputs]
@@ -59,37 +79,14 @@ const unity32 = teng.fp32(1.0)
 
 include "quant_parts.axk"
 
-# Loads all inputs of `n` outputs.
-def load_parts(to, scales, codes_at, scales_at, from, n) {
-    # Parts that load together use different DRAM channels.
-    let halves = 1 + (fold == 1)
-    let half = part / halves
-    for f in 0..fold {
+# Parts that load together use different SDMA units.
+def load_parts(to, lines, parts, n, size, unit) {
+    let halves = 1 + (whole && parts == 1)
+    let half = size / halves
+    for f in 0..parts {
         for h in 0..halves {
-            let unit = (f + h + 1) % 2
-            to[f, ..n, half * h..+half] = load codes_at[from..+n, f, half * h..+half] on sdma[unit]
-            let line = half / group
-            scales[f, ..n, line * h..+line] = load scales_at[from..+n, f, line * h..+line] on sdma[unit]
+            to[f, ..n, half * h..+half] = load lines[..n, f, half * h..+half] on sdma[(unit + f + h) % 2]
         }
-    }
-}
-
-def multiply(x, sums, weights, scales, tbl, one32, turn) {
-    let t_rows = s_cap * (1 + (format < 3))
-    buffer turned[passes] fp8[t_rows, 128]
-    buffer params[passes] u8[512 + p_scale_bytes * (max_pass / group)]
-    let long_cols = 4 * s_cap * (format < 3) + 4 * (format == 3)
-    buffer long[passes] fp4[128, long_cols]
-    let pack_rows = s_cap * (format == 1) + (format != 1)
-    buffer packed[passes] u8[pack_rows, 128, 1]
-    let wide_rows = (max_pass / group) * (format == 2) + (format != 2)
-    buffer wide_s[passes] fp32[wide_rows, 128]
-    for p in 0..passes {
-        let of = pass_in * p
-        let line = min(pass_in, part - of)
-        let s_line = line / group
-        prep_scales(scales, long[p], turned[p], packed[p], wide_s[p], params[p], tbl, one32, of / group, s_line, max(min_t, s_line), (p + turn) % 4)
-        run_conv(sums[p], x[:, of..+line], weights[:, of..+line], params[p][..512 + p_scale_bytes * s_line], sums[p], 0, 1, (p + turn) % 4)
     }
 }
 
@@ -122,45 +119,99 @@ for block in 0..div_ceil(batch, rows) {
         } else {
             x[:] = load a[row..+count, :] on sdma[0]
         }
-        let xs = bf16[count * fold, part] of x
-        let codes_bytes = header..+stored_outputs * code_row
-        let scales_at = u8[stored_outputs, fold, part / group] of w[header + stored_outputs * code_row..+stored_outputs * scale_row]
-        for j in 0..products {
-            let from = first + step * j
-            let n = min(step, own - step * j)
-            buffer sums[passes] fp32[count * fold, 128]
-            buffer scales u8[128, ls_cap]
-            let by_part = u8[fold, lanes, ls_cap] of scales
-            if format == 2 {
-                buffer weights fp8[128, part]
-                load_parts(fp8[fold, lanes, part] of weights, by_part, fp8[stored_outputs, fold, part] of w[codes_bytes], scales_at, from, n)
-                multiply(xs, sums, weights, scales, tbl, one32, j * passes)
-            } else {
-                buffer weights fp4[128, part]
-                load_parts(fp4[fold, lanes, part] of weights, by_part, fp4[stored_outputs, fold, part] of w[codes_bytes], scales_at, from, n)
-                multiply(xs, sums, weights, scales, tbl, one32, j * passes)
+        buffer weights[code_slots] u8[128, code_cols / 2 * nibbles]
+        buffer scales[held] u8[128, ls_cap]
+        buffer long[slots] fp4[128, 4 * s_cap * (format < 3) + 4 * (format == 3)]
+        buffer turned[slots] fp8[s_cap * (1 + (format < 3)), 128]
+        buffer packed[slots] u8[s_cap * (format == 1) + (format != 1), 128, 1]
+        buffer wide_s[slots] fp32[(max_pass / group) * (format == 2) + (format != 2), 128]
+        buffer params[slots] u8[512 + p_scale_bytes * (max_pass / group)]
+        buffer pieces[slots] fp32[count * fold, 128]
+        buffer sums[held] fp32[count * fold, 128]
+        buffer results[products] u8[count, 256 * (1 + fp32_results)]
+        for t in 0..products {
+            let j = (t + last) % products
+            # The last core can have fewer products.
+            if own > 128 * j {
+                let parts = (fold - 1) * (j == last) + 1
+                let width = 128 / parts
+                let depth = inputs / parts
+                let from = first + 128 * j
+                let n = min(width, own - 128 * j)
+                let xs = bf16[count * parts, depth] of x
+                let codes_at = u8[stored_outputs, parts, depth / 2 * nibbles] of w[header..+stored_outputs * code_row]
+                let scales_at = u8[stored_outputs, parts, depth / group] of w[header + stored_outputs * code_row..+stored_outputs * scale_row]
+                let scale_to = u8[parts, width, ls_cap] of scales[t % held]
+                let total = sums[t % held][..count * parts, :]
+                let ends = tails * (t == last)
+                let long_in = depth - tail_in * ends
+                let long_passes = div_ceil(long_in, pass_in)
+                let before = (t > 0) * (part_passes + full_passes * (t - 1))
+                for p in 0..long_passes + ends {
+                    let g = before + p
+                    let s = g % slots
+                    let short = p >= long_passes
+                    let of = pass_in * p * (short == 0) + (long_in + tail_in * (p - long_passes)) * short
+                    let line = min(pass_in, long_in - of) * (short == 0) + tail_in * short
+                    let s_line = line / group
+                    let c = s * (whole == 0) + t % held * whole
+                    let code_to = u8[parts, width, code_cols / 2 * nibbles] of weights[c]
+                    # MXFP4 scales need more time than one load.
+                    if p == 0 && format == 1 {
+                        load_parts(scale_to, scales_at[from..+n, :, :], parts, n, depth / group, j)
+                    }
+                    if whole == 0 {
+                        let size = line / 2 * nibbles
+                        load_parts(code_to, codes_at[from..+n, :, of / 2 * nibbles..+size], parts, n, size, g)
+                    }
+                    if whole == 1 && p == 0 {
+                        load_parts(code_to, codes_at[from..+n, :, :], parts, n, depth / 2 * nibbles, t)
+                    }
+                    if p == 0 && format != 1 {
+                        load_parts(scale_to, scales_at[from..+n, :, :], parts, n, depth / group, j)
+                    }
+                    prep_scales(scales[t % held], long[s], turned[s], packed[s], wide_s[s], params[s], tbl, one32, of / group, s_line, max(min_t, s_line), g % (4 - sum_units) + sum_units)
+                    let to = pieces[s][..count * parts, :]
+                    let prms = params[s][..512 + p_scale_bytes * s_line]
+                    if format == 2 {
+                        let codes = fp8[128, code_cols] of weights[c]
+                        run_conv(to, xs[:, of..+line], codes[:, of * whole..+line], prms, to, 0, 1, g % 4)
+                    } else {
+                        let codes = fp4[128, code_cols] of weights[c]
+                        run_conv(to, xs[:, of..+line], codes[:, of * whole..+line], prms, to, 0, 1, g % 4)
+                    }
+                    if long_passes + ends == 1 {
+                        total[:] = teng.mul(to, one32) on teng[0]
+                    }
+                    if p == 1 {
+                        total[:] = teng.add(pieces[(g - 1) % slots][..count * parts, :], to) on teng[0]
+                    }
+                    if p > 1 {
+                        total[:] = teng.add(total, to) on teng[0]
+                    }
+                }
+                let of_part = fp32[count, parts, 128] of total
+                let all = of_part[:, 0, :]
+                for f in 1..parts {
+                    all[:, ..width] = teng.add(all[:, ..width], of_part[:, f, width * f..+width]) on teng[0]
+                }
+                if fp32_results == 1 {
+                    finish(fp32[count, 128] of results[j], all, ts, one32)
+                } else {
+                    finish(bf16[count, 128] of results[j], all, ts, one32)
+                }
             }
-            for p in 1..passes {
-                sums[0][:] = teng.add(sums[0], sums[p]) on teng[0]
-            }
-            let of_part = fp32[count, fold, 128] of sums[0]
-            buffer total fp32[count, lanes]
-            if fold == 1 {
-                total[:] = teng.mul(of_part[:, 0, :], one32) on teng[0]
-            } else {
-                total[:] = teng.add(of_part[:, 0, ..lanes], of_part[:, 1, lanes..+lanes]) on teng[0]
-            }
-            for f in 2..fold {
-                total[:] = teng.add(total, of_part[:, f, lanes * f..+lanes]) on teng[0]
-            }
+        }
+        # Stores come last: they must not delay the loads.
+        for j in 0..div_ceil(own, 128) {
+            let from = first + 128 * j
+            let n = min(128, own - 128 * j)
             if fp32_results == 1 {
-                buffer y fp32[count, lanes]
-                finish(y, total, ts, one32)
-                out[row..+count, from..+n] = store y[:, ..n] on sdma[0]
+                let y = fp32[count, 128] of results[j]
+                out[row..+count, from..+n] = store y[:, ..n] on sdma[j % 2]
             } else {
-                buffer y bf16[count, lanes]
-                finish(y, total, ts, one32)
-                out[row..+count, from..+n] = store y[:, ..n] on sdma[0]
+                let y = bf16[count, 128] of results[j]
+                out[row..+count, from..+n] = store y[:, ..n] on sdma[j % 2]
             }
         }
     }

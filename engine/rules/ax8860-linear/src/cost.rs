@@ -8,13 +8,15 @@ pub(crate) const DRAM_PERIOD: usize = 4096;
 /// Bytes per DRAM channel stripe.
 const DRAM_CHANNEL_BYTES: usize = 512;
 /// Number of DRAM channels.
-const DRAM_CHANNELS: usize = DRAM_PERIOD / DRAM_CHANNEL_BYTES;
+pub(crate) const DRAM_CHANNELS: usize = DRAM_PERIOD / DRAM_CHANNEL_BYTES;
 /// Bytes of one OCM beat.
 pub(crate) const BEAT_BYTES: usize = 32;
 /// Total OCM tensor capacity per core in bytes (`OCM_END - OCM_START`).
 pub(crate) const OCM_BYTES: usize = 0x70_0000 - 0x65c00;
+/// OCM bytes per core for large tensors.
+pub(crate) const OCM_MAIN: usize = 0x6f_8000 - 0x65c00;
 /// Main OCM tensor budget leaving margin before probing is needed.
-pub(crate) const OCM_SAFE: usize = 0x6f_8000 - 0x65c00 - 0x1_0000;
+pub(crate) const OCM_SAFE: usize = OCM_MAIN - 0x1_0000;
 
 /// Hardware constants of the device model.
 #[derive(Clone, Copy)]
@@ -35,10 +37,19 @@ pub(crate) struct SimCost {
     pub unit_latency: f64,
     /// Cycles per segment microcode fetch (`idma_latency`).
     pub idma_latency: f64,
+    /// Microcode bytes that load in one cycle.
+    pub idma_bytes: f64,
     /// Cycles per CONV pass microcode fetch.
     pub idma_pass_cycles: f64,
     /// Compute-to-weight-load ratio where channel pairing fades.
     pub pair_ratio: f64,
+}
+
+impl SimCost {
+    /// DRAM bytes per cycle of each core.
+    pub(crate) fn core_rate(&self, cores: usize) -> f64 {
+        (self.dram_bytes / cores as f64).min(2.0 * self.sdma_port_bytes)
+    }
 }
 
 pub(crate) const SIM_COST: SimCost = SimCost {
@@ -50,50 +61,49 @@ pub(crate) const SIM_COST: SimCost = SimCost {
     conv_latency: Costs::MAIX2027.conv_latency,
     unit_latency: Costs::MAIX2027.unit,
     idma_latency: Costs::MAIX2027.idma_latency,
+    idma_bytes: Costs::MAIX2027.idma_bytes,
     idma_pass_cycles: 15.0,
     pair_ratio: 1.5,
 };
 
-/// 8-channel DRAM conflict factor for a strided load pair.
-pub(crate) fn channel_factor(
-    stride: usize,
-    of: usize,
-    line: usize,
-    next: Option<(usize, usize)>,
-) -> f64 {
-    if line == 0 || line >= stride {
+/// Mean bytes that one line puts on each channel.
+pub(crate) fn channel_bytes(stride: usize, of: usize, line: usize) -> [f64; DRAM_CHANNELS] {
+    let mut hits = [0.0f64; DRAM_CHANNELS];
+    let step = (stride / DRAM_CHANNEL_BYTES) % DRAM_CHANNELS;
+    let starts = if step == 0 {
+        1
+    } else {
+        let (mut a, mut b) = (step, DRAM_CHANNELS);
+        while b != 0 {
+            (a, b) = (b, a % b);
+        }
+        DRAM_CHANNELS / a
+    };
+    let mut first = of % DRAM_PERIOD;
+    for _ in 0..starts {
+        let (mut pos, mut rest) = (first, line);
+        while rest > 0 {
+            let channel = (pos / DRAM_CHANNEL_BYTES) % DRAM_CHANNELS;
+            let take = rest.min(DRAM_CHANNEL_BYTES - (pos % DRAM_CHANNEL_BYTES));
+            hits[channel] += take as f64 / starts as f64;
+            pos += take;
+            rest -= take;
+        }
+        first = (first + stride) % DRAM_PERIOD;
+    }
+    hits
+}
+
+/// DRAM conflict factor for loads with these offsets and sizes.
+pub(crate) fn channel_factor(stride: usize, loads: &[(usize, usize)]) -> f64 {
+    if loads.iter().all(|&(_, line)| line == 0 || line >= stride) {
         return 1.0;
     }
     let mut hits = [0.0f64; DRAM_CHANNELS];
-    let mut add_load = |base_of: usize, len: usize| {
-        // Sum channel hits over the 4096-byte interleave period.
-        let step = (stride / DRAM_CHANNEL_BYTES) % DRAM_CHANNELS;
-        let starts = if step == 0 {
-            1
-        } else {
-            let (mut a, mut b) = (step, DRAM_CHANNELS);
-            while b != 0 {
-                (a, b) = (b, a % b);
-            }
-            DRAM_CHANNELS / a
-        };
-        let mut s = base_of % DRAM_PERIOD;
-        for _ in 0..starts {
-            let mut rem = len;
-            let mut pos = s;
-            while rem > 0 {
-                let ch = (pos / DRAM_CHANNEL_BYTES) % DRAM_CHANNELS;
-                let take = rem.min(DRAM_CHANNEL_BYTES - (pos % DRAM_CHANNEL_BYTES));
-                hits[ch] += take as f64 / starts as f64;
-                pos += take;
-                rem -= take;
-            }
-            s = (s + stride) % DRAM_PERIOD;
+    for &(of, line) in loads {
+        for (sum, bytes) in hits.iter_mut().zip(channel_bytes(stride, of, line)) {
+            *sum += bytes;
         }
-    };
-    add_load(of, line);
-    if let Some((of2, len2)) = next {
-        add_load(of2, len2);
     }
     let sum: f64 = hits.iter().sum();
     let max = hits.iter().copied().fold(0.0f64, f64::max);
@@ -102,6 +112,11 @@ pub(crate) fn channel_factor(
     } else {
         (max / (sum / DRAM_CHANNELS as f64)).clamp(1.0, DRAM_CHANNELS as f64)
     }
+}
+
+/// DRAM time of `lines` lines in bytes.
+pub(crate) fn line_bytes(sim: &SimCost, lines: usize, line: usize) -> f64 {
+    lines as f64 * (line as f64 + sim.dram_line_gap).max(sim.dram_line_least)
 }
 
 /// Effective DRAM bytes of one 2D transfer.
@@ -119,8 +134,8 @@ pub(crate) fn transfer_bytes(
     if line >= stride {
         (rows * line) as f64
     } else {
-        let stretch = channel_factor(stride, of, line, next);
-        rows as f64 * (line as f64 + sim.dram_line_gap).max(sim.dram_line_least) * stretch
+        let pair = [(of, line), next.unwrap_or_default()];
+        line_bytes(sim, rows, line) * channel_factor(stride, &pair)
     }
 }
 
@@ -400,8 +415,7 @@ impl CostCtx {
         let loads = parts.div_ceil(joined);
         let code_row = self.code_row();
         let group = self.scale_group();
-        let bw_dual = (2.0 * self.sim.sdma_port_bytes * self.cores as f64).min(self.sim.dram_bytes)
-            / self.cores as f64;
+        let bw_dual = self.sim.core_rate(self.cores);
         let bw_single = self.sim.sdma_port_bytes;
         let steps = prods_seg * loads;
         let dual = steps >= 2 && ahead >= 2;
@@ -552,12 +566,17 @@ impl CostCtx {
         (conv_total.max(teng_total) + x_prep, one_tail)
     }
 
+    /// Least `score` of plans with `rows`.
+    pub(crate) fn least_score(&self, rows: usize) -> f64 {
+        let jobs = self.m.div_ceil(rows) * self.products;
+        (jobs * self.job_outputs * self.code_row()) as f64 / self.sim.core_rate(self.cores)
+    }
+
     pub(crate) fn score(&self, p: PlanCfg) -> f64 {
         let (pass_in, rows, joined, each, bufs, ahead, k_splits) = (
             p.pass_in, p.rows, p.joined, p.each, p.bufs, p.ahead, p.k_splits,
         );
-        let bw = (2.0 * self.sim.sdma_port_bytes * self.cores as f64).min(self.sim.dram_bytes)
-            / self.cores as f64;
+        let bw = self.sim.core_rate(self.cores);
         let bw_single = self.sim.sdma_port_bytes;
         let weight_loads = self.m.div_ceil(rows);
         let turns = self.products.div_ceil(each);

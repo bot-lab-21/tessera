@@ -91,8 +91,8 @@ fn quant_kernels_multiply() {
             check(&cg, pins.clone(), m, 1.0, &["ax8860_matmul"; 2], lim);
         }
         let few = [(9, 32, 4), (9, 576, 144), (9, 1600, 128), (9, 512, 400)];
-        for (m, k, n) in few.into_iter().chain([(1, 4096, 200), (3, 4096, 20)]) {
-            let k = if f == "mxfp8p" || k > 1600 { k } else { 512 };
+        for (m, k, n) in few {
+            let k = if f == "mxfp8p" { k } else { 512 };
             check(
                 &dense(64, k, n, 0),
                 pins.clone(),
@@ -151,6 +151,35 @@ fn quant_kernels_multiply() {
         &["ax8860_matmul"],
         2.5e-2,
     );
+}
+
+#[test]
+fn few_row_kernels_multiply() {
+    // The last core has one product, the others two.
+    let uneven = "fold=4 tails=2 tail_in=128 buffers=2 whole=0";
+    for form in ["mxfp4p", "mxfp8p", "nvfp4p"] {
+        let wide = Pins::all(named(form).unwrap());
+        let pins = wide.clone().activations(BF16_FORM);
+        for (pins, m, k, n, kv) in [
+            (&pins, 1, 2048, 600, uneven),
+            (&wide, 3, 1024, 1400, "fold=1 buffers=3"),
+            (&pins, 5, 2048, 60, "fold=8 whole=1"),
+            (&wide, 2, 2048, 200, "fold=2 whole=0"),
+        ] {
+            let g = dense(64, k, n, 0);
+            let mut p = Parity::new(&g, pins.clone());
+            for k in ["max_rows=3", "folds=2"] {
+                let knob = format!("ax8860_matmul:{k}");
+                p.device.knobs.parse(&knob).unwrap();
+            }
+            for k in kv.split_whitespace() {
+                let knob = format!("maix2027_matmul_fold:{k}");
+                p.device.knobs.parse(&knob).unwrap();
+            }
+            let x = p.inputs(&[(Rows, m)]);
+            assert!(p.step(&[(Rows, m)], &x, &["ax8860_matmul"]) < 5e-3);
+        }
+    }
 }
 
 #[test]

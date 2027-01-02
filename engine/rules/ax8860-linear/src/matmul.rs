@@ -1,6 +1,7 @@
 //! AX8860P matmul lowering rule for BF16 and planar quantized weights.
 
 use crate::cost::{CostCtx, PlanCfg, SIM_COST, SimCost};
+use crate::folds;
 use tessera_ax8860_axk::{AxKernel, Axk, Const, LACKS, is_bf16};
 use tessera_graph::{Op, View};
 use tessera_lower::form::Load as Stored;
@@ -10,17 +11,15 @@ use tessera_sites::Matmul;
 const SRC_BF16: &str = include_str!("matmul_bf16.axk");
 const SRC_QUANT: &str = include_str!("matmul_quant.axk");
 const SRC_W4A8: &str = include_str!("matmul_w4a8.axk");
-const SRC_FOLD: &str = include_str!("matmul_fold.axk");
 /// Parts of the planar kernels.
 pub(crate) const QUANT_PARTS: (&str, &str) = ("quant_parts.axk", include_str!("quant_parts.axk"));
 
 static KERNEL_BF16: Axk = Axk::new(SRC_BF16);
 static KERNEL_QUANT: Axk = Axk::including(SRC_QUANT, &[QUANT_PARTS]);
-static KERNEL_FOLD: Axk = Axk::including(SRC_FOLD, &[QUANT_PARTS]);
 static KERNEL_W4A8: Axk = Axk::new(SRC_W4A8);
 
 /// Output alignment in elements.
-const STEP: usize = 16;
+pub(crate) const STEP: usize = 16;
 /// Outputs of one CONV product on a core.
 pub(crate) const JOB_OUTPUTS: usize = 128;
 /// Largest BF16 inputs per CONV pass.
@@ -29,12 +28,10 @@ const BF16_MAX_PASS: usize = 384;
 const FP8_MAX_PASS: usize = 768;
 /// Largest 4-bit inputs per CONV pass.
 const FP4_MAX_PASS: usize = 1536;
-/// Inputs of a part are multiples of this.
-const FOLD_STEP: usize = 64;
 /// Largest row count in the CONV batch field.
-const MAX_ROWS: usize = 1 << 10;
+pub(crate) const MAX_ROWS: usize = 1 << 10;
 /// Number of parallel CONV engines per core.
-const CONV_UNITS: usize = 4;
+pub(crate) const CONV_UNITS: usize = 4;
 
 tessera_lower::knob_table! {
     kernel "ax8860_matmul" as MatmulTune;
@@ -84,8 +81,13 @@ tessera_lower::knob_table! {
     k_splits = 4, knob 1..=4;
     // Narrow products: 1 if they divide the outputs equally.
     narrow = 1, knob 0..=1;
-    // Most input parts of one product. 0: no such kernel.
-    folds = 8, knob 0..=8;
+    // Few-row kernels: 0 never, 1 if faster, 2 always.
+    folds = 1, knob 0..=2;
+    // Percent of the few-row time that other scores can have.
+    folds_sim_pct = 125, knob 100..=300;
+    // The same for unequal channels or more than `sure_rows`.
+    unsure_sim_pct = 150, knob 100..=300;
+    sure_rows = 16, knob 0..=1024;
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -151,6 +153,16 @@ impl Kind {
             Self::Mxfp8p => 32,
             Self::Mxfp4p | Self::Nvfp4p => 64,
             Self::W4a8p => 128,
+        }
+    }
+
+    /// Approximate microcode of a load, its scales, and a product.
+    pub(crate) fn code_bytes(self) -> (usize, usize, usize) {
+        match self {
+            Self::Bf16 => (200, 0, 410),
+            Self::Mxfp8p => (350, 870, 300),
+            Self::Mxfp4p => (350, 730, 290),
+            _ => (350, 320, 290),
         }
     }
 
@@ -222,14 +234,14 @@ impl Kind {
     }
 }
 
-struct Site {
+pub(crate) struct Site {
     x: T,
     w: T,
-    batches: usize,
-    m: usize,
-    n: usize,
-    stored_n: usize,
-    k: usize,
+    pub batches: usize,
+    pub m: usize,
+    pub n: usize,
+    pub stored_n: usize,
+    pub k: usize,
     w_form: &'static dyn Stored,
 }
 
@@ -453,7 +465,7 @@ fn fit_best(
                             continue;
                         }
                         let mut rows = cfg.max_rows;
-                        while rows > 0 {
+                        while rows > 0 && cost.least_score(rows) < limit_cost {
                             for &out_ring in rings {
                                 push_cand(PlanCfg {
                                     pass_in,
@@ -588,59 +600,13 @@ fn narrow_outputs(batches: usize, n: usize) -> Option<usize> {
     (uneven && outputs < JOB_OUTPUTS && n.div_ceil(outputs) >= 4).then_some(outputs)
 }
 
-/// Kernels with more input parts in one product.
-fn fold_kernels(
-    tree: &Tree,
-    kind: Kind,
-    site: &Site,
-    (fp32_inputs, fp32_results): (bool, bool),
-    tune: &MatmulTune,
-) -> Vec<(&'static str, usize)> {
-    let mut built = Vec::new();
-    let Some(format) = kind.quant_format() else {
-        return built;
-    };
-    let share = |cores: usize| site.n.div_ceil(STEP * cores) * STEP;
-    let cores = if site.n > share(4) * 3 { 4 } else { 1 };
-    let consts = [("scale_table", Const::Words(kind.scale_table()))];
-    for fold in [1, 2, 4, 8] {
-        let part = site.k / fold;
-        let products = (fold * share(cores)).div_ceil(JOB_OUTPUTS);
-        let most = if fold == 1 { CONV_UNITS } else { 1 };
-        let fits = site.batches == 1 && products <= most;
-        if fold > tune.folds() || !fits || !site.k.is_multiple_of(fold * FOLD_STEP) {
-            continue;
-        }
-        // One pass for each CONV unit, if possible.
-        let pass_in = part
-            .div_ceil(CONV_UNITS.div_ceil(products))
-            .next_multiple_of(FOLD_STEP)
-            .clamp(kind.min_pass(), kind.pass_inputs(tune));
-        let params = [
-            ("n_cores", cores),
-            ("batch", site.m),
-            ("inputs", site.k),
-            ("outputs", site.n),
-            ("stored_outputs", site.stored_n),
-            ("format", format),
-            ("fp32_inputs", usize::from(fp32_inputs)),
-            ("fp32_results", usize::from(fp32_results)),
-            ("fold", fold),
-            ("pass_in", pass_in),
-            ("products", products),
-        ];
-        let rows = site.m.min(tune.max_rows()).min(MAX_ROWS / fold);
-        built.extend(KERNEL_FOLD.largest_with(tree, &params, &consts, "rows", rows));
-    }
-    built
-}
-
 fn build_kernels(
     tree: &Tree,
     kind: Kind,
     site: &Site,
     (fp32_inputs, fp32_results): (bool, bool),
     tune: &MatmulTune,
+    limit: f64,
 ) -> Vec<(&'static str, usize)> {
     let (kernel, want_bufs, want_ahead) = match kind {
         Kind::Bf16 => (
@@ -746,9 +712,11 @@ fn build_kernels(
             seg_cycles: tune.seg_cycles() as f64,
             load_cycles: tune.load_cycles() as f64,
         };
+        // A score counts all outputs of the last product.
+        let limit = limit * (out_prods * job_outputs) as f64 / site.n as f64;
         let limit = scored
             .first()
-            .map_or(f64::INFINITY, |&(s, _, _)| s * margin);
+            .map_or(limit, |&(s, _, _)| limit.min(s * margin));
         if let Some(cand) = fit_best(tree, &base, &cfg, &cost, limit) {
             scored.push(cand);
         }
@@ -778,38 +746,54 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let fp32_results = !is_bf16(out_form)?;
     let tune = MatmulTune::at(&tree.knobs, plan_target(tree, site.batches * site.m));
     let fp32 = (fp32_inputs, fp32_results);
-    let mut built = build_kernels(tree, kind, &site, fp32, &tune);
-    built.extend(fold_kernels(tree, kind, &site, fp32, &tune));
-    if built.is_empty() {
-        return None;
-    }
     let total_m = site.batches * site.m;
-    let make = |(text, rows)| {
-        let kernel = AxKernel {
-            name: kind.name(),
-            text,
-            sizes: vec![site.batches, site.m, site.n, site.k, rows],
-            work: total_m * site.n * site.k,
-            reads: vec![x_form, site.w_form],
-            writes: vec![out_form],
-        };
-        let cycles = if built.len() > 1 {
-            kernel.load(total_m).map_or(f64::INFINITY, |l| l.trip.float)
-        } else {
-            0.0
-        };
-        (
-            cycles,
-            Draft::new(kernel, [site.x, site.w], total_m * site.n),
-        )
+    let work = total_m * site.n;
+    let kernel = |text, rows| AxKernel {
+        name: kind.name(),
+        text,
+        sizes: vec![site.batches, site.m, site.n, site.k, rows],
+        work: work * site.k,
+        reads: vec![x_form, site.w_form],
+        writes: vec![out_form],
     };
-    let draft = built
-        .iter()
-        .copied()
-        .map(make)
-        .min_by(|a, b| a.0.total_cmp(&b.0))?
-        .1;
-    Some(vec![draft])
+    let time = |text, rows| {
+        let load = kernel(text, rows).load(total_m);
+        load.map_or(f64::INFINITY, |l| l.trip.float)
+    };
+    let limits = folds::Limits {
+        pass_in: kind.pass_inputs(&tune),
+        rows: tune.max_rows(),
+    };
+    let few = if tune.folds() > 0 {
+        folds::best(tree, kind, &site, fp32, &limits, &time)
+    } else {
+        None
+    };
+    // The fastest kernel bounds the score of the others.
+    let mut limit = f64::INFINITY;
+    let mut built = Vec::new();
+    if let Some((cycles, text, rows)) = few {
+        let unsure = site.m > tune.sure_rows() || folds::uneven_channels(kind, site.k);
+        let percent = if unsure {
+            tune.unsure_sim_pct()
+        } else {
+            tune.folds_sim_pct()
+        };
+        limit = cycles * percent as f64 / 100.0;
+        built.push((text, rows));
+    }
+    if built.is_empty() || tune.folds() != 2 {
+        built.extend(build_kernels(tree, kind, &site, fp32, &tune, limit));
+    }
+    let compare = built.len() > 1;
+    let make = |(text, rows)| {
+        let cycles = if compare { time(text, rows) } else { 0.0 };
+        let draft = Draft::new(kernel(text, rows), [site.x, site.w], work);
+        (cycles, draft)
+    };
+    let drafts = built.into_iter().map(make);
+    let best = drafts.min_by(|a, b| a.0.total_cmp(&b.0))?;
+    Some(vec![best.1])
 }
 
 tessera_lower::rule!("ax8860_matmul", propose, lacks = LACKS);
