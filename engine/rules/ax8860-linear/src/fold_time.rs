@@ -5,7 +5,7 @@ use crate::matmul::{CONV_UNITS, JOB_OUTPUTS, Kind};
 
 const SDMA_UNITS: usize = 2;
 /// Bytes before the codes.
-const HEADER: usize = 128;
+pub(crate) const HEADER: usize = 128;
 /// Dispatch cycles of one job.
 const DISPATCH: f64 = 6.0;
 /// Microcode bytes that do not depend on the passes.
@@ -14,8 +14,6 @@ const FIXED_CODE: usize = 4000;
 const SDMA_CODE: (usize, usize) = (2300, 75);
 /// Cycles of the small loads before the inputs.
 const FIRST_LOADS: f64 = 400.0;
-/// Use of a channel by the other cores.
-const OTHER_CORES: f64 = 1.25;
 
 /// The parts of a plan that change its time.
 pub(crate) struct Outline {
@@ -32,6 +30,8 @@ pub(crate) struct Outline {
     pub tail: (usize, usize),
     pub whole: bool,
     pub buffers: usize,
+    /// Passes between the first passes of two cores.
+    pub pass_shift: usize,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -47,8 +47,31 @@ struct Move {
     pass: usize,
     lines: usize,
     line: usize,
-    at: usize,
-    stride: usize,
+    /// Bytes of one line on each channel.
+    own: [f64; DRAM_CHANNELS],
+    /// The same for all cores.
+    all: [f64; DRAM_CHANNELS],
+}
+
+impl Move {
+    /// `spans` has the line of each core: first byte, size.
+    fn new(data: Data, pass: usize, lines: usize, spans: &[(usize, usize)], stride: usize) -> Self {
+        let mut all = [0.0; DRAM_CHANNELS];
+        for &(at, line) in spans {
+            for (sum, bytes) in all.iter_mut().zip(channel_bytes(1, stride, at, line)) {
+                *sum += bytes;
+            }
+        }
+        let (at, line) = spans[0];
+        Self {
+            data,
+            pass,
+            lines,
+            line,
+            own: channel_bytes(1, stride, at, line),
+            all,
+        }
+    }
 }
 
 struct Pass {
@@ -69,79 +92,80 @@ fn start(bytes: usize) -> f64 {
     SIM_COST.idma_latency + bytes as f64 / SIM_COST.idma_bytes
 }
 
+/// The place of `pass`. The `free` passes rotate by `shift`.
+fn turned(pass: usize, free: usize, shift: usize) -> usize {
+    if pass < free {
+        (pass + shift) % free
+    } else {
+        pass
+    }
+}
+
 impl Outline {
     fn group(&self) -> usize {
         if self.kind == Kind::Nvfp4p { 16 } else { 32 }
-    }
-
-    fn code_bytes(&self, inputs: usize) -> usize {
-        if self.kind == Kind::Mxfp8p {
-            inputs
-        } else {
-            inputs / 2
-        }
     }
 
     /// Loads of each SDMA unit, and all passes.
     fn work(&self) -> ([Vec<Move>; SDMA_UNITS], Vec<Pass>) {
         let x = self.inputs * if self.fp32.0 { 4 } else { 2 };
         let mut moves = [Vec::new(), Vec::new()];
-        moves[0].push(Move {
-            data: Data::Inputs,
-            pass: 0,
-            lines: self.rows,
-            line: x,
-            at: 0,
-            stride: x,
-        });
+        let inputs = vec![(0, x); self.cores];
+        moves[0].push(Move::new(Data::Inputs, 0, self.rows, &inputs, x));
         let mut passes = Vec::new();
         for turn in 0..self.products {
             let product = (turn + self.products - 1) % self.products;
             let parts = if turn == 0 { self.fold } else { 1 };
             let lines = JOB_OUTPUTS.min(self.share - JOB_OUTPUTS * product);
             let depth = self.inputs / parts;
-            let tails = self.tail.0 * usize::from(turn + 1 == self.products);
+            let ends = turn + 1 == self.products;
+            let tails = self.tail.0 * usize::from(ends);
             let long_in = depth - tails * self.tail.1;
             let long = long_in.div_ceil(self.pass_in);
             let first = passes.len();
             // All parts of one load, on units that change.
-            let mut load = |data, pass, unit: usize, halves, (of, line), row: usize| {
+            let mut load = |data, pass, unit: usize, halves, spans: &[(usize, usize)], row| {
                 for i in 0..parts * halves {
-                    moves[(unit + i) % SDMA_UNITS].push(Move {
-                        data,
-                        pass,
-                        lines,
-                        line,
-                        at: HEADER + i * row / (parts * halves) + of,
-                        stride: row,
-                    });
+                    let from = HEADER + i * row / (parts * halves);
+                    let spans: Vec<_> = spans.iter().map(|&(of, line)| (from + of, line)).collect();
+                    let next = Move::new(data, pass, lines, &spans, row);
+                    moves[(unit + i) % SDMA_UNITS].push(next);
                 }
             };
-            let scales = (0, depth / self.group());
+            let scales = vec![(0, depth / self.group()); self.cores];
             let scale_row = self.inputs / self.group();
-            let code_row = self.code_bytes(self.inputs);
+            let code_row = self.kind.codes(self.inputs);
             for p in 0..long + tails {
                 let pass = first + p;
-                let (of, inputs) = if p < long {
-                    let of = self.pass_in * p;
-                    (of, self.pass_in.min(long_in - of))
-                } else {
-                    (long_in + self.tail.1 * (p - long), self.tail.1)
+                let span = |core: usize| {
+                    if p < long {
+                        let fixed = ends && !long_in.is_multiple_of(self.pass_in);
+                        let free = long - usize::from(fixed);
+                        let of = self.pass_in * turned(p, free, core * self.pass_shift);
+                        (of, self.pass_in.min(long_in - of))
+                    } else {
+                        (long_in + self.tail.1 * (p - long), self.tail.1)
+                    }
                 };
+                let (_, inputs) = span(0);
                 let scales_first = self.kind == Kind::Mxfp4p;
                 if p == 0 && scales_first {
-                    load(Data::Scales, pass, product, 1, scales, scale_row);
+                    load(Data::Scales, pass, product, 1, &scales, scale_row);
                 }
                 if !self.whole {
-                    let codes = (self.code_bytes(of), self.code_bytes(inputs));
-                    load(Data::Codes, pass, pass, 1, codes, code_row);
+                    let codes = (0..self.cores).map(|core| {
+                        let (of, inputs) = span(core);
+                        (self.kind.codes(of), self.kind.codes(inputs))
+                    });
+                    let codes: Vec<_> = codes.collect();
+                    load(Data::Codes, pass, pass, 1, &codes, code_row);
                 } else if p == 0 {
                     let halves = if parts == 1 { SDMA_UNITS } else { 1 };
-                    let codes = (0, self.code_bytes(depth) / halves);
-                    load(Data::Codes, pass, turn, halves, codes, code_row);
+                    let codes = vec![(0, self.kind.codes(depth) / halves); self.cores];
+                    load(Data::Codes, pass, turn, halves, &codes, code_row);
                 }
                 if p == 0 && !scales_first {
-                    load(Data::Scales, pass, product, 1, scales, scale_row);
+                    load(Data::Scales, pass, product, 1, &scales, scale_row);
                 }
                 passes.push(Pass {
                     parts,
@@ -243,15 +267,9 @@ impl Core<'_> {
         let port = line_bytes(&SIM_COST, load.lines, load.line) / SIM_COST.sdma_port_bytes;
         let mut end = at + port;
         let rate = SIM_COST.dram_bytes / DRAM_CHANNELS as f64;
-        let others = if self.plan.cores > 1 {
-            OTHER_CORES
-        } else {
-            1.0
-        };
-        let hits = channel_bytes(load.stride, load.at, load.line);
-        for (busy, bytes) in self.channels.iter_mut().zip(hits) {
-            if bytes > 0.0 {
-                *busy = busy.max(at) + bytes * load.lines as f64 * others / rate;
+        for (channel, busy) in self.channels.iter_mut().enumerate() {
+            if load.own[channel] > 0.0 {
+                *busy = busy.max(at) + load.all[channel] * load.lines as f64 / rate;
                 end = end.max(*busy);
             }
         }
@@ -313,7 +331,7 @@ impl Core<'_> {
         } = self.passes[pass];
         let codes = self.codes[if self.plan.whole { first } else { pass }];
         let [bank, array] = &mut self.conv[pass % CONV_UNITS];
-        let weights = bank.max(codes) + job(4 * self.plan.code_bytes(inputs));
+        let weights = bank.max(codes) + job(4 * self.plan.kind.codes(inputs));
         let params = weights.max(scaled) + job(beats);
         let run = params.max(*array).max(self.inputs);
         *array = run + (self.plan.rows * parts * inputs) as f64 / 16.0;

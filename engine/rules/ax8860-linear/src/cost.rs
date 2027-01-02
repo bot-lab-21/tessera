@@ -66,19 +66,20 @@ pub(crate) const SIM_COST: SimCost = SimCost {
     pair_ratio: 1.5,
 };
 
-/// Mean bytes that one line puts on each channel.
-pub(crate) fn channel_bytes(stride: usize, of: usize, line: usize) -> [f64; DRAM_CHANNELS] {
+/// Mean bytes of one line on each channel.
+pub(crate) fn channel_bytes(
+    unit: usize,
+    stride: usize,
+    of: usize,
+    line: usize,
+) -> [f64; DRAM_CHANNELS] {
     let mut hits = [0.0f64; DRAM_CHANNELS];
-    let step = (stride / DRAM_CHANNEL_BYTES) % DRAM_CHANNELS;
-    let starts = if step == 0 {
-        1
-    } else {
-        let (mut a, mut b) = (step, DRAM_CHANNELS);
-        while b != 0 {
-            (a, b) = (b, a % b);
-        }
-        DRAM_CHANNELS / a
-    };
+    // Lines start at this number of places in a period.
+    let (mut a, mut b) = (DRAM_PERIOD / unit, stride % DRAM_PERIOD / unit);
+    while b != 0 {
+        (a, b) = (b, a % b);
+    }
+    let starts = DRAM_PERIOD / unit / a;
     let mut first = of % DRAM_PERIOD;
     for _ in 0..starts {
         let (mut pos, mut rest) = (first, line);
@@ -101,7 +102,10 @@ pub(crate) fn channel_factor(stride: usize, loads: &[(usize, usize)]) -> f64 {
     }
     let mut hits = [0.0f64; DRAM_CHANNELS];
     for &(of, line) in loads {
-        for (sum, bytes) in hits.iter_mut().zip(channel_bytes(stride, of, line)) {
+        for (sum, bytes) in hits
+            .iter_mut()
+            .zip(channel_bytes(DRAM_CHANNEL_BYTES, stride, of, line))
+        {
             *sum += bytes;
         }
     }

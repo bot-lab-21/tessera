@@ -20,6 +20,10 @@ param tails = 0
 param tail_in = 256
 # Most passes in OCM.
 param buffers = 8
+# Passes between the first passes of two cores.
+param pass_shift = 0
+# 1: all cores start together.
+param together = 0 in [0, 1]
 # 1 if one load has all codes of a product.
 param whole = 0 in [0, 1]
 
@@ -98,6 +102,11 @@ def finish(to, total, ts, one32) {
     }
 }
 
+if together == 1 {
+    segment {
+        exchange
+    }
+}
 for block in 0..div_ceil(batch, rows) {
     let row = block * rows
     let count = min(rows, batch - row)
@@ -151,7 +160,10 @@ for block in 0..div_ceil(batch, rows) {
                     let g = before + p
                     let s = g % slots
                     let short = p >= long_passes
-                    let of = pass_in * p * (short == 0) + (long_in + tail_in * (p - long_passes)) * short
+                    # The short end of the last product stays last.
+                    let moved = max(long_passes - (t == last) * (long_in % pass_in > 0), 1)
+                    let q = p * (p >= moved) + (p + core * pass_shift) % moved * (p < moved)
+                    let of = pass_in * q * (short == 0) + (long_in + tail_in * (p - long_passes)) * short
                     let line = min(pass_in, long_in - of) * (short == 0) + tail_in * short
                     let s_line = line / group
                     let c = s * (whole == 0) + t % held * whole

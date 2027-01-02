@@ -1,7 +1,7 @@
 //! Matmul kernels that load all weights once for few rows.
 
-use crate::cost::{DRAM_PERIOD, OCM_MAIN};
-use crate::fold_time::Outline;
+use crate::cost::{DRAM_CHANNELS, DRAM_PERIOD, OCM_MAIN, channel_bytes};
+use crate::fold_time::{HEADER, Outline};
 use crate::matmul::{JOB_OUTPUTS, Kind, MAX_ROWS, QUANT_PARTS, STEP, Site};
 use crate::tiles::CODE_BYTES;
 use tessera_ax8860_axk::{Axk, Const};
@@ -32,13 +32,11 @@ tessera_lower::knob_table! {
     // Most passes above the least number of passes.
     more_passes = 4, knob 0..=1024;
     // Most plans to simulate.
-    tries = 3, knob 1..=1024;
-    // The same if lines use the channels unequally.
-    uneven_tries = 5, knob 1..=1024;
+    tries = 4, knob 1..=1024;
+    // Most other pass shifts to simulate.
+    shift_tries = 1, knob 0..=1024;
     // Percent of the best predicted time that they can have.
-    near_pct = 103, knob 100..=1000;
-    // The same if lines use the channels unequally.
-    uneven_near_pct = 110, knob 100..=1000;
+    near_pct = 105, knob 100..=1000;
     // Percent of the limit that a predicted time can have.
     margin_pct = 115, knob 100..=1000;
     // Input parts of the last product.
@@ -49,6 +47,10 @@ tessera_lower::knob_table! {
     tail_in, knob 64..=1536, unset;
     // 1 if one load has all codes of a product.
     whole, knob 0..=1, unset;
+    // Passes between the first passes of two cores.
+    pass_shift, knob 0..=1048575, unset;
+    // Fewest cycles of kernels whose cores start together.
+    least_together = 80000, knob 0..=1048576;
 }
 
 #[derive(Clone, Copy)]
@@ -108,6 +110,50 @@ impl Search<'_> {
         (pass_in >= plan.tail.1).then_some(pass_in)
     }
 
+    /// Pass shifts, in order of their channel conflicts.
+    fn pass_shifts(&self, plan: &Plan, pass_in: usize) -> Vec<usize> {
+        if let Some(shift) = self.tune.pass_shift() {
+            return vec![shift];
+        }
+        let row = self.kind.codes(self.site.k);
+        let inputs = match self.long_passes(plan) {
+            Some((inputs, _)) if !plan.whole && self.cores > 1 => inputs,
+            _ => return vec![0],
+        };
+        // The short end of the last product stays last.
+        let inputs = if self.products() == 1 {
+            inputs / pass_in * pass_in
+        } else {
+            self.site.k
+        };
+        if inputs == 0 {
+            return vec![0];
+        }
+        let mut passes = Vec::new();
+        for of in (0..inputs).step_by(pass_in) {
+            let line = self.kind.codes(pass_in.min(inputs - of));
+            passes.push(channel_bytes(1, row, HEADER + self.kind.codes(of), line));
+        }
+        // Bytes of the fullest channel for each shift.
+        let mut peaks = vec![0.0; passes.len()];
+        for (shift, peak) in peaks.iter_mut().enumerate() {
+            for first in 0..passes.len() {
+                // Two units of each core load at the same time.
+                let mut sums = [0.0; DRAM_CHANNELS];
+                for load in 0..2 * self.cores {
+                    let pass = first + load / self.cores + load % self.cores * shift;
+                    for (sum, bytes) in sums.iter_mut().zip(passes[pass % passes.len()]) {
+                        *sum += bytes;
+                    }
+                }
+                *peak += sums.into_iter().fold(0.0, f64::max);
+            }
+        }
+        let mut shifts: Vec<usize> = (0..peaks.len()).collect();
+        shifts.sort_by(|&a, &b| peaks[a].total_cmp(&peaks[b]));
+        shifts
+    }
+
     /// Rows that fit in OCM, if the plan is possible.
     fn rows(&self, plan: &Plan, pass_in: usize) -> Option<usize> {
         let Site { m, k, .. } = *self.site;
@@ -142,9 +188,16 @@ impl Search<'_> {
     }
 
     /// The kernel of `plan` and its rows.
-    fn build(&self, plan: &Plan) -> Option<(&'static str, usize)> {
+    fn build(
+        &self,
+        &(cycles, ref plan): &(f64, Plan),
+        pass_shift: usize,
+    ) -> Option<(&'static str, usize)> {
         let pass_in = self.pass_in(plan)?;
         let mut rows = self.rows(plan, pass_in)?;
+        // Cores use different channels only while in step.
+        let differ = self.cores > 1 && pass_shift > 0;
+        let together = differ && cycles >= self.tune.least_together() as f64;
         let consts = [("scale_table", Const::Words(self.kind.scale_table()))];
         while rows > 0 {
             let params = [
@@ -162,6 +215,8 @@ impl Search<'_> {
                 ("tails", plan.tail.0),
                 ("tail_in", plan.tail.1),
                 ("whole", usize::from(plan.whole)),
+                ("pass_shift", pass_shift),
+                ("together", usize::from(together)),
                 ("buffers", self.tune.buffers()),
                 ("rows", rows),
             ];
@@ -190,6 +245,7 @@ impl Search<'_> {
             tail: plan.tail,
             whole: plan.whole,
             buffers: self.tune.buffers(),
+            pass_shift: self.pass_shifts(plan, pass_in)[0],
         };
         Some(outline.cycles() * self.site.m.div_ceil(rows) as f64)
     }
@@ -274,26 +330,36 @@ pub(crate) fn best(
         }
     }
     plans.sort_by(|a, b| a.0.total_cmp(&b.0));
-    let (tries, percent) = if uneven_channels(kind, site.k) {
-        (search.tune.uneven_tries(), search.tune.uneven_near_pct())
-    } else {
-        (search.tune.tries(), search.tune.near_pct())
-    };
-    let near = plans.first()?.0 * percent as f64 / 100.0;
+    let near = plans.first()?.0 * search.tune.near_pct() as f64 / 100.0;
     let most = near.min(limits.cycles * search.tune.margin_pct() as f64 / 100.0);
     let mut best: Option<(f64, &'static str, usize)> = None;
+    let mut others = (plans.first()?, Vec::new());
     let mut sizes = Vec::new();
-    for (predicted, plan) in &plans {
-        if *predicted > most || sizes.len() == tries {
+    for found in &plans {
+        let (predicted, plan) = found;
+        if *predicted > most || sizes.len() == search.tune.tries() {
             break;
         }
         // Plans with equal long passes have almost equal times.
-        let size = (plan.fold, plan.whole, search.pass_in(plan));
+        let pass_in = search.pass_in(plan)?;
+        let size = (plan.fold, plan.whole, pass_in);
         if sizes.contains(&size) {
             continue;
         }
         sizes.push(size);
-        if let Some((text, rows)) = search.build(plan) {
+        let shifts = search.pass_shifts(plan, pass_in);
+        if let Some((text, rows)) = search.build(found, shifts[0]) {
+            let cycles = time(text, rows);
+            if best.is_none_or(|b| cycles < b.0) {
+                best = Some((cycles, text, rows));
+                others = (found, shifts);
+            }
+        }
+    }
+    // Other pass shifts of the fastest plan.
+    let (plan, shifts) = others;
+    for &shift in shifts.iter().skip(1).take(search.tune.shift_tries()) {
+        if let Some((text, rows)) = search.build(plan, shift) {
             let cycles = time(text, rows);
             if best.is_none_or(|b| cycles < b.0) {
                 best = Some((cycles, text, rows));

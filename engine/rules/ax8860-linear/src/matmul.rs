@@ -160,6 +160,15 @@ impl Kind {
         }
     }
 
+    /// Bytes of the quantized codes of `inputs` weights.
+    pub(crate) fn codes(self, inputs: usize) -> usize {
+        if self == Self::Mxfp8p {
+            inputs
+        } else {
+            inputs / 2
+        }
+    }
+
     /// Approximate microcode of a load, its scales, and a product.
     pub(crate) fn code_bytes(self) -> (usize, usize, usize) {
         match self {

@@ -162,7 +162,13 @@ fn few_row_kernels_multiply() {
         let pins = wide.clone().activations(BF16_FORM);
         for (pins, m, k, n, kv) in [
             (&pins, 1, 2048, 600, uneven),
-            (&wide, 3, 1024, 1400, "fold=1 buffers=3"),
+            (
+                &wide,
+                3,
+                1024,
+                1400,
+                "fold=1 buffers=3 pass_shift=3 least_together=0",
+            ),
             (&pins, 5, 2048, 60, "fold=8 whole=1"),
             (&wide, 2, 2048, 200, "fold=2 whole=0"),
         ] {

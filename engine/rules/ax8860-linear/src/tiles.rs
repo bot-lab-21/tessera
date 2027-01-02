@@ -50,8 +50,6 @@ tessera_lower::knob_table! {
     product_shift, knob 0..=1048575, unset;
     // Fewest cycles of kernels whose cores start together.
     least_together = 40000, knob 0..=1048576;
-    // Score of shorter kernels in percent of their time.
-    short_pct = 110, knob 100..=1000;
     // Most weight loads in OCM.
     buffers = 8, knob 2..=1024;
     // Most weight loads that start before their products.
@@ -590,7 +588,7 @@ impl Tiled<'_> {
 /// Forms of the inputs, the weights and the results.
 pub(crate) type Forms = ([&'static dyn Stored; 2], &'static dyn Stored);
 
-/// The fastest simulated tile kernel and its score in cycles.
+/// The fastest simulated tile kernel and its cycles.
 pub(crate) fn best(
     tree: &Tree,
     kind: Kind,
@@ -651,9 +649,6 @@ pub(crate) fn best(
         }
     }
     let (_, kernel) = best?;
-    let mut cycles = kernel.load(site.batches * site.m)?.trip.float;
-    if cycles < tune.least_together() as f64 {
-        cycles *= tune.short_pct() as f64 / 100.0;
-    }
+    let cycles = kernel.load(site.batches * site.m)?.trip.float;
     Some((cycles, kernel))
 }
