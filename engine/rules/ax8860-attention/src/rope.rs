@@ -1,7 +1,6 @@
 //! Rotary positions, alone or after an RMS norm.
 
-use crate::rope_util::{RopeSpec, build_rope_draft, byte_bf16_words};
-use std::f64::consts::TAU;
+use crate::rope_util::{DIGITS, RopeSpec, build_rope_draft, byte_bf16_words, turn_parts};
 use tessera_ax8860_axk::{Axk, Const, LACKS, is_bf16, pick_cores};
 use tessera_graph::{Pairs, Stage};
 use tessera_kernels::rope::fused_norm;
@@ -9,13 +8,6 @@ use tessera_lower::form::{Load as Stored, plain};
 use tessera_lower::{Draft, T, Tree, plan_target, sites};
 
 static KERNEL: Axk = Axk::new(include_str!("rope.axk"));
-/// The chip multiplies by each byte of a position.
-const DIGIT: f64 = 256.0;
-const DIGITS: usize = 3;
-/// Fraction bits of turns with exact digit products.
-const EXACT_BITS: i32 = 14;
-/// Words are exact in fp32 without these bits.
-const LOW_BITS: u32 = (1 << 9) - 1;
 
 tessera_lower::knob_table! {
     kernel "ax8860_rope" as RopeTune;
@@ -35,15 +27,8 @@ fn turn_words(theta: f32, width: usize, turned: usize) -> Vec<i32> {
     let mut words = vec![0; 2 * DIGITS * pairs];
     for digit in 0..DIGITS {
         for pair in 0..pairs.min(turned) {
-            let rate = 1.0 / theta.powf((2 * pair) as f32 / width as f32);
-            let turns = f64::from(rate) / TAU * DIGIT.powi(digit as i32);
-            let turns = turns - turns.round();
-            let scale = f64::from(EXACT_BITS).exp2();
-            let exact = (turns * scale).round() / scale;
-            let rest = ((turns - exact) as f32).to_bits();
             let at = digit * pairs + pair;
-            words[at] = (exact as f32).to_bits() as i32;
-            words[DIGITS * pairs + at] = ((rest + LOW_BITS / 2) & !LOW_BITS) as i32;
+            [words[at], words[DIGITS * pairs + at]] = turn_parts(theta, width, pair, digit);
         }
     }
     words

@@ -449,7 +449,11 @@ fn runs_rope_qsa_group() {
     let s3 = |a, b, c| [(Seqs, a), (Rows, b), (Context, c)];
     let pq = floats([Seqs, Context, Heads, HeadDim]);
     let lo = |g: &Graph, s: &[(DimName, u64)], d: &Device| lower(g, 0, s, d).is_ok();
-    for (w, pins) in [(16, Pins::default()), (32, bf16_pins()), (24, bf16_pins())] {
+    for (w, pins, most) in [
+        (16, Pins::default(), 2e-6),
+        (32, bf16_pins(), 5e-3),
+        (24, bf16_pins(), 5e-3),
+    ] {
         let md = Model::new(vec![d(Seqs, 1), d(Rows, 4), d(Heads, 2), d(HeadDim, w)]);
         let pts = [floats([Seqs, Rows, Heads, HeadDim]), ids([Seqs, Rows])];
         let [x, at] = md.entry(Forward, pts);
@@ -463,9 +467,9 @@ fn runs_rope_qsa_group() {
             pa.device.knobs.parse("ax8860_rope_adj:row_tile=2").unwrap();
         }
         let mut x = pa.inputs(&[]);
-        x[1] = Tensor::u32(vec![1, 4], vec![0, 7, 128, 300]);
+        x[1] = Tensor::u32(vec![1, 4], vec![0, 300, 131_071, (1 << 24) - 1]);
         assert_eq!(lo(&g, &[], &pa.device), w != 24);
-        assert!(w == 24 || pa.step(&[], &x, &["ax8860_rope_adj"]) < 5e-3);
+        assert!(w == 24 || pa.step(&[], &x, &["ax8860_rope_adj"]) < most);
     }
     let mut q = qsa_spec(4, 32, Some(16), [4, 4, 8]);
     (q.heads, q.dim, q.block_cache) = (2, 32, true);

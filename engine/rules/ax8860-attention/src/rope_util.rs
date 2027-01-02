@@ -1,5 +1,6 @@
 //! Shared RoPE tables and loop helpers.
 
+use std::f64::consts::TAU;
 use tessera_ax8860_axk::{AxKernel, Axk, Const, KeptKernel, KeptOut};
 use tessera_lower::form::Load as Stored;
 use tessera_lower::{Draft, T, Tree};
@@ -27,6 +28,30 @@ pub(crate) fn exact_offset(rows: usize, stride: usize) -> bool {
 /// Shared `.axk` RoPE trig and swap helpers (`include "rope_common.axk"`).
 pub(crate) const ROPE_COMMON_AXK: &str = include_str!("rope_common.axk");
 
+/// The chip multiplies by each byte of a position.
+const DIGIT_BITS: u32 = u8::BITS;
+/// Bytes of a position that turn a pair.
+pub(crate) const DIGITS: usize = 3;
+/// Fraction bits of turns with exact sums of digit products.
+const EXACT_BITS: u32 = f32::MANTISSA_DIGITS - DIGIT_BITS - DIGITS.next_power_of_two().ilog2();
+/// Words are exact in fp32 without these bits.
+const LOW_BITS: u32 = (1 << (DIGIT_BITS + 1)) - 1;
+
+/// Turns per unit of `digit`: exact part, then rest.
+pub(crate) fn turn_parts(theta: f32, width: usize, pair: usize, digit: usize) -> [i32; 2] {
+    let rate = 1.0 / theta.powf((2 * pair) as f32 / width as f32);
+    let unit = f64::from(DIGIT_BITS * digit as u32).exp2();
+    let turns = f64::from(rate) / TAU * unit;
+    let turns = turns - turns.round();
+    let scale = f64::from(EXACT_BITS).exp2();
+    let exact = (turns * scale).round() / scale;
+    let rest = ((turns - exact) as f32).to_bits();
+    [
+        (exact as f32).to_bits() as i32,
+        ((rest + LOW_BITS / 2) & !LOW_BITS) as i32,
+    ]
+}
+
 /// Base-256 RoPE turn constants for adjacent or halves pairs.
 pub(crate) fn turn_words(
     rope: usize,
@@ -39,24 +64,19 @@ pub(crate) fn turn_words(
         return vec![0; 8];
     }
     let half = rope / 2;
-    let mut words = vec![0i32; 6 * pad];
+    let mut words = vec![0i32; 2 * DIGITS * pad];
     for p in 0..half.min(turned) {
-        let freq = f64::from(1.0f32 / theta.powf((2 * p) as f32 / rope as f32));
-        let half_turn = freq / std::f64::consts::TAU;
         let (c0, c1) = if halves {
             (p, p + half)
         } else {
             (2 * p, 2 * p + 1)
         };
-        for d in 0..3 {
-            let scaled = half_turn * f64::from(1u32 << (8 * d));
-            let hi = (scaled.fract() as f32) as f64;
-            let lo = (scaled.fract() - hi) as f32;
-            let (b_hi, b_lo) = ((hi as f32).to_bits() as i32, lo.to_bits() as i32);
-            words[d * pad + c0] = b_hi;
-            words[d * pad + c1] = b_hi;
-            words[(3 + d) * pad + c0] = b_lo;
-            words[(3 + d) * pad + c1] = b_lo;
+        for d in 0..DIGITS {
+            let [exact, rest] = turn_parts(theta, rope, p, d);
+            for c in [c0, c1] {
+                words[d * pad + c] = exact;
+                words[(DIGITS + d) * pad + c] = rest;
+            }
         }
     }
     words
