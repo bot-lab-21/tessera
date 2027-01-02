@@ -29,6 +29,10 @@ param products = 4
 param pick_products = 4
 # 1 = score each compressed key for all rows, with the picks as a mask.
 param whole_bank = 0 in [0, 1]
+# 0 = all rows. Else only this pass over rows, to get times.
+param only_pass = 0
+# 0 = all picked keys. Else only the first keys of the bank, to get times.
+param only_keys = 0
 # Least score and value elements for each vector unit.
 param unit_work = 6144
 
@@ -59,8 +63,13 @@ let sets = div_ceil(topk, pick_span) * (max_comp > 0) * (1 - whole_bank)
 # A core has one of `step` sets of picks, and of window tiles.
 let step = 1 + (cores - 1) * by_key
 let most_sets = div_ceil(sets, step)
+let seen_keys = only_keys + (1 - min(only_keys, 1)) * max(max_comp, topk)
 # The loop over the window bank.
 let keys = swa_keys
+let table_keys = keys
+let list_tiles = products
+# Columns of one job for the largest score.
+let max_columns = 32
 let ring_kv = ring_swa
 let tile_step = step
 let looped = 1
@@ -125,6 +134,7 @@ include "constants"
 include "attend_common.axk"
 include "int_math.axk"
 include "tiles.axk"
+let tile_rows = s32[tiles + 1, 8] of tile_tbl
 const win_back = teng.fp32(1.0 * (window - 1))
 const slots_f = teng.fp32(1.0 * slots)
 const slots_m1 = teng.fp32(1.0 * (slots - 1))
@@ -238,11 +248,13 @@ def add_scores(best, weight, values, raw, columns, seen, ones, count, some, unit
     let lines = count * own_lines
     let parts = div_ceil(some, most_inputs)
     buffer shares bf16[lines, some]
-    buffer top[units] fp32[div_ceil(count, units) * own_lines, 1]
+    buffer old[units] fp32[div_ceil(count, units) * own_lines, 1]
     for u in 0..units {
         let first = count * u / units * own_lines
         let size = count * (u + 1) / units * own_lines - first
-        softmax_unit(shares, top[u], raw, seen, exp2, to_exp2, factor, u, first, size, own_lines, 2, some)
+        buffer scores fp32[size, some]
+        buffer folds fp32[size, div_ceil(some, 16) * 8]
+        softmax_unit(shares, best[u], old[u], raw, seen, exp2, to_exp2, factor, one32, u, first, size, own_lines, 2, some, scores, folds)
     }
     buffer sums[parts] fp32[lines, wide]
     buffer share_sums[parts] fp32[lines, 128]
@@ -256,7 +268,7 @@ def add_scores(best, weight, values, raw, columns, seen, ones, count, some, unit
     for u in 0..units {
         let first = count * u / units * own_lines
         let size = count * (u + 1) / units * own_lines - first
-        merge_unit(best[u], weight[u], values[u], top[u], sums, share_sums, exp2, to_exp2, one32, u, units, first, size, dim, parts)
+        merge_unit(weight[u], values[u], old[u], old[u], sums, share_sums, 0, u, units, first, size, dim, parts)
     }
 }
 
@@ -383,7 +395,16 @@ def find_picks(masks, orders, found, at_row, row_ok, digit_of, r, all, gr, first
     }
 }
 
-for pass in 0..div_ceil(row_own, q_tile) {
+let row_passes = div_ceil(row_own, q_tile)
+let first_pass = max(only_pass, 1) - 1
+let end_pass = min(row_passes, only_pass + (1 - min(only_pass, 1)) * row_passes)
+if first_pass == end_pass {
+    # Each core needs a segment.
+    segment {
+        v = load one_value
+    }
+}
+for pass in first_pass..end_pass {
     # The end of this block releases its OCM.
     if row_own > 0 {
         let from_row = row_start + pass * q_tile
@@ -461,11 +482,11 @@ for pass in 0..div_ceil(row_own, q_tile) {
             }
             pos_lim[:] = teng.min(at_row[all.., :], wb) on teng[0]
             if ring_swa == 1 {
-                count_tiles(counts, at_row, fp32[1, all] of pos_mod, fp32[1, all] of pos_lim, all)
+                count_tiles(counts, at_row, fp32[1, all] of pos_mod, fp32[1, all] of pos_lim, all, tile_rows, ring_kv, window)
             } else {
-                count_tiles(counts, at_row, fp32[1, all] of at_row[all.., :], fp32[1, all] of pos_lim, all)
+                count_tiles(counts, at_row, fp32[1, all] of at_row[all.., :], fp32[1, all] of pos_lim, all, tile_rows, ring_kv, window)
             }
-            first_tiles(next, ranks, counts, number, 1 + core * by_key)
+            first_tiles(next, ranks, counts, number, 1 + core * by_key, tile_rows)
             if ragged == 1 {
                 sl_lim = load slots_f
                 pk_lim = load pos_lim_f
@@ -522,7 +543,7 @@ for pass in 0..div_ceil(row_own, q_tile) {
                     qk_v_mqa(raw, columns, flat, ks, eye, one, t)
                 }
                 add_scores(best, weight, values, raw, columns, seen, ones, count, span, units, one, exp2, to_exp2, factor, one32)
-                next_tiles(next, ranks, counts)
+                next_tiles(next, ranks, counts, tile_rows)
             }
         }
         # Phase 2: picked compressed keys bank, merged into the same softmax accumulators.
@@ -568,7 +589,7 @@ for pass in 0..div_ceil(row_own, q_tile) {
                 find_blocks(comp_reads, comp_firsts, number, fp32[1, all] of comp_place, far, bank_blocks, slots, all, pick_span)
             }
             for s in 0..slots {
-                for block in 0..div_ceil(max_comp, pick_span) {
+                for block in 0..div_ceil(min(max_comp, seen_keys), pick_span) {
                     let first = block * pick_span
                     let some = min(pick_span, div_ceil(max_comp - first, 128) * 128)
                     let here = min(some, max_comp - first)
@@ -614,8 +635,8 @@ for pass in 0..div_ceil(row_own, q_tile) {
                     let gr = from_row + r
                     let at_lines = (r - first_row) * own_lines..+own_lines
                     let first_set = ((cores + core - gr * sets % cores) % cores) * by_key
-                    let own_sets = div_ceil(max(sets - first_set, 0), step)
-                    for i in 0..own_sets {
+                    let seen_sets = min(sets, div_ceil(seen_keys, pick_span))
+                    for i in 0..div_ceil(max(seen_sets - first_set, 0), step) {
                         let here = min(pick_span, topk - (first_set + i * step) * pick_span)
                         let some = div_ceil(here, 128) * 128
                         let groups = div_ceil(some, most_inputs)

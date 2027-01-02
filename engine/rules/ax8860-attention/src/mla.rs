@@ -1,11 +1,17 @@
 //! Extended attention lowering rule for the NPU.
 
 use crate::attention::places;
+use crate::chunk::{Built, Chunk, TimedKernel};
 use crate::dual_attend::byte_values;
+use crate::passes::{Reach, RowPasses, core_rows};
 use crate::rope_util::exact_offset;
 use crate::tiles::{Bank, tile_table};
 use crate::{ATTEND_INCLUDES, PRODUCT_KEYS};
-use tessera_ax8860_axk::{AxKernel, Axk, Const, KeptKernel, KeptOut, LACKS, fp32_flag, pick_cores};
+use std::cell::Cell;
+use tessera_ax8860_axk::{
+    AxKernel, Axk, Const, KeptKernel, KeptOut, LACKS, case_cycles, fp32_flag, mean_cycles,
+    pick_cores,
+};
 use tessera_graph::{Mask, Op, View};
 use tessera_lower::{Draft, T, Term, Tree, plan_target};
 
@@ -39,8 +45,10 @@ tessera_lower::knob_table! {
     slot_rows = 40, knob 1..=1024;
     // Least score and value elements for each vector unit.
     unit_work = 6144, knob 1..=u32::MAX as u64;
-    // Split rows across cores instead of heads.
-    by_row = 1, knob 0..=1;
+    // Most unrolled passes over rows, if a loop fits.
+    row_passes = 4, knob 0..=u32::MAX as u64;
+    // Row split: 0 never, 1 if faster, 2 always.
+    by_row = 1, knob 0..=2;
     // Maximum cores for one launch.
     max_cores = 4, knob 1..=4;
 }
@@ -377,26 +385,35 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let row_cores = pick_cores(sh.batch, least_rows, tune.max_cores());
     let want_row = a.ragged && tune.by_row() != 0 && row_cores > 1;
     // Each row reads only its window of the kept keys.
-    let near = if sh.window == 0 || a.picked {
-        seen
-    } else {
-        seen.min(sh.window + PRODUCT_KEYS)
+    let near_tiles = |rows: usize| {
+        let near = if sh.window == 0 || a.picked {
+            seen
+        } else {
+            // The first key can be the last of its tile.
+            seen.min(sh.window + rows + PRODUCT_KEYS - 1)
+        };
+        near.div_ceil(PRODUCT_KEYS)
     };
-    let near_tiles = near.div_ceil(PRODUCT_KEYS);
-    let least_runs = near_tiles.div_ceil(tune.products());
     let max_pass_rows = if a.rel_bias {
         tune.rows().min(tune.rel_rows())
     } else {
         tune.rows()
     };
+    let bank = Bank {
+        slots: sh.seqs,
+        keys: sh.keys,
+        ring: sh.ring_kv,
+    };
+    let reach = Reach {
+        bank: &bank,
+        earlier: (sh.window > 0).then_some(sh.window),
+        batch: sh.batch,
+        starts: None,
+    };
+    let fastest = Cell::new(f64::INFINITY);
     let tile_words = if a.picked {
         None
     } else {
-        let bank = Bank {
-            slots: sh.seqs,
-            keys: sh.keys,
-            ring: sh.ring_kv,
-        };
         let key_row = sh.kv_heads * sh.k_width * (2 + 2 * fk);
         let value_row = sh.kv_heads * sh.v_width * (2 + 2 * fv);
         let rows = [
@@ -482,23 +499,60 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
             if let Some(words) = &tile_words {
                 consts.push(("tile_tbl", Const::Words(words.clone())));
             }
-            let mut p = params.to_vec();
-            p.push(("rows", r));
-            p.push(("products", 0));
+            let row_passes = RowPasses {
+                cores: if br == 1 {
+                    core_rows(sh.batch, nc)
+                } else {
+                    vec![0..sh.batch; nc]
+                },
+                size: r,
+            };
+            let long = row_passes.most() > 1;
+            let near_tiles = near_tiles(r);
+            let least_runs = near_tiles.div_ceil(tune.products());
+            let many = !a.picked && row_passes.most() > tune.row_passes().max(1);
+            if many && fastest.get().is_finite() {
+                break;
+            }
             let mut runs = least_runs;
             // Half the rows must need half the runs.
             while runs <= best / 2 {
                 let products = near_tiles.div_ceil(runs);
-                p.last_mut().expect("has products").1 = products;
                 let passes = own_r.div_ceil(r).saturating_mul(pass_posts);
                 let posts = passes.saturating_add((own_r * products).saturating_mul(rel_posts));
                 let fits = a.picked || posts <= most_posts;
-                let text = fits.then(|| KERNEL.exact_with(tree, &p, &consts));
-                if let Some(text) = text.flatten() {
+                let text_with = |only_pass, folded| {
+                    let own = [
+                        ("rows", r),
+                        ("products", products),
+                        ("only_pass", only_pass),
+                        ("folded", folded),
+                    ];
+                    KERNEL.exact_with(tree, &[&params[..], &own].concat(), &consts)
+                };
+                let first_pass = usize::from(long);
+                let folded = usize::from(fits && text_with(first_pass, 1).is_some());
+                let text_of = |only_pass| text_with(only_pass, folded);
+                let timed = || {
+                    row_passes.parts(&reach, text_of, |_, tiles| {
+                        let tiles = if a.picked { near_tiles } else { tiles };
+                        tiles.div_ceil(products)
+                    })
+                };
+                if let Some(timed) = fits.then(timed).flatten() {
                     best = runs;
-                    // The rows of a pass are in `banks` slots.
-                    let banks = (r * sh.seqs.min(sh.batch)).div_ceil(sh.batch);
-                    hits.push((text, (banks * near_tiles).div_ceil(products)));
+                    // A long program must be faster than the others.
+                    let time = mean_cycles(&timed);
+                    if (!long || time < fastest.get())
+                        && let Some(text) = text_of(0)
+                    {
+                        hits.push(Built {
+                            text,
+                            timed: vec![timed],
+                            scratch: 0,
+                        });
+                        fastest.set(fastest.get().min(time));
+                    }
                 } else if products == 1 {
                     break;
                 } else {
@@ -512,20 +566,71 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         }
         hits
     };
-    let mut hits = if want_row {
-        compile_mode(row_cores, 1)
-    } else {
-        Vec::new()
+    let plain = a.ragged && !a.picked && !a.rel_bias && !a.slot_bias && ex.row_sinks == 0;
+    let chunk = Chunk {
+        params: vec![
+            ("batch", sh.batch),
+            ("heads", sh.heads),
+            ("kv_heads", sh.kv_heads),
+            ("k_width", sh.k_width),
+            ("v_width", sh.v_width),
+            ("out_width", sh.out_width),
+            ("slots", sh.seqs),
+            ("context", sh.context),
+            ("keys", sh.keys),
+            ("window", sh.window),
+            ("ring_kv", usize::from(sh.ring_kv)),
+            ("has_sinks", usize::from(a.sinks)),
+            ("fp32_q", fq),
+            ("fp32_k", fk),
+            ("fp32_v", fv),
+            ("fp32_sinks", ex.fp32_sinks),
+            ("fp32_out", fo),
+        ],
+        scale: a.scale,
+        batch: sh.batch,
+        heads: sh.heads,
+        kv_heads: sh.kv_heads,
+        k_width: sh.k_width,
+        out_width: sh.out_width,
+        one_bank: false,
+        bank: &bank,
+        window: sh.window,
+        starts: None,
+        rows: [
+            (sh.context, sh.kv_heads * sh.k_width * (2 + 2 * fk)),
+            (sh.context, sh.kv_heads * sh.v_width * (2 + 2 * fv)),
+        ],
+        ends: [(sh.k_width, fq), (sh.out_width, fo)]
+            .map(|(width, long)| sh.heads * width * (2 + 2 * long)),
+        picks: None,
+        tree,
     };
-    if hits.is_empty() {
-        hits = compile_mode(head_cores, 0);
+    let looped = if plain { chunk.build() } else { Vec::new() };
+    for one in &looped {
+        fastest.set(fastest.get().min(case_cycles(&one.timed)));
     }
+    let only_loops = chunk.always() && !looped.is_empty();
+    let mut hits = Vec::new();
+    if want_row && !only_loops {
+        hits = compile_mode(row_cores, 1);
+    }
+    if !only_loops && (hits.is_empty() || tune.by_row() < 2) {
+        hits.extend(compile_mode(head_cores, 0));
+    }
+    // The sinks are before the slots in the loop.
+    let mut loop_from = sh.from.clone();
+    if plain {
+        loop_from[3..].rotate_right(usize::from(a.sinks));
+    }
+    let hits = hits.into_iter().map(|hit| (hit, &sh.from));
+    let hits = hits.chain(looped.into_iter().map(|hit| (hit, &loop_from)));
 
-    let reads: Vec<_> = sh.from.iter().map(|&t| tree.node(t).form).collect();
     let len = sh.batch * sh.heads * sh.out_width;
     let mut drafts = Vec::new();
-    for (choice, (text, passes)) in (0..).zip(hits) {
-        let kernel = KeptKernel {
+    for (choice, (Built { text, timed, .. }, from)) in (0..).zip(hits) {
+        let reads = from.iter().map(|&t| tree.node(t).form).collect();
+        let run = KeptKernel {
             base: AxKernel {
                 name: "ax8860_mla",
                 text,
@@ -538,15 +643,15 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
                     seen,
                 ],
                 work: sh.batch * sh.heads * seen * (sh.k_width + sh.out_width),
-                reads: reads.clone(),
+                reads,
                 writes: vec![outer.form],
             },
             kept_out: KeptOut::None,
             skip_tail: 0,
-            passes: passes.into(),
+            passes: 1.into(),
             commit_text: None,
         };
-        drafts.push(Draft::new(kernel, sh.from.clone(), len).choice(choice));
+        drafts.push(Draft::new(TimedKernel { run, timed }, from.clone(), len).choice(choice));
     }
     Some(drafts)
 }

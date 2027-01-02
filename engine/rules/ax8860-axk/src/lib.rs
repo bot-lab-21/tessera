@@ -12,7 +12,7 @@ pub use kernel::{
 };
 pub use source::{Axk, Const};
 pub use steps::{OCM_BYTES, Range, Steps, core_part, largest_tiles};
-pub use time::Passes;
+pub use time::{Part, Passes, case_cycles, load_cases, mean_cycles};
 
 /// Shared `.axk` integer id helpers (`include "ids.axk"`).
 pub const IDS_AXK: &str = include_str!("ids.axk");

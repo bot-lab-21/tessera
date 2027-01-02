@@ -3,8 +3,8 @@
 # Keys of one tile. Short banks get empty keys.
 let tile = min(128, keys)
 # Table rows before the end row. Tiles of one list.
-let tiles = div_ceil(slots * div_ceil(keys, 128), 8) * 8
-let list = div_ceil(products, 8) * 8
+let tiles = div_ceil(slots * div_ceil(table_keys, 128), 8) * 8
+let list = div_ceil(list_tiles, 8) * 8
 # Inputs of one running sum, and outputs of all.
 let turns = min(div_ceil(tiles, 16) * 16, 128)
 let tile_sums = div_ceil(tiles, 128) * 128
@@ -22,12 +22,11 @@ def clear0(to, value) {
 }
 
 # counts[0, i] = tiles 0..=i that a row reads.
-def count_tiles(counts, at_row, places, pos_lim, all) {
+def count_tiles(counts, at_row, places, pos_lim, all, table, ring_kv, window) {
     zero = load zero32
     one32 = load unity32
     scale = load one_scale
     sums = load running
-    let table = s32[tiles + 1, 8] of tile_tbl
     buffer tile_s s32[tiles, 8]
     tile_s[:] = load table[..tiles, :] on sdma[0]
     let of = fp32[tiles, 8] of tile_s
@@ -94,22 +93,21 @@ def order_tiles(order, ranks, counts) {
 }
 
 # The tiles of this core start at the count `first`.
-def first_tiles(next, ranks, counts, number, first) {
+def first_tiles(next, ranks, counts, number, first, table) {
     each = load next_rank
     ranks[:] = teng.mul_add(fp32[list, 1] of number[0, ..list], each, number[:, first..+1]) on teng[0]
-    load_tiles(next, ranks, counts)
+    load_tiles(next, ranks, counts, table)
 }
 
-def next_tiles(next, ranks, counts) {
+def next_tiles(next, ranks, counts, table) {
     more = load next_list
     ranks[:] = teng.add(ranks, more) on teng[0]
-    load_tiles(next, ranks, counts)
+    load_tiles(next, ranks, counts, table)
 }
 
-def load_tiles(next, ranks, counts) {
+def load_tiles(next, ranks, counts, table) {
     buffer order s32[list]
     order_tiles(order, ranks, counts)
-    let table = s32[tiles + 1, 8] of tile_tbl
     next[:] = load table[order, :] on sdma[0]
 }
 
@@ -171,28 +169,56 @@ def mask_tiles(seen, key, next, number, at_row, pos_mod, pos_lim, n, all, zero, 
     }
 }
 
-# Shares and largest scores of `size` lines, on one vector unit.
+# The largest of the first `m` columns of each line.
+def line_max(top, from, fold, m, size, u) {
+    let half = div_ceil(m, 16) * 8
+    if m > max_columns {
+        fold[:, ..m - half] = teng.max(from[:, ..m - half], from[:, half..m]) on teng[u]
+        if half * 2 > m {
+            fold[:, m - half..half] = teng.max(from[:, m - half..half], from[:, m - half..half]) on teng[u]
+        }
+        line_max(top, fold, fold, half, size, u)
+    } else {
+        for g in 0..div_ceil(size, 8) {
+            let at = min(8 * g, size - 2)..min(8 * g + 8, size)
+            top[at, :] = teng.row_max(from[at, ..m]) on teng[u]
+        }
+    }
+}
+
+# Shares of `size` lines, on one vector unit.
+# `best` is the largest score, `old` the sum factor.
 # Kind 0: each group of `each` lines has the same masks.
 # Kind 1: each line has a mask.
 # Kind 2: each group of `each` lines has one mask.
-def softmax_unit(shares, top, raw, seen, exp2, to_exp2, factor, u, first, size, each, kind, some) {
-    buffer s fp32[size, some]
+def softmax_unit(shares, best, old, raw, seen, exp2, to_exp2, factor, one32, u, first, size, each, kind, some, scores, folds) {
+    masked_scores(scores[..size, :], raw, seen, factor, u, first, size, each, kind)
+    share_lines(shares[first..+size, :], best, old, scores[..size, :], exp2, to_exp2, one32, u, size, some, folds[..size, :])
+}
+
+# The scores of `size` lines, with their masks.
+def masked_scores(s, raw, seen, factor, u, first, size, each, kind) {
     if q_parts > 1 {
-        buffer whole fp32[size, some]
-        whole[:] = teng.add(raw[0][first..+size, :], raw[1][first..+size, :]) on teng[u]
+        s[:] = teng.add(raw[0][first..+size, :], raw[1][first..+size, :]) on teng[u]
         for part in 2..q_parts {
-            whole[:] = teng.add(whole, raw[part][first..+size, :]) on teng[u]
+            s[:] = teng.add(s, raw[part][first..+size, :]) on teng[u]
         }
-        mask_scores(s, whole, seen, factor, u, first, size, each, kind)
+        mask_scores(s, s, seen, factor, u, first, size, each, kind)
     } else {
         mask_scores(s, raw[0][first..+size, :], seen, factor, u, first, size, each, kind)
     }
-    for g in 0..div_ceil(size, 8) {
-        let at = min(8 * g, size - 2)..min(8 * g + 8, size)
-        top[at, :] = teng.row_max(s[at, :]) on teng[u]
-    }
-    s[:] = teng.sub(s, top[..size, :]) on teng[u]
-    shares[first..+size, :] = teng.exp2(exp2, s, to_exp2) on teng[u]
+}
+
+def share_lines(shares, best, old, s, exp2, to_exp2, one32, u, size, some, fold) {
+    buffer top fp32[size, 1]
+    buffer less fp32[size, 1]
+    line_max(top, s, fold, some, size, u)
+    top[:] = teng.max(best[..size, :], top) on teng[u]
+    less[:] = teng.sub(best[..size, :], top) on teng[u]
+    old[..size, :] = teng.exp2(exp2, less, to_exp2) on teng[u]
+    best[..size, :] = teng.mul(top, one32) on teng[u]
+    s[:] = teng.sub(s, top) on teng[u]
+    shares[:] = teng.exp2(exp2, s, to_exp2) on teng[u]
 }
 
 def mask_scores(to, scores, seen, factor, u, first, size, each, kind) {
@@ -214,24 +240,15 @@ def mask_scores(to, scores, seen, factor, u, first, size, each, kind) {
     }
 }
 
-# Add the results of one run, on one vector unit of `units`.
-def merge_unit(best, weight, values, top, sums, share_sums, exp2, to_exp2, one32, u, units, first, size, width, parts) {
-    buffer most fp32[size, 1]
-    buffer less fp32[size, 1]
-    buffer old fp32[size, 1]
-    buffer new fp32[size, 1]
-    most[:] = teng.max(best[..size, :], top[..size, :]) on teng[u]
-    less[:] = teng.sub(best[..size, :], most) on teng[u]
-    old[:] = teng.exp2(exp2, less, to_exp2) on teng[u]
-    less[:] = teng.sub(top[..size, :], most) on teng[u]
-    new[:] = teng.exp2(exp2, less, to_exp2) on teng[u]
-    best[..size, :] = teng.mul(most, one32) on teng[u]
-    weight[..size, :] = teng.mul(weight[..size, :], old) on teng[u]
+# Add the results of one run on one vector unit.
+# The sums start at the tensor `from`.
+def merge_unit(weight, values, old, old_values, sums, share_sums, from, u, units, first, size, width, parts) {
     # Use a free vector unit for the values.
     let side = (u + units) % 4
-    values[..size, :] = teng.mul(values[..size, :], old) on teng[side]
-    for part in 0..parts {
-        weight[..size, :] = teng.mul_add(share_sums[part][first..+size, ..1], new, weight[..size, :]) on teng[u]
-        values[..size, :] = teng.mul_add(sums[part][first..+size, ..width], new, values[..size, :]) on teng[side]
+    weight[..size, :] = teng.mul_add(weight[..size, :], old[..size, :], share_sums[from][first..+size, ..1]) on teng[u]
+    values[..size, :] = teng.mul_add(values[..size, :], old_values[..size, :], sums[from][first..+size, ..width]) on teng[side]
+    for part in 1..parts {
+        weight[..size, :] = teng.add(weight[..size, :], share_sums[from + part][first..+size, ..1]) on teng[u]
+        values[..size, :] = teng.add(values[..size, :], sums[from + part][first..+size, ..width]) on teng[side]
     }
 }

@@ -32,7 +32,11 @@ param fp32_sinks = 1 in [0, 1]
 param fp32_rel = 1 in [0, 1]
 param fp32_out = 0 in [0, 1]
 param rows = 16
+# 0 = all rows. Else only this pass over rows, to get times.
+param only_pass = 0
 param products = 4
+# 0 = less OCM for the largest scores, but slower.
+param folded = 1 in [0, 1]
 # Least score and value elements for each vector unit.
 param unit_work = 6144
 
@@ -123,6 +127,11 @@ include "byte_ids.axk"
 include "constants"
 include "attend_common.axk"
 include "int_math.axk"
+let table_keys = keys
+let list_tiles = products
+# Columns of one job for the largest score.
+let max_columns = 32 + (1 - folded) * 128 * products
+let fold_columns = folded * div_ceil(128 * products, 16) * 8 + (1 - folded) * 8
 include "tiles.axk"
 if window > 0 {
     const win_back = teng.fp32(1.0 * window)
@@ -407,8 +416,18 @@ def add_slot_bias(bias, from, some, n, zero, b_min, b_max) {
     }
 }
 
+let row_passes = div_ceil(row_own, rows)
+let first_pass = max(only_pass, 1) - 1
+let end_pass = min(row_passes, only_pass + (1 - min(only_pass, 1)) * row_passes)
+if first_pass == end_pass {
+    # Each core needs a segment.
+    segment {
+        v = load one_value
+    }
+}
 if picked == 0 {
-    for pass in 0..div_ceil(row_own, rows) {
+    let tile_rows = s32[tiles + 1, 8] of tile_tbl
+    for pass in first_pass..end_pass {
         # The end of this block releases its OCM.
         if row_own > 0 {
             let from_row = row_start + pass * rows
@@ -469,12 +488,12 @@ if picked == 0 {
                 }
                 count_up(number, digit_of, numbers)
                 if ring_kv == 1 {
-                    count_tiles(counts, at_row, fp32[1, all] of pos_mod, fp32[1, all] of pos_lim, all)
+                    count_tiles(counts, at_row, fp32[1, all] of pos_mod, fp32[1, all] of pos_lim, all, tile_rows, ring_kv, window)
                 } else {
-                    count_tiles(counts, at_row, fp32[1, all] of at_row[all.., :], fp32[1, all] of pos_lim, all)
+                    count_tiles(counts, at_row, fp32[1, all] of at_row[all.., :], fp32[1, all] of pos_lim, all, tile_rows, ring_kv, window)
                 }
                 unit_row = load unity32
-                first_tiles(next, ranks, counts, number, 1)
+                first_tiles(next, ranks, counts, number, 1, tile_rows)
                 zero = load zero32
                 if has_rel == 1 {
                     one = load one_scale
@@ -550,12 +569,14 @@ if picked == 0 {
                     qk_v_tile(raw, columns, flat, ks, vs, eye, one, t, n, k_width, out_width, q_parts, most_inputs, start, own, kv_start, kvs, group)
                 }
                 buffer shares bf16[lines, some]
-                buffer top[units] fp32[most_lines, 1]
+                buffer old[units] fp32[most_lines, 1]
                 if has_bias == 0 {
                     for u in 0..units {
                         let first = own * u / units * n
                         let size = own * (u + 1) / units * n - first
-                        softmax_unit(shares, top[u], raw, seen, exp2, to_exp2, factor, u, first, size, n, 0, some)
+                        buffer scores fp32[size, some]
+                        buffer folds fp32[size, fold_columns]
+                        softmax_unit(shares, best[u], old[u], raw, seen, exp2, to_exp2, factor, one32, u, first, size, n, 0, some, scores, folds)
                     }
                 } else {
                     least = load lowest
@@ -647,7 +668,9 @@ if picked == 0 {
                     for u in 0..units {
                         let first = own * u / units * n
                         let size = own * (u + 1) / units * n - first
-                        softmax_unit(shares, top[u], raw, bias, exp2, to_exp2, factor, u, first, size, n, 1, some)
+                        buffer scores fp32[size, some]
+                        buffer folds fp32[size, fold_columns]
+                        softmax_unit(shares, best[u], old[u], raw, bias, exp2, to_exp2, factor, one32, u, first, size, n, 1, some, scores, folds)
                     }
                 }
                 buffer sums[parts] fp32[lines, wide_v]
@@ -666,9 +689,9 @@ if picked == 0 {
                 for u in 0..units {
                     let first = own * u / units * n
                     let size = own * (u + 1) / units * n - first
-                    merge_unit(best[u], weight[u], values[u], top[u], sums, share_sums, exp2, to_exp2, one32, u, units, first, size, out_width, parts)
+                    merge_unit(weight[u], values[u], old[u], old[u], sums, share_sums, 0, u, units, first, size, out_width, parts)
                 }
-                next_tiles(next, ranks, counts)
+                next_tiles(next, ranks, counts, tile_rows)
             }
             segment {
                 for u in 0..units {
@@ -687,7 +710,7 @@ if picked == 0 {
     # Picked key list per query row.
     let n = 3 - min(own, 2)
     let lines = own * n
-    for ri in 0..row_own {
+    for ri in first_pass..end_pass {
         # The end of this block releases its OCM.
         if row_own > 0 {
             let r = row_start + ri

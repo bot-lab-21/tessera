@@ -184,15 +184,12 @@ fn kept_commit(k: &KeptKernel) -> Option<KernelRef> {
 }
 
 fn load(k: &AxKernel, _: usize) -> Option<Load> {
-    Some(load_parts(&[Part {
-        text: k.text,
-        runs: vec![1],
-        passes: 1.into(),
-    }]))
+    Some(load_parts(&[Part::once(k.text)]))
 }
 
 fn case_load(k: &CaseKernel, _: usize) -> Option<Load> {
-    Some(load_cases(&k.cases))
+    let once = |&text| vec![Part::once(text)];
+    Some(load_cases(&k.cases.iter().map(once).collect::<Vec<_>>()))
 }
 
 fn kept_load(k: &KeptKernel, _: usize) -> Option<Load> {

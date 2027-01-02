@@ -157,7 +157,8 @@ fn mla(dm: [u64; 6], mk: Mask, o: [u64; 4], bad: &str, sq: &[(&[u32], &[u32], &[
     let g = m.finish([(Logits, &if sv > 0 { y.slice(2, 0u64, sv) } else { y })]);
     let (rw, gp) = (dm[5] as usize, bf_inf(&g, [6, 7], bf, &mut [], 1));
     let mut p = Parity::new(&g, if bf { bf16_pins() } else { Pins::default() });
-    let _ = long.then(|| p.device.knobs.parse("ax8860_mla:products=1").unwrap());
+    let knob = if long { "products=1" } else { "by_row=2" };
+    p.device.knobs.parse(&format!("ax8860_mla:{knob}")).unwrap();
     let (mut b, mut pls) = (Run::default(), std::collections::HashMap::new());
     let ok = |a: &[f32], b: &[Tensor]| diff(&a[..b[0].len()], b[0].floats().unwrap()) < 0.02;
     let rg = |k: _| matches!(k, F { text, .. } if text[Ax8860].contains("context=7,"));
@@ -498,6 +499,57 @@ fn runs_dual_pool_comp() {
     assert!(lower(&dual_graph(2, 16, 24, 3), 0, &sz, &dev).is_err());
     dev.kept = kept::named("paged").unwrap();
     assert!(lower(&dual_graph(2, 16, 32, 1), 0, &sz, &dev).is_err());
+}
+
+#[test]
+fn loops_over_many_rows() {
+    let ds = [(Rows, 36), (Context, 256)].map(|(n, v)| Dim::bounded(n, v));
+    let fixed = [(Seqs, 3), (Heads, 4), (KvHeads, 2), (HeadDim, 32)];
+    let m = Model::new([&ds[..], &fixed.map(|(n, v)| Dim::fixed(n, v))].concat());
+    let f = |a: DimName| floats([Rows, a, HeadDim]);
+    let (kv, r) = (floats([Seqs, Context, KvHeads, HeadDim]).ty, ids([Rows]));
+    let ports = [
+        f(Heads),
+        f(KvHeads),
+        f(KvHeads),
+        r.clone(),
+        r,
+        floats([Heads]),
+    ];
+    let [q, k, v, sl, ps, sk] = m.entry(Step, ports);
+    let at = [&sl, &ps];
+    let [k, v] = [&k, &v].map(|x| x.append(&m.kept(kv.clone()), at));
+    let y = m.attend_rows_biased(Back(5), 0.125, [&q, &k, &v], at, None, [Some(&sk), None]);
+    let plain = m.finish([(Logits, &y)]);
+    let mut picked = dual_graph(3, 256, 32, 4);
+    picked.dims[0] = ds[0];
+    let (a, b) = ("ax8860_append", "ax8860_mla");
+    let dual = [
+        a,
+        "ax8860_pool_kv",
+        "ax8860_cache_comp",
+        "ax8860_sparse_index",
+    ];
+    let dual = [&dual[..], &["ax8860_dual_attend"]].concat();
+    for (g, port, rules) in [(&plain, 3, &[a, a, b][..]), (&picked, 6, &dual)] {
+        for (pins, knobs) in [
+            (Pins::default(), ["looped=2", "max_cores=1"]),
+            (bf16_pins(), ["looped=2", "rows=4"]),
+        ] {
+            let mut p = Parity::new(g, pins);
+            for knob in knobs {
+                let knob = format!("ax8860_attend_chunk:{knob}");
+                p.device.knobs.parse(&knob).unwrap();
+            }
+            for first in [0, 12] {
+                let sz = [(Rows, 36), (Context, 256)];
+                let mut x = p.inputs(&sz);
+                x[port] = u32t((0..36).map(|i| i % 3).collect());
+                x[port + 1] = u32t((0..36).map(|i| first + i / 3).collect());
+                assert!(p.step(&sz, &x, rules) < 0.005);
+            }
+        }
+    }
 }
 
 fn pre(mut g: Graph, q: u32, p: u32) -> Graph {

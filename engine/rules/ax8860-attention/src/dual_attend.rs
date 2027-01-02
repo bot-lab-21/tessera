@@ -1,11 +1,16 @@
 //! Dual-bank sparse and window attention lowering rule for the NPU.
 
+use crate::chunk::{Built, Chunk, Picks, TimedKernel};
+use crate::passes::{Reach, RowPasses, core_rows};
 use crate::tiles::{Bank, tile_table};
 use crate::{ATTEND_INCLUDES, PRODUCT_KEYS};
-use tessera_ax8860_axk::{AxKernel, Axk, Const, KeptKernel, KeptOut, LACKS, fp32_flag, pick_cores};
+use std::cell::Cell;
+use tessera_ax8860_axk::{
+    AxKernel, Axk, Const, KeptKernel, KeptOut, LACKS, case_cycles, fp32_flag, pick_cores,
+};
 use tessera_graph::{Op, View};
 use tessera_lower::form::{F32_FORM, Load as Stored, kv_read, plain, writable};
-use tessera_lower::{Draft, Kernel, Launch, Load, Read, Shape, Step, T, Term, Tree, plan_target};
+use tessera_lower::{Draft, Read, T, Term, Tree, plan_target};
 
 static KERNEL: Axk = Axk::including(include_str!("dual_attend.axk"), ATTEND_INCLUDES);
 /// Minimum head width alignment in elements.
@@ -31,6 +36,12 @@ tessera_lower::knob_table! {
     by_key = 1, knob 0..=2;
     // Whole bank scores: 0 never, 1 if faster, 2 always.
     whole_bank = 1, knob 0..=2;
+    // Picked tiles of one bank tile that need whole scores.
+    whole_gain = 16, knob 1..=u32::MAX as u64;
+    // Fill levels of the context for the time.
+    fills = 2, knob 1..=1024;
+    // Most unrolled passes over rows, if a loop fits.
+    row_passes = 4, knob 0..=u32::MAX as u64;
     // Least score and value elements for each vector unit.
     unit_work = 6144, knob 1..=u32::MAX as u64;
     // Maximum cores for one launch.
@@ -43,38 +54,6 @@ enum Split {
     Heads,
     Rows,
     Keys,
-}
-
-/// A kernel that reads few blocks of its banks.
-#[derive(Clone, Debug, Kernel)]
-#[launch(
-    name = self.run.name(),
-    sizes = self.run.sizes(),
-    work = self.run.base.work,
-    guess = self.run.guess(),
-    shape = Shape::grid((1, 1), 1),
-    needs = self.run.needs(),
-    accepts = self.run.accepts(input, form),
-    emits = self.run.emits(form),
-    emits_at = self.run.emits_at(output, form),
-    source = self.run.source(),
-    launches = launches,
-    load = load,
-)]
-struct DualKernel {
-    run: KeptKernel,
-    /// The kernel with one slot of the whole bank.
-    timed: &'static str,
-}
-
-fn launches(k: &DualKernel, step: &Step) -> Vec<Launch> {
-    k.run.launches(step)
-}
-
-fn load(k: &DualKernel, len: usize) -> Option<Load> {
-    let mut timed = k.run.clone();
-    timed.base.text = k.timed;
-    timed.load(len)
 }
 
 /// Two bf16 numbers in each word, from 0 to 255.
@@ -281,8 +260,8 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let total_rows = if cfg.ragged { batch } else { seqs * batch };
     let tune = DualTune::at(&tree.knobs, plan_target(tree, total_rows));
     let head_cores = pick_cores(heads, tune.core_heads(), tune.max_cores());
-    let row_cores = pick_cores(total_rows, tune.core_rows(), tune.max_cores());
     let key_cores = pick_cores(heads.max(PRODUCT_KEYS), 1, tune.max_cores());
+    let row_cores = pick_cores(total_rows, tune.core_rows(), tune.max_cores());
     let want_row = tune.by_row() != 0 && row_cores > 1;
     let consts = |slots: usize| {
         let bank = Bank {
@@ -307,6 +286,22 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         .div_ceil(PRODUCT_KEYS)
         .min(tune.pick_products())
         .max(1);
+    let bank = Bank {
+        slots: seqs,
+        keys: swa_keys,
+        ring: ring_swa,
+    };
+    let places = if ring_swa { comp_ctx } else { swa_keys };
+    let reach = Reach {
+        bank: &bank,
+        earlier: Some(window - 1),
+        batch: total_rows,
+        // Each position of the context is equally frequent.
+        starts: cfg
+            .ragged
+            .then_some(0..places.saturating_sub(batch.div_ceil(seqs)) + 1),
+    };
+    let fastest = Cell::new(f64::INFINITY);
     let compile_mode = |split: Split, whole: usize| {
         let cores = match split {
             Split::Heads => head_cores,
@@ -349,25 +344,67 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         };
         let mut qt = own_r.min(tune.q_tile());
         while qt > 0 {
+            let of_cores = match split {
+                Split::Rows => core_rows(total_rows, cores),
+                _ => vec![0..total_rows; cores],
+            };
+            let row_passes = RowPasses {
+                cores: of_cores,
+                size: qt,
+            };
+            // With more rows, each core can have rows.
+            if split == Split::Keys && row_passes.most() > 1 && tune.by_key() < 2 {
+                return None;
+            }
+            if row_passes.most() > tune.row_passes().max(1) && fastest.get().is_finite() {
+                return None;
+            }
+            let first_pass = usize::from(row_passes.most() > 1);
             let mut pp = max_pick.div_ceil(shared);
             while pp > 0 {
-                let mut p = base(seqs);
-                p.extend([("q_tile", qt), ("pick_products", pp)]);
+                let sizes = |slots, only_pass, only_keys| {
+                    let mut p = base(slots);
+                    p.extend([("q_tile", qt), ("pick_products", pp)]);
+                    p.extend([("only_pass", only_pass), ("only_keys", only_keys)]);
+                    p
+                };
                 let most = max_prods.div_ceil(shared);
+                let p = sizes(seqs, first_pass, 0);
                 let hit = KERNEL.largest_with(tree, &p, &all_slots, "products", most);
-                if let Some((text, prods)) = hit {
-                    let timed = if whole == 1 {
-                        let mut p = base(1);
-                        p.extend([("q_tile", qt), ("pick_products", pp), ("products", prods)]);
-                        KERNEL.exact_with(tree, &p, &one_slot)?
-                    } else {
-                        text
+                if let Some((first, prods)) = hit {
+                    let exact = |mut p: Vec<(&'static str, usize)>, consts| {
+                        p.push(("products", prods));
+                        KERNEL.exact_with(tree, &p, consts)
                     };
-                    // The rows of a pass are in `banks` slots.
-                    let banks = (qt * seqs.min(total_rows)).div_ceil(total_rows);
-                    let range = swa_keys.min(near + qt / banks);
-                    let tiles = banks * range.div_ceil(PRODUCT_KEYS);
-                    let passes = tiles.div_ceil(prods * shared);
+                    let time_at = |level: &Reach| {
+                        let filled = level.filled(own_r);
+                        let filled = filled.map_or(0, |places| (places / ratio).max(1));
+                        let timed_text = |pass| {
+                            if whole == 1 {
+                                exact(sizes(1, pass, filled), &one_slot)
+                            } else {
+                                exact(sizes(seqs, pass, filled), &all_slots)
+                            }
+                        };
+                        row_passes.parts(level, timed_text, |core, tiles| {
+                            // A key split gives each core one tile.
+                            let own = (tiles + shared - 1 - core % shared) / shared;
+                            own.div_ceil(prods)
+                        })
+                    };
+                    let levels = reach.levels(tune.fills());
+                    let timed: Vec<_> = levels.iter().map(time_at).collect::<Option<_>>()?;
+                    // A long program must be faster than the others.
+                    let time = case_cycles(&timed);
+                    if first_pass > 0 && time >= fastest.get() {
+                        return None;
+                    }
+                    let text = if first_pass > 0 {
+                        exact(sizes(seqs, 0, 0), &all_slots)?
+                    } else {
+                        first
+                    };
+                    fastest.set(fastest.get().min(time));
                     let halves = total_rows.div_ceil(qt).min(2);
                     let lines = halves * cores * qt * heads.max(2);
                     let scratch = if split == Split::Keys {
@@ -375,7 +412,11 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
                     } else {
                         whole * cores * qt * (comp_ctx / ratio + 1) * MARK
                     };
-                    return Some((text, timed, passes, scratch));
+                    return Some(Built {
+                        text,
+                        timed,
+                        scratch,
+                    });
                 }
                 pp /= 2;
             }
@@ -383,39 +424,110 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         }
         None
     };
+    let picked_bank = comp_ctx / ratio;
+    let one_list = cfg.ragged && picked_bank > 0 && distinct(tree, ids);
+    let chunk = Chunk {
+        params: vec![
+            ("batch", batch),
+            ("heads", heads),
+            ("k_width", dim),
+            ("v_width", dim),
+            ("out_width", dim),
+            ("slots", seqs),
+            ("context", swa_ctx),
+            ("keys", swa_keys),
+            ("window", window - 1),
+            ("ring_kv", usize::from(ring_swa)),
+            ("one_bank", 1),
+            ("has_sinks", usize::from(!cfg.no_sinks)),
+            ("picks", topk),
+            ("id_stride", id_stride),
+            ("pick_keys", picked_bank),
+            ("ratio", ratio),
+            ("checked", 1),
+            ("places", places),
+            ("fp32_q", fq),
+            ("fp32_k", fs),
+            ("fp32_picked", fc),
+            ("fp32_sinks", fsk),
+            ("fp32_out", fo),
+        ],
+        scale: cfg.scale,
+        batch,
+        heads,
+        kv_heads: 1,
+        k_width: dim,
+        out_width: dim,
+        one_bank: true,
+        bank: &bank,
+        window: window - 1,
+        starts: reach.starts.clone(),
+        rows: [(swa_ctx, dim * (2 + 2 * fs)), (0, 0)],
+        ends: [fq, fo].map(|long| heads * dim * (2 + 2 * long)),
+        picks: Some((
+            Picks {
+                count: topk,
+                stride: id_stride,
+                keys: picked_bank,
+                ratio,
+            },
+            dim * (2 + 2 * fc),
+        )),
+        tree,
+    };
+    let by_key = || {
+        let splits = tune.by_key() != 0 && key_cores > 1;
+        splits.then(|| compile_mode(Split::Keys, 0)).flatten()
+    };
     let compile = |whole| {
         let by_row = want_row.then(|| compile_mode(Split::Rows, whole));
         by_row
             .flatten()
             .or_else(|| compile_mode(Split::Heads, whole))
     };
-    // Many rows together pick more keys than the bank has.
-    let bank = comp_ctx / ratio;
-    let many = match tune.whole_bank() {
-        0 => false,
-        1 => total_rows * topk > bank,
-        _ => true,
+    let others = || {
+        let mut kernels = Vec::new();
+        if one_list && window > 1 {
+            kernels = chunk.build();
+        }
+        if chunk.always() && !kernels.is_empty() {
+            return kernels;
+        }
+        for looped in &kernels {
+            fastest.set(fastest.get().min(case_cycles(&looped.timed)));
+        }
+        // Many rows together pick more keys than the bank has.
+        let many = match tune.whole_bank() {
+            0 => false,
+            1 => total_rows * topk > picked_bank,
+            _ => true,
+        };
+        let whole = (many && one_list).then(|| compile(1)).flatten();
+        // A bank this small always needs less work.
+        let pass = total_rows.div_ceil(row_cores).min(tune.q_tile());
+        let picked_tiles = pass * topk.div_ceil(PRODUCT_KEYS);
+        let bank_tiles = picked_bank.div_ceil(PRODUCT_KEYS);
+        let small = picked_bank <= topk || picked_tiles >= bank_tiles * tune.whole_gain();
+        let none = whole.is_none() && fastest.get().is_infinite();
+        if none || !many || (!small && tune.whole_bank() < 2) {
+            kernels.extend(compile(0));
+        }
+        kernels.extend(whole);
+        if tune.by_key() == 1 {
+            kernels.extend(by_key());
+        }
+        kernels
     };
-    let many = many && cfg.ragged && bank > 0 && distinct(tree, ids);
-    let whole = many.then(|| compile(1)).flatten();
-    // A bank this small always needs less work.
-    let picked = if whole.is_some() && (bank <= topk || tune.whole_bank() > 1) {
-        None
-    } else {
-        Some(compile(0)?)
-    };
-    let by_key = (tune.by_key() != 0 && key_cores > 1)
-        .then(|| compile_mode(Split::Keys, 0))
-        .flatten();
-    let kernels = if by_key.is_some() && tune.by_key() > 1 {
-        by_key.into_iter().collect()
-    } else {
-        picked
-            .into_iter()
-            .chain(whole)
-            .chain(by_key)
-            .collect::<Vec<_>>()
-    };
+    let mut kernels = Vec::new();
+    if tune.by_key() > 1 {
+        kernels.extend(by_key());
+    }
+    if kernels.is_empty() {
+        kernels = others();
+    }
+    if kernels.is_empty() {
+        return None;
+    }
 
     let mut reads = vec![Read::Node(q), Read::Node(swa), comp_read, Read::Node(ids)];
     let mut read_forms = vec![q_form, swa_form, comp_form, tree.node(ids).form];
@@ -435,7 +547,12 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let seen = swa_keys + topk;
     let out_len = total_rows * heads * dim;
     let mut drafts = Vec::new();
-    for (choice, (text, timed, passes, scratch)) in (0..).zip(kernels) {
+    for (choice, built) in (0..).zip(kernels) {
+        let Built {
+            text,
+            timed,
+            scratch,
+        } = built;
         let mut writes = vec![out_form];
         if scratch > 0 {
             writes.push(F32_FORM);
@@ -451,10 +568,10 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
             },
             kept_out: KeptOut::None,
             skip_tail,
-            passes: passes.into(),
+            passes: 1.into(),
             commit_text: None,
         };
-        let draft = Draft::new(DualKernel { run, timed }, reads.clone(), out_len);
+        let draft = Draft::new(TimedKernel { run, timed }, reads.clone(), out_len);
         drafts.push(draft.scratch(scratch).choice(choice));
     }
     Some(drafts)
