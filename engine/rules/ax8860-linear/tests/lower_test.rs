@@ -156,21 +156,47 @@ fn gemm_multiplies_general() {
         matmul_graph(&[0, 40], &[11, 40], &[0, 11], false),
         matmul_graph(&[3, 0, 21], &[3, 11, 21], &[3, 0, 11], false),
         matmul_graph(&[0, 21], &[0, 3, 5, 21], &[0, 3, 5], false),
+        matmul_graph(&[0, 4, 4], &[0, 128, 4], &[0, 4, 128], false),
     ];
     let mut bf = bf16_pins();
     bf.outputs = named("bf16").unwrap();
-    let run = |g: &Graph, pins, rules: &[&str], lim| {
+    let run = |g: &Graph, pins, kv: &str, rules: &[&str], lim| {
         let mut p = Parity::new(g, pins);
-        p.device.knobs.parse("ax8860_gemm:tile_k=16").unwrap();
+        for k in kv.split_whitespace() {
+            p.device.knobs.parse(&format!("ax8860_gemm:{k}")).unwrap();
+        }
         for rows in [1u64, 5] {
             let inp = p.inputs(&[(Rows, rows)]);
             assert!(p.step(&[(Rows, rows)], &inp, rules) < lim);
         }
     };
     for g in &graphs {
-        run(g, Pins::default(), &["ax8860_gemm"], 5e-5);
-        run(g, bf.clone(), &["ax8860_gemm"], 1.2e-2);
+        run(g, Pins::default(), "tile_k=16", &["ax8860_gemm"], 5e-5);
+        run(g, bf.clone(), "tile_k=16", &["ax8860_gemm"], 1.2e-2);
     }
+    let sc = matmul_graph(&[0, 64], &[64, 64], &[0, 64], false);
+    run(
+        &sc,
+        Pins::default(),
+        "fp32_conv_min_mn=64 max_cores=3",
+        &["ax8860_gemm"],
+        5e-5,
+    );
+    run(
+        &sc,
+        Pins::default().activations(BF16_FORM),
+        "fp32_conv_min_mn=64 max_cores=2",
+        &["ax8860_gemm"],
+        5e-5,
+    );
+    let bm = matmul_graph(&[4, 0, 512], &[4, 128, 512], &[4, 0, 128], false);
+    run(
+        &bm,
+        bf.clone(),
+        "conv_tile_k=256 kb_rotate=1 double_buf=1",
+        &["ax8860_gemm"],
+        1.2e-2,
+    );
     // Step 2 uses `conv.bf16` for unaligned outputs.
     for out_n in [11, 136] {
         let mut g = chain(&[Dim::bounded(Rows, 8)], out_n, 32, 1);
@@ -180,8 +206,8 @@ fn gemm_multiplies_general() {
         g.nodes[1..=4]
             .iter_mut()
             .for_each(|n| pad(&mut n.ty.shape.0));
-        run(&g, bf16_pins(), &["ax8860_gemm"; 2], 1.5e-2);
-        run(&g, bf.clone(), &["ax8860_gemm"; 2], 1.5e-2);
+        run(&g, bf16_pins(), "tile_k=16", &["ax8860_gemm"; 2], 1.5e-2);
+        run(&g, bf.clone(), "tile_k=16", &["ax8860_gemm"; 2], 1.5e-2);
     }
     bf.outputs = named("f16").unwrap();
     assert!(lower(&graphs[1], 0, &[(Rows, 2)], &device(bf)).is_err());
