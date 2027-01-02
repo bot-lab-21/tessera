@@ -255,8 +255,11 @@ fn responses_unclosed_thinking() {
     let (tst, t) = post(&glm53v(&[xml], None), treq);
     assert!(tst == 200 && t["output"][0]["type"] == "function_call" && rtok(&t) == Some(0));
     assert!(t["output"][0]["name"] == "save" && t["output"][0]["arguments"] == r#"{"k":"v"}"#);
+    let think = || (crate::REASONING.get(), crate::REASONING_SIZE.count());
+    let thought = think();
     let (cst, inc) = post(&glm53v(&["Think ", "more"], Some(Finish::Length)), req);
     assert!(cst == 200 && inc["status"] == "incomplete" && rtok(&inc) == Some(2));
+    assert!(think().0 >= thought.0 + 2 && think().1 > thought.1);
     assert_eq!(inc["output"][0]["type"], "reasoning");
     assert_eq!(inc["output"][0]["content"][0]["text"], "Think more");
     let sreq = json!({"model": "m", "input": "hi", "stream": true});

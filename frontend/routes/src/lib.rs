@@ -848,6 +848,17 @@ pub(crate) fn control_close_ids(tokens: &dyn Tokens, parser: Option<&ResponsePar
     ids
 }
 
+tessera_engine::metric!(
+    pub(crate) REASONING in API = Counter "tessera:reasoning_tokens_total",
+    "Generated tokens inside thinking blocks of finished chat answers."
+);
+tessera_engine::metric!(
+    pub(crate) REASONING_SIZE = "tessera:request_reasoning_tokens",
+    "Tokens inside thinking blocks of one finished chat answer.",
+    1,
+    [0, 16, 64, 256, 1_024, 4_096, 16_384, 65_536]
+);
+
 /// Parsed events, and the reasoning tokens so far.
 #[derive(Default)]
 pub(crate) struct Fed {
@@ -878,6 +889,10 @@ impl Fed {
             stream.finish_with(finish == Finish::Stop, &mut self.events);
         }
         self.reasoning = stream.reasoning_tokens();
+        if end.is_some() {
+            REASONING.add(self.reasoning as u64);
+            REASONING_SIZE.observe(self.reasoning as u64);
+        }
     }
 }
 
