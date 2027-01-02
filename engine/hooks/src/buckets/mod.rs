@@ -25,6 +25,8 @@ pub fn row_bucket(n: usize) -> usize {
         n.div_ceil(32) * 32
     } else if n <= tessera_engine_settings::FAST_MAX_ROWS {
         n.div_ceil(256) * 256
+    } else if n <= 4096 {
+        n.div_ceil(512) * 512
     } else {
         let p = n.next_power_of_two();
         let mid = p - (p >> 2);
@@ -38,7 +40,9 @@ pub fn pad_cut(n: usize) -> usize {
         return n;
     }
     let upper = row_bucket(n);
-    let lower = if upper.is_power_of_two() {
+    let lower = if upper <= 4096 {
+        upper - 512
+    } else if upper.is_power_of_two() {
         upper - (upper >> 2)
     } else {
         upper / 3 * 2

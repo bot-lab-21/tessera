@@ -76,7 +76,7 @@ fn warm_rows_buckets() {
         2048, 1792, 1536, 1280, 1024, 768, 512, 256, 224, 192, 160, 128, 96, 64, 56, 48, 40, 32,
         24, 16,
     ];
-    let hi = [16384, 12288, 8192, 6144, 4096, 3072];
+    let hi = [16384, 12288, 8192, 6144, 4096, 3584, 3072, 2560];
     assert!(wp(2048, false) == base && wp(16384, false) == [&hi[..], &base].concat());
     let fine = wp(2048, true);
     assert!(fine.len() == base.len() + 7 && fine.windows(2).all(|w| w[0] > w[1]));

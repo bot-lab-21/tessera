@@ -29,6 +29,9 @@ fn prev_row_bucket(x: usize) -> usize {
     if x <= tessera_engine_settings::FAST_MAX_ROWS {
         return (x / 256) * 256;
     }
+    if x <= 4096 {
+        return (x / 512) * 512;
+    }
     let p = x.next_power_of_two();
     if x == p {
         return p;

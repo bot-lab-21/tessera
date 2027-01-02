@@ -38,7 +38,7 @@ fn fine_rows_one_rank() {
         eng.device.platform.arch = chip.into();
         let b = eng.row_bucket_ctx();
         assert!(eng.fine_prompt_rows(), "{chip}");
-        assert_eq!([257, 769, 2049].map(|n| b.fill(n, 1)), [384, 896, 3072]);
+        assert_eq!([257, 769, 2049].map(|n| b.fill(n, 1)), [384, 896, 2560]);
         eng.device = eng.device.clone().ranked(vec![0; 2]);
         assert_eq!((b.fill(769, 769), eng.fine_prompt_rows()), (1024, false));
     }

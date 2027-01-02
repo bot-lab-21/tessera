@@ -51,10 +51,18 @@ impl Engine {
         (!l.split() && !l.tiered()).then_some((l.pages(), l.page))
     }
 
-    fn log_kv_resize(&self, from: usize, to: usize, page: usize) {
+    pub(crate) fn kv_resize_message(&self, from: usize, to: usize, page: usize) -> Option<String> {
         if from != to && self.control.as_ref().is_none_or(|c| c.rank() == 0) {
             let (a, b) = (from * page, to * page);
-            eprintln!("tessera: resized paged KV pool {a} -> {b} rows");
+            Some(format!("tessera: resized paged KV pool {a} -> {b} rows"))
+        } else {
+            None
+        }
+    }
+
+    fn log_kv_resize(&self, from: usize, to: usize, page: usize) {
+        if let Some(msg) = self.kv_resize_message(from, to, page) {
+            eprintln!("{msg}");
         }
     }
 
@@ -134,24 +142,34 @@ impl Engine {
         })
     }
 
-    /// Resizes physical paged KV pool locally, preserving live KV pages.
-    pub(crate) fn resize_kv_pool(&mut self, target_pages: usize) -> Result<usize, Error> {
+    /// Resizes physical paged KV pool locally without logging.
+    fn resize_kv_pool_local(
+        &mut self,
+        target_pages: usize,
+    ) -> Result<(usize, usize, usize), Error> {
         let ranked = self.control.as_ref().is_some_and(|c| c.ranks() > 1);
         let [cur, page, new] = match self.pool_target(target_pages, ranked)? {
             Continue(at) => at,
-            Break(pages) => return Ok(pages),
+            Break(pages) => return Ok((pages, pages, 0)),
         };
         let got = self.replan_kv(new)?;
-        if self.control.is_none() {
-            self.log_kv_resize(cur, got, page);
-        }
+        Ok((cur, got, page))
+    }
+
+    /// Resizes physical paged KV pool locally, preserving live KV pages.
+    pub(crate) fn resize_kv_pool(&mut self, target_pages: usize) -> Result<usize, Error> {
+        let (cur, got, page) = self.resize_kv_pool_local(target_pages)?;
+        self.log_kv_resize(cur, got, page);
         Ok(got)
     }
 
     /// Commits a pool resize only when every rank succeeds.
     fn agree_kv_pool(&mut self, cur: usize, page: usize, target: usize) -> Result<usize, Error> {
-        let res = self.resize_kv_pool(target);
+        let res = self.resize_kv_pool_local(target).map(|(_, got, _)| got);
         if self.control.as_ref().is_none_or(|c| c.ranks() <= 1) {
+            if let Ok(got) = res {
+                self.log_kv_resize(cur, got, page);
+            }
             return res;
         }
         let ok = res.as_ref().is_ok_and(|&got| got == target);

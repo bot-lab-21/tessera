@@ -222,9 +222,9 @@ fn fold_pad_cut() {
 2048 0=2048 52;2048 452;2048 952;2048 1252;2048 1652;2048 2048;2048 2048 16;2048 2048 904;2048 2048 2048 2043|\
 2048 1=2048 52;2048 452;2048 952;2048 1252;2048 1652;2048 2048;2048 2048 16;2048 2048 904;2048 2048 2048 2043|\
 4096 0=2100;2500;3000;3300;3700;4096;4096 16;4096 904;4096 4091|\
-4096 1=2048 52;2048 452;3000;3072 228;3700;4096;4096 16;4096 904;4096 4091|\
+4096 1=2048 52;2500;3000;3072 228;3584 116;4096;4096 16;4096 904;4096 4091|\
 8192 0=2100;2500;3000;3300;3700;4096;4112;5000;8187|\
-8192 1=2048 52;2048 452;3000;3072 228;3700;4096;4096 16;4096 904;8187";
+8192 1=2048 52;2500;3000;3072 228;3584 116;4096;4096 16;4096 904;8187";
     for row in table.split('|') {
         let (key, wants) = row.split_once('=').unwrap();
         let (rows, on) = key.split_once(' ').unwrap();
@@ -282,10 +282,37 @@ fn solo_pool_grow() {
         let page = e.lanes.as_ref().unwrap().page;
         (e.min_pool_pages, e.max_pool_pages) = (4, 16);
         assert_eq!(e.sync_kv_pool(4).unwrap(), 4);
+        assert!(e.kv_resize_message(4, 8, 16).is_some() && e.kv_resize_message(8, 8, 16).is_none());
         e.grow_solo_pool(&[crate::testing::row(0, 1, (4 * page) as u32)])
             .unwrap();
         assert_eq!(e.lanes.as_ref().unwrap().pages(), want);
     }
+    // Multi-rank KV pool resize logs only on rank 0.
+    use crate::testing::{float_weights as fw, loopback_links, two_place};
+    let (r, [[s0, s1], [c0, c1]]) = (mk(&[]), loopback_links());
+    let resize = |g: tessera_graph::Graph, r: Recipe, s, c| {
+        let mut e = Engine::open_ranked(
+            g.clone(),
+            256,
+            (&r, &host_settings()),
+            two_place(false),
+            s,
+            Box::new(c),
+        )
+        .unwrap();
+        e.load(&fw(&g, 31)).unwrap();
+        (e.min_pool_pages, e.max_pool_pages) = (4, 16);
+        let msg = e.kv_resize_message(4, 8, 16);
+        (
+            msg,
+            tessera_engine_hooks::Hooks::resize_kv_pool(&mut e, 8).unwrap(),
+        )
+    };
+    let (g1, r1) = (g.clone(), r.clone());
+    let t = std::thread::spawn(move || resize(g1, r1, s1, c1));
+    let (m0, got0) = resize(g, r, s0, c0);
+    assert!(m0.as_deref() == Some("tessera: resized paged KV pool 64 -> 128 rows"));
+    assert_eq!((got0, t.join().unwrap()), (8, (None, 8)));
 }
 #[test]
 fn w5a_admit_and_warm() {
