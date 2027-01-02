@@ -64,7 +64,8 @@ fn attends_kept_rows() {
     let [x, _, at] = m.entry(Step, pts);
     let y = x.rms_norm(&Norm::declare(&m, &mut Vec::new(), &[HeadDim.into()]), 1e-6);
     let g = m.finish([(Logits, &y.rope(&at, 1e6, Pairs::Halves))]);
-    let p = Parity::new(&g, Pins::default());
+    let mut p = Parity::new(&g, Pins::default());
+    p.device.knobs.parse("ax8860_rope:row_tile=1").unwrap();
     steps(p, vec![[0, 7]], [200_000; 3], [2, 256], &["ax8860_rope"]);
     let rules = ["ax8860_append", "ax8860_append", "ax8860_attention"];
     for (st, dims, ctx, pins, mask) in [
@@ -454,6 +455,13 @@ fn runs_rope_qsa_group() {
         let [x, at] = md.entry(Forward, pts);
         let g = md.finish([(Logits, &x.rope_part(&at, 1e4, Pairs::Adjacent, 8))]);
         let mut pa = Parity::new(&g, pins);
+        if w == 32 {
+            pa.device
+                .knobs
+                .parse("ax8860_rope_adj:max_cores=1")
+                .unwrap();
+            pa.device.knobs.parse("ax8860_rope_adj:row_tile=2").unwrap();
+        }
         let mut x = pa.inputs(&[]);
         x[1] = Tensor::u32(vec![1, 4], vec![0, 7, 128, 300]);
         assert_eq!(lo(&g, &[], &pa.device), w != 24);

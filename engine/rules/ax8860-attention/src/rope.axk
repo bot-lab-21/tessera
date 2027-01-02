@@ -13,7 +13,9 @@ param fp32_results = 0 in [0, 1]
 param norm = 0 in [0, 1]
 param weighted = 0 in [0, 1]
 param fp32_weight = 0 in [0, 1]
-# Rows of one segment on a core.
+param use_loop = 0 in [0, 1]
+param max_passes = 1
+# Rows of one segment or loop pass on a core.
 param rows = 16
 
 cores n_cores
@@ -42,8 +44,7 @@ if fp32_results == 1 {
     output out bf16[batch * heads, width]
 }
 
-include "ids.axk"
-# Turns of each digit and pair. The norm also has `mean` and `epsilon`.
+# Turns of each digit and pair, byte_bf16, step_words, and optional norm constants.
 include "constants"
 const whole = teng.fp32(12582912.0)
 const unity32 = teng.fp32(1.0)
@@ -64,27 +65,54 @@ const c5 = teng.fp32(-0.025806891)
 const c6 = teng.fp32(0.0019295743)
 const c7 = teng.fp32(-0.00010463810)
 
+def look_up(out_v, table, codes) {
+    out_v[:] = teng.lookup(table, codes) on teng[0]
+}
+
+def to_digits_tbl(digits, ids, tbl, count) {
+    look_up(fp4[16 * count] of digits, u8[512] of tbl, u8[4 * count] of ids)
+}
+
+def load_lines(dst, src, lines) {
+    if lines >= 2 {
+        let h = lines / 2
+        dst[..h, :] = load src[..h, :] on sdma[0]
+        dst[h.., :] = load src[h.., :] on sdma[1]
+    } else {
+        dst[:] = load src on sdma[0]
+    }
+}
+
+def store_lines(dst, src, lines) {
+    if lines >= 2 {
+        let h = lines / 2
+        dst[..h, :] = store src[..h, :] on sdma[0]
+        dst[h.., :] = store src[h.., :] on sdma[1]
+    } else {
+        dst[:] = store src on sdma[1]
+    }
+}
+
 def next_term(y, square, term, unit) {
     value = load term
     y[:] = teng.mul_add(y, square, value) on teng[unit]
 }
 
-# The cosine and the negative sine of each row and pair.
-def angles(cosine, minus_sine, first, count) {
+# The cosine and the negative sine of each row and pair from loaded `pos_buf`.
+def angles_from(cosine, minus_sine, pos_buf, tbl, words, count) {
     base = load whole
     one32 = load unity32
     down = load minus_two
-    words = load turn_words
-    ids = load position[first..+count]
-    buffer digits bf16[count, 4]
-    to_digits(digits, ids, count)
+    let pos_pad = div_ceil(count, 8) * 8
+    buffer digits bf16[pos_pad, 4]
+    to_digits_tbl(digits, pos_buf, tbl, pos_pad)
     let turns = fp32[6, half] of words
     buffer t[2] fp32[count, half]
     # The first sum is exact, so its whole turns go away.
     for part in 0..2 {
-        t[part][:] = teng.mul(digits[:, ..1], turns[3 * part, :]) on teng[part]
+        t[part][:] = teng.mul(digits[..count, ..1], turns[3 * part, :]) on teng[part]
         for k in 1..3 {
-            t[part][:] = teng.mul_add(digits[:, k..k + 1], turns[3 * part + k, :], t[part]) on teng[part]
+            t[part][:] = teng.mul_add(digits[..count, k..k + 1], turns[3 * part + k, :], t[part]) on teng[part]
         }
     }
     buffer full fp32[count, half]
@@ -124,20 +152,29 @@ def angles(cosine, minus_sine, first, count) {
 
 # `cosine` and `minus_sine` have the factors of the first half, then those of the second.
 def turn(y, z, cosine, minus_sine, last, count) {
+    let r_units = min(4, count)
+    let h_units = min(4 / r_units, heads)
+    let max_h = div_ceil(heads, h_units)
+    buffer part[4] fp32[max_h, half]
     for r in 0..count {
-        let at = r * heads..+heads
-        let a = z[at, ..half]
-        let b = z[at, half..]
-        buffer part fp32[heads, half]
-        part[:] = teng.mul(b, minus_sine[last][r..+1, :]) on teng[r % 4]
-        y[at, ..half] = teng.mul_add(a, cosine[0][r..+1, :], part) on teng[r % 4]
-        part[:] = teng.mul(a, minus_sine[0][r..+1, :]) on teng[r % 4]
-        y[at, half..] = teng.mul_sub(b, cosine[last][r..+1, :], part) on teng[r % 4]
+        for hu in 0..h_units {
+            let h0 = hu * heads / h_units
+            let h1 = (hu + 1) * heads / h_units
+            let hn = h1 - h0
+            let at = r * heads + h0..r * heads + h1
+            let u = (r % r_units) * h_units + hu
+            let a = z[at, ..half]
+            let b = z[at, half..]
+            part[u][..hn, :] = teng.mul(b, minus_sine[last][r..+1, :]) on teng[u]
+            y[at, ..half] = teng.mul_add(a, cosine[0][r..+1, :], part[u][..hn, :]) on teng[u]
+            part[u][..hn, :] = teng.mul(a, minus_sine[0][r..+1, :]) on teng[u]
+            y[at, half..] = teng.mul_sub(b, cosine[last][r..+1, :], part[u][..hn, :]) on teng[u]
+        }
     }
 }
 
 # level = in / sqrt(mean(in^2) + epsilon)
-def normalize(level, in, lines) {
+def normalize(level, in_v, lines) {
     share = load mean
     eps = load epsilon
     one32 = load unity32
@@ -150,7 +187,7 @@ def normalize(level, in, lines) {
         let at = begin..min(8 * g + 8, lines)
         # Two groups that have the same line use one unit.
         let unit = (g + begin - 8 * g) % 4
-        long[at, :] = teng.mul(in[at, :], one32) on teng[unit]
+        long[at, :] = teng.mul(in_v[at, :], one32) on teng[unit]
         if lines > 1 {
             sums[at, :] = teng.sum_squares(long[at, :]) on teng[unit]
         }
@@ -170,11 +207,10 @@ def normalize(level, in, lines) {
     }
 }
 
-def results(y, first, count) {
-    xs = load x[first * heads..+count * heads, :]
+def apply_turn(y, xs, pos_buf, tbl, words, count) {
     buffer cosine[1] fp32[count, half]
     buffer minus_sine[1] fp32[count, half]
-    angles(cosine[0], minus_sine[0], first, count)
+    angles_from(cosine[0], minus_sine[0], pos_buf, tbl, words, count)
     if norm == 0 {
         turn(y, xs, cosine, minus_sine, 0, count)
     } else {
@@ -195,20 +231,90 @@ def results(y, first, count) {
     }
 }
 
+def run_slice(x_src, pos_src, out_dst, tbl, words, count) {
+    let pos_pad = div_ceil(count, 8) * 8
+    let lines = count * heads
+    buffer pos_buf s32[pos_pad]
+    pos_buf[..count] = load pos_src[..count] on sdma[0]
+    if fp32_rows == 1 {
+        buffer xs fp32[lines, width]
+        load_lines(xs, x_src, lines)
+        if fp32_results == 1 {
+            buffer y fp32[lines, width]
+            apply_turn(y, xs, pos_buf, tbl, words, count)
+            store_lines(out_dst, y, lines)
+        } else {
+            buffer y bf16[lines, width]
+            apply_turn(y, xs, pos_buf, tbl, words, count)
+            store_lines(out_dst, y, lines)
+        }
+    } else {
+        buffer xs bf16[lines, width]
+        load_lines(xs, x_src, lines)
+        if fp32_results == 1 {
+            buffer y fp32[lines, width]
+            apply_turn(y, xs, pos_buf, tbl, words, count)
+            store_lines(out_dst, y, lines)
+        } else {
+            buffer y bf16[lines, width]
+            apply_turn(y, xs, pos_buf, tbl, words, count)
+            store_lines(out_dst, y, lines)
+        }
+    }
+}
+
 let start = core * batch / cores
 let own = (core + 1) * batch / cores - start
-for block in 0..div_ceil(own, rows) {
+if use_loop == 1 {
+    let steps_t = s32[cores * (max_passes + 1), 8] of step_words
     segment {
-        let first = start + block * rows
-        let count = min(rows, own - block * rows)
-        if fp32_results == 1 {
-            buffer y fp32[count * heads, width]
-            results(y, first, count)
-            out[first * heads..+count * heads, :] = store y
+        keep buffer pass s32[8]
+        keep buffer tbl_k s32[128]
+        keep buffer words_k s32[6 * half]
+        pass[:] = load steps_t[core * (max_passes + 1), :] on sdma[0]
+        tbl_k[:] = load byte_bf16 on sdma[1]
+        words_k[:] = load turn_words on sdma[0]
+    }
+    segment until pass[7] {
+        let pos_src = s32[rows] at position + pass[1]
+        if fp32_rows == 1 {
+            let x_src = fp32[rows * heads, width] at x + pass[0]
+            if fp32_results == 1 {
+                let out_dst = fp32[rows * heads, width] at out + pass[2]
+                run_slice(x_src, pos_src, out_dst, tbl_k, words_k, rows)
+            } else {
+                let out_dst = bf16[rows * heads, width] at out + pass[2]
+                run_slice(x_src, pos_src, out_dst, tbl_k, words_k, rows)
+            }
         } else {
-            buffer y bf16[count * heads, width]
-            results(y, first, count)
-            out[first * heads..+count * heads, :] = store y
+            let x_src = bf16[rows * heads, width] at x + pass[0]
+            if fp32_results == 1 {
+                let out_dst = fp32[rows * heads, width] at out + pass[2]
+                run_slice(x_src, pos_src, out_dst, tbl_k, words_k, rows)
+            } else {
+                let out_dst = bf16[rows * heads, width] at out + pass[2]
+                run_slice(x_src, pos_src, out_dst, tbl_k, words_k, rows)
+            }
+        }
+        let next = s32[8] at steps_t + pass[3]
+        pass[:] = load next on sdma[0]
+    }
+    let rem = own % rows
+    if rem > 0 {
+        let first = start + own - rem
+        segment {
+            run_slice(x[first * heads..+rem * heads, :], position[first..+rem], out[first * heads..+rem * heads, :], tbl_k, words_k, rem)
+        }
+    }
+} else {
+    for block in 0..div_ceil(own, rows) {
+        segment {
+            let first = start + block * rows
+            let count = min(rows, own - block * rows)
+            buffer tbl s32[128]
+            tbl[:] = load byte_bf16 on sdma[0]
+            words = load turn_words
+            run_slice(x[first * heads..+count * heads, :], position[first..+count], out[first * heads..+count * heads, :], tbl, words, count)
         }
     }
 }

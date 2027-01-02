@@ -1,4 +1,8 @@
-//! Shared RoPE tables.
+//! Shared RoPE tables and loop helpers.
+
+use tessera_ax8860_axk::{AxKernel, Axk, Const, KeptKernel, KeptOut};
+use tessera_lower::form::Load as Stored;
+use tessera_lower::{Draft, T, Tree};
 
 /// Active cores in `1..=4` and launch core count.
 pub(crate) fn core_split(rows: usize, core_rows: usize, max_cores: usize) -> (usize, usize) {
@@ -96,4 +100,134 @@ fn pack_bf16_words(bf16s: &[u16]) -> Vec<i32> {
         words.push((u32::from(a) | (u32::from(b) << 16)) as i32);
     }
     words
+}
+
+/// Packed bf16 lookup table for unsigned bytes 0..256.
+pub(crate) fn byte_bf16_words() -> Vec<i32> {
+    let mut bf16s = [0u16; 256];
+    for (i, slot) in bf16s.iter_mut().enumerate() {
+        *slot = ((i as f32).to_bits() >> 16) as u16;
+    }
+    pack_bf16_words(&bf16s)
+}
+
+/// Step table `[cores, max_passes + 1, 8]` for RoPE loops.
+pub(crate) fn rope_step_table(
+    cores: usize,
+    batch: usize,
+    row_tile: usize,
+    strides: [usize; 3],
+) -> Option<(Vec<i32>, usize)> {
+    let max_passes = batch.div_ceil(cores) / row_tile;
+    let stride_entries = max_passes + 1;
+    let mut out = vec![0i32; cores.checked_mul(stride_entries)?.checked_mul(8)?];
+    for c in 0..cores {
+        let start = c * batch / cores;
+        let own = (c + 1) * batch / cores - start;
+        let passes = own / row_tile;
+        for p in 0..passes {
+            let idx = c * stride_entries + p;
+            let base = idx * 8;
+            let row = start + p * row_tile;
+            for (k, &st) in strides.iter().enumerate() {
+                out[base + k] = i32::try_from(row.checked_mul(st)?).ok()?;
+            }
+            out[base + 3] = i32::try_from((idx + 1).checked_mul(32)?).ok()?;
+        }
+        out[(c * stride_entries + passes) * 8 + 7] = 1;
+    }
+    Some((out, max_passes))
+}
+
+/// Compiles a RoPE kernel with optional `segment until` block loop.
+pub(crate) fn compile_rope_loop(
+    kernel: &Axk,
+    tree: &Tree,
+    base: &[(&'static str, usize)],
+    consts: &[(&'static str, Const)],
+    tile_param: &'static str,
+    [cores, batch, row_tile, loop_blocks]: [usize; 4],
+    strides: [usize; 3],
+) -> Option<(&'static str, usize)> {
+    let own = batch.div_ceil(cores);
+    let mut cap = own.min(row_tile).max(1);
+    loop {
+        let passes = own.div_ceil(cap);
+        let tile = own.div_ceil(passes);
+        let use_loop = own / tile >= loop_blocks;
+        let step_data = if use_loop {
+            rope_step_table(cores, batch, tile, strides)
+        } else {
+            None
+        };
+        let (loop_flag, max_passes, steps) = match step_data {
+            Some((words, mp)) => (1usize, mp, words),
+            None => (0usize, 1usize, vec![0i32; 8]),
+        };
+        let mut c = consts.to_vec();
+        c.push(("step_words", Const::Words(steps)));
+        let mut p = base.to_vec();
+        p.extend([
+            ("use_loop", loop_flag),
+            ("max_passes", max_passes),
+            (tile_param, tile),
+        ]);
+        if let Some(text) = kernel.exact_with(tree, &p, &c) {
+            return Some((text, if loop_flag == 1 { max_passes } else { 1 }));
+        }
+        if tile == 1 {
+            return None;
+        }
+        cap = tile / 2;
+    }
+}
+
+/// Parameters for lowering a looped RoPE kernel.
+pub(crate) struct RopeSpec<'a> {
+    pub(crate) name: &'static str,
+    pub(crate) base: &'a [(&'static str, usize)],
+    pub(crate) consts: &'a [(&'static str, Const)],
+    pub(crate) tile_param: &'static str,
+    pub(crate) shape: [usize; 3],
+    pub(crate) loop_cfg: [usize; 4],
+    pub(crate) reads: Vec<&'static dyn Stored>,
+    pub(crate) out_form: &'static dyn Stored,
+    pub(crate) from: Vec<T>,
+}
+
+/// Compiles a RoPE kernel and builds its lowered draft.
+pub(crate) fn build_rope_draft(kernel: &Axk, tree: &Tree, spec: RopeSpec<'_>) -> Option<Draft> {
+    let [batch, heads, width] = spec.shape;
+    let hw = heads.checked_mul(width)?;
+    let strides = [spec.reads[0].bytes(hw), 4, spec.out_form.bytes(hw)];
+    let (text, passes) = compile_rope_loop(
+        kernel,
+        tree,
+        spec.base,
+        spec.consts,
+        spec.tile_param,
+        spec.loop_cfg,
+        strides,
+    )?;
+    let len = batch.checked_mul(hw)?;
+    let base_k = AxKernel {
+        name: spec.name,
+        text,
+        sizes: vec![batch, heads, width],
+        work: len,
+        reads: spec.reads,
+        writes: vec![spec.out_form],
+    };
+    if passes > 1 {
+        let wrapped = KeptKernel {
+            base: base_k,
+            kept_out: KeptOut::None,
+            skip_tail: 0,
+            passes,
+            commit_text: None,
+        };
+        Some(Draft::new(wrapped, spec.from, len))
+    } else {
+        Some(Draft::new(base_k, spec.from, len))
+    }
 }

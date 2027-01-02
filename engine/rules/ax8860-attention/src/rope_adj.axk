@@ -7,6 +7,8 @@ param heads = 1
 param width = 16
 param fp32_rows = 0 in [0, 1]
 param fp32_results = 0 in [0, 1]
+param use_loop = 0 in [0, 1]
+param max_passes = 1
 param row_tile = 1
 
 cores n_cores
@@ -28,84 +30,172 @@ if fp32_results == 1 {
     output out bf16[batch * heads, width]
 }
 
-include "ids.axk"
 include "int_math.axk"
+const one_scale = conv.scale(1.0)
 const unity32 = teng.fp32(1.0)
 const zero32 = teng.fp32(0.0)
 include "rope_common.axk"
 include "constants"
 
-for blk in 0..div_ceil(r_own, row_tile) {
-    let first = r_start + blk * row_tile
-    let count = min(row_tile, r_own - blk * row_tile)
+def look_up(out_v, table, codes) {
+    out_v[:] = teng.lookup(table, codes) on teng[0]
+}
+
+def to_digits_tbl(digits, ids, tbl, count) {
+    look_up(fp4[16 * count] of digits, u8[512] of tbl, u8[4 * count] of ids)
+}
+
+def load_lines(dst, src, lines) {
+    if lines >= 2 {
+        let h = lines / 2
+        dst[..h, :] = load src[..h, :] on sdma[0]
+        dst[h.., :] = load src[h.., :] on sdma[1]
+    } else {
+        dst[:] = load src on sdma[0]
+    }
+}
+
+def store_lines(dst, src, lines) {
+    if lines >= 2 {
+        let h = lines / 2
+        dst[..h, :] = store src[..h, :] on sdma[0]
+        dst[h.., :] = store src[h.., :] on sdma[1]
+    } else {
+        dst[:] = store src on sdma[1]
+    }
+}
+
+def run_adj_slice(x_src, pos_src, out_dst, tbl, words, sw_w, count) {
     let pos_pad = div_ceil(count, 8) * 8
     let total_h = count * heads
     let h_chunks = min(4, total_h)
+    let r_units = min(4, count)
+    let h_units = min(4 / r_units, heads)
+    one = load one_scale
+    one32 = load unity32
+    z0 = load zero32
+    let turns = fp32[6, width] of words
+    let swap_m = bf16[128, width] of sw_w
+
+    buffer raw_pos s32[pos_pad]
+    raw_pos[..count] = load pos_src[..count] on sdma[0]
+    buffer digits bf16[pos_pad, 4]
+    to_digits_tbl(digits, raw_pos, tbl, pos_pad)
+    buffer cos_v fp32[count, width]
+    buffer sin_v fp32[count, width]
+    sincos_digits(cos_v, sin_v, digits, turns, count, width, one32, z0)
+
+    buffer xv fp32[total_h, width]
+    buffer rot_hi fp32[total_h, 128]
+    if fp32_rows == 1 {
+        load_lines(xv, x_src, total_h)
+        buffer x_hi bf16[total_h, width]
+        buffer x_lo bf16[total_h, width]
+        buffer resid fp32[total_h, width]
+        buffer rot_lo fp32[total_h, 128]
+        for u in 0..h_chunks {
+            let lo = u * total_h / h_chunks
+            let hi = (u + 1) * total_h / h_chunks
+            x_hi[lo..hi, :] = teng.mul(xv[lo..hi, :], one32) on teng[u]
+            resid[lo..hi, :] = teng.sub(xv[lo..hi, :], x_hi[lo..hi, :]) on teng[u]
+            x_lo[lo..hi, :] = teng.mul(resid[lo..hi, :], one32) on teng[u]
+            rot_hi[lo..hi, :] = conv.bf16(x_hi[lo..hi, :], swap_m, one) on conv[u % 2 * 2]
+            rot_lo[lo..hi, :] = conv.bf16(x_lo[lo..hi, :], swap_m, one) on conv[u % 2 * 2 + 1]
+            rot_hi[lo..hi, ..width] = teng.add(rot_hi[lo..hi, ..width], rot_lo[lo..hi, ..width]) on teng[u]
+        }
+    } else {
+        buffer n_in bf16[total_h, width]
+        load_lines(n_in, x_src, total_h)
+        for u in 0..h_chunks {
+            let lo = u * total_h / h_chunks
+            let hi = (u + 1) * total_h / h_chunks
+            xv[lo..hi, :] = teng.mul(n_in[lo..hi, :], one32) on teng[u]
+            rot_hi[lo..hi, :] = conv.bf16(n_in[lo..hi, :], swap_m, one) on conv[u]
+        }
+    }
+
+    if fp32_results == 1 {
+        buffer yv fp32[total_h, width]
+        for r in 0..count {
+            for hu in 0..h_units {
+                let h0 = hu * heads / h_units
+                let h1 = (hu + 1) * heads / h_units
+                let at = r * heads + h0..r * heads + h1
+                let u = (r % r_units) * h_units + hu
+                rot_hi[at, ..width] = teng.mul(rot_hi[at, ..width], sin_v[r..+1, :]) on teng[u]
+                yv[at, :] = teng.mul_add(xv[at, :], cos_v[r..+1, :], rot_hi[at, ..width]) on teng[u]
+            }
+        }
+        store_lines(out_dst, yv, total_h)
+    } else {
+        buffer n_out bf16[total_h, width]
+        for r in 0..count {
+            for hu in 0..h_units {
+                let h0 = hu * heads / h_units
+                let h1 = (hu + 1) * heads / h_units
+                let at = r * heads + h0..r * heads + h1
+                let u = (r % r_units) * h_units + hu
+                rot_hi[at, ..width] = teng.mul(rot_hi[at, ..width], sin_v[r..+1, :]) on teng[u]
+                n_out[at, :] = teng.mul_add(xv[at, :], cos_v[r..+1, :], rot_hi[at, ..width]) on teng[u]
+            }
+        }
+        store_lines(out_dst, n_out, total_h)
+    }
+}
+
+if use_loop == 1 {
+    let steps_t = s32[cores * (max_passes + 1), 8] of step_words
     segment {
-        one = load one_scale
-        one32 = load unity32
-        z0 = load zero32
-        words = load turn_words
-        let turns = fp32[6, width] of words
-        sw_w = load swap_words
-        let swap_m = bf16[128, width] of sw_w
-
-        buffer raw_pos s32[pos_pad]
-        raw_pos[..count] = load position[first..+count] on sdma[0]
-        for i in count..pos_pad {
-            raw_pos[i..+1] = load position[first + count - 1..+1] on sdma[0]
-        }
-        buffer digits bf16[pos_pad, 4]
-        to_digits(digits, raw_pos, pos_pad)
-        buffer cos_v fp32[count, width]
-        buffer sin_v fp32[count, width]
-        sincos_digits(cos_v, sin_v, digits, turns, count, width, one32, z0)
-
-        buffer xv fp32[total_h, width]
-        buffer rot_hi fp32[total_h, 128]
+        keep buffer pass s32[8]
+        keep buffer tbl_k s32[128]
+        keep buffer words_k s32[6 * width]
+        keep buffer sw_k s32[64 * width]
+        pass[:] = load steps_t[core * (max_passes + 1), :] on sdma[0]
+        tbl_k[:] = load byte_bf16 on sdma[1]
+        words_k[:] = load turn_words on sdma[0]
+        sw_k[:] = load swap_words on sdma[1]
+    }
+    segment until pass[7] {
+        let pos_src = s32[row_tile] at position + pass[1]
         if fp32_rows == 1 {
-            xv[:] = load x[first * heads..+total_h, :] on sdma[0]
-            buffer x_hi bf16[total_h, width]
-            buffer x_lo bf16[total_h, width]
-            buffer resid fp32[total_h, width]
-            buffer rot_lo fp32[total_h, 128]
-            for u in 0..h_chunks {
-                let lo = u * total_h / h_chunks
-                let hi = (u + 1) * total_h / h_chunks
-                x_hi[lo..hi, :] = teng.mul(xv[lo..hi, :], one32) on teng[u]
-                resid[lo..hi, :] = teng.sub(xv[lo..hi, :], x_hi[lo..hi, :]) on teng[u]
-                x_lo[lo..hi, :] = teng.mul(resid[lo..hi, :], one32) on teng[u]
-                rot_hi[lo..hi, :] = conv.bf16(x_hi[lo..hi, :], swap_m, one) on conv[u % 2 * 2]
-                rot_lo[lo..hi, :] = conv.bf16(x_lo[lo..hi, :], swap_m, one) on conv[u % 2 * 2 + 1]
-                rot_hi[lo..hi, ..width] = teng.add(rot_hi[lo..hi, ..width], rot_lo[lo..hi, ..width]) on teng[u]
+            let x_src = fp32[row_tile * heads, width] at x + pass[0]
+            if fp32_results == 1 {
+                let out_dst = fp32[row_tile * heads, width] at out + pass[2]
+                run_adj_slice(x_src, pos_src, out_dst, tbl_k, words_k, sw_k, row_tile)
+            } else {
+                let out_dst = bf16[row_tile * heads, width] at out + pass[2]
+                run_adj_slice(x_src, pos_src, out_dst, tbl_k, words_k, sw_k, row_tile)
             }
         } else {
-            buffer n_in bf16[total_h, width]
-            n_in[:] = load x[first * heads..+total_h, :] on sdma[0]
-            for u in 0..h_chunks {
-                let lo = u * total_h / h_chunks
-                let hi = (u + 1) * total_h / h_chunks
-                xv[lo..hi, :] = teng.mul(n_in[lo..hi, :], one32) on teng[u]
-                rot_hi[lo..hi, :] = conv.bf16(n_in[lo..hi, :], swap_m, one) on conv[u]
+            let x_src = bf16[row_tile * heads, width] at x + pass[0]
+            if fp32_results == 1 {
+                let out_dst = fp32[row_tile * heads, width] at out + pass[2]
+                run_adj_slice(x_src, pos_src, out_dst, tbl_k, words_k, sw_k, row_tile)
+            } else {
+                let out_dst = bf16[row_tile * heads, width] at out + pass[2]
+                run_adj_slice(x_src, pos_src, out_dst, tbl_k, words_k, sw_k, row_tile)
             }
         }
-
-        if fp32_results == 1 {
-            buffer yv fp32[total_h, width]
-            for r in 0..count {
-                let at = r * heads..+heads
-                rot_hi[at, ..width] = teng.mul(rot_hi[at, ..width], sin_v[r..+1, :]) on teng[r % 4]
-                yv[at, :] = teng.mul_add(xv[at, :], cos_v[r..+1, :], rot_hi[at, ..width]) on teng[r % 4]
-            }
-            out[first * heads..+total_h, :] = store yv[:] on sdma[1]
-        } else {
-            buffer n_out bf16[total_h, width]
-            for r in 0..count {
-                let at = r * heads..+heads
-                rot_hi[at, ..width] = teng.mul(rot_hi[at, ..width], sin_v[r..+1, :]) on teng[r % 4]
-                n_out[at, :] = teng.mul_add(xv[at, :], cos_v[r..+1, :], rot_hi[at, ..width]) on teng[r % 4]
-            }
-            out[first * heads..+total_h, :] = store n_out[:] on sdma[1]
+        let next = s32[8] at steps_t + pass[3]
+        pass[:] = load next on sdma[0]
+    }
+    let rem = r_own % row_tile
+    if rem > 0 {
+        let first = r_start + r_own - rem
+        segment {
+            run_adj_slice(x[first * heads..+rem * heads, :], position[first..+rem], out[first * heads..+rem * heads, :], tbl_k, words_k, sw_k, rem)
+        }
+    }
+} else {
+    for blk in 0..div_ceil(r_own, row_tile) {
+        let first = r_start + blk * row_tile
+        let count = min(row_tile, r_own - blk * row_tile)
+        segment {
+            buffer tbl s32[128]
+            tbl[:] = load byte_bf16 on sdma[0]
+            words = load turn_words
+            sw_w = load swap_words
+            run_adj_slice(x[first * heads..+count * heads, :], position[first..+count], out[first * heads..+count * heads, :], tbl, words, sw_w, count)
         }
     }
 }

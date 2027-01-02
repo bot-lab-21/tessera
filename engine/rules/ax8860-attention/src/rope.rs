@@ -1,16 +1,14 @@
 //! Rotary positions, alone or after an RMS norm.
 
+use crate::rope_util::{RopeSpec, build_rope_draft, byte_bf16_words};
 use std::f64::consts::TAU;
-use tessera_ax8860_axk::{AxKernel, Axk, Const, LACKS, is_bf16};
+use tessera_ax8860_axk::{Axk, Const, LACKS, is_bf16, pick_cores};
 use tessera_graph::{Pairs, Stage};
 use tessera_kernels::rope::fused_norm;
 use tessera_lower::form::{Load as Stored, plain};
-use tessera_lower::{Draft, T, Tree, sites};
+use tessera_lower::{Draft, T, Tree, plan_target, sites};
 
-static KERNEL: Axk = Axk::including(
-    include_str!("rope.axk"),
-    &[("ids.axk", tessera_ax8860_axk::IDS_AXK)],
-);
+static KERNEL: Axk = Axk::new(include_str!("rope.axk"));
 /// The chip multiplies by each byte of a position.
 const DIGIT: f64 = 256.0;
 const DIGITS: usize = 3;
@@ -18,6 +16,18 @@ const DIGITS: usize = 3;
 const EXACT_BITS: i32 = 14;
 /// Words are exact in fp32 without these bits.
 const LOW_BITS: u32 = (1 << 9) - 1;
+
+tessera_lower::knob_table! {
+    kernel "ax8860_rope" as RopeTune;
+    // Rows of one segment or loop pass per core.
+    row_tile = 512, knob 1..=u32::MAX as u64;
+    // Minimum rows to split across 4 cores.
+    core_rows = 4, knob 1..=1024;
+    // Maximum cores for one launch.
+    max_cores = 4, knob 1..=4;
+    // Minimum passes per core to use a segment loop.
+    loop_blocks = 2, knob 2..=64;
+}
 
 /// Turns of each digit: exact parts, then rests.
 fn turn_words(theta: f32, width: usize, turned: usize) -> Vec<i32> {
@@ -59,7 +69,10 @@ fn draft(tree: &Tree, at: T, site: &sites::Stage, x: T, norm: Option<Norm>) -> O
         return None;
     }
     let turned = turned.map_or(width / 2, |t| t as usize);
-    let mut consts = vec![("turn_words", Const::Words(turn_words(theta, width, turned)))];
+    let mut consts = vec![
+        ("turn_words", Const::Words(turn_words(theta, width, turned))),
+        ("byte_bf16", Const::Words(byte_bf16_words())),
+    ];
     let (x_form, form) = (tree.node(x).form, tree.node(at).form);
     let mut from = vec![x, position];
     let mut reads: Vec<&'static dyn Stored> = vec![x_form, ids];
@@ -74,8 +87,9 @@ fn draft(tree: &Tree, at: T, site: &sites::Stage, x: T, norm: Option<Norm>) -> O
             reads.push(w_form);
         }
     }
-    let cores = if batch < 4 { 1 } else { 4 };
-    let params = [
+    let tune = RopeTune::at(&tree.knobs, plan_target(tree, batch));
+    let cores = pick_cores(batch, tune.core_rows(), tune.max_cores());
+    let base = [
         ("n_cores", cores),
         ("batch", batch),
         ("heads", heads),
@@ -86,23 +100,32 @@ fn draft(tree: &Tree, at: T, site: &sites::Stage, x: T, norm: Option<Norm>) -> O
         ("weighted", from.len() - 2),
         ("fp32_weight", fp32_weight),
     ];
-    let (text, _) = KERNEL.largest_with(tree, &params, &consts, "rows", batch.div_ceil(cores))?;
-    let kernel = AxKernel {
-        name: if norm.is_some() {
-            "ax8860_norm_rope"
-        } else {
-            "ax8860_rope"
-        },
-        text,
-        sizes: vec![batch, heads, width],
-        work: site.len,
-        reads,
-        writes: vec![form],
+    let name = if norm.is_some() {
+        "ax8860_norm_rope"
+    } else {
+        "ax8860_rope"
     };
-    Some(Draft::new(kernel, from, site.len))
+    build_rope_draft(
+        &KERNEL,
+        tree,
+        RopeSpec {
+            name,
+            base: &base,
+            consts: &consts,
+            tile_param: "rows",
+            shape: [batch, heads, width],
+            loop_cfg: [cores, batch, tune.row_tile(), tune.loop_blocks()],
+            reads,
+            out_form: form,
+            from,
+        },
+    )
 }
 
 fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
+    if tree.lanes != 16 {
+        return None;
+    }
     let site: sites::Stage = tree.site(at)?;
     let mut drafts = vec![draft(tree, at, &site, site.x, None)?];
     if let Some((x, weight, epsilon)) = fused_norm(tree, site.x, site.width) {
