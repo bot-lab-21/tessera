@@ -7,10 +7,14 @@ param rows = 1
 param stride = 16
 param offset = 0
 param steps = 7
+# Step pairs per loop pass; 0 unrolls all.
+param loop_pairs = 0
 # 1: each sum includes eps.
 param padded = 1 in [0, 1]
 param fp32_x = 1 in [0, 1]
 param fp32_out = 1 in [0, 1]
+# 1: contiguous row load with on-chip transpose.
+param fast_io = 0 in [0, 1]
 # Matrices of one segment.
 param tile = 512
 
@@ -34,96 +38,197 @@ if fp32_out == 1 {
 
 include "constants"
 const unity32 = teng.fp32(1.0)
+const zero32 = teng.fp32(0.0)
 const log2e = teng.fp32(1.4426950408889634)
 const exp2_table = teng.exp2_table()
+const one_scale = conv.scale(1.0)
 
-# Each element of the matrices has its own line, so a sum of an axis adds lines.
-def add_first_axis(s, k, pad) {
-    buffer t fp32[2, 4, pad]
-    t[0, :, :] = teng.add(k[0, :, :], k[1, :, :]) on teng[0]
-    t[1, :, :] = teng.add(k[2, :, :], k[3, :, :]) on teng[1]
-    s[:] = teng.add(t[0, :, :], t[1, :, :]) on teng[0]
+let pairs = steps / 2
+let passes = (loop_pairs > 0) * (pairs / max(1, loop_pairs))
+let do_loop = passes > 1
+let pre_pairs = pairs - do_loop * passes * loop_pairs
+let odd_first = steps % 2
+
+# Normalizes across the four k[i] row buffers.
+def step_even(k, pad, eps_w) {
+    buffer t0 fp32[4, pad]
+    buffer t1 fp32[4, pad]
+    buffer s fp32[4, pad]
+    t0[:] = teng.add(k[0], k[1]) on teng[0]
+    t1[:] = teng.add(k[2], k[3]) on teng[1]
+    s[:] = teng.add(t0, t1) on teng[0]
+    if padded == 1 {
+        s[:] = teng.add(s, eps_w) on teng[0]
+    }
+    for i in 0..4 {
+        k[i][:] = teng.div(k[i], s) on teng[i]
+    }
 }
 
-def add_last_axis(s, k, pad) {
-    buffer t fp32[2, 4, pad]
-    t[0, :, :] = teng.add(k[:, 0, :], k[:, 1, :]) on teng[0]
-    t[1, :, :] = teng.add(k[:, 2, :], k[:, 3, :]) on teng[1]
-    s[:] = teng.add(t[0, :, :], t[1, :, :]) on teng[0]
+# Normalizes within each k[i] row buffer in parallel.
+def step_odd(k, pad, eps_w) {
+    buffer p[4] fp32[2, pad]
+    buffer sr[4] fp32[1, pad]
+    for i in 0..4 {
+        p[i][:] = teng.add(k[i][0..2, :], k[i][2..4, :]) on teng[i]
+        sr[i][:] = teng.add(p[i][0..1, :], p[i][1..2, :]) on teng[i]
+        if padded == 1 {
+            sr[i][:] = teng.add(sr[i], eps_w) on teng[i]
+        }
+        k[i][:] = teng.div(k[i], sr[i]) on teng[i]
+    }
 }
 
-def soft_shares(k, pad, eps) {
+def soft_shares(k, pad, eps_w) {
     exp2 = load exp2_table
     to_exp2 = load log2e
-    buffer t fp32[2, 4, pad]
-    buffer s fp32[4, pad]
-    t[0, :, :] = teng.max(k[:, 0, :], k[:, 1, :]) on teng[0]
-    t[1, :, :] = teng.max(k[:, 2, :], k[:, 3, :]) on teng[1]
-    s[:] = teng.max(t[0, :, :], t[1, :, :]) on teng[0]
-    for j in 0..4 {
-        k[:, j, :] = teng.sub(k[:, j, :], s) on teng[j]
-        k[:, j, :] = teng.exp2(exp2, k[:, j, :], to_exp2) on teng[j]
+    buffer p[4] fp32[2, pad]
+    buffer sr[4] fp32[1, pad]
+    for i in 0..4 {
+        p[i][:] = teng.max(k[i][0..2, :], k[i][2..4, :]) on teng[i]
+        sr[i][:] = teng.max(p[i][0..1, :], p[i][1..2, :]) on teng[i]
+        k[i][:] = teng.sub(k[i], sr[i]) on teng[i]
+        k[i][:] = teng.exp2(exp2, k[i], to_exp2) on teng[i]
+        p[i][:] = teng.add(k[i][0..2, :], k[i][2..4, :]) on teng[i]
+        sr[i][:] = teng.add(p[i][0..1, :], p[i][1..2, :]) on teng[i]
+        k[i][:] = teng.div(k[i], sr[i]) on teng[i]
+        k[i][:] = teng.add(k[i], eps_w) on teng[i]
     }
-    add_last_axis(s, k, pad)
-    for j in 0..4 {
-        k[:, j, :] = teng.div(k[:, j, :], s) on teng[j]
-        k[:, j, :] = teng.add(k[:, j, :], eps) on teng[j]
+}
+
+def load_tile(k, r0, count, pad, one32) {
+    if fast_io == 1 && fp32_x == 1 {
+        let chunks = pad / 128
+        zero = load zero32
+        buffer raw fp32[pad, 16]
+        if count < pad {
+            raw[count..pad, :] = teng.min(zero, zero) on teng[0]
+        }
+        raw[..count, :] = load x[r0..+count, offset..+16] on sdma[0]
+        for c in 0..chunks {
+            for i in 0..4 {
+                buffer packed fp32[128, 4]
+                packed[:] = dau.pack(raw[c * 128..+128, i * 4..+4]) on dau[0]
+                k[i][:, c * 128..+128] = dau.transpose(packed) on dau[0]
+            }
+        }
+    } else {
+        if fast_io == 1 {
+            let chunks = pad / 128
+            one = load one_scale
+            zero = load zero32
+            e16_raw = load eye16
+            let e16 = bf16[16, 16] of e16_raw
+            buffer raw bf16[pad, 16]
+            if count < pad {
+                raw[count..pad, :] = teng.min(zero, zero) on teng[0]
+            }
+            raw[..count, :] = load x[r0..+count, offset..+16] on sdma[0]
+            for c in 0..chunks {
+                buffer tmp fp32[16, 128]
+                tmp[:] = conv.bf16(e16, raw[c * 128..+128, :], one) on conv[c % 4]
+                for i in 0..4 {
+                    k[i][:, c * 128..+128] = teng.mul(tmp[i * 4..+4, :], one32) on teng[i]
+                }
+            }
+        } else {
+            if fp32_x == 1 {
+                for i in 0..4 {
+                    for j in 0..4 {
+                        k[i][j, ..count] = load x[r0..+count, offset + i * 4 + j] on sdma[(i * 4 + j) % 2]
+                    }
+                }
+            } else {
+                buffer low[4] bf16[4, pad]
+                for i in 0..4 {
+                    for j in 0..4 {
+                        low[i][j, ..count] = load x[r0..+count, offset + i * 4 + j] on sdma[(i * 4 + j) % 2]
+                    }
+                    k[i][:] = teng.mul(low[i], one32) on teng[i]
+                }
+            }
+        }
+    }
+}
+
+def store_tile(k, r0, count, pad, one32) {
+    # An odd number of steps leaves the matrix transposed.
+    if fp32_out == 1 {
+        for i in 0..4 {
+            for j in 0..4 {
+                out[r0..+count, j, i] = store k[i][j, ..count] on sdma[(i * 4 + j) % 2]
+            }
+        }
+    } else {
+        buffer low[4] bf16[4, pad]
+        for i in 0..4 {
+            low[i][:] = teng.mul(k[i], one32) on teng[i]
+            for j in 0..4 {
+                out[r0..+count, j, i] = store low[i][j, ..count] on sdma[(i * 4 + j) % 2]
+            }
+        }
     }
 }
 
 for part in 0..div_ceil(r_own, tile) {
     let r0 = r_start + part * tile
     let count = min(tile, r_start + r_own - r0)
-    let pad = div_ceil(count, 16) * 16
-    segment {
-        one32 = load unity32
-        eps_w = load eps
-        buffer k fp32[4, 4, pad]
-        if fp32_x == 1 {
-            for e in 0..16 {
-                k[e / 4, e % 4, ..count] = load x[r0..+count, offset + e] on sdma[e % 2]
+    let pad = fast_io * (div_ceil(count, 128) * 128) + (1 - fast_io) * (div_ceil(count, 16) * 16)
+    if do_loop == 1 {
+        segment {
+            one32 = load unity32
+            eps_w = load eps
+            keep buffer k[4] fp32[4, pad]
+            keep buffer ctr s32[8]
+            ctr[:] = load ctr_tbl[..8] on sdma[0]
+            load_tile(k, r0, count, pad, one32)
+            soft_shares(k, pad, eps_w)
+            if odd_first == 1 {
+                step_even(k, pad, eps_w)
             }
-        } else {
-            buffer low bf16[4, 4, pad]
-            for e in 0..16 {
-                low[e / 4, e % 4, ..count] = load x[r0..+count, offset + e] on sdma[e % 2]
-            }
-            for i in 0..4 {
-                k[i, :, :] = teng.mul(low[i, :, :], one32) on teng[i]
-            }
-        }
-        soft_shares(k, pad, eps_w)
-        for step in 0..steps {
-            buffer s fp32[4, pad]
-            if step % 2 == 0 {
-                add_first_axis(s, k, pad)
-            } else {
-                add_last_axis(s, k, pad)
-            }
-            if padded == 1 {
-                s[:] = teng.add(s, eps_w) on teng[0]
-            }
-            for i in 0..4 {
-                if step % 2 == 0 {
-                    k[i, :, :] = teng.div(k[i, :, :], s) on teng[i]
+            for p in 0..pre_pairs {
+                if odd_first == 1 {
+                    step_odd(k, pad, eps_w)
+                    step_even(k, pad, eps_w)
                 } else {
-                    k[:, i, :] = teng.div(k[:, i, :], s) on teng[i]
+                    step_even(k, pad, eps_w)
+                    step_odd(k, pad, eps_w)
                 }
             }
         }
-        # An odd number of steps leaves the matrix transposed.
-        if fp32_out == 1 {
-            for e in 0..16 {
-                out[r0..+count, e % 4, e / 4] = store k[e / 4, e % 4, ..count] on sdma[e % 2]
+        segment until ctr[1] {
+            eps_w = load eps
+            let next = s32[8] at ctr_tbl + ctr[0]
+            ctr[:] = load next on sdma[0]
+            for p in 0..loop_pairs {
+                if odd_first == 1 {
+                    step_odd(k, pad, eps_w)
+                    step_even(k, pad, eps_w)
+                } else {
+                    step_even(k, pad, eps_w)
+                    step_odd(k, pad, eps_w)
+                }
             }
-        } else {
-            buffer low bf16[4, 4, pad]
-            for i in 0..4 {
-                low[i, :, :] = teng.mul(k[i, :, :], one32) on teng[i]
+        }
+        segment {
+            one32 = load unity32
+            store_tile(k, r0, count, pad, one32)
+        }
+    } else {
+        segment {
+            one32 = load unity32
+            eps_w = load eps
+            buffer k[4] fp32[4, pad]
+            load_tile(k, r0, count, pad, one32)
+            soft_shares(k, pad, eps_w)
+            for step in 0..steps {
+                if step % 2 == 0 {
+                    step_even(k, pad, eps_w)
+                } else {
+                    step_odd(k, pad, eps_w)
+                }
             }
-            for e in 0..16 {
-                out[r0..+count, e % 4, e / 4] = store low[e / 4, e % 4, ..count] on sdma[e % 2]
-            }
+            store_tile(k, r0, count, pad, one32)
         }
     }
 }

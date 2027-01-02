@@ -1,15 +1,20 @@
 # Sinkhorn steps for a few 4x4 matrices. Each matrix row is a line.
 kernel sinkhorn_lines
 
+param n_cores = 1 in [1, 4]
+param active_cores = 1 in [1, 2, 3, 4]
 param rows = 1
 param stride = 16
 param offset = 0
 param steps = 7
+# Step pairs per loop pass; 0 unrolls all.
+param loop_pairs = 0
 param padded = 1 in [0, 1]
 param fp32_x = 1 in [0, 1]
 param fp32_out = 1 in [0, 1]
 
-cores 1
+cores n_cores
+assert active_cores <= cores, "active_cores must fit hardware cores"
 
 if fp32_x == 1 {
     input x fp32[rows, stride]
@@ -24,103 +29,163 @@ if fp32_out == 1 {
 
 include "constants"
 const unity32 = teng.fp32(1.0)
-const zero32 = teng.fp32(0.0)
 const log2e = teng.fp32(1.4426950408889634)
 const exp2_table = teng.exp2_table()
+const least = teng.fp32(-85070591730234615865843651857942052864.0)
 
-let lines = 4 * rows
-let jobs = div_ceil(lines, 8)
+let c_id = min(core, active_cores - 1)
+let r_start = c_id * rows / active_cores
+let r_own = (c_id + 1) * rows / active_cores - r_start
+let pairs = steps / 2
+let passes = (loop_pairs > 0) * (pairs / max(1, loop_pairs))
+let do_loop = passes > 1
+let pre_pairs = pairs - do_loop * passes * loop_pairs
+let odd_first = steps % 2
 
-# Divides `here` and its transposed copy `other` by the sums of the lines of `here`.
+# Divides each matrix and its transpose by row sums.
 def normalize(here, other, s) {
-    for g in 0..jobs {
-        let n = min(8, lines - 8 * g)
-        let t = fp32[8, 1] of s[g, :]
-        t[..n, :] = teng.sum(here[8 * g..+n, :]) on teng[g % 4]
-    }
-    let all = fp32[jobs * 8, 1] of s
-    here[:, ..4] = teng.div(here[:, ..4], all[..lines, :]) on teng[0]
-    let sets = fp32[jobs * 2, 4] of s
-    for r in 0..rows {
-        other[4 * r..+4, ..4] = teng.div(other[4 * r..+4, ..4], sets[r..+1, :]) on teng[1 + r % 3]
+    for r in 0..r_own {
+        let u0 = (2 * r) % 4
+        let u1 = (2 * r + 1) % 4
+        let col = fp32[4, 1] of s[r]
+        col[:] = teng.sum(here[r]) on teng[u0]
+        here[r][:, ..4] = teng.div(here[r][:, ..4], col) on teng[u0]
+        other[r][:, ..4] = teng.div(other[r][:, ..4], fp32[1, 4] of s[r]) on teng[u1]
     }
 }
 
-const least = teng.fp32(-85070591730234615865843651857942052864.0)
-
-# a has the matrix rows, and b has the matrix columns. Element 4 of a line is eps.
-segment {
-    one32 = load unity32
-    zero = load zero32
-    low = load least
-    eps_w = load eps
-    exp2 = load exp2_table
-    to_exp2 = load log2e
-    buffer a fp32[lines, 8]
-    buffer b fp32[lines, 8]
-    buffer s fp32[jobs, 8]
+def init_matrices(a, b, s, one32, low, eps_w, exp2, to_exp2, pad_v) {
     if fp32_x == 1 {
         let cells = fp32[rows, stride / 4, 4] of x
-        for r in 0..rows {
-            a[4 * r..+4, ..4] = load cells[r, offset / 4..+4, :] on sdma[0]
+        for r in 0..r_own {
+            a[r][:, ..4] = load cells[r_start + r, offset / 4..+4, :] on sdma[r % 2]
             for j in 0..4 {
-                let line = fp32[8, 1] of b[4 * r + j, :]
-                line[..4, :] = load cells[r, offset / 4..+4, j..+1] on sdma[1]
+                let line = fp32[8, 1] of b[r][j, :]
+                line[..4, :] = load cells[r_start + r, offset / 4..+4, j..+1] on sdma[(r + 1 + (j >= 2)) % 2]
             }
         }
     } else {
         let cells = bf16[rows, stride / 4, 4] of x
-        buffer a16 bf16[lines, 16]
-        buffer b16 bf16[lines, 16]
-        for r in 0..rows {
-            a16[4 * r..+4, ..4] = load cells[r, offset / 4..+4, :] on sdma[0]
+        buffer a16[r_own] bf16[4, 16]
+        buffer b16[r_own] bf16[4, 16]
+        for r in 0..r_own {
+            a16[r][:, ..4] = load cells[r_start + r, offset / 4..+4, :] on sdma[r % 2]
             for j in 0..4 {
-                let line = bf16[16, 1] of b16[4 * r + j, :]
-                line[..4, :] = load cells[r, offset / 4..+4, j..+1] on sdma[1]
+                let line = bf16[16, 1] of b16[r][j, :]
+                line[..4, :] = load cells[r_start + r, offset / 4..+4, j..+1] on sdma[(r + 1 + (j >= 2)) % 2]
             }
         }
-        a[:, ..4] = teng.mul(a16[:, ..4], one32) on teng[0]
-        b[:, ..4] = teng.mul(b16[:, ..4], one32) on teng[1]
+        for r in 0..r_own {
+            a[r][:, ..4] = teng.mul(a16[r][:, ..4], one32) on teng[(2 * r) % 4]
+            b[r][:, ..4] = teng.mul(b16[r][:, ..4], one32) on teng[(2 * r + 1) % 4]
+        }
     }
-    a[:, 4..8] = teng.min(low, low) on teng[0]
-    for g in 0..jobs {
-        let n = min(8, lines - 8 * g)
-        let t = fp32[8, 1] of s[g, :]
-        t[..n, :] = teng.row_max(a[8 * g..+n, :]) on teng[g % 4]
-    }
-    let all = fp32[jobs * 8, 1] of s
-    let sets = fp32[jobs * 2, 4] of s
-    a[:] = teng.sub(a, all[..lines, :]) on teng[0]
-    a[:] = teng.exp2(exp2, a, to_exp2) on teng[0]
-    for r in 0..rows {
-        b[4 * r..+4, ..4] = teng.sub(b[4 * r..+4, ..4], sets[r..+1, :]) on teng[1 + r % 3]
-        b[4 * r..+4, ..4] = teng.exp2(exp2, b[4 * r..+4, ..4], to_exp2) on teng[1 + r % 3]
+    for r in 0..r_own {
+        let u0 = (2 * r) % 4
+        let u1 = (2 * r + 1) % 4
+        a[r][:, 4..8] = teng.min(low, low) on teng[u0]
+        let col = fp32[4, 1] of s[r]
+        col[:] = teng.row_max(a[r]) on teng[u0]
+        a[r][:] = teng.sub(a[r], col) on teng[u0]
+        a[r][:] = teng.exp2(exp2, a[r], to_exp2) on teng[u0]
+        b[r][:, ..4] = teng.sub(b[r][:, ..4], fp32[1, 4] of s[r]) on teng[u1]
+        b[r][:, ..4] = teng.exp2(exp2, b[r][:, ..4], to_exp2) on teng[u1]
     }
     normalize(a, b, s)
-    a[:, ..4] = teng.add(a[:, ..4], eps_w) on teng[0]
-    b[:, ..4] = teng.add(b[:, ..4], eps_w) on teng[1]
-    a[:, 4..8] = teng.mul(zero, one32) on teng[2]
-    b[:, 4..8] = teng.mul(zero, one32) on teng[3]
-    if padded == 1 {
-        a[:, 4..5] = teng.mul(eps_w, one32) on teng[2]
-        b[:, 4..5] = teng.mul(eps_w, one32) on teng[3]
+    for r in 0..r_own {
+        let u0 = (2 * r) % 4
+        let u1 = (2 * r + 1) % 4
+        a[r][:, ..4] = teng.add(a[r][:, ..4], eps_w) on teng[u0]
+        b[r][:, ..4] = teng.add(b[r][:, ..4], eps_w) on teng[u1]
+        a[r][:, 4..8] = teng.mul(fp32[1, 4] of pad_v, one32) on teng[u0]
+        b[r][:, 4..8] = teng.mul(fp32[1, 4] of pad_v, one32) on teng[u1]
     }
-    for step in 0..steps {
-        if step % 2 == 0 {
-            normalize(b, a, s)
-        } else {
-            normalize(a, b, s)
-        }
-    }
+}
+
+def store_out(b, one32) {
     if fp32_out == 1 {
-        for r in 0..rows {
-            out[r, :, :] = store b[4 * r..+4, ..4] on sdma[r % 2]
+        for r in 0..r_own {
+            out[r_start + r, :, :] = store b[r][:, ..4] on sdma[r % 2]
         }
     } else {
-        buffer short bf16[lines, 16]
-        short[:, ..4] = teng.mul(b[:, ..4], one32) on teng[0]
-        for r in 0..rows {
-            out[r, :, :] = store short[4 * r..+4, ..4] on sdma[r % 2]
+        buffer short[r_own] bf16[4, 16]
+        for r in 0..r_own {
+            short[r][:, ..4] = teng.mul(b[r][:, ..4], one32) on teng[r % 4]
+            out[r_start + r, :, :] = store short[r][:, ..4] on sdma[r % 2]
         }
+    }
+}
+
+if core < active_cores {
+    if do_loop == 1 {
+        segment {
+            one32 = load unity32
+            low = load least
+            eps_w = load eps
+            exp2 = load exp2_table
+            to_exp2 = load log2e
+            pad_v = load pad_line
+            keep buffer a[r_own] fp32[4, 8]
+            keep buffer b[r_own] fp32[4, 8]
+            keep buffer ctr s32[8]
+            buffer s[r_own] fp32[4]
+            ctr[:] = load ctr_tbl[..8] on sdma[0]
+            init_matrices(a, b, s, one32, low, eps_w, exp2, to_exp2, pad_v)
+            if odd_first == 1 {
+                normalize(b, a, s)
+            }
+            for p in 0..pre_pairs {
+                if odd_first == 1 {
+                    normalize(a, b, s)
+                    normalize(b, a, s)
+                } else {
+                    normalize(b, a, s)
+                    normalize(a, b, s)
+                }
+            }
+        }
+        segment until ctr[1] {
+            buffer s[r_own] fp32[4]
+            let next = s32[8] at ctr_tbl + ctr[0]
+            ctr[:] = load next on sdma[0]
+            for p in 0..loop_pairs {
+                if odd_first == 1 {
+                    normalize(a, b, s)
+                    normalize(b, a, s)
+                } else {
+                    normalize(b, a, s)
+                    normalize(a, b, s)
+                }
+            }
+        }
+        segment {
+            one32 = load unity32
+            store_out(b, one32)
+        }
+    } else {
+        segment {
+            one32 = load unity32
+            low = load least
+            eps_w = load eps
+            exp2 = load exp2_table
+            to_exp2 = load log2e
+            pad_v = load pad_line
+            buffer a[r_own] fp32[4, 8]
+            buffer b[r_own] fp32[4, 8]
+            buffer s[r_own] fp32[4]
+            init_matrices(a, b, s, one32, low, eps_w, exp2, to_exp2, pad_v)
+            for step in 0..steps {
+                if step % 2 == 0 {
+                    normalize(b, a, s)
+                } else {
+                    normalize(a, b, s)
+                }
+            }
+            store_out(b, one32)
+        }
+    }
+} else {
+    segment {
+        one32 = load unity32
     }
 }
