@@ -284,7 +284,7 @@ type MultiGroup = (MatmulBase, Vec<(T, T, usize)>, usize, bool);
 
 fn find_multi_group(tree: &Tree, at: T, min_m: usize, k_align: usize) -> Option<MultiGroup> {
     let (first, mut group, y_bf16) = mxfp8_siblings(tree, at, 16, k_align, 0)?;
-    if first.m < min_m || first.m > 64 {
+    if first.m < min_m || first.m > 64 || super::flat_gather_yield(tree, at, first.m) {
         return None;
     }
     let cap = super::tune::Mxfp8Tune::at(&tree.knobs, crate::plan_target(tree, first.m))

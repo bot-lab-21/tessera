@@ -216,6 +216,7 @@ pub(crate) fn gemm_n_tile(k: &GroupedMx4) -> usize {
         (self.fused, self.relu2, self.relu2_flags, self.gu_q, self.gu_bn96, self.r2w, self.sorted_x, self.w4a4, self.dmix_bn256, self.dmix_slab, self.dmix_chunk_m, self.dmix_l2),
         (self.dmix_res, self.dmr_bm64, self.dmix_stripe, self.dmw, self.shared, self.planar, self.swiglu_lim, self.dmix_topk, self.g_bf16, self.bias_mode, self.out_form.name()),
     )),
+    pdl = gemm_pdl(self),
     unproven,
 )]
 pub(crate) struct GroupedMx4 {
@@ -296,6 +297,11 @@ fn gemm_l2_window(k: &GroupedMx4, step: &Step, launch: usize) -> Option<(Slot, u
 fn gemm_l2_bytes(k: &GroupedMx4, _: &Step) -> usize {
     k.dmix_l2
 }
+fn gemm_pdl(k: &GroupedMx4) -> bool {
+    k.w4a4 == 0
+        && ((k.gu_q && !k.r2w && !k.relu2 && (k.gu_bn96 == 4 || (k.planar && k.gu_bn96 != 3)))
+            || (!k.gu_q && k.dmix_res == 4))
+}
 
 #[derive(Clone, Copy, Debug, Kernel)]
 #[launch(
@@ -317,6 +323,7 @@ fn gemm_l2_bytes(k: &GroupedMx4, _: &Step) -> usize {
         (self.0.sorted_x, self.0.x_mode, self.0.dmix_bn256, self.0.dmix_res, self.0.dmr_bm64, self.0.dmix_stripe, self.0.dmw, self.0.shared, self.0.planar, self.0.dmix_topk, self.0.g_bf16, self.0.out_form.name()),
     )),
     overwrites,
+    pdl = gemm_pdl(&self.0),
     unproven,
 )]
 struct GroupedMx4Ip(GroupedMx4);

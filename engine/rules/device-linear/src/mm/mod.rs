@@ -718,6 +718,9 @@ fn check_mm(tree: &Tree, mat: T, allow_mx8: bool) -> Option<Result<MmSite, Strin
             return Some(Err(format!("k={k} is not a multiple of 512 for mxfp8p")));
         }
         f @ ("mxfp8" | "mxint8" | "mxfp8p") if n.is_multiple_of(16) && k.is_multiple_of(256) => {
+            if f != "mxint8" && flat_gather_yield(tree, mat, m) {
+                return None;
+            }
             let set = fit_splits(Mxfp8SkTune::at(&tree.knobs, target).splits(), k / 256);
             let mx_tune = Mxfp8Tune::at(&tree.knobs, target);
             // Above 64 rows on SM80+ (16 pre-SM80), use tiles.
@@ -851,6 +854,27 @@ fn check_mm(tree: &Tree, mat: T, allow_mx8: bool) -> Option<Result<MmSite, Strin
         exact_f32_x,
         sliced_exact,
     }))
+}
+
+pub(super) fn flat_gather_yield(tree: &Tree, mat: T, m: usize) -> bool {
+    if !tessera_device::sm_arch(&tree.chip).is_some_and(|v| v >= 120) {
+        return false;
+    }
+    let pf_t = tessera_lower::module::Target {
+        rows: m as u64,
+        chip: &tree.chip,
+    };
+    tree.knobs
+        .at("cuda_mm_mxfp8_prefill", "flat_prep", &pf_t)
+        .is_some_and(|v| v >= 2)
+        && tree.knobs.at("cuda_mm_mxfp8_prefill", "tile_128s", &pf_t) != Some(2)
+        && tessera_linear::flat_gather_multi_sibling(
+            tree,
+            mat,
+            tree.knobs
+                .at("cuda_mm_mxfp8_prefill", "min_rows_128", &pf_t)
+                .unwrap_or(128),
+        )
 }
 
 pub(super) fn mm_site(tree: &Tree, mat: T) -> Option<MmSite> {

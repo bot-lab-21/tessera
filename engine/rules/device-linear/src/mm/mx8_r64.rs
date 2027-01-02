@@ -68,7 +68,12 @@ fn mx8_planar_site(tree: &Tree, mat: T) -> Option<MmSite> {
         x_mx8,
         form,
     } = check_mm_base_f16(tree, mat, false, 1)?.ok()?;
-    if m < 2 || x_f16 || form.name() != "mxfp8p" || !n.is_multiple_of(16) || !k.is_multiple_of(256)
+    if m < 2
+        || x_f16
+        || form.name() != "mxfp8p"
+        || !n.is_multiple_of(16)
+        || !k.is_multiple_of(256)
+        || super::flat_gather_yield(tree, mat, m)
     {
         return None;
     }

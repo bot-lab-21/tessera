@@ -344,6 +344,7 @@ impl SortPass {
     load = sort_load,
     load_key = load_key((self.count, self.sort_blocks, self.pass)),
     shared,
+    pdl,
     unproven,
 )]
 pub(crate) struct SortStep {
@@ -493,6 +494,7 @@ fn sort_launches(k: &SortStep, step: &Step) -> Vec<Launch> {
     load = quant_load,
     load_key = load_key((self.x_rows, self.k, self.x_f32, self.w4a4)),
     shared,
+    pdl = !self.w4a4,
     unproven,
 )]
 pub(crate) struct QuantX {

@@ -685,8 +685,11 @@ TESSERA_FN void cmx_128_epilogue(CmxSmem<2u, 128u, SXS_W>& sm, const volatile Cm
         return;
     }
 #endif
-    mma::y_t* eo = ep->out; const mma::o_t* eot = ep->other; const u8* eb = ep->bias_p;
-    u32 em = ep->m, en = ep->n, er0 = ep->r0, en0 = ep->n0, epp = ep->p, emode = ep->mode;
+    mma::y_t* eo = ep->out;
+    const mma::o_t* eot = EPI ? ep->other : nullptr;
+    const u8* eb = EPI ? ep->bias_p : nullptr;
+    u32 em = ep->m, en = ep->n, er0 = ep->r0, en0 = ep->n0;
+    u32 epp = SPLIT ? ep->p : 0u, emode = EPI ? ep->mode : 0u;
     prefill_store_2pass<2u, 8u, 132u, 64u, 8u, EPI ? 2u : 0u, SPLIT>(sm.out, acc, eot, eb, eo, em, en, er0, en0, epp, (ew >> 2u) << 1u, (ew & 3u) << 5u, el >> 2u, el & 3u, ew, el << 2u, emode);
 }
 template <bool EPI, bool SPLIT, bool INLINE = false, bool X_EVICT = true>
@@ -925,7 +928,7 @@ TESSERA_FN void cmx_prep_run(
 #define CMX_NAME(s) CMX_CAT(cuda_mxfp8_, s)
 #endif
 #define CMX_ENTRY(TH, MB, NAME, PARAMS, LIVE, STUB) \
-    extern "C" __global__ __launch_bounds__(TH, MB) void NAME PARAMS { CMX_BODY(LIVE, STUB); }
+    extern "C" __global__ __launch_bounds__(TH, MB) void NAME PARAMS { TESSERA_PDL_WAIT(); CMX_BODY(LIVE, STUB); }
 CMX_ENTRY(CMX_PREP_THREADS, CMX_PREP_MIN_BLK, cuda_mxfp8_flat_prep, (const mma::x_t* __restrict__ x, u32* __restrict__ out, u32 m, u32 k), (cmx_flat_prep_run<false>(x, out, m, k)), ((void)x, (void)out, (void)m, (void)k))
 CMX_ENTRY(CMX_PREP_THREADS, CMX_PREP_MIN_BLK, cuda_mxfp8_flat_row_prep, (const mma::x_t* __restrict__ x, u32* __restrict__ out, u32 m, u32 k), (cmx_flat_prep_run<true>(x, out, m, k)), ((void)x, (void)out, (void)m, (void)k))
 CMX_ENTRY(CMX_PREP_THREADS, CMX_PREP_MIN_BLK, cuda_mxfp8_prep, (const mma::x_t* __restrict__ x, float* __restrict__ out, u32 m, u32 k), (cmx_prep_run<false>(x, nullptr, out, m, k, 0.0f)), ((void)x, (void)out, (void)m, (void)k))

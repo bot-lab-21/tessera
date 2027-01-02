@@ -217,8 +217,10 @@ fn mxint8_range_f32() {
     let exec = |g: &Graph, m: u64, d: &Device, w: &Tensor, x: Tensor, fp: bool| {
         let p = lower(g, 0, &[(Rows, m)], d).unwrap();
         let e = step_entry(&p.steps[0]);
-        let nat = fp && e == "tessera_mm_mxfp8_r64_dbuf";
-        let r64 = e == "tessera_mm_mxfp8_r64" || nat;
+        let nat = fp
+            && d.platform.mxfp8_tile().is_some()
+            && !step_text(&p.steps[0]).contains("#define MM_MX_W8A16 1");
+        let r64 = e == "tessera_mm_mxfp8_r64" || (fp && e == "tessera_mm_mxfp8_r64_dbuf");
         assert!((m == 32 && e == "tessera_mm_mxfp8_r32") || (m != 32 && r64));
         (nat, gpu_out(p, &set, &[w], &[x]))
     };

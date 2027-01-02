@@ -541,6 +541,7 @@ TESSERA_FN void ws128_run(
         asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
     }
     prim::block_sync();
+    TESSERA_PDL_WAIT();
 
     u32 nb = ((n0 + 127u) >> 7u)
            + ((COUNT >= 2u) ? ((n1 + 127u) >> 7u) : 0u)
@@ -707,6 +708,7 @@ TESSERA_FN void ws128_run(
             else return sm.epi.f32[warp];
         }();
 #endif
+        if (tile_id + cta_stride >= total_tiles && warp == 0u && lane == 0u) TESSERA_PDL_GO();
         ws_epilogue<EPI, SPLIT>(bbuf, fbuf, acc, tile, other, bias_p, m, mode, tid);
     }
 }
@@ -731,6 +733,7 @@ TESSERA_FN void ws128_stk_run(
         asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
     }
     prim::block_sync();
+    TESSERA_PDL_WAIT();
 
     u32 nb = n >> 7u, mb = (rows + 127u) >> 7u, per_b = nb * mb;
     u32 total_tiles = batches * per_b;
@@ -796,6 +799,7 @@ TESSERA_FN void ws128_stk_run(
             if (lane == 0u) ws_mbar_arrive(&sm.empty[c_st]);
             c_state = (c_state & 4u) | ((c_state + 1u) & 3u);
         }
+        if (tile_id + cta_stride >= total_tiles && warp == 0u && lane == 0u) TESSERA_PDL_GO();
         if constexpr (PREP) {
             ws_prep_epilogue(sm.epi.p.f32[warp], sm.epi.p.xs[warp >> 2u], acc, out, rows, o_rs, r0, batch * nb + bx, tid);
         } else {

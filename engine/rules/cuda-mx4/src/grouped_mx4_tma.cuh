@@ -378,14 +378,17 @@ static __device__ __forceinline__ void tma_run(
     extern __shared__ __align__(1024) u8 raw_smem[];
     auto& sm = *reinterpret_cast<Mx4TmaSmem*>(raw_smem);
     u32 tid = threadIdx.x, warp = tid >> 5u, lane = tid & 31u;
-    if (tile_meta[0] == 0u) return;
     if (tid == 0u) {
         tma_mbar_init(&sm.full[0], 1u);
         tma_mbar_init(&sm.full[1], 1u);
         tma_mbar_init(&sm.empty[0], 12u);
         tma_mbar_init(&sm.empty[1], 12u);
-        sm.cfg = {offsets, tile_meta, oq, os, n, k >> 7u, n / 96u, tile_meta[0], lim};
         asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
+    }
+    TESSERA_PDL_WAIT();
+    if (tile_meta[0] == 0u) return;
+    if (tid == 0u) {
+        sm.cfg = {offsets, tile_meta, oq, os, n, k >> 7u, n / 96u, tile_meta[0], lim};
     }
     prim::block_sync();
     if (warp == 12u) {

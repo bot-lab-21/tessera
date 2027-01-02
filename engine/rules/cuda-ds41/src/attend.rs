@@ -102,6 +102,7 @@ fn da_entry(mode: u8, out_mx8: bool) -> &'static str {
     launches = da_launches,
     load = da_load,
     load_key = load_key(((self.seqs, self.total_rows, self.heads, self.splits, self.mode, self.window, self.ratio, self.id_stride, self.topk, self.dim, self.cd), (self.swa_mode, self.swa_stride, self.comp_ctx, self.ragged, self.packed_ids, self.has_dep, self.swa_sparse, self.comp_sparse), (self.swa_kept.name(), self.comp_kept.name(), self.q_bf16, self.swa_fmt, self.comp_fmt, self.out_bf16, self.out_mx8, self.rope_flags))),
+    pdl,
     unproven,
 )]
 struct Ds41DaStep {
@@ -318,12 +319,20 @@ fn da_load(k: &Ds41DaStep, _: usize) -> Option<Load> {
     work = self.lists.most() * self.splits * WIDTH,
     accepts = m_accepts,
     emits = m_emits,
-    needs = needs(Backend::Cuda, 512, MERGE_THREADS),
+    needs = Needs {
+        mxfp8_tile: self.out_mx8,
+        ..needs(Backend::Cuda, 512, MERGE_THREADS)
+    },
     order = Order::PerConfig,
-    source = da_source("tessera_ds41_da_merge"),
+    source = da_source(if self.out_mx8 {
+        "tessera_ds41_da_merge_mx8"
+    } else {
+        "tessera_ds41_da_merge"
+    }),
     launches = m_launches,
     load = m_load,
-    load_key = load_key((self.lists, self.heads, self.splits, self.out_bf16)),
+    load_key = load_key((self.lists, self.heads, self.splits, self.out_bf16, self.out_mx8)),
+    pdl,
     unproven,
 )]
 struct Ds41DaMerge {
@@ -331,6 +340,7 @@ struct Ds41DaMerge {
     heads: usize,
     splits: usize,
     out_bf16: bool,
+    out_mx8: bool,
 }
 
 fn m_accepts(_: &Ds41DaMerge, input: usize, form: &dyn Stored) -> bool {
@@ -338,7 +348,11 @@ fn m_accepts(_: &Ds41DaMerge, input: usize, form: &dyn Stored) -> bool {
 }
 
 fn m_emits(k: &Ds41DaMerge, form: &dyn Stored) -> bool {
-    io_match(k.out_bf16, form)
+    if k.out_mx8 {
+        form.name() == "f32"
+    } else {
+        io_match(k.out_bf16, form)
+    }
 }
 
 fn m_launches(k: &Ds41DaMerge, step: &Step) -> Vec<Launch> {
@@ -357,13 +371,14 @@ fn m_launches(k: &Ds41DaMerge, step: &Step) -> Vec<Launch> {
 
 fn m_load(k: &Ds41DaMerge, _: usize) -> Option<Load> {
     let bytes = (k.lists.most() * k.splits * STRIDE * 4) as f64;
+    let written = (k.lists.most() * if k.out_mx8 { 528 } else { WIDTH * 2 }) as f64;
     Some(Load {
         threads: k.lists.most().max(1) * MERGE_THREADS,
         group: MERGE_THREADS,
         trips: k.splits as f64,
         trip: Ops::default(),
         reads: vec![bytes],
-        written: (k.lists.most() * WIDTH * 2) as f64,
+        written,
         ..Default::default()
     })
 }
@@ -436,7 +451,7 @@ fn check_da_rope(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
 }
 
 /// Lowers unshared DualAttend directly to planar MXFP8.
-pub(crate) fn da_mx8_draft(tree: &Tree, at: T, rows: usize, total_k: usize) -> Option<Draft> {
+pub(crate) fn da_mx8_drafts(tree: &Tree, at: T, rows: usize, total_k: usize) -> Option<Vec<Draft>> {
     if tree.outputs.iter().any(|&(o, _)| o == at) || tree.readers_of(at).len() != 1 {
         return None;
     }
@@ -445,12 +460,11 @@ pub(crate) fn da_mx8_draft(tree: &Tree, at: T, rows: usize, total_k: usize) -> O
         None => (at, None),
     };
     let drafts = build_da(tree, da_t, rope, true)?.ok()?;
-    let draft = drafts.into_iter().next()?;
-    let sz = draft.kernel.sizes();
-    if sz[1] != rows || sz[2].checked_mul(sz[3]) != Some(total_k) || sz[3] != WIDTH || sz[4] != 1 {
+    let sz = drafts.first()?.kernel.sizes();
+    if sz[1] != rows || sz[2].checked_mul(sz[3]) != Some(total_k) || sz[3] != WIDTH {
         return None;
     }
-    Some(draft)
+    Some(drafts)
 }
 
 fn build_da(
@@ -661,11 +675,11 @@ fn build_da(
         wave_splits(groups, seen, wave, tune.split_cap(), tune.split_min_keys())
     };
     if let Some(r) = &rope
-        && (!matches!(mode, 5..=10) || splits != 1 || r.rows != total_rows || r.heads != heads)
+        && (!matches!(mode, 5..=10) || r.rows != total_rows || r.heads != heads)
     {
         return None;
     }
-    if out_mx8 && (!matches!(mode, 5..=10) || splits != 1) {
+    if out_mx8 && !matches!(mode, 5..=10) {
         return None;
     }
     let mut reads = vec![
@@ -719,7 +733,7 @@ fn build_da(
         swa_fmt,
         comp_fmt,
         out_bf16,
-        out_mx8,
+        out_mx8: out_mx8 && splits == 1,
         rope_flags,
         rope_cos_off,
     };
@@ -732,15 +746,13 @@ fn build_da(
         lists: total_rows.times(heads),
         heads,
         splits,
-        out_bf16,
+        out_bf16: !out_mx8 && out_bf16,
+        out_mx8,
     };
+    let out_len = if out_mx8 { lists * 132 } else { lists * WIDTH };
     Some(Ok(vec![
         Draft::new(step, reads, lists * splits * STRIDE),
-        Draft::new(
-            merge,
-            vec![Read::Draft(0), Read::Node(sinks)],
-            lists * WIDTH,
-        ),
+        Draft::new(merge, vec![Read::Draft(0), Read::Node(sinks)], out_len),
     ]))
 }
 

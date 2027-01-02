@@ -45,7 +45,14 @@ pub(crate) fn can_ws128(
 
 /// Persistent CTA grid covering `tiles` across `units` SMs.
 pub(crate) fn ws128_grid(tiles: usize, units: usize) -> Shape {
-    let ctas = if units > 0 { tiles.min(units) } else { tiles };
+    let ctas = if units > 64 && tiles > units {
+        let waves = tiles.div_ceil(units);
+        tiles.div_ceil(waves)
+    } else if units > 0 {
+        tiles.min(units)
+    } else {
+        tiles
+    };
     Shape::grid((ctas.max(1), 1), THREADS_WS128)
 }
 
@@ -167,6 +174,7 @@ pub(super) fn ws128_source(
         stream_writes: 0,
     }),
     slice_rows = self.slice(rows),
+    pdl,
     unproven,
 )]
 pub(super) struct CudaMxfp8Ws128 {
@@ -350,6 +358,7 @@ pub struct StackedWs {
         [self.x_peeled, self.y_bf16, self.prep],
         [self.ws_swiz, self.ws_band],
     )),
+    pdl,
     unproven,
 )]
 struct CudaMxfp8Ws128Stacked {
@@ -492,7 +501,7 @@ pub fn ws128_stacked_drafts(
     tree: &Tree,
     s: &StackedWs,
     prep: bool,
-    da: &mut Option<Draft>,
+    da: &mut Option<Vec<Draft>>,
 ) -> Option<Vec<Draft>> {
     let kp = prefill_knobs(tree, s.rows);
     if !kp.tma_ws || s.rows < kp.ws_min_rows {
@@ -524,11 +533,14 @@ pub fn ws128_stacked_drafts(
         if !x_peeled {
             return None;
         }
-        let da_d = da.take()?;
-        return Some(vec![
-            da_d,
-            Draft::new(kern, [Read::Draft(0), Read::Node(s.leaf)], out_len),
-        ]);
+        let mut drafts = da.take()?;
+        let src = drafts.len().checked_sub(1)?;
+        drafts.push(Draft::new(
+            kern,
+            [Read::Draft(src), Read::Node(s.leaf)],
+            out_len,
+        ));
+        return Some(drafts);
     }
     if kp.ws_stk_x == 0 {
         return None;

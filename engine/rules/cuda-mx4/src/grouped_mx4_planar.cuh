@@ -401,6 +401,7 @@ static __device__ __forceinline__ void mx4_guq_bn96p64_body(
             prim::block_sync();
         }
     }
+    TESSERA_PDL_GO();
     mx4_gu96_epi<2u, 3u>(sm.ep, acc, &sm.epi, m_mask);
 }
 
@@ -721,6 +722,7 @@ static __device__ __forceinline__ void mx4_guq_bn96p128_body(
             ws ^= 1u;
         }
     }
+    TESSERA_PDL_GO();
     mx4_pl128_epi_1pass(sm.ep, acc, &sm.epi);
 }
 
@@ -729,6 +731,7 @@ extern "C" __global__ __launch_bounds__(DS41_MX4_PL_THR, DS41_MX4_PL_MB) void
 ds41_mx4_guq_bn96p(
     const u8* x_q, const u8* x_s, const u8* wg, const u8* wu, const u32* offsets, const u32* perm,
     const u32* tile_meta, u8* oq, u8* os, u32 n, u32 k, u32 stride, u32 repeat, float lim) {
+    TESSERA_PDL_WAIT();
     extern __shared__ u32 sm_raw[];
     Mx4GuTile tile;
 #if DS41_MX4_GU_BM == 64u

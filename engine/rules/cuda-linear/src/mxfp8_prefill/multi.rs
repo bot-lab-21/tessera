@@ -9,14 +9,13 @@ use tessera_device::{Backend, cuda_rule, f32_only, io_defs, needs};
 use tessera_graph::{DType, Op, Order, Select};
 use tessera_kernel_registry::names;
 use tessera_linear::io::x_accepts;
+use tessera_linear::mxfp8_siblings_fused;
 use tessera_lower::form::Load as Stored;
 use tessera_lower::kernels::GatherRows;
 use tessera_lower::{
     Arg, Compute, Draft, Kernel, Launch, Load, Needs, Read, Shape, Source, Step, T, Term, Tree,
     load_key,
 };
-
-pub(super) const MULTI_COUNTS: std::ops::RangeInclusive<usize> = 2..=4;
 
 /// Sibling MXFP8 prefill projections on one 128x128 grid.
 #[derive(Clone, Copy, Debug, Kernel)]
@@ -37,6 +36,7 @@ pub(super) const MULTI_COUNTS: std::ops::RangeInclusive<usize> = 2..=4;
         self.count, (self.ws, self.ws_w_stages, self.ws_swiz, self.ws_band), self.units, self.m, self.ns, self.k, self.ks, self.y_bf16, self.flat,
         self.form.name(), self.min_blocks,
     )),
+    pdl,
     unproven,
 )]
 struct CudaMxfp8Multi {
@@ -131,7 +131,12 @@ impl CudaMxfp8Multi {
     fn grid_shape(self) -> Shape {
         if self.ws {
             let tiles = self.total_nb() * self.m.div_ceil(128) * self.ks;
-            return ws128::ws128_grid(tiles, self.units);
+            let cap = if self.flat == 2 && self.units > 64 {
+                self.units.saturating_sub(4)
+            } else {
+                self.units
+            };
+            return ws128::ws128_grid(tiles, cap);
         }
         Shape::grid((self.total_nb() * self.ks, self.m.div_ceil(128)), 256)
     }
@@ -228,6 +233,7 @@ fn multi_load(k: &CudaMxfp8Multi, _: usize) -> Option<Load> {
     shape = self.grid_shape(),
     load = multi_red_load,
     load_key = load_key((self.count, self.m, self.ns, self.ks, self.y_bf16, self.min_blocks)),
+    pdl,
     unproven,
 )]
 struct CudaMxfp8MultiReduce {
@@ -353,11 +359,25 @@ fn propose_128_multi(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     if tree.compute_at(at) != Compute::Bf16 {
         return None;
     }
-    let (first, mut group, y_bf16) = super::prep::prefill_siblings(tree, at)?;
+    let (first, mut group, y_bf16, tune, flat_g) = match mxfp8_siblings_fused(tree, at, 16, 32, 0) {
+        Some((first, group, y_bf16)) => {
+            let tune = prefill_knobs(tree, first.m);
+            if let Some(fg) = (tune.flat_prep >= 2)
+                .then(|| flat_gather_info(tree, first.x, first.m, first.k, first.x_bf16))
+                .flatten()
+            {
+                (first, group, y_bf16, tune, Some(fg))
+            } else {
+                let (first, group, y_bf16) = super::prep::prefill_siblings(tree, at)?;
+                let tune = prefill_knobs(tree, first.m);
+                (first, group, y_bf16, tune, None)
+            }
+        }
+        None => return None,
+    };
     let split_32 = group.len() >= 5 && group.len() % 4 == 1;
     group.truncate(if split_32 { 3 } else { 4 });
     let (m, k, x, bf) = (first.m, first.k, first.x, first.x_bf16);
-    let tune = prefill_knobs(tree, m);
     let planar = first.form.name() == "mxfp8p" && k.is_multiple_of(256);
     if tune.tile_128s == Some(2)
         || !(planar || first.form.name() == "mxfp8")
@@ -374,9 +394,6 @@ fn propose_128_multi(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let total_n: usize = ns[..count].iter().sum();
     let total_nb: usize = ns[..count].iter().map(|&n| n.div_ceil(128)).sum();
     let base = m.div_ceil(128) * total_nb;
-    let flat_g = (tune.flat_prep >= 2)
-        .then(|| flat_gather_info(tree, x, m, k, bf))
-        .flatten();
     let (mg, target) = (tune.min_groups_128, tune.target_sk_groups);
     let ks = if flat_g.is_some() {
         1

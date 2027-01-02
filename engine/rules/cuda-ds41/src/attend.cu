@@ -592,6 +592,7 @@ TESSERA_FN void da_gen(const DaArgs& a) {
         __syncthreads();
     }
     float inv = (l > 0.0f) ? (1.0f / l) : 0.0f;
+    TESSERA_PDL_GO();
     if (d0_ok) da_st_f(a.out, q_off + d0, acc0 * inv, a.out_fmt);
     if (d1_ok) da_st_f(a.out, q_off + d1, acc1 * inv, a.out_fmt);
 }
@@ -606,6 +607,7 @@ TESSERA_FN void da_gen(const DaArgs& a) {
         u32 window, u32 ratio, u32 id_stride, u32 topk, u32 dim, u32 cd,                           \
         u32 swa_mode, u32 swa_stride, u32 swa_pshift, u32 comp_ctx, u32 comp_pshift, u32 ragged,   \
         u32 packed_ids, u32 q_fmt, u32 swa_fmt, u32 comp_fmt, u32 out_fmt) {                       \
+        TESSERA_PDL_WAIT();                                                                        \
         DaArgs a{q, swa, comp, ids, slots, positions, swa_pt, comp_pt, sinks, out, scale,          \
                  seqs, rows, live_ctx, heads, splits, window, ratio, id_stride, topk, dim, cd,     \
                  swa_mode, swa_stride, swa_pshift, comp_ctx, comp_pshift, ragged, packed_ids,      \
@@ -622,6 +624,7 @@ TESSERA_FN void da_gen(const DaArgs& a) {
         u32 swa_mode, u32 swa_stride, u32 swa_pshift, u32 comp_ctx, u32 comp_pshift, u32 ragged,   \
         u32 packed_ids, u32 q_fmt, u32 swa_fmt, u32 comp_fmt, u32 out_fmt,                         \
         const void* rope_cos, const void* rope_sin, u32 rope_flags, u32 rope_cos_off) {            \
+        TESSERA_PDL_WAIT();                                                                        \
         extern __shared__ uint4 raw_smem[];                                                        \
         DaArgs a{q, swa, comp, ids, slots, positions, swa_pt, comp_pt, sinks, out, scale,          \
                  seqs, rows, live_ctx, heads, splits, window, ratio, id_stride, topk, dim, cd,     \
@@ -652,9 +655,11 @@ DA_ENTRY(tessera_ds41_da_gen, da_gen, 1)
 constexpr u32 DA_MERGE_THREADS = 128u;
 constexpr u32 DA_MERGE_MAX_SP = 64u;
 
-extern "C" __global__ __launch_bounds__(DA_MERGE_THREADS) void tessera_ds41_da_merge(
+template <bool OUT_MX8>
+TESSERA_FN void da_merge(
     const float* __restrict__ partials, const float* __restrict__ sinks, void* __restrict__ out,
     u32 lists, u32 heads, u32 splits, u32 out_fmt) {
+    TESSERA_PDL_WAIT();
     u32 list = blockIdx.x;
     if (list >= lists) return;
     u32 tid = threadIdx.x;
@@ -716,8 +721,43 @@ extern "C" __global__ __launch_bounds__(DA_MERGE_THREADS) void tessera_ds41_da_m
             if (da_live(ml.y)) attn_fma4(sum, p_col, da_exp2(ml.x - best));
         }
     }
-    da_st4(out, u64(list) * DA_D + d4,
-           make_float4(sum.x * inv, sum.y * inv, sum.z * inv, sum.w * inv), out_fmt);
+    TESSERA_PDL_GO();
+    float4 v = make_float4(sum.x * inv, sum.y * inv, sum.z * inv, sum.w * inv);
+    if constexpr (OUT_MX8) {
+        (void)out_fmt;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+        u32 m = mma::umax4(v);
+        m = max(m, __shfl_xor_sync(0xFFFFFFFFu, m, 1u, 8));
+        m = max(m, __shfl_xor_sync(0xFFFFFFFFu, m, 2u, 8));
+        m = max(m, __shfl_xor_sync(0xFFFFFFFFu, m, 4u, 8));
+        float qi = 1.0f;
+        u32 sc = (m > 0x7F800000u) ? 0xFFu : mma::mx_scale(__uint_as_float(m), qi);
+        u32 row = list / heads, head = list % heads;
+        u8* row_p = static_cast<u8*>(out) + u64(row) * u64(heads) * 528ull;
+        *reinterpret_cast<u32*>(row_p + u64(head) * 512ull + u64(d4)) = mma::e4m3x4(v, qi);
+        u32 pk = mma::pack_sc4<8u>(sc);
+        if ((tid & 31u) == 0u) {
+            *reinterpret_cast<u32*>(
+                row_p + u64(heads) * 512ull + u64(head) * 16ull + u64(tid >> 5u) * 4ull) = pk;
+        }
+#else
+        (void)v; (void)out; (void)d4;
+#endif
+    } else {
+        da_st4(out, u64(list) * DA_D + d4, v, out_fmt);
+    }
+}
+
+extern "C" __global__ __launch_bounds__(DA_MERGE_THREADS) void tessera_ds41_da_merge(
+    const float* __restrict__ partials, const float* __restrict__ sinks, void* __restrict__ out,
+    u32 lists, u32 heads, u32 splits, u32 out_fmt) {
+    da_merge<false>(partials, sinks, out, lists, heads, splits, out_fmt);
+}
+
+extern "C" __global__ __launch_bounds__(DA_MERGE_THREADS) void tessera_ds41_da_merge_mx8(
+    const float* __restrict__ partials, const float* __restrict__ sinks, void* __restrict__ out,
+    u32 lists, u32 heads, u32 splits, u32 out_fmt) {
+    da_merge<true>(partials, sinks, out, lists, heads, splits, out_fmt);
 }
 
 #endif

@@ -99,6 +99,7 @@ static __device__ __forceinline__ void pmx4_b16_simt_2col(
             if (!is_up) { if (c.lane == sidx) g_save = v0; if (c.lane == sidx + 1u) g_save = v1; } else {
                 float g0 = __shfl_sync(0xFFFFFFFFu, g_save, sidx), g1 = __shfl_sync(0xFFFFFFFFu, g_save, sidx + 1u);
                 if (c.lane == 0u) {
+                    if (pi == 3u && r + 1u == NR) TESSERA_PDL_GO();
                     if (col0 < c.n) mma::store_y(c.out, u64(rid[r]) * u64(c.n) + u64(col0), pmx4_swiglu(g0, v0, c.lim));
                     if (col0 + 1u < c.n) mma::store_y(c.out, u64(rid[r]) * u64(c.n) + u64(col0 + 1u), pmx4_swiglu(g1, v1, c.lim));
                 }
@@ -172,6 +173,7 @@ static __device__ __forceinline__ void pmx4_grp_emit_sk2(
         sm_out[is_up][slot][t0][g] = acc[ti][0]; sm_out[is_up][slot][t0 + 1u][g] = acc[ti][1];
         sm_out[is_up][slot][t0][g + 8u] = acc[ti][2]; sm_out[is_up][slot][t0 + 1u][g + 8u] = acc[ti][3];
         prim::block_sync();
+        if (base_r + 8u >= c.nr) TESSERA_PDL_GO();
         u32 rid = __shfl_sync(0xFFFFFFFFu, c.my_rid, base_r + min(rr, r_end - 1u));
         if (rr < r_end) {
             float gv = sm_out[0][0][rr][cc] + sm_out[0][1][rr][cc], uv = sm_out[1][0][rr][cc] + sm_out[1][1][rr][cc];
@@ -242,6 +244,7 @@ static __device__ __forceinline__ void pmx4_b16_sk4_seq(
     };
     st(0u, acc_g[0]); st(1u, acc_u[0]);
     prim::block_sync();
+    TESSERA_PDL_GO();
     u32 rid = __shfl_sync(0xFFFFFFFFu, c.my_rid, min(rr, c.nr - 1u));
     if (rr < c.nr) {
         float gv = sm_out4[0][0][rr][cc] + sm_out4[0][1][rr][cc] + sm_out4[0][2][rr][cc] + sm_out4[0][3][rr][cc];

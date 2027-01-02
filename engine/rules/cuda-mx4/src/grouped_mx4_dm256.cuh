@@ -911,6 +911,7 @@ static __device__ __forceinline__ void mx4_dmhq_body(
             }
         }
         prim::block_sync();
+        if (!has_nxt_n) TESSERA_PDL_GO();
         mx4_dmr_emit_ep<BN_SUB, BM, MI>(sm.ep_bf16, sm.rows, sm.ep_g, acc, mp->out_ptr, mp->m0, n0,
                                         mp->n, mp->n_tok, m_mask, has_nxt_n);
         if (has_nxt_n && kb_tot > 0u) {

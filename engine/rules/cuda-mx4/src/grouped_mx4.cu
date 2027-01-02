@@ -31,6 +31,7 @@ constexpr u32 DS41_MX4_ROW_U32_256 = 16u;
 // Pass 1: per-block expert histogram without global atomics.
 extern "C" __global__ __launch_bounds__(DS41_MX4_THREADS, DS41_MX4_HIST_BLK) void ds41_mx4_sort_hist(
     const u32* ids, u32* block_hist, u32 total_picks, u32 experts, u32 first, u32 num_blocks) {
+    TESSERA_PDL_WAIT();
     __shared__ u32 sm[DS41_MX4_MAX_EXP];
     mx4_sort_hist_body(sm, ids, block_hist, total_picks, experts, first, num_blocks);
 }
@@ -57,6 +58,7 @@ static __device__ __forceinline__ u32 mx4_warp_scan_smem(u32* arr, u32 n, u32 la
 extern "C" __global__ __launch_bounds__(DS41_MX4_THREADS, DS41_MX4_PREFIX_BLK) void ds41_mx4_sort_prefix(
     const u32* block_hist, u32* block_off, u32* offsets, u32* tile_meta, u32* tile_meta_cap,
     u32 experts, u32 num_blocks, u32 tile_m) {
+    TESSERA_PDL_WAIT();
     __shared__ u32 ec[DS41_MX4_MAX_EXP], off_s[DS41_MX4_MAX_EXP];
     __shared__ u32 tm_s[DS41_MX4_MAX_EXP], tc_s[DS41_MX4_MAX_EXP];
     mx4_scan_expert_blocks(block_hist, block_off, ec, experts, num_blocks);
@@ -81,6 +83,7 @@ extern "C" __global__ __launch_bounds__(DS41_MX4_THREADS, DS41_MX4_PREFIX_BLK) v
         if (lane == 0u) tile_meta_cap[0] = tot;
     }
     prim::block_sync();
+    TESSERA_PDL_GO();
     for (u32 e = tid; e < experts; e += DS41_MX4_THREADS) {
         offsets[e] = off_s[e];
         u32 n = ec[e], t = tm_s[e];
@@ -102,6 +105,7 @@ extern "C" __global__ __launch_bounds__(DS41_MX4_THREADS, DS41_MX4_PREFIX_BLK) v
 extern "C" __global__ __launch_bounds__(DS41_MX4_SCAT_THREADS, DS41_MX4_SCAT_BLK) void ds41_mx4_sort_scatter(
     const u32* ids, const u32* block_off, const u32* offsets, u32* perm, u32 total_picks,
     u32 experts, u32 first, u32 num_blocks) {
+    TESSERA_PDL_WAIT();
     __shared__ u32 cur[DS41_MX4_MAX_EXP];
     mx4_sort_scatter_body(cur, ids, block_off, offsets, perm, total_picks, experts, first, num_blocks);
 }
@@ -741,10 +745,12 @@ static __device__ __forceinline__ void mx4_dmix_bn256_body(
 #if !defined(DS41_MX4_ONLY_W4A4)
 extern "C" __global__ __launch_bounds__(DS41_MX4_THREADS, DS41_MX4_QUANT_BLK) void ds41_mx4_quant_bf16(
     const void* x, u32* out, u32 x_rows, u32 k) {
+    TESSERA_PDL_WAIT();
     mx4_quant_body<false>(x, out, x_rows, k);
 }
 extern "C" __global__ __launch_bounds__(DS41_MX4_THREADS, DS41_MX4_QUANT_BLK) void ds41_mx4_quant_f32(
     const void* x, u32* out, u32 x_rows, u32 k) {
+    TESSERA_PDL_WAIT();
     mx4_quant_body<true>(x, out, x_rows, k);
 }
 #endif
@@ -822,6 +828,7 @@ extern "C" __global__ __launch_bounds__(DS41_MX4_THREADS, DS41_MX4_QUANT_BLK) vo
     }
 #define DS41_MX4_DMHQ_DEF(NAME, BM, BN, THR, MB, SQ)                                               \
     DS41_MX4_DM_KERNEL(NAME, THR, MB) {                                                            \
+        TESSERA_PDL_WAIT();                                                                        \
         extern __shared__ uint4 raw_sm[];                                                          \
         mx4_dmhq_body<BM, BN, SQ>(xq, xs, w, gates, o, p, tm, out, n, k, s, wo, r, gb, tk, bias,   \
             bmode, *reinterpret_cast<mx4_smem_dmhq<BM, BN>*>(raw_sm));                             \

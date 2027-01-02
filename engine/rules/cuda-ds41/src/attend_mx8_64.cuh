@@ -286,6 +286,7 @@ TESSERA_FN void da64_store_o(
     const DaArgs& a, const DaRopeArgs& rp, const float (&o)[NT_LIM][4], u32 row, u32 h0,
     u32 gh0, u32 g, u32 t, u32 sw, u32 sp, u32 d_base, float old_m0, float old_m1,
     float tot_l0, float tot_l1) {
+    TESSERA_PDL_GO();
     u32 ofmt = (a.splits == 1u) ? a.out_fmt : 0u;
     u64 l0 = u64(row) * a.heads + h0 + gh0 + g, l1 = l0 + 8u;
     if (a.splits > 1u && sw == 0u && t == 0u) {
@@ -331,6 +332,7 @@ template <u32 NT_LIM>
 TESSERA_FN void da64_store_o_mx8(
     const DaArgs& a, const DaRopeArgs& rp, const float (&o)[NT_LIM][4], u32 row, u32 h0,
     u32 gh0, u32 g, u32 t, u32 sw, u32 d_base, float tot_l0, float tot_l1) {
+    TESSERA_PDL_GO();
     float inv0 = da_live(tot_l0) ? (1.0f / tot_l0) : 1.0f;
     float inv1 = da_live(tot_l1) ? (1.0f / tot_l1) : 1.0f;
     u8* row_p = static_cast<u8*>(a.out) + u64(row) * u64(a.heads) * 528ull;

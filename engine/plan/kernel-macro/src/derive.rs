@@ -97,6 +97,12 @@ impl Entry {
         let key = self.key.to_string();
         let flag = matches!(self.value, Value::Flag);
         let expr = matches!(self.value, Value::Expr(_));
+        if key == "pdl" {
+            return match flag || expr {
+                true => Ok(()),
+                false => Err(Error::new_spanned(&self.key, "write `pdl` or `pdl = ...`")),
+            };
+        }
         if FLAGS.contains(&key.as_str()) && !flag {
             return Err(Error::new_spanned(
                 &self.key,
@@ -287,7 +293,15 @@ pub fn derive(input: DeriveInput) -> Result<Tokens, Error> {
     let shared = flag("shared", quote!(shared));
     let overwrite = flag("overwrites", quote!(overwrites));
     let no_spare = flag("no_spare", quote!(no_spare));
-    let pdl = flag("pdl", quote!(pdl));
+    let pdl = match line.get("pdl") {
+        Some(Value::Flag) => quote!(
+            fn pdl(&self) -> bool {
+                true
+            }
+        ),
+        Some(Value::Expr(e)) => quote!(fn pdl(&self) -> bool { #e }),
+        _ => quote!(),
+    };
     let side_route = line
         .expr("side_route")
         .map(|e| quote!(fn side_route(&self) -> bool { #e }));

@@ -391,7 +391,7 @@ ds41_pmx4_group(const u32* ids, u32* meta, u32 rows, u32 count, u32 first, u32 b
 extern "C" __global__ __launch_bounds__(PMX4_THREADS, PMX4_BLK) void ds41_pmx4_gu(
     const mma::x_t* x, const u8* wg, const u8* wu, const u32* ids, mma::y_t* out, u32 n, u32 k,
     u32 count, u32 stride, u32 offset, u32 repeat, u32 first, float lim PMX4_CS_P2) {
-    TESSERA_PDL();
+    TESSERA_PDL_WAIT();
     __shared__ __align__(16) u32 sm_g[PMX4_WARPS][136];
     __shared__ __align__(16) u32 sm_u[PMX4_WARPS][136];
     u32 warp = threadIdx.x >> 5u, lane = threadIdx.x & 31u;
@@ -407,6 +407,7 @@ extern "C" __global__ __launch_bounds__(PMX4_THREADS, PMX4_BLK) void ds41_pmx4_g
     pmx4_gu_accum<1u>(acc_g, acc_u, sm_g[warp], sm_u[warp], x, x_off, wg, wu, raw - first,
                       offset + col, count, stride, k, lane, PMX4_CS_G, PMX4_CS_U);
     float g = pmx4_warp_sum(acc_g[0]), u = pmx4_warp_sum(acc_u[0]);
+    TESSERA_PDL_GO();
     if (lane == 0u) mma::store_y(out, u64(row) * u64(n) + u64(col), pmx4_swiglu(g, u, lim));
 }
 #endif
@@ -422,7 +423,7 @@ constexpr u32 PMX4_GRP_BN = 16u;
 extern "C" __global__ __launch_bounds__(PMX4_THREADS, PMX4_BLK) void ds41_pmx4_grp(
     const mma::x_t* x, const u8* wg, const u8* wu, const u32* meta, mma::y_t* out, u32 n, u32 k,
     u32 count, u32 stride, u32 offset, u32 repeat, u32 max_tiles, float lim PMX4_CS_P2) {
-    TESSERA_PDL();
+    TESSERA_PDL_WAIT();
 #if PMX4_GRP_TC_BF16
     __shared__ union {
         struct { alignas(16) u16 x_bf16[16][512]; alignas(16) uint4 q[PMX4_WARPS][16][8]; } tc;
@@ -478,6 +479,7 @@ extern "C" __global__ __launch_bounds__(PMX4_THREADS, PMX4_BLK) void ds41_pmx4_g
     else PMX4_GRP_CALL(4u);
 #undef PMX4_GRP_CALL
     prim::block_sync();
+    TESSERA_PDL_GO();
     if (warp < nr && lane < 16u && col_cta + lane < n) {
         mma::store_y(out, u64(sm_rid[warp]) * u64(n) + u64(col_cta + lane), sm_out[warp][lane]);
     }
@@ -499,7 +501,7 @@ static __device__ __forceinline__ float pmx4_dmix_blk(
 extern "C" __global__ __launch_bounds__(PMX4_THREADS, PMX4_BLK) void ds41_pmx4_dmix(
     const mma::x_t* x, const u8* w, const u32* ids, const void* gates, mma::y_t* out, u32 n, u32 k,
     u32 count, u32 stride, u32 offset, u32 top_k, u32 first, u32 g_bf16 PMX4_CS_P1) {
-    TESSERA_PDL();
+    TESSERA_PDL_WAIT();
 #if defined(PMX4_K32) && PMX4_K32 == 1 && (!defined(PMX4_PLANAR) || PMX4_PLANAR == 0)
     __shared__ __align__(16) u32 sm0[PMX4_WARPS][136];
     __shared__ __align__(16) u32 sm1[PMX4_WARPS][136];
@@ -555,6 +557,7 @@ extern "C" __global__ __launch_bounds__(PMX4_THREADS, PMX4_BLK) void ds41_pmx4_d
     tot1 = pmx4_warp_sum(tot1);
     if (lane == 0u) { sm_red[warp][0] = tot0; sm_red[warp][1] = tot1; }
     prim::block_sync();
+    TESSERA_PDL_GO();
     if (warp == 0u && lane < 2u && (lane == 0u || has_r1)) {
         float sum = (sm_red[0][lane] + sm_red[1][lane]) + (sm_red[2][lane] + sm_red[3][lane]);
         mma::store_y(out, u64(tok) * u64(n) + u64(col0 + lane), sum);
@@ -668,6 +671,7 @@ extern "C" __global__ __launch_bounds__(PMX4_THREADS, PMX4_BLK) void ds41_pmx4_d
 #endif
     tot0 = pmx4_warp_sum(tot0);
     tot1 = pmx4_warp_sum(tot1);
+    TESSERA_PDL_GO();
     if (lane == 0u) {
         mma::store_y(out, u64(tok) * u64(n) + u64(col0), tot0);
         if (has_r1) mma::store_y(out, u64(tok) * u64(n) + u64(col0) + 1ull, tot1);
@@ -702,7 +706,7 @@ constexpr u32 PMX4_DGRP_BLK = PMX4_BLK;
 extern "C" __global__ __launch_bounds__(PMX4_DGRP_THREADS, PMX4_DGRP_BLK) void ds41_pmx4_dgrp(
     const mma::x_t* x, const u8* w, const void* gates, const u32* meta, mma::y_t* out, u32 n, u32 k,
     u32 count, u32 stride, u32 offset, u32 top_k, u32 max_tiles, u32 g_bf16 PMX4_CS_P1) {
-    TESSERA_PDL();
+    TESSERA_PDL_WAIT();
     if (top_k == 0u) {
         pmx4_zero_out(out, k, n);
         return;
@@ -826,6 +830,7 @@ extern "C" __global__ __launch_bounds__(PMX4_DGRP_THREADS, PMX4_DGRP_BLK) void d
     else PMX4_DGRP_CALL(4u);
 #undef PMX4_DGRP_CALL
     prim::block_sync();
+    TESSERA_PDL_GO();
     if (warp < nr) {
         pmx4_add64(out, u64(sm_tok[warp]) * u64(n) + u64(col_cta), sm_out[warp], n - col_cta, lane);
     }
