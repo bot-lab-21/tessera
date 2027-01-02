@@ -1,5 +1,6 @@
 //! Shared IR matchers for Metal 4-stream mHC rules.
 
+use tessera_composites::hyper::scale_bias;
 use tessera_composites::sinkhorn::sinkhorn_chain;
 use tessera_graph::{Act, Op, Stage, View};
 use tessera_lower::form::{Load as Stored, bf16_flag, writable};
@@ -293,63 +294,10 @@ pub(super) fn match_post_mix(tree: &Tree, at: T) -> Option<PostMixSite> {
     })
 }
 
-fn slice_expanded_scale(tree: &Tree, id: T, want_idx: u64, want_len: usize) -> Option<T> {
-    let exp = tree.node(id);
-    if !matches!(exp.term, Term::Op(Op::View(View::Expand { axis: 0, .. })))
-        || exp.shape != [want_len]
-    {
-        return None;
-    }
-    let sl = tree.node(exp.args[0]);
-    let Term::Op(Op::View(View::Slice {
-        axis: 0, ref start, ..
-    })) = sl.term
-    else {
-        return None;
-    };
-    let sc = sl.args[0];
-    if tree.eval(start) != Some(want_idx) || sl.shape != [1] || tree.node(sc).shape != [3] {
-        return None;
-    }
-    let root = match tree.node(sc).term {
-        Term::Stage(Stage::Scale(v)) if (v - 1.0).abs() < 1e-6 => tree.node(sc).args[0],
-        _ => sc,
-    };
-    (tree.node(root).shape == [3]).then_some(root)
-}
-
 pub(super) fn match_scale_bias(tree: &Tree, at: T) -> Option<(T, T, T, usize)> {
-    let end = tree.node(at);
-    let rank = end.shape.len();
-    if end.term != Term::Stage(Stage::Add) || rank < 2 || end.shape[rank - 1] != 24 {
-        return None;
-    }
-    let rows: usize = end.shape[..rank - 1].iter().product();
-    let [a, b] = end.args[..] else { return None };
-    let (proj, scale, base) = [(a, b), (b, a)].into_iter().find_map(|(mul_id, bias_id)| {
-        let base = peel_views(tree, bias_id, true);
-        let mn = tree.node(mul_id);
-        if tree.node(base).shape != [24] || mn.term != Term::Stage(Stage::Mul) {
-            return None;
-        }
-        let [ma, mb] = mn.args[..] else { return None };
-        let (proj, scale) = [(ma, mb), (mb, ma)].into_iter().find_map(|(p_id, s_id)| {
-            let n2 = tree.node(peel_views(tree, s_id, true));
-            if !matches!(n2.term, Term::Op(Op::View(View::Concat))) || n2.shape != [24] {
-                return None;
-            }
-            let n1 = tree.node(n2.args[0]);
-            if !matches!(n1.term, Term::Op(Op::View(View::Concat))) || n1.shape != [8] {
-                return None;
-            }
-            let s0 = slice_expanded_scale(tree, n1.args[0], 0, 4)?;
-            let s1 = slice_expanded_scale(tree, n1.args[1], 1, 4)?;
-            let s2 = slice_expanded_scale(tree, n2.args[1], 2, 16)?;
-            (s0 == s1 && s1 == s2 && tree.elements(p_id) == rows * 24).then_some((p_id, s0))
-        })?;
-        Some((proj, scale, base))
-    })?;
-    Some((proj, scale, base, rows))
+    let m = scale_bias(tree, at)?;
+    let fits = m.span == 4 && tree.node(m.base).shape == [24] && tree.node(m.scale).shape == [3];
+    fits.then(|| (m.mixes, m.scale, m.base, tree.elements(at) / 24))
 }
 
 pub(super) struct RmsProjSite {

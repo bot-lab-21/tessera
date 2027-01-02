@@ -3,6 +3,7 @@
 pub mod dflash_bridge;
 pub mod dflash_markov;
 pub mod dflash_shortlist;
+pub mod hyper;
 pub mod pool_kv;
 pub mod rope_tail;
 pub mod sinkhorn;

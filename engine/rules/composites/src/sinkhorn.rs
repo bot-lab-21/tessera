@@ -72,7 +72,8 @@ fn is_output(tree: &Tree, id: T) -> bool {
     tree.outputs.iter().any(|&(out, _)| out == id)
 }
 
-fn swaps_tail(order: &[u32], rank: usize) -> bool {
+/// Whether `order` swaps the last two axes alone.
+pub fn swaps_tail(order: &[u32], rank: usize) -> bool {
     order.len() == rank
         && rank >= 2
         && order[rank - 2] as usize == rank - 1

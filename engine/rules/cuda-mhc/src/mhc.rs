@@ -1,10 +1,11 @@
 //! Fused 4-stream mHC CUDA lowering rules.
 
-use crate::mhc_post_rms::{auto_split_k, match_scale_bias_site, strip_broadcast_views};
+use crate::mhc_post_rms::{auto_split_k, match_scale_bias_site};
 use crate::{
     bf16_mask, flag_bf16, flag_bytes, form_bf16, kernel_file, plan_target, with_cuda_define,
 };
 use base::Tune;
+use tessera_composites::hyper::strip_broadcast_views;
 use tessera_composites::sinkhorn::sinkhorn_chain;
 use tessera_device::{Backend, needs};
 use tessera_graph::{Act, Op, Order, Stage, View};

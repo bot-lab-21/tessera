@@ -1,6 +1,7 @@
 //! Fused hyper-connection pre-mix and post-inject kernels.
 
 use tessera_codegen::prelude::*;
+use tessera_composites::hyper::{residual, scaled_spans, split_vec};
 use tessera_graph::{Act, Op, Stage, View};
 use tessera_lower::form::{Load as Stored, plain, writable};
 use tessera_lower::{Draft, Extent, Kernel, Load, Source, T, Term, Tree};
@@ -414,28 +415,6 @@ pub struct HcHeadMatch {
     pub pre_eps: f32,
 }
 
-/// Checks whether `order` swaps `axis` and `axis + 1` alone.
-fn is_swap_last2(order: &[u32], axis: usize) -> bool {
-    order.len() == axis + 2
-        && (0..axis).all(|i| order[i] == i as u32)
-        && order[axis] == (axis + 1) as u32
-        && order[axis + 1] == axis as u32
-}
-
-/// Splits a binary stage into `(main, vector)` by vector length.
-fn split_vec(tree: &Tree, args: &[T], vec_len: usize) -> Option<(T, T)> {
-    let &[a, b] = args else {
-        return None;
-    };
-    for (main, vec) in [(a, b), (b, a)] {
-        let vn = tree.node(vec);
-        if vn.shape.as_slice() == [vec_len] {
-            return Some((main, vec));
-        }
-    }
-    None
-}
-
 /// Unique child in `(parent.0 + 1 .. before.0)` reading `parent`.
 fn only_child(tree: &Tree, parent: T, before: T, want: &Term) -> Option<T> {
     let mut found = None;
@@ -491,45 +470,7 @@ pub fn match_hc_pre(
         return None;
     }
     let (unscaled, base) = split_vec(tree, &sc_node.args, stride)?;
-    if tree.root(unscaled) {
-        return None;
-    }
-    let Term::Op(Op::View(View::Reshape(_))) = tree.node(unscaled).term else {
-        return None;
-    };
-    let perm2 = tree.node(unscaled).args[0];
-    if tree.root(perm2) {
-        return None;
-    }
-    let Term::Op(Op::View(View::Permute(ref p2))) = tree.node(perm2).term else {
-        return None;
-    };
-    if !is_swap_last2(p2, axis) {
-        return None;
-    }
-    let mul_s = tree.node(perm2).args[0];
-    let mul_args = tree.inner(mul_s, &Term::Stage(Stage::Mul))?;
-    let (perm1, scale) = split_vec(tree, mul_args, 2)?;
-    if tree.root(perm1) {
-        return None;
-    }
-    let Term::Op(Op::View(View::Permute(ref p1))) = tree.node(perm1).term else {
-        return None;
-    };
-    if p1 != p2 {
-        return None;
-    }
-    let resh1 = tree.node(perm1).args[0];
-    if tree.root(resh1) {
-        return None;
-    }
-    let Term::Op(Op::View(View::Reshape(_))) = tree.node(resh1).term else {
-        return None;
-    };
-    let mixes = tree.node(resh1).args[0];
-    if tree.elements(mixes) != outer_len * stride {
-        return None;
-    }
+    let (mixes, scale) = scaled_spans(tree, unscaled, 2)?;
     // Locate sibling `post` branch between `scaled` and `at`.
     let mut post_slice = None;
     for id in (scaled.0 + 1)..at.0 {
@@ -618,22 +559,7 @@ pub fn match_hc_head(tree: &Tree, pre_w: T, outer_len: usize, count: usize) -> O
     let added = tree.inner(pre_sig, &Term::Stage(Stage::Act(Act::Sigmoid)))?[0];
     let add_args = tree.inner(added, &Term::Stage(Stage::Add))?;
     let (unscaled, base) = split_vec(tree, add_args, count)?;
-    if tree.root(unscaled) {
-        return None;
-    }
-    let Term::Op(Op::View(View::Reshape(_))) = tree.node(unscaled).term else {
-        return None;
-    };
-    let mul_s = tree.node(unscaled).args[0];
-    let mul_args = tree.inner(mul_s, &Term::Stage(Stage::Mul))?;
-    let (resh1, scale) = split_vec(tree, mul_args, 1)?;
-    if tree.root(resh1) {
-        return None;
-    }
-    let Term::Op(Op::View(View::Reshape(_))) = tree.node(resh1).term else {
-        return None;
-    };
-    let mixes = tree.node(resh1).args[0];
+    let (mixes, scale) = scaled_spans(tree, unscaled, 1)?;
     if tree.elements(mixes) != outer_len * count {
         return None;
     }
@@ -739,61 +665,19 @@ fn propose_hc_post(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         [one] => *one,
         _ => Extent::Fixed(outer_len),
     };
-    let [a, b] = [node.args[0], node.args[1]];
-    for (hyper, prod) in [(a, b), (b, a)] {
-        if tree.node(hyper).shape != node.shape || tree.root(prod) {
-            continue;
-        }
-        let Some(mul_args) = tree.inner(prod, &Term::Stage(Stage::Mul)) else {
-            continue;
-        };
-        if mul_args.len() != 2 || tree.node(prod).shape != node.shape {
-            continue;
-        }
-        for (y_exp, w_exp) in [(mul_args[0], mul_args[1]), (mul_args[1], mul_args[0])] {
-            if tree.root(y_exp) || tree.root(w_exp) {
-                continue;
-            }
-            let (yn, wn) = (tree.node(y_exp), tree.node(w_exp));
-            if yn.shape != node.shape || wn.shape != node.shape {
-                continue;
-            }
-            let Term::Op(Op::View(View::Expand { axis: ya, .. })) = yn.term else {
-                continue;
-            };
-            let Term::Op(Op::View(View::Expand { axis: wa, .. })) = wn.term else {
-                continue;
-            };
-            if ya as usize != axis || wa as usize != axis + 1 {
-                continue;
-            }
-            let y_in = yn.args[0];
-            let w_in = wn.args[0];
-            if tree.node(y_in).shape.get(axis).copied() != Some(1)
-                || tree.node(w_in).shape.get(axis + 1).copied() != Some(1)
-            {
-                continue;
-            }
-            let y = tree.strip_reshapes(y_in);
-            let w = tree.strip_reshapes(w_in);
-            if tree.elements(y) != outer_len * inner || tree.elements(w) != outer_len * count {
-                continue;
-            }
-            let kernel = HcPost {
-                outer,
-                count,
-                inner,
-                h_form: plain(tree.node(hyper).form),
-                y_form: plain(tree.node(y).form),
-                w_form: plain(tree.node(w).form),
-                out_form: writable(node.form),
-            };
-            return Some(vec![
-                Draft::new(kernel, [hyper, y, w], outer.most() * count * inner).choice(0),
-            ]);
-        }
-    }
-    None
+    let m = residual(tree, at)?;
+    let form = |t| plain(tree.node(t).form);
+    let kernel = HcPost {
+        outer,
+        count,
+        inner,
+        h_form: form(m.base),
+        y_form: form(m.y),
+        w_form: form(m.w),
+        out_form: writable(node.form),
+    };
+    let work = outer.most() * count * inner;
+    Some(vec![Draft::new(kernel, [m.base, m.y, m.w], work).choice(0)])
 }
 
 tessera_lower::rule!("hc_mix", propose_hc_mix);

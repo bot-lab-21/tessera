@@ -2,6 +2,7 @@
 
 use crate::mhc::{MhcPort, MhcPortTune, PostMixMatch, match_post_mix, peel_scaled_slice};
 use crate::{bf16_mask, flag_bf16, flag_bytes, form_bf16, plan_target, with_cuda_define};
+use tessera_composites::hyper::{scale_bias, strip_broadcast_views};
 use tessera_device::{Backend, needs};
 use tessera_graph::{Act, Op, Order, Stage, View};
 use tessera_lower::form::{Load as Stored, writable};
@@ -509,85 +510,11 @@ fn post_rms_load(k: &MhcPostRms, _: usize) -> Option<Load> {
     })
 }
 
-/// Peels reshape and expand broadcast views off `t`.
-pub(crate) fn strip_broadcast_views(tree: &Tree, mut t: T) -> T {
-    while !tree.root(t)
-        && matches!(
-            tree.node(t).term,
-            Term::Op(Op::View(View::Reshape(_) | View::Expand { .. }))
-        )
-    {
-        t = tree.node(t).args[0];
-    }
-    t
-}
-
-fn match_scale_slice(tree: &Tree, t: T, want_start: u64, want_len: usize) -> Option<T> {
-    let n = tree.node(t);
-    if !matches!(n.term, Term::Op(Op::View(View::Expand { axis: 0, .. }))) || n.shape != [want_len]
-    {
-        return None;
-    }
-    let sl = tree.node(n.args[0]);
-    let Term::Op(Op::View(View::Slice {
-        axis: 0, ref start, ..
-    })) = sl.term
-    else {
-        return None;
-    };
-    let sc = sl.args[0];
-    if *start != tessera_graph::DimExpr::Const(want_start)
-        || sl.shape != [1]
-        || tree.node(sc).shape != [3]
-    {
-        return None;
-    }
-    let inner = match tree.node(sc).term {
-        Term::Stage(Stage::Scale(v)) if (v - 1.0).abs() < 1e-6 => tree.node(sc).args[0],
-        _ => sc,
-    };
-    (tree.node(inner).shape == [3]).then_some(inner)
-}
-
-fn match_hc_scales(tree: &Tree, t: T) -> Option<T> {
-    let n2 = tree.node(strip_broadcast_views(tree, t));
-    if !matches!(n2.term, Term::Op(Op::View(View::Concat))) || n2.shape != [24] {
-        return None;
-    }
-    let n1 = tree.node(n2.args[0]);
-    if !matches!(n1.term, Term::Op(Op::View(View::Concat))) || n1.shape != [8] {
-        return None;
-    }
-    let (s0, s1, s2) = (
-        match_scale_slice(tree, n1.args[0], 0, 4)?,
-        match_scale_slice(tree, n1.args[1], 1, 4)?,
-        match_scale_slice(tree, n2.args[1], 2, 16)?,
-    );
-    (s0 == s1 && s1 == s2).then_some(s0)
-}
-
 /// Matches a 24-column mHC scale+bias node `at`.
 pub(crate) fn match_scale_bias_site(tree: &Tree, at: T) -> Option<(T, T, T, usize)> {
-    let end = tree.node(at);
-    let rank = end.shape.len();
-    if end.term != Term::Stage(Stage::Add) || rank < 2 || end.shape[rank - 1] != 24 {
-        return None;
-    }
-    let rows: usize = end.shape[..rank - 1].iter().product();
-    let try_pair = |mul_t: T, bias_t: T| -> Option<(T, T, T)> {
-        let (base, mn) = (strip_broadcast_views(tree, bias_t), tree.node(mul_t));
-        if tree.node(base).shape != [24] || mn.term != Term::Stage(Stage::Mul) {
-            return None;
-        }
-        let (ma, mb) = (mn.args[0], mn.args[1]);
-        let (proj, scale) = match_hc_scales(tree, mb)
-            .map(|s| (ma, s))
-            .or_else(|| match_hc_scales(tree, ma).map(|s| (mb, s)))?;
-        (tree.elements(proj) == rows * 24).then_some((proj, scale, base))
-    };
-    let (proj, scale, base) =
-        try_pair(end.args[0], end.args[1]).or_else(|| try_pair(end.args[1], end.args[0]))?;
-    Some((proj, scale, base, rows))
+    let m = scale_bias(tree, at)?;
+    let fits = m.span == 4 && tree.node(m.base).shape == [24] && tree.node(m.scale).shape == [3];
+    fits.then(|| (m.mixes, m.scale, m.base, tree.elements(at) / 24))
 }
 
 struct PostRmsSite {

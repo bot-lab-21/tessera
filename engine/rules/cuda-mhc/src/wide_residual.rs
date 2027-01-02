@@ -1,7 +1,7 @@
 //! Fused multi-stream wide-residual CUDA and ROCm lowering rules.
 
-use crate::mhc_post_rms::strip_broadcast_views;
 use crate::{form_bf16, kernel_file, plan_target};
+use tessera_composites::hyper::strip_broadcast_views;
 use tessera_device::{Backend, cuda_prefixed, needs, rocm_rule};
 use tessera_graph::{Act, Op, Order, Stage, View};
 use tessera_lower::form::{Load as Stored, writable};
