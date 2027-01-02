@@ -7,6 +7,9 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
 #[doc(hidden)]
 pub use tessera_registry::register;
 
+mod shared;
+pub use shared::{keep, share, share_every};
+
 tessera_registry::registry! {
     /// Every counter and gauge, keyed by metric name.
     pub static METRICS: ByName<Metric>;
@@ -124,34 +127,53 @@ impl Histogram {
         self.scale
     }
 
-    fn write(&self, out: &mut String) {
-        let (name, help, scale) = (self.name, self.help, self.scale as f64);
+    /// Count cells, then the sum.
+    fn cells(&self) -> Vec<u64> {
+        let counts = self.counts.iter().map(|c| c.load(Relaxed));
+        counts.chain([self.sum()]).collect()
+    }
+
+    fn write(&self, out: &mut String, kept: &BTreeMap<u32, shared::Cells>) {
+        let (name, help) = (self.name, self.help);
         let _ = writeln!(out, "# HELP {name} {help}\n# TYPE {name} histogram");
+        self.series(out, ["", ""], &self.cells());
+        for (rank, cells) in kept {
+            let cells = cells.get(name).filter(|c| c.len() == self.counts.len() + 1);
+            if let Some(cells) = cells {
+                let lead = format!("rank=\"{rank}\",");
+                self.series(out, [&lead, &format!("{{rank=\"{rank}\"}}")], cells);
+            }
+        }
+    }
+
+    /// Writes one series. `marks` label the buckets, then the totals.
+    fn series(&self, out: &mut String, [lead, tail]: [&str; 2], cells: &[u64]) {
+        let (name, scale) = (self.name, self.scale as f64);
+        let (counts, sum) = cells.split_at(self.counts.len());
         let mut seen = 0;
-        for (cell, count) in self.counts.iter().enumerate() {
-            seen += count.load(Relaxed);
+        for (cell, count) in counts.iter().enumerate() {
+            seen += count;
             match self.bounds.get(cell) {
                 Some(&b) => {
-                    let _ = writeln!(out, "{name}_bucket{{le=\"{}\"}} {seen}", b as f64 / scale);
+                    let le = b as f64 / scale;
+                    let _ = writeln!(out, "{name}_bucket{{{lead}le=\"{le}\"}} {seen}");
                 }
                 None => {
-                    let _ = writeln!(out, "{name}_bucket{{le=\"+Inf\"}} {seen}");
+                    let _ = writeln!(out, "{name}_bucket{{{lead}le=\"+Inf\"}} {seen}");
                 }
             }
         }
-        let _ = writeln!(
-            out,
-            "{name}_sum {}\n{name}_count {seen}",
-            self.sum() as f64 / scale
-        );
+        let sum = sum[0] as f64 / scale;
+        let _ = writeln!(out, "{name}_sum{tail} {sum}\n{name}_count{tail} {seen}");
     }
 }
 
 /// Every histogram and metric as Prometheus text.
 pub fn text() -> String {
+    let kept = shared::kept();
     let mut out = String::new();
     for h in histograms() {
-        h.write(&mut out);
+        h.write(&mut out, &kept);
     }
     for m in metrics() {
         let kind = match m.kind {
@@ -163,6 +185,11 @@ pub fn text() -> String {
             out,
             "# HELP {name} {help}\n# TYPE {name} {kind}\n{name} {value}"
         );
+        for (rank, cells) in &kept {
+            if let Some([value]) = cells.get(name).map(Vec::as_slice) {
+                let _ = writeln!(out, "{name}{{rank=\"{rank}\"}} {value}");
+            }
+        }
     }
     out
 }

@@ -1,4 +1,4 @@
-use crate::metrics::{CounterWindow, GaugeSlot, text};
+use crate::metrics::{CounterWindow, GaugeSlot, keep, share, share_every, text};
 
 crate::declare_registry!(TESTED = "tested");
 crate::declare_metric!(SEEN in TESTED = Counter "tessera:test_seen_total", "Calls seen.");
@@ -51,4 +51,18 @@ fn text_lists_registries() {
     assert_eq!(OPEN.get(), 10);
     drop(a);
     assert_eq!(OPEN.get(), 9);
+}
+
+#[test]
+fn shared_frame_renders() {
+    share_every(60_000);
+    SEEN.add(7);
+    WAITED.observe(50);
+    assert!(share(0, &[]).is_none() && share(1, &[1]).is_none());
+    let frame = share(1, &[]).unwrap();
+    keep(2, &frame[..frame.len() - 1]);
+    assert!(share(1, &[]).is_none() && !text().contains("rank="));
+    keep(2, &frame);
+    let want = "tessera:test_wait_seconds_count{rank=\"2\"} 1\n";
+    assert!(text().contains(want) && text().contains("tessera:test_seen_total{rank=\"2\"} 7\n"));
 }
