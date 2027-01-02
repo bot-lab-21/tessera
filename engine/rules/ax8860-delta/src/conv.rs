@@ -23,12 +23,16 @@ static ROWS: Axk = Axk::including(
 
 tessera_lower::knob_table! {
     kernel "ax8860_conv" as ConvTune;
-    tile_c = 2048, knob 16..=4096;
+    tile_c = 4096, knob 16..=4096;
     row_tile = 64, knob 1..=1024;
     row_groups = 8, knob 1..=128;
     teng_units = 4, knob 1..=4;
+    teng_work = 4096, knob 16..=65536;
     core_groups = 4, knob 1..=1024;
+    core_work = 1, knob 1..=1048576;
+    dist_batch_max = 16, knob 1..=u32::MAX as u64;
     max_cores = 4, knob 1..=4;
+    unroll_fallback = 1, knob 0..=1;
 }
 
 struct ConvRagged {
@@ -36,6 +40,9 @@ struct ConvRagged {
     batch: usize,
     dynamic: bool,
     beat_ok: bool,
+    dist_one: bool,
+    c_own: usize,
+    unroll_fallback: bool,
     slot_stride: usize,
     strides: [usize; 7],
     tile_c: usize,
@@ -47,6 +54,7 @@ fn ragged_consts(
     cfg: &ConvRagged,
     chunk_t: usize,
     gen_loop: bool,
+    dist_one: bool,
 ) -> Option<Vec<(&'static str, Const)>> {
     let mut consts = scan_loop_consts(
         cfg.seqs,
@@ -61,7 +69,7 @@ fn ragged_consts(
     } else {
         vec![0; 16]
     };
-    let gen_steps = if cfg.batch > 1 && gen_loop {
+    let gen_steps = if cfg.batch > 1 && (gen_loop || dist_one) {
         step_table(1, cfg.batch, 1, cfg.strides)?
     } else {
         vec![0; 16]
@@ -78,12 +86,17 @@ fn compile_ragged_mode(
     gen_loop: bool,
 ) -> Option<(&'static str, usize)> {
     shrink_fit(cfg.tile_c, 1, |c, _| {
+        let dist = cfg.dist_one && c >= cfg.c_own;
         let mut p = params.to_vec();
-        p.extend([("tile_c", c), ("loop_gen", usize::from(gen_loop))]);
+        p.extend([
+            ("tile_c", c),
+            ("dist_one", usize::from(dist)),
+            ("loop_gen", usize::from(gen_loop)),
+        ]);
         if !gen_loop {
             if cfg.dynamic {
                 p.push(("row_tile", 1));
-                let consts = ragged_consts(cfg, 1, false)?;
+                let consts = ragged_consts(cfg, 1, false, dist)?;
                 let (text, _) =
                     ROWS.largest_with(tree, &p, &consts, "row_groups", cfg.row_groups)?;
                 return Some((text, 1));
@@ -91,7 +104,7 @@ fn compile_ragged_mode(
             return fit_row_tile(cfg.row_tile, cfg.batch, |rt| {
                 let mut pr = p.clone();
                 pr.push(("row_tile", rt));
-                let consts = ragged_consts(cfg, rt, false)?;
+                let consts = ragged_consts(cfg, rt, false, dist)?;
                 let (text, _) =
                     ROWS.largest_with(tree, &pr, &consts, "row_groups", cfg.row_groups)?;
                 Some((text, cfg.batch.div_ceil(rt)))
@@ -99,7 +112,7 @@ fn compile_ragged_mode(
         }
         p.push(("row_groups", 1));
         fit_row_tile(cfg.row_tile, cfg.batch, |rt| {
-            let consts = ragged_consts(cfg, rt, true)?;
+            let consts = ragged_consts(cfg, rt, true, dist)?;
             let (text, got) = ROWS.largest_with(tree, &p, &consts, "row_tile", rt)?;
             (got == rt).then_some((text, cfg.batch.div_ceil(rt)))
         })
@@ -113,6 +126,7 @@ fn compile_ragged(
 ) -> Option<(&'static str, usize)> {
     if cfg.batch > 1
         && cfg.beat_ok
+        && cfg.unroll_fallback
         && let Some(hit) = compile_ragged_mode(tree, params, cfg, false)
     {
         return Some(hit);
@@ -136,6 +150,9 @@ fn compile_whole(
 }
 
 fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
+    if tree.lanes != 16 {
+        return None;
+    }
     let node = tree.node(at);
     let Term::Op(Op::Conv(cfg)) = node.term else {
         return None;
@@ -184,7 +201,11 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     );
     let tune = ConvTune::at(&tree.knobs, plan_target(tree, batch));
     let groups = width.div_ceil(WIDTH_STEP);
-    let cores = pick_cores(groups, tune.core_groups(), tune.max_cores());
+    let work_elems = batch.saturating_mul(width).saturating_mul(taps);
+    let work_cores = work_elems
+        .div_ceil(tune.core_work())
+        .clamp(1, tune.max_cores());
+    let cores = pick_cores(groups, tune.core_groups(), work_cores);
     let keeping = state_idx.map(|_| tree.keeping());
     let copy_state = usize::from(keeping == Some(Keeping::Peeks));
     let tile_c = tune.tile_c().min(width.next_multiple_of(WIDTH_STEP));
@@ -210,11 +231,21 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
             0
         };
         let beat_ok = (width * if fx * fo == 1 { 4 } else { 2 }).is_multiple_of(BEAT_BYTES);
+        let c_own = groups.div_ceil(cores) * WIDTH_STEP;
+        let dist_one =
+            !dynamic && seqs >= 2 && batch >= 2 && batch <= seqs && batch <= tune.dist_batch_max();
+        let tu = batch
+            .saturating_mul(c_own.min(tile_c))
+            .div_ceil(tune.teng_work())
+            .clamp(1, tune.teng_units());
         let rcfg = ConvRagged {
             seqs,
             batch,
             dynamic,
             beat_ok,
+            dist_one,
+            c_own,
+            unroll_fallback: tune.unroll_fallback() != 0,
             slot_stride: width.checked_mul(hist)?.checked_mul(4)?,
             strides: [
                 width.checked_mul(elem(fx))?,
@@ -229,21 +260,10 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
             row_tile,
             row_groups: tune.row_groups().min(batch.div_ceil(8)),
         };
-        let kept = [
-            &base[..],
-            &[
-                ("copy_state", copy_state),
-                ("teng_units", tune.teng_units()),
-            ],
-        ]
-        .concat();
+        let kept = [&base[..], &[("copy_state", copy_state), ("teng_units", tu)]].concat();
         let (text, passes) = compile_ragged(tree, &kept, &rcfg)?;
         let commit_text = if keeping == Some(Keeping::Peeks) {
-            let commit = [
-                &base[..],
-                &[("copy_state", 0), ("teng_units", tune.teng_units())],
-            ]
-            .concat();
+            let commit = [&base[..], &[("copy_state", 0), ("teng_units", tu)]].concat();
             Some(compile_ragged(tree, &commit, &rcfg)?.0)
         } else {
             None

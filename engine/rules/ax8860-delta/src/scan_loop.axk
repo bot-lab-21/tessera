@@ -1,5 +1,19 @@
 # Shared per-row ragged control and bitwise masking for `segment until` scans.
 
+# Converts u32 ids to fp32 via precomputed 512-byte bf16 byte table (zero conv).
+def to_values_fast(values, src, count) {
+    buffer tbl s32[128]
+    tbl[:] = load byte_bf16 on sdma[0]
+    buffer digits bf16[count, 4]
+    look_up(fp4[16 * count] of digits, u8[512] of tbl, u8[4 * count] of src)
+    f1 = load byte_1
+    f2 = load byte_2
+    f3 = load byte_3
+    values[:] = teng.mul_add(digits[:, 1..2], f1, digits[:, ..1]) on teng[0]
+    values[:] = teng.mul_add(digits[:, 2..3], f2, values) on teng[0]
+    values[:] = teng.mul_add(digits[:, 3..4], f3, values) on teng[0]
+}
+
 # Bitwise select: `tbl` maps each byte to 0 (mask off) or itself (mask on).
 def bit_mask(dst, src, tbl, rows_n, cols_n, u) {
     let src_u8 = u8[rows_n, cols_n * 4] of src
@@ -31,7 +45,7 @@ def step_row_ctl(
         ids[1, k..+1] = load ps_p[:] on sdma[1]
     }
     buffer at_row fp32[16, 1]
-    to_values_u32(at_row, ids, 16)
+    to_values_fast(at_row, ids, 16)
     let s_val = at_row[0..1, :]
     let p_val = at_row[8..9, :]
 

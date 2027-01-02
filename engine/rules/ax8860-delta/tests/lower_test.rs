@@ -2,9 +2,9 @@
 
 use tessera_ax8860_axk::testutil::{Board, Parity, bf16_pins, check_ragged_kept as check, device};
 use tessera_ax8860_delta as _;
-use tessera_graph::{Dim, DimName::Context, DimName::Rows, DimName::Seqs, Graph};
+use tessera_graph::{DType, Dim, DimName::Context, DimName::Rows, DimName::Seqs, Graph};
 use tessera_interp::Tensor;
-use tessera_lower::{Pins, Plan, form, lower};
+use tessera_lower::{Pins, Plan, form, form::BF16_FORM, lower};
 use tessera_testkit::graphs::*;
 
 fn u32_t(v: &[u32]) -> Tensor {
@@ -62,8 +62,8 @@ fn conv_rules() {
         let (g, port) = (mk(8, w, 3, dil, dyn_, wt), 1 + usize::from(!wt));
         check(&g, port, "ax8860_conv", pins, tol, !dyn_);
     }
-    let g8 = mk(256, 8192, 4, 3, false, true);
-    assert!(lower(&g8, 0, &[(Seqs, 16), (Rows, 256)], &device(bf16_pins())).is_ok());
+    let (g8, d8) = (mk(256, 8192, 4, 3, false, true), device(bf16_pins()));
+    let _ = [9, 256].map(|r| lower(&g8, 0, &[(Seqs, 16), (Rows, r)], &d8).unwrap());
     for dil in [1u32, 3] {
         let g = mk(512, 32, 4, dil, false, true);
         check_long(&g, "ax8860_conv", [1, 512, 256], |_| {});
@@ -145,6 +145,21 @@ fn delta_wy_correlated() {
 fn delta_wy_long() {
     let gr = mk_delta([2, 128, 4, 2, 128, 128], Decay::Scalar);
     check_long(&gr, "ax8860_delta", [5, 128, 16], scale_delta);
+    let g = mk_delta([16, 16, 4, 2, 32, 32], Decay::Scalar);
+    let (mut gb, s9) = (g.clone(), &[0, 1, 2, 3, 4, 5, 6, 7, 8][..]);
+    gb.entries[0].inputs[..5]
+        .iter_mut()
+        .for_each(|p| p.ty.dtype = DType::Bf16);
+    let mut p = Parity::new(&g, bf16_pins().outputs(BF16_FORM));
+    p.planned = &gb;
+    let a: &[(&[u32], &[u32])] = &[(&[0; 4], &[0, 1, 2, 3]), (&[0], &[4]), (s9, &[0; 9])];
+    for &(sl, ps) in a.iter().chain(&[(&[0, 0, 1, 2][..], &[6, 7, 1, 1][..])]) {
+        let sz = [(Seqs, 16), (Rows, sl.len() as u64)];
+        let mut ins = p.inputs(&sz);
+        scale_delta(&mut ins);
+        (ins[5], ins[6]) = (u32_t(sl), u32_t(ps));
+        assert!(p.step(&sz, &ins, &["ax8860_delta"]) < 0.03);
+    }
 }
 
 #[test]

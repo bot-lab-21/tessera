@@ -169,6 +169,9 @@ fn compile_ssm(
 }
 
 fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
+    if tree.lanes != 16 {
+        return None;
+    }
     let site: Ssm = tree.site(at)?;
     let batch = site.rows.most();
     if site.seqs == 0

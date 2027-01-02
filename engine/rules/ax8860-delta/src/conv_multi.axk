@@ -158,9 +158,10 @@ def conv_multi_body() {
         keep buffer direct fp32[2, 1]
         keep buffer direct_s s32[hist * all]
         let num_row = fp32[1, m_nums] of num
-        buffer steps bf16[1, 128]
-        count_steps(steps)
-        num_row[:, ..128] = teng.add(steps, low) on teng[0]
+        buffer byte_t s32[128]
+        byte_t[:] = load byte_bf16 on sdma[0]
+        let byte_128 = bf16[1, 128] of byte_t[..64]
+        num_row[:, ..128] = teng.mul(byte_128, one) on teng[0]
         for j in 1..m_nums / 128 {
             num_row[:, 128 * j..+128] = teng.add(num_row[:, 128 * j - 128..+128], more) on teng[0]
         }
@@ -172,7 +173,7 @@ def conv_multi_body() {
             ids[1, r..+1] = load position[..1]
         }
         buffer values fp32[2 * all, 1]
-        to_values_u32(values, ids, 2 * all)
+        to_values_fast(values, ids, 2 * all)
         let given = values[..all, :]
         pos[:] = teng.mul(values[all..+all, :], one) on teng[1]
 

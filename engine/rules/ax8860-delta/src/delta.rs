@@ -15,6 +15,7 @@ static KERNEL: Axk = Axk::including(
         ("ids.axk", IDS_AXK),
         ("int_math.axk", INT_MATH_AXK),
         ("scan_loop.axk", SCAN_LOOP_AXK),
+        ("delta_fast.axk", include_str!("delta_fast.axk")),
         ("delta_wy.axk", include_str!("delta_wy.axk")),
         ("delta_multi.axk", include_str!("delta_multi.axk")),
     ],
@@ -30,6 +31,9 @@ tessera_lower::knob_table! {
     wy_heads = 4, knob 1..=4;
     core_heads = 4, knob 1..=1024;
     max_cores = 4, knob 1..=4;
+    fast_seq_max = 5, knob 1..=16;
+    dist_batch_max = 128, knob 1..=u32::MAX as u64;
+    unroll_fallback = 1, knob 0..=1;
 }
 
 struct DeltaBuild {
@@ -44,6 +48,9 @@ struct DeltaBuild {
     seg_heads: usize,
     ring_heads: usize,
     wy_heads: usize,
+    fast_seq: bool,
+    dist_one: bool,
+    unroll_fallback: bool,
 }
 
 impl DeltaBuild {
@@ -96,6 +103,28 @@ impl DeltaBuild {
             .into_iter()
             .find(|&w| w <= tune.wy_heads().min(h_own).max(1))
             .unwrap_or(1);
+        let bf16_io = setup.flags[0] == 0 && setup.flags[1] == 0 && setup.flags[2] == 0;
+        let conv_shape = bf16_io
+            && site.householder == 1
+            && site.key_width <= 128
+            && site.width <= 128
+            && site.key_width.is_multiple_of(WIDTH_STEP)
+            && site.width.is_multiple_of(WIDTH_STEP);
+        let dv = tune.tile_dv().min(site.width.next_multiple_of(WIDTH_STEP));
+        let full_dv = dv >= site.width;
+        let fast_seq = setup.ragged
+            && conv_shape
+            && full_dv
+            && !site.vector_decay
+            && batch >= 2
+            && batch <= tune.fast_seq_max();
+        let dist_one = setup.ragged
+            && conv_shape
+            && full_dv
+            && site.seqs >= 2
+            && batch >= 2
+            && batch <= site.seqs
+            && batch <= tune.dist_batch_max();
         let build = Self {
             ragged: setup.ragged,
             seqs: site.seqs,
@@ -103,11 +132,14 @@ impl DeltaBuild {
             scale: site.scale,
             slot_stride,
             strides,
-            dv: tune.tile_dv().min(site.width.next_multiple_of(WIDTH_STEP)),
+            dv,
             rows: tune.row_tile().min(batch),
             seg_heads: tune.seg_heads().min(h_own).max(1),
             ring_heads: tune.ring_heads().min(h_own).max(1),
             wy_heads,
+            fast_seq,
+            dist_one,
+            unroll_fallback: tune.unroll_fallback() != 0,
         };
         Some((build, setup))
     }
@@ -150,7 +182,7 @@ fn delta_consts(
     } else {
         step_table(fast_seqs, b.batch, fast_step, b.strides)?
     };
-    let gen_steps = if b.ragged && gen_loop && b.batch > 1 {
+    let gen_steps = if b.ragged && (gen_loop || b.dist_one) && b.batch > 1 {
         step_table(1, b.batch, 1, b.strides)?
     } else {
         vec![0; 16]
@@ -183,6 +215,8 @@ fn compile_wy_fwd(
         p.extend([
             ("wy", 1),
             ("wy_ragged", 0),
+            ("fast_seq", 0),
+            ("dist_one", 0),
             ("loop_gen", 0),
             ("tile_dv", b.dv),
             ("seg_heads", 1),
@@ -214,6 +248,8 @@ fn compile_wy_ragged(
         p.extend([
             ("wy", 0),
             ("wy_ragged", 1),
+            ("fast_seq", 0),
+            ("dist_one", usize::from(b.dist_one)),
             ("loop_gen", usize::from(gen_loop)),
             ("tile_dv", b.dv),
             ("seg_heads", b.seg_heads),
@@ -238,24 +274,38 @@ fn compile_seq(
     b: &DeltaBuild,
     gen_loop: bool,
 ) -> Option<(&'static str, usize)> {
-    shrink_fit(b.dv, b.seg_heads, |dv, sh| {
-        let mut p = params.to_vec();
-        p.extend([
-            ("wy", 0),
-            ("wy_ragged", 0),
-            ("loop_gen", usize::from(gen_loop)),
-            ("tile_dv", dv),
-            ("seg_heads", sh),
-            ("ring_heads", b.ring_heads),
-            ("chunk_t", 16),
-            ("wy_heads", 1),
-        ]);
-        fit_row_tile(b.rows, b.batch, |rt| {
-            let consts = delta_consts(b, rt, None, gen_loop)?;
-            let (text, got) = KERNEL.largest_with(tree, &p, &consts, "row_tile", rt)?;
-            (got == rt).then_some((text, b.batch.div_ceil(rt)))
-        })
-    })
+    let mut rings = vec![b.ring_heads];
+    for r in [4usize, 2, 1] {
+        if r < b.ring_heads {
+            rings.push(r);
+        }
+    }
+    for rh in rings {
+        if let Some(hit) = shrink_fit(b.dv, b.seg_heads, |dv, sh| {
+            let full_dv = dv >= b.dv;
+            let mut p = params.to_vec();
+            p.extend([
+                ("wy", 0),
+                ("wy_ragged", 0),
+                ("fast_seq", usize::from(b.fast_seq && full_dv)),
+                ("dist_one", usize::from(b.dist_one && full_dv)),
+                ("loop_gen", usize::from(gen_loop)),
+                ("tile_dv", dv),
+                ("seg_heads", sh),
+                ("ring_heads", rh),
+                ("chunk_t", 16),
+                ("wy_heads", 1),
+            ]);
+            fit_row_tile(b.rows, b.batch, |rt| {
+                let consts = delta_consts(b, rt, None, gen_loop)?;
+                let (text, got) = KERNEL.largest_with(tree, &p, &consts, "row_tile", rt)?;
+                (got == rt).then_some((text, b.batch.div_ceil(rt)))
+            })
+        }) {
+            return Some(hit);
+        }
+    }
+    None
 }
 
 fn compile_delta(
@@ -265,14 +315,14 @@ fn compile_delta(
     wy_chunk: Option<usize>,
     force_loop: bool,
 ) -> Option<(&'static str, usize, bool)> {
+    let try_unroll = !force_loop && b.unroll_fallback;
     if let Some(c) = wy_chunk {
         if !b.ragged {
             if let Some((text, passes)) = compile_wy_fwd(tree, params, b, c) {
                 return Some((text, passes, false));
             }
         } else {
-            if !force_loop
-                && let Some((text, passes)) = compile_wy_ragged(tree, params, b, c, false)
+            if try_unroll && let Some((text, passes)) = compile_wy_ragged(tree, params, b, c, false)
             {
                 return Some((text, passes, false));
             }
@@ -283,7 +333,7 @@ fn compile_delta(
     }
     if b.ragged
         && b.batch > 1
-        && !force_loop
+        && try_unroll
         && let Some((text, passes)) = compile_seq(tree, params, b, false)
     {
         return Some((text, passes, false));
@@ -293,6 +343,9 @@ fn compile_delta(
 }
 
 fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
+    if tree.lanes != 16 {
+        return None;
+    }
     let node = tree.node(at);
     let Term::Op(Op::Delta(cfg)) = &node.term else {
         return None;

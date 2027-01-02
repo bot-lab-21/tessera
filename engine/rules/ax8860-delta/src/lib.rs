@@ -44,6 +44,8 @@ pub(crate) fn step_table(
             }
             out[base + 7] = i32::try_from((idx + 1).checked_mul(64)?).ok()?;
             out[base + 8] = f32_word(row as f32);
+            let next_row = (p * step_rows + step_rows).min(batch - 1);
+            out[base + 9] = i32::try_from((s * batch + next_row).checked_mul(4)?).ok()?;
         }
         out[(s * (passes + 1) + passes) * 16 + 15] = 1;
     }
@@ -93,12 +95,19 @@ pub(crate) fn scan_loop_consts(
     }
     let mut bit_off_tbl = vec![0i32; 128];
     bit_off_tbl[0] = 512 << 16;
+    let mut byte_bf16 = vec![0i32; 128];
+    for (k, word) in byte_bf16.iter_mut().enumerate() {
+        let lo = ((2 * k) as f32).to_bits() >> 16;
+        let hi = ((2 * k + 1) as f32).to_bits() >> 16;
+        *word = (lo | (hi << 16)).cast_signed();
+    }
     Some(vec![
         ("slot_offs", Const::Words(slot_offs)),
         ("slot_nums", Const::Words(slot_nums)),
         ("out_offs", Const::Words(out_offs)),
         ("mask_tbl", Const::Words(mask_tbl)),
         ("bit_off_tbl", Const::Words(bit_off_tbl)),
+        ("byte_bf16", Const::Words(byte_bf16)),
     ])
 }
 
