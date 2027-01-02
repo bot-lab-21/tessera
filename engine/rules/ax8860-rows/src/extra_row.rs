@@ -206,8 +206,17 @@ fn match_spec(tree: &Tree, at: T) -> Option<Spec> {
                 return None;
             }
             let width = t_len / table_rows;
-            let tf = tree.node(table).form;
-            if tf.bytes(width).is_multiple_of(BEAT_BYTES) {
+            let (tf, of) = (tree.node(table).form, node.form);
+            let (sub_op, fx, fo) = if tf.name() == "u32" && of.name() == "u32" {
+                (1, 1, 1)
+            } else {
+                if tf.bytes(width).is_multiple_of(BEAT_BYTES) {
+                    return None;
+                }
+                (0, fp32_flag(tf)?, fp32_flag(of)?)
+            };
+            // Exact fp32 significand holds element offsets up to 2^24.
+            if t_len >= (1usize << 24) {
                 return None;
             }
             Some(Spec {
@@ -218,10 +227,10 @@ fn match_spec(tree: &Tree, at: T) -> Option<Spec> {
                 picks: 1,
                 table_rows,
                 weighted: 0,
-                fx: fp32_flag(tf)?,
+                fx,
                 fw: 1,
-                fo: fp32_flag(node.form)?,
-                sub_op: 0,
+                fo,
+                sub_op,
                 reads: vec![table, ids],
                 out_len: rows * width,
                 param: 0.0,
@@ -271,7 +280,7 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     }
     let tune = ExtraRowTune::at(&tree.knobs, plan_target(tree, sp.rows));
     let cores = pick_cores(sp.rows, tune.core_rows(), tune.max_cores());
-    let full_row = matches!(sp.mode, 0..=2 | 5);
+    let full_row = matches!(sp.mode, 0..=2);
     let mut tile_w = if full_row {
         sp.width.next_multiple_of(W_STEP)
     } else {
@@ -300,16 +309,24 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         } else {
             W_STEP
         };
+        let elem_bytes = if sp.sub_op == 1 || sp.fx == 1 { 4 } else { 2 };
+        let tr_idx = vec![
+            bits(sp.table_rows as f32),
+            bits((sp.width * elem_bytes) as f32),
+            bits((tile_w * elem_bytes) as f32),
+            0,
+            0,
+            0,
+            0,
+            0,
+        ];
         let consts = [
             ("inv_width", Const::Value(1.0 / sp.width as f32)),
             ("param_word", Const::Words(vec![bits(sp.param)])),
             ("tiny_word", Const::Words(vec![bits(f32::MIN_POSITIVE)])),
             ("tile_step", Const::Value(tile_w as f32)),
             ("col_idx", Const::Words(seq_words(col_len, sp.first))),
-            (
-                "tr_idx",
-                Const::Words(seq_words(if sp.mode == 5 { sp.table_rows } else { 1 }, 0)),
-            ),
+            ("tr_idx", Const::Words(tr_idx)),
         ];
         if let Some((t, _)) = KERNEL.largest_with(tree, &params, &consts, "row_tile", most_rows) {
             break t;
@@ -323,7 +340,6 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let read_forms: Vec<_> = sp.reads.iter().map(|&t| tree.node(t).form).collect();
     let mult = match sp.mode {
         4 => sp.picks,
-        5 => sp.table_rows,
         _ => 1,
     };
     let out_form = tree.node(at).form;

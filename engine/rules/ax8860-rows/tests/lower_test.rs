@@ -409,14 +409,19 @@ fn runs_extra_rows() {
         (v[1], v[5], v[23]) = (ni, ni, ni);
         xs[1] = Values::u32(vec![8, 3], (0..24).map(|i| i * 5 % 21).collect());
     });
-    let mg = model(&[(Vocab, 6), (Hidden, 6)]);
-    let [tbl, ig] = mg.entry(EntryKind::Forward, [floats([Vocab, Hidden]), ids([Rows])]);
-    let gg = mg.finish([(Logits, &tbl.gather(&ig))]);
-    for pins in [d.clone(), bf16_pins()] {
-        check_mut(&gg, (pins, 8, 6e-3), &[er], |v, xs| {
-            v[6..12].fill(ni);
-            xs[1] = Values::u32(vec![8], vec![5, 0, 3, u32::MAX, 2, 4, 1, 3]);
-        });
+    let p8 = &[15u32, 16, 5, 0, u32::MAX, 2, 4, 1][..];
+    for (tr, w, pk) in [(768, 1, &[513][..]), (768, 3, &p8[..5]), (16, 516, p8)] {
+        let m = model(&[(Vocab, tr), (Hidden, w)]);
+        let pt = [floats([Vocab, Hidden]), ids([Vocab, Hidden]), ids([Rows])];
+        let [tf, tu, ig] = m.entry(EntryKind::Forward, pt);
+        let gg = m.finish([(Logits, &tf.gather(&ig)), (Tokens, &tu.gather(&ig))]);
+        let tv = (0..(tr * w) as u32).map(|i| u32::MAX - i * 97).collect();
+        let ut = Values::u32(vec![tr as usize, w as usize], tv);
+        for pins in [d.clone(), bf16_pins()] {
+            check_mut(&gg, (pins, pk.len() as u64, 6e-3), &[er, er], |v, xs| {
+                (v[0], xs[1], xs[2]) = (ni, ut.clone(), u32t(pk.to_vec()));
+            });
+        }
     }
     let mcast = model(&[(Hidden, 10)]);
     let ps = [ids([Rows, Hidden]), floats([Rows, Hidden])];

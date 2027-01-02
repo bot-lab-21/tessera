@@ -27,10 +27,14 @@ if mode == 6 && sub_op == 0 {
     input x s32[rows, width]
 } else {
     if mode == 5 {
-        if fp32_x == 1 {
-            input x fp32[table_rows, width]
+        if sub_op == 1 {
+            input x s32[table_rows, width]
         } else {
-            input x bf16[table_rows, width]
+            if fp32_x == 1 {
+                input x fp32[table_rows, width]
+            } else {
+                input x bf16[table_rows, width]
+            }
         }
     } else {
         if fp32_x == 1 {
@@ -64,7 +68,7 @@ if mode == 4 {
         output out bf16[rows, picks]
     }
 } else {
-    if mode == 6 && sub_op == 1 {
+    if (mode == 6 || mode == 5) && sub_op == 1 {
         output out s32[rows, width]
     } else {
         if fp32_out == 1 {
@@ -491,65 +495,100 @@ if mode == 4 {
     }
 }
 
-# Select::Gather fallback for non-32B-aligned small widths.
+# Select::Gather fallback for non-32B-aligned widths and u32 tables.
 if mode == 5 {
-    let w_pad = div_ceil(width, 16) * 16
     for rb in 0..div_ceil(r_own, row_tile) {
         let r_base = r_start + rb * row_tile
         let rn = min(row_tile, r_start + r_own - r_base)
-        segment {
-            one32 = load unity32
-            z0 = load zero32
-            neg1 = load neg_one32
-            two = load two32
-            four = load four32
-            huge = load huge32
-            buffer raw_id s32[8]
-            buffer id_f fp32[8, 1]
-            buffer neg_inf fp32[1, 1]
-            buffer acc fp32[1, w_pad]
-            buffer cur fp32[1, w_pad]
-            buffer tr_v fp32[1, 1]
-            buffer m fp32[1, 1]
-            buffer lim fp32[1, 1]
-            buffer hit_any fp32[1, 1]
-            buffer hi_lim fp32[1, 1]
-            buffer lo_lim fp32[1, 1]
-            neg_inf[:] = teng.mul(neg1, huge) on teng[0]
-            neg_inf[:] = teng.mul(neg_inf, four) on teng[0]
-            for ri in 0..rn {
-                let r = r_base + ri
-                clear(acc, neg_inf)
-                clear(hit_any, z0)
-                for i in 0..8 {
-                    raw_id[i..+1] = load ids[r..+1] on sdma[0]
-                }
-                to_values_u32(id_f, raw_id, 8)
-                for tr in 0..table_rows {
-                    clear(cur, z0)
-                    if fp32_x == 1 {
-                        buffer hi fp32[1, w_pad]
-                        hi[:, ..width] = load x[tr..+1, ..width] on sdma[0]
-                        cur[:, ..width] = teng.mul(hi[:, ..width], one32) on teng[0]
-                    } else {
-                        buffer lo bf16[1, w_pad]
-                        lo[:, ..width] = load x[tr..+1, ..width] on sdma[0]
-                        cur[:, ..width] = teng.mul(lo[:, ..width], one32) on teng[0]
+        for blk in 0..div_ceil(width, tile_w) {
+            let off = blk * tile_w
+            let len = min(tile_w, width - off)
+            let pad = div_ceil(len, 16) * 16
+            segment {
+                one32 = load unity32
+                z0 = load zero32
+                neg1 = load neg_one32
+                two = load two32
+                four = load four32
+                huge = load huge32
+                gi = load tr_idx
+                let gif = fp32[8] of gi
+                buffer raw_id s32[8]
+                buffer id_f fp32[8, 1]
+                buffer hit fp32[1, 1]
+                buffer safe_id fp32[8, 1]
+                buffer off_f fp32[8, 1]
+                buffer off_s32 s32[8]
+                buffer hi_lim fp32[1, 1]
+                buffer lo_lim fp32[1, 1]
+                if sub_op == 1 {
+                    buffer raw_row s32[pad]
+                    buffer digits bf16[pad, 4]
+                    buffer lo16 fp32[pad, 1]
+                    buffer hi16 fp32[pad, 1]
+                    buffer parts fp32[pad, 2]
+                    f1 = load byte_1
+                    base = load whole
+                    for ri in 0..rn {
+                        let r = r_base + ri
+                        for i in 0..8 {
+                            raw_id[i..+1] = load ids[r..+1] on sdma[0]
+                        }
+                        to_values_u32(id_f, raw_id, 8)
+                        hit[:] = teng.sub(gif[..1], id_f[..1, :]) on teng[0]
+                        hit[:] = teng.max(hit, z0) on teng[0]
+                        hit[:] = teng.min(hit, one32) on teng[0]
+                        safe_id[:] = teng.mul(id_f, hit) on teng[0]
+                        off_f[:] = teng.mul(safe_id, gif[1..2]) on teng[0]
+                        for _ in 0..blk {
+                            off_f[:] = teng.add(off_f, gif[2..3]) on teng[0]
+                        }
+                        to_s32_wide(off_s32, off_f, 8)
+                        let src = s32[len] at x + off_s32[0]
+                        raw_row[..len] = load src on sdma[0]
+                        to_digits(digits, raw_row, pad)
+                        lo16[:] = teng.mul_add(digits[:, 1..2], f1, digits[:, ..1]) on teng[0]
+                        hi16[:] = teng.mul_add(digits[:, 3..4], f1, digits[:, 2..3]) on teng[0]
+                        lo16[:] = teng.mul(lo16, hit) on teng[0]
+                        hi16[:] = teng.mul(hi16, hit) on teng[0]
+                        parts[:, ..1] = teng.add(lo16, base) on teng[0]
+                        parts[:, 1..2] = teng.add(hi16, base) on teng[0]
+                        join(bf16[2 * pad] of raw_row, bf16[2 * pad, 2] of parts)
+                        out[r, off..+len] = store raw_row[..len] on sdma[1]
                     }
-                    tv = load tr_idx
-                    let tv2 = fp32[table_rows, 1] of tv
-                    tr_v[:] = teng.mul(tv2[tr..+1, :], one32) on teng[0]
-                    m[:] = teng.sub(tr_v, id_f[..1, :]) on teng[0]
-                    m[:] = teng.mul(m, m) on teng[0]
-                    m[:] = teng.sub(one32, m) on teng[0]
-                    m[:] = teng.max(m, z0) on teng[0]
-                    hit_any[:] = teng.max(hit_any, m) on teng[0]
-                    inf_limit(lim, m, one32, two, huge, four)
-                    cur[:] = teng.min(cur, lim) on teng[0]
-                    acc[:] = teng.max(acc, cur) on teng[0]
+                } else {
+                    buffer acc fp32[1, pad]
+                    let lo_c = pad * (fp32_x == 0) + 16 * (fp32_x == 1)
+                    buffer lo bf16[1, lo_c]
+                    for ri in 0..rn {
+                        let r = r_base + ri
+                        for i in 0..8 {
+                            raw_id[i..+1] = load ids[r..+1] on sdma[0]
+                        }
+                        to_values_u32(id_f, raw_id, 8)
+                        hit[:] = teng.sub(gif[..1], id_f[..1, :]) on teng[0]
+                        hit[:] = teng.max(hit, z0) on teng[0]
+                        hit[:] = teng.min(hit, one32) on teng[0]
+                        safe_id[:] = teng.mul(id_f, hit) on teng[0]
+                        off_f[:] = teng.mul(safe_id, gif[1..2]) on teng[0]
+                        for _ in 0..blk {
+                            off_f[:] = teng.add(off_f, gif[2..3]) on teng[0]
+                        }
+                        to_s32_wide(off_s32, off_f, 8)
+                        clear(acc, z0)
+                        if fp32_x == 1 {
+                            let src = fp32[1, len] at x + off_s32[0]
+                            acc[:, ..len] = load src on sdma[0]
+                        } else {
+                            lo[:] = teng.mul(acc, one32) on teng[0]
+                            let src = bf16[1, len] at x + off_s32[0]
+                            lo[:, ..len] = load src on sdma[0]
+                            acc[:] = teng.mul(lo, one32) on teng[0]
+                        }
+                        clamp_hit(acc, hit, hi_lim, lo_lim, one32, z0, neg1, two, huge, four)
+                        store_row_tile(acc, r, off, len, pad, one32)
+                    }
                 }
-                clamp_hit(acc, hit_any, hi_lim, lo_lim, one32, z0, neg1, two, huge, four)
-                store_row_tile(acc, r, 0, width, w_pad, one32)
             }
         }
     }
