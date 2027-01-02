@@ -76,6 +76,8 @@ tessera_lower::knob_table! {
     dual_x = 1, knob 0..=1;
     // Maximum parallel K-pass splits for quantized kernels.
     k_splits = 4, knob 1..=4;
+    // Narrow products: 1 if they divide the outputs equally.
+    narrow = 1, knob 0..=1;
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -351,7 +353,7 @@ fn probe_base(
     cost: &CostCtx,
     max_prods: usize,
 ) -> Vec<(&'static str, usize)> {
-    let cap = max_prods * JOB_OUTPUTS;
+    let cap = max_prods * cost.job_outputs;
     let keep_batches =
         cost.batches > 1 && cost.kind != Kind::W4a8p && max_prods > cost.out_products;
     let p_batches = if keep_batches {
@@ -570,6 +572,14 @@ fn fit_best(
     None
 }
 
+/// Outputs of a product that divides `n` between 4 cores.
+fn narrow_outputs(batches: usize, n: usize) -> Option<usize> {
+    let jobs = n.div_ceil(4 * JOB_OUTPUTS) * 4;
+    let outputs = n.div_ceil(jobs).next_multiple_of(STEP);
+    let uneven = batches == 1 && !n.is_multiple_of(4 * JOB_OUTPUTS);
+    (uneven && outputs < JOB_OUTPUTS && n.div_ceil(outputs) >= 4).then_some(outputs)
+}
+
 fn build_kernels(
     tree: &Tree,
     kind: Kind,
@@ -604,20 +614,24 @@ fn build_kernels(
         pair_ratio: tune.pair_ratio_pct() as f64 / 100.0,
         ..SIM_COST
     };
-    let out_prods = site.n.div_ceil(JOB_OUTPUTS);
-    let total_jobs = if kind == Kind::W4a8p {
-        out_prods
-    } else {
-        site.batches * out_prods
-    };
     let modes: &[bool] = match tune.split_rows() {
         1 => &[false],
         2 if site.m >= 4 => &[true],
         0 if site.m >= 4 => &[false, true],
         _ => &[false],
     };
-    let mut scored: Vec<(f64, &'static str, usize)> = Vec::with_capacity(modes.len());
-    for &split_rows in modes {
+    let mut ways: Vec<(bool, usize)> = modes.iter().map(|&rows| (rows, JOB_OUTPUTS)).collect();
+    if tune.narrow() != 0 && kind != Kind::W4a8p && !modes[0] {
+        ways.extend(narrow_outputs(site.batches, site.n).map(|outputs| (false, outputs)));
+    }
+    let mut scored: Vec<(f64, &'static str, usize)> = Vec::with_capacity(ways.len());
+    for (split_rows, job_outputs) in ways {
+        let out_prods = site.n.div_ceil(job_outputs);
+        let total_jobs = if kind == Kind::W4a8p {
+            out_prods
+        } else {
+            site.batches * out_prods
+        };
         let cores = if split_rows || total_jobs >= 4 { 4 } else { 1 };
         let core_m = if split_rows {
             site.m.div_ceil(cores)
@@ -641,6 +655,7 @@ fn build_kernels(
         ];
         if kind != Kind::W4a8p {
             base.push(("dual_x", usize::from(dual_x)));
+            base.push(("job_outputs", job_outputs));
         }
         if let Some(fmt) = kind.quant_format() {
             base.push(("format", fmt));
@@ -668,6 +683,7 @@ fn build_kernels(
             cores,
             batches: site.batches,
             out_products: out_prods,
+            job_outputs,
             m: core_m,
             k: site.k,
             products,

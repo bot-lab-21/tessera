@@ -7,6 +7,8 @@ param batch = 1
 param inputs = 4096
 param outputs = 4096
 param stored_outputs = 4096
+# Outputs of one product. Narrow products divide few outputs between cores.
+param job_outputs = 128 in 1..=128
 # FP32 activations and FP32 results. The products use BF16 activations.
 param fp32_inputs = 0 in [0, 1]
 param fp32_results = 0 in [0, 1]
@@ -29,7 +31,7 @@ param dual_x = 1 in [0, 1]
 
 cores n_cores
 
-let products = div_ceil(outputs, 128)
+let products = div_ceil(outputs, job_outputs)
 let total_jobs = batches * products
 let flat = (batches > 1 || split_rows == 1)
 let parts = div_ceil(inputs, most)
@@ -122,8 +124,8 @@ for block in 0..div_ceil(row_own, rows) {
                     let si = step / loads
                     let job = (si * cores + core) * (flat == 0) + (job_start + si) * (flat == 1)
                     let b = job / products
-                    let row = 128 * (job % products)
-                    let width = min(128, outputs - row)
+                    let row = job_outputs * (job % products)
+                    let width = min(job_outputs, outputs - row)
                     weights[step % buffers][..width, ..line] = load w[b, row..+width, of..+line] on sdma[step % 2]
                 }
                 if step >= from + ahead {
@@ -132,8 +134,8 @@ for block in 0..div_ceil(row_own, rows) {
                     let os = i % out_slots
                     let job = (i * cores + core) * (flat == 0) + (job_start + i) * (flat == 1)
                     let b = job / products
-                    let row = 128 * (job % products)
-                    let width = min(128, outputs - row)
+                    let row = job_outputs * (job % products)
+                    let width = min(job_outputs, outputs - row)
                     let part_from = now % loads * joined
                     for j in part_from..min(parts, part_from + joined) {
                         let size = min(most, inputs - most * j)

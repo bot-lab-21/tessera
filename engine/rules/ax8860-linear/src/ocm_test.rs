@@ -100,6 +100,7 @@ fn ocm_budget_matches_compiler() {
             cores: 1,
             batches: 1,
             out_products: prods,
+            job_outputs: JOB_OUTPUTS,
             m: rows,
             k,
             products: prods,

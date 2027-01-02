@@ -168,6 +168,7 @@ pub(crate) struct CostCtx {
     pub(crate) cores: usize,
     pub(crate) batches: usize,
     pub(crate) out_products: usize,
+    pub(crate) job_outputs: usize,
     pub(crate) m: usize,
     pub(crate) k: usize,
     pub(crate) products: usize,
@@ -413,7 +414,8 @@ impl CostCtx {
         for l in 0..loads {
             let (c_of, c_line) = c_slice(l);
             let next_c = (dual && pair_channels).then(|| c_slice((l + 1) % loads));
-            let mut eff = transfer_bytes(&self.sim, JOB_OUTPUTS, code_row, c_of, c_line, next_c);
+            let mut eff =
+                transfer_bytes(&self.sim, self.job_outputs, code_row, c_of, c_line, next_c);
             if let Some(g) = group {
                 let s_slice = |idx: usize| -> (usize, usize) {
                     let of = idx * pass_in * joined;
@@ -425,7 +427,14 @@ impl CostCtx {
                     eff += (JOB_OUTPUTS * s_line) as f64;
                 } else {
                     let next_s = (dual && pair_channels).then(|| s_slice((l + 1) % loads));
-                    eff += transfer_bytes(&self.sim, JOB_OUTPUTS, self.k / g, s_of, s_line, next_s);
+                    eff += transfer_bytes(
+                        &self.sim,
+                        self.job_outputs,
+                        self.k / g,
+                        s_of,
+                        s_line,
+                        next_s,
+                    );
                 }
             }
             effs.push(eff);
